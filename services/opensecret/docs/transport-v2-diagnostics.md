@@ -18,15 +18,19 @@ Ordinary per-request and aggregate events use the dedicated target
 
 | Field | Meaning |
 | --- | --- |
-| `kind` | `request` or `aggregate` |
-| `stage` | `admission`, `envelope_decode`, `inner_dispatch`, `logical_response`, `encrypted_response`, `stream_terminal` |
-| `route` | allowlisted route class, `unknown` before decryption, or `other` when no class matches |
-| `method` | allowlisted HTTP method, or `other` |
-| `outcome` | `admitted`, `rejected`, `decoded`, `dispatched`, `success`, `client_error`, `server_error`, `fallback`, `started`, `start_failed`, `ended`, `failed`, `disconnected` |
+| `kind` | `request`, `aggregate`, or `release_verification_aggregate` |
+| `stage` | `admission`, `envelope_decode`, `inner_dispatch`, `logical_response`, `encrypted_response`, `stream_terminal` (`request` and `aggregate` only) |
+| `route` | allowlisted route class, `unknown` before decryption, or `other` when no class matches (`request` and `aggregate` only) |
+| `method` | allowlisted HTTP method, or `other` (`request` only) |
+| `outcome` | request/aggregate stage outcome, or `pass`, `fallback`, `other` for `release_verification_aggregate` |
+| `source` | `embedded`, `fetched`, `cache`, `none`, or `other` (`release_verification_aggregate` only) |
 | `reason` | bounded failure reason, when one applies |
+| `sdk` | `ts/<major>.<minor>`, `rust/<major>.<minor>`, or `other` (`release_verification_aggregate` only) |
+| `app` | `chat`, `work`, `proxy`, or `other` (`release_verification_aggregate` only) |
+| `platform` | `web-chromium`, `web-safari`, `web-firefox`, `desktop`, `ios`, `android`, `rust`, or `other` (`release_verification_aggregate` only) |
 | `inner_status` | application HTTP status at `logical_response`; selected response-head status at later stages when known, including fallback 500 (not proof of delivery) |
 | `outer_status` | outer transport status, present only when the gateway answers with an outer error: a rejection, or a response head that could not be sealed (`start_failed`, 503) |
-| `window`, `total`, `suppressed` | aggregate counts (aggregate events only) |
+| `window`, `total`, `suppressed` | aggregate counts (`suppressed` is present on `kind=aggregate` only) |
 
 `inner_status` and `outer_status` are deliberately separate fields. A logical
 502 is `stage=logical_response outcome=server_error inner_status=502` inside an
@@ -76,6 +80,54 @@ Route classification matches only a fixed prefix table (`v1_chat_completions`,
 [`ROUTE_CLASSES`](../src/transport_v2/diagnostics.rs)). Dynamic path segments
 and the whole query string are discarded, so a client cannot inject text into
 `route`. Unmatched targets collapse to `other`, unknown methods to `other`.
+
+## Release verification aggregates
+
+Clients can include an optional inner encrypted `x-maple-release-verification`
+logical header on a `/v2/request` carrying semicolon-separated `key=value`
+pairs (`outcome`, `source`, `reason`, `sdk`, `app`, `platform`). Outer HTTP
+headers of the same name are ignored.
+
+`outcome=fallback` means the Sigstore check failed and the legacy PCR0 check
+let the session through; `reason` names the Sigstore failure. A session that
+fails both checks never opens and never reports.
+
+Before inner dispatch, the gateway extracts and strips every
+`x-maple-release-verification` logical header so application handlers never
+observe it. Each Transport V2 `Session` holds a monotonic one-way latch
+(`false -> true`, never reset) so at most one report is recorded per
+`SessionId`, on the first request that carries the header. Malformed,
+oversized, duplicate, or unrecognized values never reject an otherwise valid
+request; they collapse to `other`.
+
+Non-zero counts are flushed on the same 60-second maintenance loop as
+`kind=aggregate` under target `opensecret.transport_v2.diagnostics` with
+`kind=release_verification_aggregate` and these bounded fields:
+
+| Field | Allowlisted values |
+| --- | --- |
+| `outcome` | `pass`, `fallback`, `other` |
+| `source` | `embedded`, `fetched`, `cache`, `none`, `other` |
+| `reason` | `none`, `trust-refresh-failed`, `bundle-fetch-failed`, `bundle-timeout`, `bundle-not-found`, `bundle-too-large`, `observation-timeout`, `json-syntax-error`, `tlog-index-mismatch`, `tlog-unknown-log`, `timestamp-untrusted-authority`, `dsse-signature-invalid`, `checkpoint-origin-mismatch`, `statement-malformed`, `statement-unsupported`, `statement-environment-mismatch`, `statement-measurement-mismatch`, `verifier-failed`, `other` |
+| `sdk` | `ts/<major>.<minor>` or `rust/<major>.<minor>` (1–3 ASCII digits per component), capped at 32 distinct tracked labels per process with overflow or invalid values collapsing to `other` |
+| `app` | `chat`, `work`, `proxy`, `other` |
+| `platform` | `web-chromium`, `web-safari`, `web-firefox`, `desktop`, `ios`, `android`, `rust`, `other` |
+| `window` | reports recorded in the 60-second window |
+| `total` | process-lifetime total for this tuple |
+
+These counts are client-reported telemetry, so read them with a few limits in
+mind:
+
+- Release verification settles before session establishment returns (there is
+  no report-only mode), so the report always rides the session's first request.
+  A session that fails both checks never opens and never reports, and a session
+  that opens without sending a request also never reports.
+- Clients that enforce release verification only open sessions that passed, so
+  they report `pass` only. Their verification failures never open a session and
+  never emit a row.
+- Verifier reason codes outside the table collapse to `reason=other`.
+- Once 32 `sdk` labels have been seen, later versions report `sdk=other` until
+  the process restarts.
 
 ## Volume control
 
@@ -162,15 +214,16 @@ alone cannot attribute an edge 502 or a network address to an account.
 
 ## Operator query
 
-The `fmt` layer writes `field=value` text. In CloudWatch Logs Insights, filter
+The `fmt` layer quotes string values (`kind="request"`) and leaves numeric
+values unquoted (`inner_status=502`). In CloudWatch Logs Insights, filter
 on the target and parse the fields you need in a narrow time window. This
 query needs only `info`, never broad `DEBUG`:
 
 ```text
 fields @timestamp, @message
-| filter @message like /opensecret.transport_v2.diagnostics/
-| filter @message like /kind=request/
-| parse @message /stage=(?<stage>\S+) route=(?<route>\S+) method=(?<method>\S+) outcome=(?<outcome>\S+)/
+| filter @message like /opensecret\.transport_v2\.diagnostics/
+| filter @message like /kind="request"/
+| parse @message /stage="(?<stage>[^"]+)" route="(?<route>[^"]+)" method="(?<method>[^"]+)" outcome="(?<outcome>[^"]+)"/
 | filter stage = "admission" or stage = "envelope_decode"
 | stats count() as events by route, outcome
 | sort events desc
@@ -180,25 +233,42 @@ To separate an outer failure from a logical one in the same window:
 
 ```text
 fields @timestamp, @message
-| filter @message like /opensecret.transport_v2.diagnostics/
-| filter @message like /outcome=server_error/ or @message like /outer_status=5/
-| parse @message /stage=(?<stage>\S+) route=(?<route>\S+) method=(?<method>\S+) outcome=(?<outcome>\S+)/
+| filter @message like /opensecret\.transport_v2\.diagnostics/
+| filter @message like /kind="request"/
+| filter @message like /outcome="server_error"/ or @message like /outer_status=5[0-9]{2}\b/
+| parse @message /stage="(?<stage>[^"]+)" route="(?<route>[^"]+)" method="(?<method>[^"]+)" outcome="(?<outcome>[^"]+)"/
 | stats count() as events by stage, route, outcome
 ```
 
 For encrypted 500 fallbacks caused by response-head validation,
-filter this target for `stage=encrypted_response outcome=fallback`; the preceding
-`logical_response` event may show a different application status. Use aggregate
-counts to include fallback events suppressed by the per-key token bucket.
+filter this target for `stage="encrypted_response"` and `outcome="fallback"`.
+The preceding `logical_response` event may show a different application status.
+Use aggregate counts to include fallback events suppressed by the per-key token
+bucket.
 
-Then inspect `stage=aggregate` lines for the outcomes that sampling or the
+Then inspect `kind="aggregate"` lines for the outcomes that sampling or the
 token bucket suppressed:
 
 ```text
 fields @timestamp, @message
-| filter @message like /kind=aggregate/
+| filter @message like /opensecret\.transport_v2\.diagnostics/
+| filter @message like /kind="aggregate"/
 | filter @message like /suppressed=/
 ```
+
+To summarize Sigstore release-verification reports by app and platform:
+
+```text
+fields @timestamp, @message
+| filter @message like /opensecret\.transport_v2\.diagnostics/
+| filter @message like /kind="release_verification_aggregate"/
+| parse @message /outcome="(?<outcome>[^"]+)" source="(?<source>[^"]+)" reason="(?<reason>[^"]+)" sdk="(?<sdk>[^"]+)" app="(?<app>[^"]+)" platform="(?<platform>[^"]+)" window=(?<window>\d+) total=(?<total>\d+)/
+| stats sum(window) as reports by app, platform, outcome, source, reason, sdk
+| sort reports desc
+```
+
+A target is ready to turn its legacy fallback off when its rows show no
+unexplained `fallback`.
 
 ## Privacy and retention
 
@@ -218,3 +288,9 @@ Delivery is best effort. The host forwarder can split or combine lines, and
 reconnection or delivery failures can lose output. Use complete records for
 account analysis and ordinary aggregates for overall rates. A missing record
 cannot establish the absence of a request.
+
+The release-verification aggregate records only the allowlisted `outcome`,
+`source`, `reason`, `app` and `platform` tokens and an `sdk` label validated as
+`ts` or `rust` with a `<major>.<minor>` version, capped at 32 distinct labels
+per process. The raw `x-maple-release-verification` header text is never logged,
+and arbitrary client bytes never reach a field.

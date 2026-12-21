@@ -2119,7 +2119,12 @@ impl LocalBackend {
     /// release again right after sign-in.
     fn sign_in_client(&self) -> Result<OpenSecretClient, HostFailure> {
         let release_verifier = self.auth.release_verifier().clone();
+        // Fallback comes first for every target; each target enforces separately later.
+        let require_release_verification = false;
         OpenSecretClient::new_with_release_verifier(self.api_url.clone(), release_verifier)
+            .and_then(|client| {
+                client.with_require_release_verification(require_release_verification)
+            })
             .map(|client| client.with_client_app(maple_sdk::ClientApp::Work))
             .map_err(|_| HostFailure::new("api-authentication", "Maple API authentication failed"))
     }
@@ -4359,6 +4364,7 @@ mod project_names_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maple_sdk::Pcr0Environment;
 
     #[test]
     fn nothing_to_compact_and_already_compacting_keep_their_codes() {
@@ -6066,6 +6072,34 @@ mod tests {
         assert_eq!(
             next_integration_setup_settings_url(&macos_permissions(true, true)),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn sign_in_client_uses_release_verification_fallback_in_both_environments() {
+        let root = tempfile::tempdir().unwrap();
+        let mut backend = LocalBackend::isolated_for_test(root.path());
+
+        let dev_verifier = ReleaseVerifier::new(Pcr0Environment::Development).unwrap();
+        backend.auth = MapleApiAuthState::new(dev_verifier);
+        let dev_client = backend.sign_in_client().unwrap();
+        assert!(!dev_client.requires_release_verification());
+        assert!(
+            dev_client
+                .release_verifier()
+                .unwrap()
+                .shares_state_with(backend.auth.release_verifier())
+        );
+
+        let prod_verifier = ReleaseVerifier::new(Pcr0Environment::Production).unwrap();
+        backend.auth = MapleApiAuthState::new(prod_verifier);
+        let prod_client = backend.sign_in_client().unwrap();
+        assert!(!prod_client.requires_release_verification());
+        assert!(
+            prod_client
+                .release_verifier()
+                .unwrap()
+                .shares_state_with(backend.auth.release_verifier())
         );
     }
 }

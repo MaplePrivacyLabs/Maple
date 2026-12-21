@@ -1,7 +1,7 @@
 use crate::native_transport_root::TransportRootState;
 use crate::open_secret_config::{configured_pcr0_environment, normalize_api_url};
 use maple_sdk::{
-    ClientApp, LoginResponse, NativeOAuthHandoffGrant, OpenSecretClient,
+    ClientApp, LoginResponse, NativeOAuthHandoffGrant, OpenSecretClient, Pcr0Environment,
     PreparedNativeOAuthHandoff, TransportV2CacheNamespaceRoot,
 };
 use serde::{Deserialize, Serialize};
@@ -16,12 +16,24 @@ fn build_native_oauth_client(
     api_url: String,
     cache_root: TransportV2CacheNamespaceRoot,
 ) -> Result<OpenSecretClient, String> {
-    Ok(
-        OpenSecretClient::new_with_pcr0_environment(api_url, configured_pcr0_environment()?)
-            .map_err(|error| map_sdk_error("prepare", &error))?
-            .with_client_app(ClientApp::Chat)
-            .with_cache_namespace_root(cache_root),
-    )
+    build_native_oauth_client_for_environment(api_url, configured_pcr0_environment()?, cache_root)
+}
+
+fn build_native_oauth_client_for_environment(
+    api_url: String,
+    pcr0_environment: Pcr0Environment,
+    cache_root: TransportV2CacheNamespaceRoot,
+) -> Result<OpenSecretClient, String> {
+    // Fallback comes first for every target; each target enforces separately later.
+    let require_release_verification = false;
+    OpenSecretClient::new_with_pcr0_environment(api_url, pcr0_environment)
+        .and_then(|client| client.with_require_release_verification(require_release_verification))
+        .map_err(|error| map_sdk_error("prepare", &error))
+        .map(|client| {
+            client
+                .with_client_app(ClientApp::Chat)
+                .with_cache_namespace_root(cache_root)
+        })
 }
 
 #[derive(Deserialize)]
@@ -286,6 +298,27 @@ mod tests {
         .unwrap();
 
         assert_eq!(client.client_app(), Some(ClientApp::Chat));
+    }
+
+    #[test]
+    fn native_oauth_uses_release_verification_fallback_in_both_environments() {
+        let development = build_native_oauth_client_for_environment(
+            "http://127.0.0.1:3000".to_string(),
+            Pcr0Environment::Development,
+            TransportV2CacheNamespaceRoot::from_bytes([0; 32]),
+        )
+        .unwrap();
+        assert!(!development.requires_release_verification());
+        assert_eq!(development.client_app(), Some(ClientApp::Chat));
+
+        let production = build_native_oauth_client_for_environment(
+            "http://127.0.0.1:3000".to_string(),
+            Pcr0Environment::Production,
+            TransportV2CacheNamespaceRoot::from_bytes([0; 32]),
+        )
+        .unwrap();
+        assert!(!production.requires_release_verification());
+        assert_eq!(production.client_app(), Some(ClientApp::Chat));
     }
 
     #[test]

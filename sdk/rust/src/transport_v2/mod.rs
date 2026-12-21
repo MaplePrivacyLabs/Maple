@@ -30,6 +30,8 @@ pub(crate) enum TransportV2Error {
     RandomnessUnavailable,
     #[error("transport-v2 attestation was rejected")]
     AttestationRejected,
+    #[error("transport-v2 release verification failed: {0}")]
+    ReleaseVerificationFailed(&'static str),
     #[error("transport-v2 session response is invalid")]
     InvalidSessionResponse,
     #[error("transport-v2 session has expired")]

@@ -6,11 +6,13 @@
 //!
 //! The bounded vocabulary below is the whole surface for this target. The request
 //! target is reduced to one of the allowlisted [`Route`] classes; the query
-//! string, dynamic path segments, headers, bodies, credentials, provider
+//! string, dynamic path segments, raw headers, bodies, credentials, provider
 //! payloads, user identifiers, session identifiers and transport request IDs
 //! are never recorded here. A separate account event is defined in
-//! [`super::account`]. Before the envelope decrypts there is no trustworthy
-//! route, so those events use [`Route::UNKNOWN`].
+//! [`super::account`]. The optional `x-maple-release-verification` inner header
+//! is reduced to fixed allowlisted tokens and a bounded SDK version label
+//! before aggregation; its raw text is never logged. Before the envelope
+//! decrypts there is no trustworthy route, so those events use [`Route::UNKNOWN`].
 //!
 //! There is deliberately no correlation key. The only identifiers on this path
 //! (`X-Session-Id`, `X-OpenSecret-Routing-Key`, the client-chosen request ID)
@@ -19,7 +21,7 @@
 //! `services/opensecret/docs/transport-v2-diagnostics.md`.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     env,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -32,6 +34,12 @@ use super::account::AccountDiagnostic;
 
 /// Dedicated tracing target for Transport V2 diagnostics.
 pub(crate) const TARGET: &str = "opensecret.transport_v2.diagnostics";
+
+/// Inner logical header carrying one-shot Sigstore release-verification telemetry.
+pub(crate) const RELEASE_VERIFICATION_HEADER: &str = "x-maple-release-verification";
+const MAX_RELEASE_VERIFICATION_HEADER_BYTES: usize = 512;
+const MAX_RELEASE_VERIFICATION_SDKS: usize = 32;
+const MAX_SDK_VERSION_DIGITS: usize = 3;
 
 /// Allowlisted route classes. Matching only inspects a fixed prefix of the
 /// path; everything after it is discarded. Unmatched targets collapse to
@@ -395,6 +403,468 @@ impl RequestDiagnostics {
     }
 }
 
+/// Bounded allowlisted outcome for `x-maple-release-verification`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum ReleaseVerificationOutcome {
+    Pass,
+    Fallback,
+    Other,
+}
+
+impl ReleaseVerificationOutcome {
+    fn parse(raw: &str) -> Self {
+        match raw {
+            "pass" => Self::Pass,
+            "fallback" => Self::Fallback,
+            _ => Self::Other,
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fallback => "fallback",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Bounded allowlisted bundle source for `x-maple-release-verification`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum ReleaseVerificationSource {
+    Embedded,
+    Fetched,
+    Cache,
+    None,
+    Other,
+}
+
+impl ReleaseVerificationSource {
+    fn parse(raw: &str) -> Self {
+        match raw {
+            "embedded" => Self::Embedded,
+            "fetched" => Self::Fetched,
+            "cache" => Self::Cache,
+            "none" => Self::None,
+            _ => Self::Other,
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Embedded => "embedded",
+            Self::Fetched => "fetched",
+            Self::Cache => "cache",
+            Self::None => "none",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Bounded allowlisted verification failure category for `x-maple-release-verification`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum ReleaseVerificationReason {
+    None,
+    TrustRefreshFailed,
+    BundleFetchFailed,
+    BundleTimeout,
+    BundleNotFound,
+    BundleTooLarge,
+    ObservationTimeout,
+    JsonSyntaxError,
+    TlogIndexMismatch,
+    TlogUnknownLog,
+    TimestampUntrustedAuthority,
+    DsseSignatureInvalid,
+    CheckpointOriginMismatch,
+    StatementMalformed,
+    StatementUnsupported,
+    StatementEnvironmentMismatch,
+    StatementMeasurementMismatch,
+    VerifierFailed,
+    Other,
+}
+
+impl ReleaseVerificationReason {
+    fn parse(raw: &str) -> Self {
+        match raw {
+            "none" => Self::None,
+            "trust-refresh-failed" => Self::TrustRefreshFailed,
+            "bundle-fetch-failed" => Self::BundleFetchFailed,
+            "bundle-timeout" => Self::BundleTimeout,
+            "bundle-not-found" => Self::BundleNotFound,
+            "bundle-too-large" => Self::BundleTooLarge,
+            "observation-timeout" => Self::ObservationTimeout,
+            "json-syntax-error" => Self::JsonSyntaxError,
+            "tlog-index-mismatch" => Self::TlogIndexMismatch,
+            "tlog-unknown-log" => Self::TlogUnknownLog,
+            "timestamp-untrusted-authority" => Self::TimestampUntrustedAuthority,
+            "dsse-signature-invalid" => Self::DsseSignatureInvalid,
+            "checkpoint-origin-mismatch" => Self::CheckpointOriginMismatch,
+            "statement-malformed" => Self::StatementMalformed,
+            "statement-unsupported" => Self::StatementUnsupported,
+            "statement-environment-mismatch" => Self::StatementEnvironmentMismatch,
+            "statement-measurement-mismatch" => Self::StatementMeasurementMismatch,
+            "verifier-failed" => Self::VerifierFailed,
+            _ => Self::Other,
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::TrustRefreshFailed => "trust-refresh-failed",
+            Self::BundleFetchFailed => "bundle-fetch-failed",
+            Self::BundleTimeout => "bundle-timeout",
+            Self::BundleNotFound => "bundle-not-found",
+            Self::BundleTooLarge => "bundle-too-large",
+            Self::ObservationTimeout => "observation-timeout",
+            Self::JsonSyntaxError => "json-syntax-error",
+            Self::TlogIndexMismatch => "tlog-index-mismatch",
+            Self::TlogUnknownLog => "tlog-unknown-log",
+            Self::TimestampUntrustedAuthority => "timestamp-untrusted-authority",
+            Self::DsseSignatureInvalid => "dsse-signature-invalid",
+            Self::CheckpointOriginMismatch => "checkpoint-origin-mismatch",
+            Self::StatementMalformed => "statement-malformed",
+            Self::StatementUnsupported => "statement-unsupported",
+            Self::StatementEnvironmentMismatch => "statement-environment-mismatch",
+            Self::StatementMeasurementMismatch => "statement-measurement-mismatch",
+            Self::VerifierFailed => "verifier-failed",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Bounded allowlisted app token for `x-maple-release-verification`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum ReleaseVerificationApp {
+    Chat,
+    Work,
+    Proxy,
+    Other,
+}
+
+impl ReleaseVerificationApp {
+    fn parse(raw: &str) -> Self {
+        match raw {
+            "chat" => Self::Chat,
+            "work" => Self::Work,
+            "proxy" => Self::Proxy,
+            _ => Self::Other,
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Work => "work",
+            Self::Proxy => "proxy",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Bounded allowlisted platform token for `x-maple-release-verification`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum ReleaseVerificationPlatform {
+    WebChromium,
+    WebSafari,
+    WebFirefox,
+    Desktop,
+    Ios,
+    Android,
+    Rust,
+    Other,
+}
+
+impl ReleaseVerificationPlatform {
+    fn parse(raw: &str) -> Self {
+        match raw {
+            "web-chromium" => Self::WebChromium,
+            "web-safari" => Self::WebSafari,
+            "web-firefox" => Self::WebFirefox,
+            "desktop" => Self::Desktop,
+            "ios" => Self::Ios,
+            "android" => Self::Android,
+            "rust" => Self::Rust,
+            _ => Self::Other,
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::WebChromium => "web-chromium",
+            Self::WebSafari => "web-safari",
+            Self::WebFirefox => "web-firefox",
+            Self::Desktop => "desktop",
+            Self::Ios => "ios",
+            Self::Android => "android",
+            Self::Rust => "rust",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Bounded SDK label (`ts/<major>.<minor>`, `rust/<major>.<minor>`, or `other`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ReleaseVerificationSdk {
+    Tracked(String),
+    Other,
+}
+
+impl ReleaseVerificationSdk {
+    fn parse(raw: &str) -> Self {
+        let Some((family, version)) = raw.split_once('/') else {
+            return Self::Other;
+        };
+        let is_known_family = matches!(family, "ts" | "rust");
+        if !is_known_family {
+            return Self::Other;
+        }
+        let Some((major, minor)) = version.split_once('.') else {
+            return Self::Other;
+        };
+        if !is_sdk_version_component(major) || !is_sdk_version_component(minor) {
+            return Self::Other;
+        }
+        Self::Tracked(format!("{family}/{major}.{minor}"))
+    }
+}
+
+fn is_sdk_version_component(part: &str) -> bool {
+    let valid_len = (1..=MAX_SDK_VERSION_DIGITS).contains(&part.len());
+    valid_len && part.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Parsed, allowlisted release-verification diagnostic report.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ReleaseVerificationReport {
+    pub(crate) outcome: ReleaseVerificationOutcome,
+    pub(crate) source: ReleaseVerificationSource,
+    pub(crate) reason: ReleaseVerificationReason,
+    pub(crate) sdk: ReleaseVerificationSdk,
+    pub(crate) app: ReleaseVerificationApp,
+    pub(crate) platform: ReleaseVerificationPlatform,
+}
+
+enum FieldSlot<T> {
+    Unset,
+    Set(T),
+    Duplicate,
+}
+
+impl<T> FieldSlot<T> {
+    fn set(&mut self, value: T) {
+        *self = match self {
+            Self::Unset => Self::Set(value),
+            Self::Set(_) | Self::Duplicate => Self::Duplicate,
+        };
+    }
+
+    fn into_or(self, fallback: T) -> T {
+        match self {
+            Self::Set(value) => value,
+            Self::Unset | Self::Duplicate => fallback,
+        }
+    }
+}
+
+impl ReleaseVerificationReport {
+    pub(crate) const fn other() -> Self {
+        Self {
+            outcome: ReleaseVerificationOutcome::Other,
+            source: ReleaseVerificationSource::Other,
+            reason: ReleaseVerificationReason::Other,
+            sdk: ReleaseVerificationSdk::Other,
+            app: ReleaseVerificationApp::Other,
+            platform: ReleaseVerificationPlatform::Other,
+        }
+    }
+
+    /// Parse semicolon-separated `key=value` pairs through fixed allowlists.
+    /// Oversized, control-character, or syntactically invalid headers collapse
+    /// completely to `other`; unknown keys are ignored; duplicate known keys
+    /// collapse that field to `other`.
+    pub(crate) fn parse(raw: &str) -> Self {
+        let is_empty_or_oversized =
+            raw.is_empty() || raw.len() > MAX_RELEASE_VERIFICATION_HEADER_BYTES;
+        if is_empty_or_oversized {
+            return Self::other();
+        }
+        let has_control_byte = raw.bytes().any(|byte| byte.is_ascii_control());
+        if has_control_byte {
+            return Self::other();
+        }
+
+        let mut outcome = FieldSlot::Unset;
+        let mut source = FieldSlot::Unset;
+        let mut reason = FieldSlot::Unset;
+        let mut sdk = FieldSlot::Unset;
+        let mut app = FieldSlot::Unset;
+        let mut platform = FieldSlot::Unset;
+
+        for segment in raw.split(';') {
+            let trimmed = segment.trim_matches(' ');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((key, value)) = trimmed.split_once('=') else {
+                return Self::other();
+            };
+            match key {
+                "outcome" => outcome.set(ReleaseVerificationOutcome::parse(value)),
+                "source" => source.set(ReleaseVerificationSource::parse(value)),
+                "reason" => reason.set(ReleaseVerificationReason::parse(value)),
+                "sdk" => sdk.set(ReleaseVerificationSdk::parse(value)),
+                "app" => app.set(ReleaseVerificationApp::parse(value)),
+                "platform" => platform.set(ReleaseVerificationPlatform::parse(value)),
+                _ => {}
+            }
+        }
+
+        Self {
+            outcome: outcome.into_or(ReleaseVerificationOutcome::Other),
+            source: source.into_or(ReleaseVerificationSource::Other),
+            reason: reason.into_or(ReleaseVerificationReason::Other),
+            sdk: sdk.into_or(ReleaseVerificationSdk::Other),
+            app: app.into_or(ReleaseVerificationApp::Other),
+            platform: platform.into_or(ReleaseVerificationPlatform::Other),
+        }
+    }
+}
+
+/// Interned SDK label: 0 is the shared `other` bucket, any other value a
+/// 1-based index into `ReleaseVerificationStore::tracked_sdks`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct SdkSlot(u8);
+
+impl SdkSlot {
+    const OTHER: Self = Self(0);
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ReleaseVerificationKey {
+    outcome: ReleaseVerificationOutcome,
+    source: ReleaseVerificationSource,
+    reason: ReleaseVerificationReason,
+    sdk: SdkSlot,
+    app: ReleaseVerificationApp,
+    platform: ReleaseVerificationPlatform,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ReleaseVerificationCounts {
+    window: u64,
+    total: u64,
+}
+
+struct ReleaseVerificationAggregateRow {
+    outcome: ReleaseVerificationOutcome,
+    source: ReleaseVerificationSource,
+    reason: ReleaseVerificationReason,
+    sdk: String,
+    app: ReleaseVerificationApp,
+    platform: ReleaseVerificationPlatform,
+    window: u64,
+    total: u64,
+}
+
+#[derive(Default)]
+struct ReleaseVerificationStore {
+    tracked_sdks: Vec<String>,
+    counts: BTreeMap<ReleaseVerificationKey, ReleaseVerificationCounts>,
+}
+
+impl ReleaseVerificationStore {
+    fn intern_sdk(&mut self, sdk: &ReleaseVerificationSdk) -> SdkSlot {
+        let ReleaseVerificationSdk::Tracked(label) = sdk else {
+            return SdkSlot::OTHER;
+        };
+        if let Some(position) = self
+            .tracked_sdks
+            .iter()
+            .position(|existing| existing == label)
+        {
+            return SdkSlot((position + 1) as u8);
+        }
+        if self.tracked_sdks.len() >= MAX_RELEASE_VERIFICATION_SDKS {
+            return SdkSlot::OTHER;
+        }
+        self.tracked_sdks.push(label.clone());
+        SdkSlot(self.tracked_sdks.len() as u8)
+    }
+
+    fn record(&mut self, report: &ReleaseVerificationReport) {
+        let sdk = self.intern_sdk(&report.sdk);
+        let key = ReleaseVerificationKey {
+            outcome: report.outcome,
+            source: report.source,
+            reason: report.reason,
+            sdk,
+            app: report.app,
+            platform: report.platform,
+        };
+        let counts = self.counts.entry(key).or_default();
+        counts.window += 1;
+        counts.total += 1;
+    }
+
+    fn take_window_rows(&mut self) -> Vec<ReleaseVerificationAggregateRow> {
+        let tracked_sdks = &self.tracked_sdks;
+        let mut rows = Vec::new();
+        for (&key, counts) in &mut self.counts {
+            let window = std::mem::take(&mut counts.window);
+            if window == 0 {
+                continue;
+            }
+            let sdk = if key.sdk == SdkSlot::OTHER {
+                "other".to_string()
+            } else {
+                tracked_sdks[usize::from(key.sdk.0) - 1].clone()
+            };
+            rows.push(ReleaseVerificationAggregateRow {
+                outcome: key.outcome,
+                source: key.source,
+                reason: key.reason,
+                sdk,
+                app: key.app,
+                platform: key.platform,
+                window,
+                total: counts.total,
+            });
+        }
+        rows
+    }
+
+    #[cfg(test)]
+    fn lookup_sdk(&self, sdk: &ReleaseVerificationSdk) -> Option<SdkSlot> {
+        match sdk {
+            ReleaseVerificationSdk::Other => Some(SdkSlot::OTHER),
+            ReleaseVerificationSdk::Tracked(label) => self
+                .tracked_sdks
+                .iter()
+                .position(|existing| existing == label)
+                .map(|position| SdkSlot((position + 1) as u8)),
+        }
+    }
+
+    #[cfg(test)]
+    fn total(&self, report: &ReleaseVerificationReport) -> u64 {
+        let Some(sdk) = self.lookup_sdk(&report.sdk) else {
+            return 0;
+        };
+        let key = ReleaseVerificationKey {
+            outcome: report.outcome,
+            source: report.source,
+            reason: report.reason,
+            sdk,
+            app: report.app,
+            platform: report.platform,
+        };
+        self.counts.get(&key).map_or(0, |counts| counts.total)
+    }
+}
+
 /// Bounded, sampling diagnostics for one gateway instance.
 pub(crate) struct Diagnostics {
     volume: Volume,
@@ -403,6 +873,7 @@ pub(crate) struct Diagnostics {
     total: Counters,
     suppressed: Counters,
     buckets: Mutex<HashMap<usize, Bucket>>,
+    release_verification: Mutex<ReleaseVerificationStore>,
 }
 
 impl Diagnostics {
@@ -427,6 +898,7 @@ impl Diagnostics {
             total: Counters::new(),
             suppressed: Counters::new(),
             buckets: Mutex::new(HashMap::new()),
+            release_verification: Mutex::new(ReleaseVerificationStore::default()),
         }
     }
 
@@ -502,10 +974,19 @@ impl Diagnostics {
         }
     }
 
+    /// Record one bounded release-verification report for aggregate emission.
+    pub(crate) fn record_release_verification(&self, report: &ReleaseVerificationReport) {
+        let mut store = self
+            .release_verification
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        store.record(report);
+    }
+
     /// Emit the bounded window of aggregate counts, one line per non-zero
-    /// `(stage, route, outcome)` cell. Cardinality is fixed by the enums, so the
-    /// worst case is `STAGE_COUNT * ROUTE_COUNT * OUTCOME_COUNT` lines per
-    /// window and nothing is dropped.
+    /// `(stage, route, outcome)` cell, followed by any non-zero
+    /// release-verification aggregates. Cardinality is fixed by the allowlists
+    /// and the 32-bucket SDK cap, so nothing is dropped.
     pub(crate) fn emit_aggregate(&self) {
         for stage in Stage::ALL {
             for route_index in 0..ROUTE_COUNT {
@@ -531,6 +1012,41 @@ impl Diagnostics {
                 }
             }
         }
+        self.emit_release_verification_aggregate();
+    }
+
+    fn emit_release_verification_aggregate(&self) {
+        let rows = {
+            let mut store = self
+                .release_verification
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            store.take_window_rows()
+        };
+        for row in rows {
+            tracing::info!(
+                target: TARGET,
+                kind = "release_verification_aggregate",
+                outcome = row.outcome.as_str(),
+                source = row.source.as_str(),
+                reason = row.reason.as_str(),
+                sdk = row.sdk.as_str(),
+                app = row.app.as_str(),
+                platform = row.platform.as_str(),
+                window = row.window,
+                total = row.total,
+                "transport-v2 release verification aggregate"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn release_verification_total(&self, report: &ReleaseVerificationReport) -> u64 {
+        let store = self
+            .release_verification
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        store.total(report)
     }
 
     #[cfg(test)]
@@ -1095,5 +1611,456 @@ mod tests {
         drop(TerminalGuard::new(diagnostics, request));
         assert_eq!(captured.0.lock().unwrap().len(), 2);
         assert_eq!(captured.0.lock().unwrap()[1]["outcome"], "disconnected");
+    }
+
+    #[test]
+    fn release_verification_parser_accepts_canonical_pass_and_fallback_headers() {
+        let pass = ReleaseVerificationReport::parse(
+            "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform=ios",
+        );
+        assert_eq!(
+            pass,
+            ReleaseVerificationReport {
+                outcome: ReleaseVerificationOutcome::Pass,
+                source: ReleaseVerificationSource::Embedded,
+                reason: ReleaseVerificationReason::None,
+                sdk: ReleaseVerificationSdk::Tracked("ts/4.4".to_string()),
+                app: ReleaseVerificationApp::Chat,
+                platform: ReleaseVerificationPlatform::Ios,
+            }
+        );
+
+        let fallback = ReleaseVerificationReport::parse(
+            "outcome=fallback; source=fetched; reason=bundle-fetch-failed; sdk=rust/5.1; app=work; platform=rust",
+        );
+        assert_eq!(
+            fallback,
+            ReleaseVerificationReport {
+                outcome: ReleaseVerificationOutcome::Fallback,
+                source: ReleaseVerificationSource::Fetched,
+                reason: ReleaseVerificationReason::BundleFetchFailed,
+                sdk: ReleaseVerificationSdk::Tracked("rust/5.1".to_string()),
+                app: ReleaseVerificationApp::Work,
+                platform: ReleaseVerificationPlatform::Rust,
+            }
+        );
+    }
+
+    #[test]
+    fn release_verification_parser_round_trips_every_outcome_and_platform() {
+        let outcomes = [
+            ("pass", ReleaseVerificationOutcome::Pass),
+            ("fallback", ReleaseVerificationOutcome::Fallback),
+            ("other", ReleaseVerificationOutcome::Other),
+        ];
+        for (raw, expected) in outcomes {
+            let header = format!(
+                "outcome={raw}; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform=desktop"
+            );
+            let report = ReleaseVerificationReport::parse(&header);
+            assert_eq!(report.outcome, expected, "outcome {raw}");
+            assert_eq!(report.outcome.as_str(), raw);
+        }
+
+        let platforms = [
+            ("web-chromium", ReleaseVerificationPlatform::WebChromium),
+            ("web-safari", ReleaseVerificationPlatform::WebSafari),
+            ("web-firefox", ReleaseVerificationPlatform::WebFirefox),
+            ("desktop", ReleaseVerificationPlatform::Desktop),
+            ("ios", ReleaseVerificationPlatform::Ios),
+            ("android", ReleaseVerificationPlatform::Android),
+            ("rust", ReleaseVerificationPlatform::Rust),
+            ("other", ReleaseVerificationPlatform::Other),
+        ];
+        for (raw, expected) in platforms {
+            let header = format!(
+                "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform={raw}"
+            );
+            let report = ReleaseVerificationReport::parse(&header);
+            assert_eq!(report.platform, expected, "platform {raw}");
+            assert_eq!(report.platform.as_str(), raw);
+        }
+    }
+
+    #[test]
+    fn release_verification_parser_maps_fail_outcome_to_other() {
+        let report = ReleaseVerificationReport::parse(
+            "outcome=fail; source=fetched; reason=bundle-fetch-failed; sdk=rust/5.1; app=work; platform=rust",
+        );
+        assert_eq!(
+            report,
+            ReleaseVerificationReport {
+                outcome: ReleaseVerificationOutcome::Other,
+                source: ReleaseVerificationSource::Fetched,
+                reason: ReleaseVerificationReason::BundleFetchFailed,
+                sdk: ReleaseVerificationSdk::Tracked("rust/5.1".to_string()),
+                app: ReleaseVerificationApp::Work,
+                platform: ReleaseVerificationPlatform::Rust,
+            }
+        );
+    }
+
+    #[test]
+    fn release_verification_parser_collapses_missing_unknown_and_duplicate_platform() {
+        let expected = ReleaseVerificationReport {
+            outcome: ReleaseVerificationOutcome::Pass,
+            source: ReleaseVerificationSource::Embedded,
+            reason: ReleaseVerificationReason::None,
+            sdk: ReleaseVerificationSdk::Tracked("ts/4.4".to_string()),
+            app: ReleaseVerificationApp::Chat,
+            platform: ReleaseVerificationPlatform::Other,
+        };
+
+        let missing = ReleaseVerificationReport::parse(
+            "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat",
+        );
+        assert_eq!(missing, expected);
+
+        let unknown = ReleaseVerificationReport::parse(
+            "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform=solaris",
+        );
+        assert_eq!(unknown, expected);
+
+        let duplicate = ReleaseVerificationReport::parse(
+            "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform=ios; platform=desktop",
+        );
+        assert_eq!(duplicate, expected);
+    }
+
+    #[test]
+    fn release_verification_parser_accepts_every_allowlisted_reason_source_and_app() {
+        let reasons = [
+            ("none", ReleaseVerificationReason::None),
+            (
+                "trust-refresh-failed",
+                ReleaseVerificationReason::TrustRefreshFailed,
+            ),
+            (
+                "bundle-fetch-failed",
+                ReleaseVerificationReason::BundleFetchFailed,
+            ),
+            ("bundle-timeout", ReleaseVerificationReason::BundleTimeout),
+            (
+                "bundle-not-found",
+                ReleaseVerificationReason::BundleNotFound,
+            ),
+            (
+                "bundle-too-large",
+                ReleaseVerificationReason::BundleTooLarge,
+            ),
+            (
+                "observation-timeout",
+                ReleaseVerificationReason::ObservationTimeout,
+            ),
+            (
+                "json-syntax-error",
+                ReleaseVerificationReason::JsonSyntaxError,
+            ),
+            (
+                "tlog-index-mismatch",
+                ReleaseVerificationReason::TlogIndexMismatch,
+            ),
+            (
+                "tlog-unknown-log",
+                ReleaseVerificationReason::TlogUnknownLog,
+            ),
+            (
+                "timestamp-untrusted-authority",
+                ReleaseVerificationReason::TimestampUntrustedAuthority,
+            ),
+            (
+                "dsse-signature-invalid",
+                ReleaseVerificationReason::DsseSignatureInvalid,
+            ),
+            (
+                "checkpoint-origin-mismatch",
+                ReleaseVerificationReason::CheckpointOriginMismatch,
+            ),
+            (
+                "statement-malformed",
+                ReleaseVerificationReason::StatementMalformed,
+            ),
+            (
+                "statement-unsupported",
+                ReleaseVerificationReason::StatementUnsupported,
+            ),
+            (
+                "statement-environment-mismatch",
+                ReleaseVerificationReason::StatementEnvironmentMismatch,
+            ),
+            (
+                "statement-measurement-mismatch",
+                ReleaseVerificationReason::StatementMeasurementMismatch,
+            ),
+            ("verifier-failed", ReleaseVerificationReason::VerifierFailed),
+        ];
+        for (raw, expected) in reasons {
+            let header = format!(
+                "outcome=fallback; source=cache; reason={raw}; sdk=ts/123.456; app=proxy; platform=desktop"
+            );
+            let report = ReleaseVerificationReport::parse(&header);
+            assert_eq!(report.outcome, ReleaseVerificationOutcome::Fallback);
+            assert_eq!(report.reason, expected, "reason {raw}");
+            assert_eq!(report.reason.as_str(), raw);
+            assert_eq!(report.source, ReleaseVerificationSource::Cache);
+            assert_eq!(report.app, ReleaseVerificationApp::Proxy);
+            assert_eq!(report.platform, ReleaseVerificationPlatform::Desktop);
+            assert_eq!(
+                report.sdk,
+                ReleaseVerificationSdk::Tracked("ts/123.456".to_string())
+            );
+        }
+
+        let none_source = ReleaseVerificationReport::parse(
+            "outcome=fallback; source=none; reason=observation-timeout; sdk=rust/0.1; app=other; platform=rust",
+        );
+        assert_eq!(none_source.outcome, ReleaseVerificationOutcome::Fallback);
+        assert_eq!(none_source.source, ReleaseVerificationSource::None);
+        assert_eq!(none_source.app, ReleaseVerificationApp::Other);
+        assert_eq!(none_source.platform, ReleaseVerificationPlatform::Rust);
+    }
+
+    #[test]
+    fn release_verification_parser_collapses_unknown_malformed_oversized_and_injection_inputs() {
+        let unknown_values = ReleaseVerificationReport::parse(
+            "outcome=maybe; source=disk; reason=custom-error; sdk=go/1.0; app=cli; platform=solaris",
+        );
+        assert_eq!(unknown_values, ReleaseVerificationReport::other());
+
+        let unknown_keys_only = ReleaseVerificationReport::parse("foo=bar; baz=qux");
+        assert_eq!(unknown_keys_only, ReleaseVerificationReport::other());
+
+        let unknown_key_ignored = ReleaseVerificationReport::parse(
+            "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform=ios; refresh=ok",
+        );
+        assert_eq!(
+            unknown_key_ignored.outcome,
+            ReleaseVerificationOutcome::Pass
+        );
+        assert_eq!(unknown_key_ignored.app, ReleaseVerificationApp::Chat);
+        assert_eq!(
+            unknown_key_ignored.platform,
+            ReleaseVerificationPlatform::Ios
+        );
+
+        let duplicate_field = ReleaseVerificationReport::parse(
+            "outcome=pass; outcome=fallback; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform=desktop",
+        );
+        assert_eq!(duplicate_field.outcome, ReleaseVerificationOutcome::Other);
+        assert_eq!(duplicate_field.source, ReleaseVerificationSource::Embedded);
+        assert_eq!(
+            duplicate_field.platform,
+            ReleaseVerificationPlatform::Desktop
+        );
+
+        let oversized = format!(
+            "outcome=pass; source=embedded; reason={}; sdk=ts/4.4; app=chat; platform=desktop",
+            "a".repeat(MAX_RELEASE_VERIFICATION_HEADER_BYTES)
+        );
+        assert_eq!(
+            ReleaseVerificationReport::parse(&oversized),
+            ReleaseVerificationReport::other()
+        );
+
+        for hostile in [
+            "",
+            "garbage-without-equals",
+            "outcome=pass; garbage",
+            "outcome=pass\nkind=aggregate",
+            "outcome=pass; source=embedded\r\napp=chat",
+            "outcome=pass\0; source=embedded",
+            "outcome=pass\t; source=embedded",
+        ] {
+            assert_eq!(
+                ReleaseVerificationReport::parse(hostile),
+                ReleaseVerificationReport::other(),
+                "hostile input: {hostile:?}"
+            );
+        }
+
+        for invalid_sdk in [
+            "ts/1234.1",
+            "ts/1.1234",
+            "ts/1.2.3",
+            "ts/.1",
+            "ts/1.",
+            "TS/4.4",
+            "rust/4.4/extra",
+            "other",
+            "ts/4.4 injected=1",
+        ] {
+            let header = format!(
+                "outcome=pass; source=embedded; reason=none; sdk={invalid_sdk}; app=chat; platform=desktop"
+            );
+            assert_eq!(
+                ReleaseVerificationReport::parse(&header).sdk,
+                ReleaseVerificationSdk::Other,
+                "invalid sdk: {invalid_sdk:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn release_verification_aggregate_emits_counts_resets_window_and_caps_sdk_buckets() {
+        let (captured, _guard) = capture();
+        let diagnostics = Diagnostics::with_volume(volume(0, 20.0, 60.0));
+
+        // Fill all 32 distinct SDK slots.
+        for minor in 0..MAX_RELEASE_VERIFICATION_SDKS {
+            let header = format!(
+                "outcome=pass; source=embedded; reason=none; sdk=ts/1.{minor}; app=chat; platform=desktop"
+            );
+            diagnostics.record_release_verification(&ReleaseVerificationReport::parse(&header));
+        }
+
+        // Repeat an already-tracked SDK and add two overflow SDKs beyond 32.
+        let tracked_again = ReleaseVerificationReport::parse(
+            "outcome=pass; source=embedded; reason=none; sdk=ts/1.0; app=chat; platform=desktop",
+        );
+        diagnostics.record_release_verification(&tracked_again);
+
+        let overflow_one = ReleaseVerificationReport::parse(
+            "outcome=pass; source=embedded; reason=none; sdk=rust/9.1; app=chat; platform=desktop",
+        );
+        let overflow_two = ReleaseVerificationReport::parse(
+            "outcome=pass; source=embedded; reason=none; sdk=rust/9.2; app=chat; platform=desktop",
+        );
+        diagnostics.record_release_verification(&overflow_one);
+        diagnostics.record_release_verification(&overflow_two);
+
+        assert_eq!(diagnostics.release_verification_total(&tracked_again), 2);
+        assert_eq!(diagnostics.release_verification_total(&overflow_one), 0);
+        assert_eq!(
+            diagnostics.release_verification_total(&ReleaseVerificationReport {
+                outcome: ReleaseVerificationOutcome::Pass,
+                source: ReleaseVerificationSource::Embedded,
+                reason: ReleaseVerificationReason::None,
+                sdk: ReleaseVerificationSdk::Other,
+                app: ReleaseVerificationApp::Chat,
+                platform: ReleaseVerificationPlatform::Desktop,
+            }),
+            2
+        );
+
+        diagnostics.emit_aggregate();
+        {
+            let events = captured.0.lock().unwrap();
+            // 32 tracked SDK buckets + 1 overflow ("other") bucket.
+            assert_eq!(events.len(), MAX_RELEASE_VERIFICATION_SDKS + 1);
+            let first = events
+                .iter()
+                .find(|event| event.get("sdk").map(String::as_str) == Some("ts/1.0"))
+                .unwrap();
+            assert_eq!(first["kind"], "release_verification_aggregate");
+            assert_eq!(first["outcome"], "pass");
+            assert_eq!(first["source"], "embedded");
+            assert_eq!(first["reason"], "none");
+            assert_eq!(first["app"], "chat");
+            assert_eq!(first["platform"], "desktop");
+            assert_eq!(first["window"], "2");
+            assert_eq!(first["total"], "2");
+
+            let overflow = events
+                .iter()
+                .find(|event| event.get("sdk").map(String::as_str) == Some("other"))
+                .unwrap();
+            assert_eq!(overflow["kind"], "release_verification_aggregate");
+            assert_eq!(overflow["platform"], "desktop");
+            assert_eq!(overflow["window"], "2");
+            assert_eq!(overflow["total"], "2");
+
+            // Overflow labels must never appear in emitted fields.
+            let serialized = format!("{events:?}");
+            assert!(!serialized.contains("rust/9.1"));
+            assert!(!serialized.contains("rust/9.2"));
+        }
+
+        // Next empty window emits nothing; a follow-up report keeps total monotonic.
+        captured.0.lock().unwrap().clear();
+        diagnostics.emit_aggregate();
+        assert!(captured.0.lock().unwrap().is_empty());
+
+        diagnostics.record_release_verification(&tracked_again);
+        diagnostics.emit_aggregate();
+        let events = captured.0.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["sdk"], "ts/1.0");
+        assert_eq!(events[0]["platform"], "desktop");
+        assert_eq!(events[0]["window"], "1");
+        assert_eq!(events[0]["total"], "3");
+    }
+
+    #[test]
+    fn release_verification_aggregate_splits_counts_by_platform() {
+        let (captured, _guard) = capture();
+        let diagnostics = Diagnostics::with_volume(volume(0, 20.0, 60.0));
+
+        let ios = ReleaseVerificationReport::parse(
+            "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform=ios",
+        );
+        let android = ReleaseVerificationReport::parse(
+            "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform=android",
+        );
+        diagnostics.record_release_verification(&ios);
+        diagnostics.record_release_verification(&android);
+        diagnostics.emit_aggregate();
+
+        let events = captured.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        let mut platforms: Vec<&str> = events
+            .iter()
+            .map(|event| event["platform"].as_str())
+            .collect();
+        platforms.sort_unstable();
+        assert_eq!(platforms, ["android", "ios"]);
+        assert!(events.iter().all(|event| event["window"] == "1"));
+    }
+
+    #[test]
+    fn release_verification_aggregate_formats_with_main_fmt_layer() {
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        // Match main.rs's tracing_subscriber setup (default EnvFilter + uncolored fmt layer).
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::EnvFilter::new("info,opensecret=debug"))
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(move || writer.clone()),
+            );
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let diagnostics = Diagnostics::with_volume(volume(0, 20.0, 60.0));
+        let report = ReleaseVerificationReport::parse(
+            "outcome=fallback; source=fetched; reason=bundle-fetch-failed; sdk=ts/4.4; app=chat; platform=web-safari",
+        );
+        diagnostics.record_release_verification(&report);
+        diagnostics.emit_aggregate();
+
+        let rendered = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            rendered.contains("opensecret.transport_v2.diagnostics"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                r#"kind="release_verification_aggregate" outcome="fallback" source="fetched" reason="bundle-fetch-failed" sdk="ts/4.4" app="chat" platform="web-safari" window=1 total=1"#
+            ),
+            "{rendered}"
+        );
     }
 }
