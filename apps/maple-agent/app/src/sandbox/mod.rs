@@ -1385,6 +1385,10 @@ impl Manager {
             })?;
 
         // 2. Verify SEV-SNP/TDX + Sigstore attestation and unlock `/workspace`.
+        log::info!(
+            "Unlocking Tinfoil Bunker {} workspace",
+            snapshot.resource_key
+        );
         let unlock_res = provider
             .attest_and_unlock_workspace(&snapshot.resource_key, &storage_key, &expected_instance)
             .await;
@@ -1392,6 +1396,10 @@ impl Manager {
         unlock_res?;
 
         // 3. Install Maple Work under `/workspace/.local/share/maple-work` (durable disk).
+        log::info!(
+            "Installing Maple Work inside Tinfoil Bunker {}",
+            snapshot.resource_key
+        );
         let api_url = self.sandbox_api_url();
         let install_cfg = self
             .resolve_bootstrap_config(api_url.clone())
@@ -1407,6 +1415,11 @@ impl Manager {
             )
             .await?;
         if install_out.exit_code != 0 {
+            log::warn!(
+                "Tinfoil Bunker {} Maple Work install failed (exit {})",
+                snapshot.resource_key,
+                install_out.exit_code
+            );
             return Err(format!(
                 "Could not install Maple Work inside Tinfoil Bunker (exit {}): {}",
                 install_out.exit_code,
@@ -1415,6 +1428,10 @@ impl Manager {
         }
 
         // 4. Two-phase managed-host Ed25519 PoP handoff + automatic CPace pairing.
+        log::info!(
+            "Authorizing and pairing Tinfoil Bunker {}",
+            snapshot.resource_key
+        );
         let provider_ref = ActiveProvider::Tinfoil(provider);
         let endpoint_id = self
             .authorize_and_pair_guest(
@@ -1430,6 +1447,10 @@ impl Manager {
                 true,
             )
             .await?;
+        log::info!(
+            "Tinfoil Bunker {} is authorized and paired",
+            snapshot.resource_key
+        );
 
         let updated_row = store
             .sandbox_provider_resource(
@@ -1480,6 +1501,13 @@ impl Manager {
                 .ok()
                 .map(|m| m.instance_id.trim().to_owned())
                 .filter(|s| !s.is_empty());
+
+        log::info!(
+            "Running sandbox action {:?} for {:?} {}",
+            req.action,
+            req.provider_kind,
+            req.resource_key
+        );
 
         match req.action {
             SandboxAction::Start => {
