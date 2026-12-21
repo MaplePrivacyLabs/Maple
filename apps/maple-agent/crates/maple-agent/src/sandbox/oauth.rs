@@ -348,9 +348,20 @@ impl LoopbackOAuthListener {
     }
 
     pub async fn wait_for_callback(self) -> Result<CallbackOutcome, String> {
-        tokio::time::timeout(OAUTH_ATTEMPT_TIMEOUT, self.receive_loop())
-            .await
-            .map_err(|_| "Browser sign-in timed out. Start again in Maple Work.".to_owned())?
+        self.wait_for_callback_until(std::future::pending()).await
+    }
+
+    pub async fn wait_for_callback_until(
+        self,
+        cancel: impl std::future::Future<Output = ()>,
+    ) -> Result<CallbackOutcome, String> {
+        tokio::pin!(cancel);
+        tokio::select! {
+            _ = &mut cancel => Err("Tinfoil sign-in was cancelled.".to_owned()),
+            res = tokio::time::timeout(OAUTH_ATTEMPT_TIMEOUT, self.receive_loop()) => {
+                res.map_err(|_| "Browser sign-in timed out. Start again in Maple Work.".to_owned())?
+            }
+        }
     }
 
     async fn receive_loop(&self) -> Result<CallbackOutcome, String> {
@@ -966,5 +977,22 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.contains("bunkers:manage"), "unexpected err: {err}");
+    }
+
+    #[tokio::test]
+    async fn loopback_listener_cancellation_aborts_immediately() {
+        let listener = LoopbackOAuthListener::bind("/oauth/callback", 0).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(listener.wait_for_callback_until(async move {
+            let _ = rx.await;
+        }));
+        let _ = tx.send(());
+        let err = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("cancellation should resolve immediately")
+            .unwrap()
+            .err()
+            .expect("cancelled listener should return Err");
+        assert!(err.contains("cancelled"), "unexpected error: {err}");
     }
 }

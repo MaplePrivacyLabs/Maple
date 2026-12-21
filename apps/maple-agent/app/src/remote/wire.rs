@@ -470,6 +470,7 @@ mod tests {
             "sandbox_exe_save_token",
             "sandbox_tinfoil_save_api_key",
             "sandbox_tinfoil_oauth_start",
+            "sandbox_tinfoil_oauth_cancel",
             "sandbox_tinfoil_export_recovery",
             "sandbox_tinfoil_import_recovery",
             "sandbox_provider_verify",

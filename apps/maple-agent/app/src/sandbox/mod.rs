@@ -373,6 +373,10 @@ impl Manager {
                 encode(self.tinfoil_save_api_key(&raw_key).await?)
             }
             "sandbox_tinfoil_oauth_start" => encode(self.tinfoil_oauth_start().await?),
+            "sandbox_tinfoil_oauth_cancel" => {
+                self.backend.cancel_sandbox_oauth();
+                encode(true)
+            }
             "sandbox_tinfoil_export_recovery" => {
                 let (passphrase,): (String,) = serde_json::from_value(request.params)
                     .map_err(|_| "Invalid Tinfoil recovery export request.".to_owned())?;
@@ -468,12 +472,50 @@ impl Manager {
         Ok(Self::exe_status_from_cred(Some(&cred), Some(label)))
     }
 
+    async fn revoke_tinfoil_auth_best_effort(auth: &TinfoilAuth) {
+        let Ok(http) = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .user_agent("maple-work/sandbox")
+            .build()
+        else {
+            return;
+        };
+        match auth {
+            TinfoilAuth::BunkerOAuth {
+                access_token,
+                client_id,
+                ..
+            } if !client_id.is_empty() && !access_token.is_empty() => {
+                let config = ProviderOAuthConfig::tinfoil(client_id.clone());
+                let _ = revoke_oauth_token(&http, &config, access_token).await;
+            }
+            TinfoilAuth::ClerkOAuth {
+                refresh_token,
+                access_token,
+                client_id,
+                issuer,
+                ..
+            } if !client_id.is_empty() => {
+                let config =
+                    ProviderOAuthConfig::tinfoil_clerk_legacy(issuer.clone(), client_id.clone());
+                let tok = refresh_token.as_deref().unwrap_or(access_token.as_str());
+                if !tok.is_empty() {
+                    let _ = revoke_oauth_token(&http, &config, tok).await;
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub async fn tinfoil_save_api_key(
         &self,
         raw_key: &str,
     ) -> Result<SandboxProviderStatus, String> {
+        // Cancel any in-flight browser OAuth attempt so a late callback cannot overwrite this key.
+        self.backend.cancel_sandbox_oauth();
         let (_user_id, account) = self.current_account()?;
         let existing = self.load_tinfoil_credential(account)?;
+        let previous_auth = existing.as_ref().and_then(|c| c.auth.clone());
         let cred = TinfoilCredential::new_admin_api_key(
             raw_key,
             existing.as_ref().map(|c| c.owner_ed25519_seed),
@@ -492,6 +534,9 @@ impl Manager {
                 chrono::Utc::now().timestamp_millis(),
             )
             .map_err(|error| format!("Could not save Tinfoil API key: {error}"))?;
+        if let Some(prev) = previous_auth.as_ref() {
+            Self::revoke_tinfoil_auth_best_effort(prev).await;
+        }
         Ok(Self::tinfoil_status_from_cred(
             Some(&verified_cred),
             Some(label),
@@ -499,7 +544,14 @@ impl Manager {
     }
 
     pub async fn tinfoil_oauth_start(&self) -> Result<SandboxProviderStatus, String> {
-        let (_user_id, account) = self.current_account()?;
+        let (start_user_id, start_account) = self.current_account()?;
+        let (attempt_epoch, mut cancel_rx) = self.backend.begin_sandbox_oauth_attempt();
+        let initial_record = self.load_tinfoil_credential_record(start_account)?;
+        let initial_gen_rev = initial_record
+            .as_ref()
+            .map(|(_, generation, rev)| (generation.clone(), *rev));
+        let initial_cred = initial_record.map(|(cred, _, _)| cred);
+
         let allow_env_overrides = crate::profile::PROFILE != "prod";
         let client_id = configured_tinfoil_oauth_client_id_for_profile(allow_env_overrides);
         let config =
@@ -512,7 +564,15 @@ impl Manager {
             return Err("Could not open your browser for Tinfoil sign-in.".into());
         }
 
-        let outcome = listener.wait_for_callback().await?;
+        let outcome = listener
+            .wait_for_callback_until(async {
+                while *cancel_rx.borrow_and_update() == attempt_epoch {
+                    if cancel_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await?;
         let (code, responder) = match outcome {
             CallbackOutcome::Code { code, responder } => (code, responder),
             CallbackOutcome::Error { error, responder } => {
@@ -551,6 +611,7 @@ impl Manager {
                 return Err(err);
             }
         };
+
         let auth_context = fetch_auth_context(&http, &config, &tokens.access_token)
             .await
             .ok();
@@ -559,26 +620,17 @@ impl Manager {
             .map(|secs| now_unix_ms() + (secs as i64) * 1000)
             .unwrap_or(0);
 
-        let existing = self.load_tinfoil_credential(account)?;
         let cred = TinfoilCredential::new_bunker_oauth(
             tokens.access_token.clone(),
             expires_at_ms,
-            client_id,
+            client_id.clone(),
             auth_context.as_ref(),
-            existing.as_ref().map(|c| c.owner_ed25519_seed),
-            existing.as_ref().and_then(|c| c.registry_id.clone()),
+            initial_cred.as_ref().map(|c| c.owner_ed25519_seed),
+            initial_cred.as_ref().and_then(|c| c.registry_id.clone()),
         )?;
-        let provider = self.build_tinfoil_provider_with_cas(account, cred, None)?;
+        let provider = self.build_tinfoil_provider_with_cas(start_account, cred, None)?;
         let label = match provider.verify_credentials().await {
-            Ok(label) => {
-                responder
-                    .finish_ok(
-                        "Tinfoil connected",
-                        "You can close this tab and return to Maple Work.",
-                    )
-                    .await;
-                label
-            }
+            Ok(label) => label,
             Err(err) => {
                 let _ = revoke_oauth_token(&http, &config, &tokens.access_token).await;
                 responder
@@ -590,17 +642,110 @@ impl Manager {
                 return Err(err);
             }
         };
+
+        // Re-verify session, cancellation, and credential generation before persisting so
+        // stale callbacks can never restore disconnected credentials, cross accounts, or
+        // overwrite a concurrent recovery import.
+        let still_active = *cancel_rx.borrow() == attempt_epoch
+            && self
+                .current_account()
+                .ok()
+                .is_some_and(|(uid, acc)| uid == start_user_id && acc == start_account);
+        if !still_active {
+            let _ = revoke_oauth_token(&http, &config, &tokens.access_token).await;
+            responder
+                .finish_error(
+                    "Tinfoil sign-in cancelled",
+                    "This sign-in request is no longer active. Return to Maple Work to try again.",
+                )
+                .await;
+            return Err("Tinfoil sign-in was cancelled.".into());
+        }
+
         let verified_cred = provider.credential_snapshot().await;
         let payload = verified_cred.to_secret_payload()?;
         let store = self.database()?;
-        store
-            .save_sandbox_provider_credentials(
-                account,
-                SandboxProviderKind::TinfoilBunker,
-                payload,
-                chrono::Utc::now().timestamp_millis(),
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let persist_result = match initial_gen_rev {
+            Some((expected_gen, expected_rev)) => store
+                .rotate_sandbox_provider_credentials(
+                    start_account,
+                    SandboxProviderKind::TinfoilBunker,
+                    &expected_gen,
+                    expected_rev,
+                    payload,
+                    now_ms,
+                )
+                .map(|_| ())
+                .map_err(|error| format!("Tinfoil credentials changed during sign-in ({error}).")),
+            None => {
+                if self
+                    .load_tinfoil_credential_record(start_account)?
+                    .is_some()
+                {
+                    Err("Tinfoil credentials changed during sign-in.".to_owned())
+                } else {
+                    store
+                        .save_sandbox_provider_credentials(
+                            start_account,
+                            SandboxProviderKind::TinfoilBunker,
+                            payload,
+                            now_ms,
+                        )
+                        .map(|_| ())
+                        .map_err(|error| format!("Could not save Tinfoil OAuth session: {error}"))
+                }
+            }
+        };
+        if let Err(err) = persist_result {
+            let _ = revoke_oauth_token(&http, &config, &tokens.access_token).await;
+            responder
+                .finish_error(
+                    "Tinfoil sign-in cancelled",
+                    "Tinfoil settings changed while signing in. Return to Maple Work to try again.",
+                )
+                .await;
+            return Err(err);
+        }
+
+        responder
+            .finish_ok(
+                "Tinfoil connected",
+                "You can close this tab and return to Maple Work.",
             )
-            .map_err(|error| format!("Could not save Tinfoil OAuth session: {error}"))?;
+            .await;
+
+        // Best-effort revoke superseded OAuth grants (legacy Clerk OAuth, or a previous
+        // BunkerOAuth token from a different client/user/org that Tinfoil did not replace).
+        if let Some(prev_auth) = initial_cred.as_ref().and_then(|c| c.auth.as_ref()) {
+            let should_revoke_prev = match (prev_auth, verified_cred.auth.as_ref()) {
+                (TinfoilAuth::ClerkOAuth { .. }, _) => true,
+                (
+                    TinfoilAuth::BunkerOAuth {
+                        access_token: old_tok,
+                        client_id: old_cid,
+                        user_id: old_uid,
+                        organization_id: old_org,
+                        ..
+                    },
+                    Some(TinfoilAuth::BunkerOAuth {
+                        access_token: new_tok,
+                        client_id: new_cid,
+                        user_id: new_uid,
+                        organization_id: new_org,
+                        ..
+                    }),
+                ) => {
+                    old_tok != new_tok
+                        && (old_cid != new_cid || old_uid != new_uid || old_org != new_org)
+                }
+                _ => false,
+            };
+            if should_revoke_prev {
+                Self::revoke_tinfoil_auth_best_effort(prev_auth).await;
+            }
+        }
+
         Ok(Self::tinfoil_status_from_cred(
             Some(&verified_cred),
             Some(label),
@@ -670,6 +815,7 @@ impl Manager {
         bundle_json: &str,
         passphrase: &str,
     ) -> Result<TinfoilRecoveryImportResponse, String> {
+        self.backend.cancel_sandbox_oauth();
         let (_user_id, account) = self.current_account()?;
         let (mut cred, expected_generation, expected_revision) = self
             .load_tinfoil_credential_record(account)?
@@ -846,37 +992,10 @@ impl Manager {
         let (_user_id, account) = self.current_account()?;
         let store = self.database()?;
         if kind == SandboxProviderKind::TinfoilBunker {
+            self.backend.cancel_sandbox_oauth();
             if let Ok(Some(mut cred)) = self.load_tinfoil_credential(account) {
-                if let Ok(http) = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(10))
-                    .user_agent("maple-work/sandbox")
-                    .build()
-                {
-                    match &cred.auth {
-                        Some(TinfoilAuth::BunkerOAuth {
-                            access_token,
-                            client_id,
-                            ..
-                        }) if !client_id.is_empty() => {
-                            let config = ProviderOAuthConfig::tinfoil(client_id.clone());
-                            let _ = revoke_oauth_token(&http, &config, access_token).await;
-                        }
-                        Some(TinfoilAuth::ClerkOAuth {
-                            refresh_token,
-                            access_token,
-                            client_id,
-                            issuer,
-                            ..
-                        }) if !client_id.is_empty() => {
-                            let config = ProviderOAuthConfig::tinfoil_clerk_legacy(
-                                issuer.clone(),
-                                client_id.clone(),
-                            );
-                            let tok = refresh_token.as_deref().unwrap_or(access_token.as_str());
-                            let _ = revoke_oauth_token(&http, &config, tok).await;
-                        }
-                        _ => {}
-                    }
+                if let Some(auth) = cred.auth.as_ref() {
+                    Self::revoke_tinfoil_auth_best_effort(auth).await;
                 }
                 // Preserve irreplaceable owner_ed25519_seed and registry_id across Disconnect
                 // so reconnecting or rotating API keys never locks out existing Bunkers.
@@ -3396,5 +3515,120 @@ PY
 
         body_result.expect("Live Dev Tinfoil Bunker qualification failed");
         delete_res.expect("SandboxManager Delete failed");
+    }
+
+    #[tokio::test]
+    async fn tinfoil_oauth_cancel_hooks_host_cancel_and_api_key_revokes_previous_grant() {
+        use axum::routing::{get, post};
+        use axum::{Form, Json, Router};
+        use std::sync::Mutex;
+
+        let revoked = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let revoked_capture = revoked.clone();
+        let mock = Router::new()
+            .route(
+                "/oauth/token/revoke",
+                post(move |Form(form): Form<HashMap<String, String>>| {
+                    let revoked_capture = revoked_capture.clone();
+                    async move {
+                        revoked_capture.lock().unwrap().push((
+                            form.get("client_id").cloned().unwrap_or_default(),
+                            form.get("token").cloned().unwrap_or_default(),
+                        ));
+                        axum::http::StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/api/config-registry/v2/account",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "owner_id": "owner-1",
+                        "owner_kind": "organization",
+                        "namespaces": ["/maple"],
+                        "scope": "https://registry.tinfoil.sh/scopes/abc"
+                    }))
+                }),
+            )
+            .route(
+                "/api/containers",
+                get(|| async { Json(serde_json::json!([])) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, mock).await.unwrap();
+        });
+        let base_url = format!("http://{addr}");
+
+        let temp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(LocalBackend::isolated_for_test(temp.path()));
+        let store = backend.store().unwrap().clone();
+        let account = store.upsert_account("user-oauth-test", 1000).unwrap();
+        let tokens = maple_agent::store::records::CredentialTokens {
+            access_token: maple_agent::store::records::SecretString::new("acc".into()),
+            refresh_token: Some(maple_agent::store::records::SecretString::new("ref".into())),
+        };
+        store
+            .replace_credentials(
+                None,
+                account,
+                backend.remote_api_url(),
+                "sess-oauth-1",
+                1,
+                &tokens,
+                1000,
+            )
+            .unwrap();
+        let _ = backend.validate_persisted_auth().await;
+
+        // 1. Host cancel_oauth() must immediately wake & cancel active sandbox OAuth attempts.
+        let (epoch, mut rx) = backend.begin_sandbox_oauth_attempt();
+        assert_eq!(*rx.borrow(), epoch);
+        backend.cancel_oauth();
+        rx.changed().await.unwrap();
+        assert_ne!(*rx.borrow(), epoch);
+
+        // 2. Saving an Admin API key over a stored legacy ClerkOAuth credential must
+        //    cancel any active OAuth attempt and revoke the superseded refresh token.
+        let legacy_cred = TinfoilCredential::new_clerk_oauth(
+            "clerk_access_old".into(),
+            Some("clerk_refresh_old".into()),
+            0,
+            "clerk_client_legacy".into(),
+            base_url.clone(),
+            Some("user-oauth-test".into()),
+            Some("alice@maple.ai".into()),
+            None,
+            None,
+        )
+        .unwrap();
+        store
+            .save_sandbox_provider_credentials(
+                account,
+                SandboxProviderKind::TinfoilBunker,
+                legacy_cred.to_secret_payload().unwrap(),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .unwrap();
+
+        let (events, _) = tokio::sync::broadcast::channel(8);
+        let receipts = Arc::new(crate::host::receipts::Receipts::new(Arc::clone(&store)));
+        let remote = RemoteManager::new(Arc::clone(&backend), events, receipts);
+        let manager =
+            Arc::new(Manager::new(Arc::clone(&backend), remote).with_tinfoil_api_url(base_url));
+
+        let (epoch2, mut rx2) = backend.begin_sandbox_oauth_attempt();
+        let status = manager.tinfoil_save_api_key("admin_new_key").await.unwrap();
+        assert!(status.connected);
+        assert_eq!(status.auth_mode.as_deref(), Some("admin_api_key"));
+        assert_ne!(*rx2.borrow_and_update(), epoch2);
+        assert_eq!(
+            *revoked.lock().unwrap(),
+            vec![(
+                "clerk_client_legacy".to_owned(),
+                "clerk_refresh_old".to_owned()
+            )]
+        );
     }
 }

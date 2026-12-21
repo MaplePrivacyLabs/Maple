@@ -495,6 +495,35 @@ impl RemoteScreen {
         cx.notify();
     }
 
+    pub(in crate::ui) fn cancel_pending_tinfoil_oauth(&mut self, cx: &mut Context<Self>) {
+        if self.sandbox.busy == Some(SandboxBusy::ConnectingProvider) {
+            self.sandbox_cancel_tinfoil_oauth(cx);
+        }
+    }
+
+    fn sandbox_cancel_tinfoil_oauth(&mut self, cx: &mut Context<Self>) {
+        self.sandbox.tinfoil_setup = None;
+        self.sandbox.error = None;
+        self.sandbox
+            .tinfoil_key_input
+            .update(cx, |i, cx| i.clear(cx));
+        let backend = self.backend.clone();
+        let bridge = task::call(
+            &self.backend,
+            async move {
+                backend
+                    .sandbox_setting::<bool>("sandbox_tinfoil_oauth_cancel", ())
+                    .await
+            },
+            cx,
+            move |_screen, _result, cx| {
+                cx.notify();
+            },
+        );
+        task::retain(&self.bridges, bridge);
+        cx.notify();
+    }
+
     fn sandbox_start_tinfoil_oauth(&mut self, cx: &mut Context<Self>) {
         if self.sandbox.is_busy() {
             return;
@@ -522,7 +551,11 @@ impl RemoteScreen {
                             .set_notice(UiText::key("settings-sandbox-tinfoil-connected"));
                         screen.refresh_sandboxes(cx);
                     }
-                    Err(error) => screen.sandbox.error = Some(error),
+                    Err(error) => {
+                        if !error.contains("was cancelled") {
+                            screen.sandbox.error = Some(error);
+                        }
+                    }
                 }
                 cx.notify();
             },
@@ -1096,6 +1129,19 @@ impl RemoteScreen {
                             provider_busy_label.unwrap_or_else(|| tr("settings-sandbox-connected")),
                         ),
                 )
+                .when(
+                    self.sandbox.busy == Some(SandboxBusy::ConnectingProvider),
+                    |row| {
+                        row.child(
+                            widgets::ghost_button("sandbox-cancel-tinfoil-reconnect")
+                                .aria_label(tr("settings-remote-cancel"))
+                                .child(tr("settings-remote-cancel"))
+                                .on_click(cx.listener(|screen, _, _, cx| {
+                                    screen.sandbox_cancel_tinfoil_oauth(cx);
+                                })),
+                        )
+                    },
+                )
                 .child(self.render_tinfoil_provider_menu(busy, oauth_available, window, cx))
         } else if self.sandbox.tinfoil_setup.is_some() {
             div().child(
@@ -1103,7 +1149,9 @@ impl RemoteScreen {
                     .aria_label(tr("settings-remote-cancel"))
                     .child(tr("settings-remote-cancel"))
                     .on_click(cx.listener(|screen, _, _, cx| {
-                        if !screen.sandbox.is_busy() {
+                        if screen.sandbox.busy == Some(SandboxBusy::ConnectingProvider) {
+                            screen.sandbox_cancel_tinfoil_oauth(cx);
+                        } else if !screen.sandbox.is_busy() {
                             screen.sandbox.tinfoil_setup = None;
                             screen.sandbox.error = None;
                             screen
