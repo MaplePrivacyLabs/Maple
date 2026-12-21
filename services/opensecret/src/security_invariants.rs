@@ -2939,7 +2939,8 @@ fn sqs_and_aws_credentials_resilience_invariants() {
     let vsock_fetch_body =
         extract_function_body(&aws_creds_source, "async fn fetch_credentials_from_vsock(");
     assert!(vsock_fetch_body.contains("tokio::task::spawn_blocking("));
-    assert!(vsock_fetch_body.contains("tokio::time::timeout("));
+    assert!(vsock_fetch_body.contains("tokio::time::timeout_at("));
+    assert!(vsock_fetch_body.contains("VSOCK_FETCH_SEMAPHORE"));
 
     // M-18: SQS uses per-attempt dynamic credentials, explicit TimeoutConfig, bounded
     // pending/in-flight semaphores, and auth-error credential refresh without a 5h client cache.

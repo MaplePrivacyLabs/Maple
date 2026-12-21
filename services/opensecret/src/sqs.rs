@@ -20,7 +20,7 @@ const DEFAULT_REGION: &str = "us-east-2";
 const INITIAL_INTERVAL_MS: u64 = 100;
 const MAX_INTERVAL_MS: u64 = 10_000; // 10 seconds
 const MAX_ELAPSED_TIME_SECS: u64 = 120; // 2 minutes
-const CREDENTIAL_CACHE_MAX_AGE: Duration = Duration::from_secs(15 * 60); // 15 minutes
+const CREDENTIAL_CACHE_MAX_AGE: Duration = Duration::from_secs(20 * 60); // 20 minutes (background refreshes every 15m)
 const FORCE_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(5);
 const SQS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const SQS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -265,10 +265,6 @@ fn is_credential_error(err: &SdkError<SendMessageError>) -> bool {
                     | "InvalidSecurity"
             ) || ctx.raw().status().as_u16() == 403
         }
-        SdkError::DispatchFailure(_) | SdkError::ConstructionFailure(_) => {
-            let msg = err.to_string().to_ascii_lowercase();
-            msg.contains("credential") || msg.contains("expired") || msg.contains("token")
-        }
         _ => false,
     }
 }
@@ -343,6 +339,19 @@ impl SqsEventPublisher {
         )))
     }
 
+    async fn latest_cached_enclave_credentials(&self) -> Option<Credentials> {
+        let maybe_manager = self.aws_credential_manager.read().await.clone();
+        let manager = maybe_manager?;
+        let creds = manager.get_credentials().await?;
+        Some(Credentials::new(
+            creds.access_key_id,
+            creds.secret_access_key,
+            Some(creds.token),
+            None,
+            "enclave-vsock",
+        ))
+    }
+
     async fn invalidate_credentials_on_auth_error(&self) {
         let maybe_manager = self.aws_credential_manager.read().await.clone();
         if let Some(manager) = maybe_manager {
@@ -351,12 +360,24 @@ impl SqsEventPublisher {
                 .force_refresh_credentials(FORCE_REFRESH_MIN_INTERVAL)
                 .await
             {
-                warn!("Forced AWS credential refresh after SQS auth error failed: {err}");
+                warn!(
+                    error_category = err.category(),
+                    "Forced AWS credential refresh after SQS auth error failed"
+                );
             }
         }
     }
 
     pub async fn publish_event(&self, event: UsageEvent) -> Result<(), SqsError> {
+        self.publish_event_with_budget(event, Duration::from_secs(MAX_ELAPSED_TIME_SECS))
+            .await
+    }
+
+    async fn publish_event_with_budget(
+        &self,
+        event: UsageEvent,
+        max_elapsed: Duration,
+    ) -> Result<(), SqsError> {
         let event_id = event.event_id;
         let user_id = event.user_id;
 
@@ -368,8 +389,9 @@ impl SqsEventPublisher {
             .try_acquire_owned()
             .map_err(|_| {
                 error!(
-                    "Dropping SQS usage event {} for user {}: pending publish queue full ({})",
-                    event_id, user_id, MAX_PENDING_SQS_EVENTS
+                    event_id = %event_id,
+                    queue_capacity = MAX_PENDING_SQS_EVENTS,
+                    "Dropping SQS usage event: pending publish queue full"
                 );
                 SqsError::QueueFull
             })?;
@@ -378,40 +400,34 @@ impl SqsEventPublisher {
 
         let message_body = serde_json::to_string(&event)?;
         let started_at = Instant::now();
-        let max_elapsed = Duration::from_secs(MAX_ELAPSED_TIME_SECS);
+        let deadline = tokio::time::Instant::now() + max_elapsed;
         let mut current_interval_ms = INITIAL_INTERVAL_MS;
 
-        let result = loop {
-            let remaining = max_elapsed.saturating_sub(started_at.elapsed());
-            if remaining.is_zero() {
-                break Err(SqsError::AwsSdk("Retry budget exhausted".to_string()));
-            }
-
-            let attempt: Result<(), (SqsError, bool, bool)> = async {
-                let client = self
-                    .get_or_create_client()
-                    .await
-                    .map_err(|e| (e, true, false))?;
-
-                let dynamic_creds = self
-                    .resolve_enclave_credentials()
-                    .await
-                    .map_err(|e| (e, true, false))?;
-
-                // Acquire an in-flight network permit only during the actual
-                // send attempt, releasing it before backoff sleep.
-                let _send_permit =
-                    tokio::time::timeout(remaining, self.in_flight_permits.clone().acquire_owned())
+        // Enforce one absolute end-to-end deadline across client init,
+        // credential resolution, send-permit wait, send, forced refresh, and
+        // backoff so pending permits can never outlive `max_elapsed` (M-18).
+        let publish_loop = async {
+            loop {
+                let attempt: Result<(), (SqsError, bool, bool)> = async {
+                    let client = self
+                        .get_or_create_client()
                         .await
-                        .map_err(|_| {
-                            (
-                                SqsError::AwsSdk(
-                                    "Timed out waiting for SQS send permit".to_string(),
-                                ),
-                                false,
-                                false,
-                            )
-                        })?
+                        .map_err(|e| (e, true, false))?;
+
+                    // Resolve/refresh credentials outside `in_flight_permits` so
+                    // vsock refreshes never occupy active SQS network slots.
+                    let initial_creds = self
+                        .resolve_enclave_credentials()
+                        .await
+                        .map_err(|e| (e, true, false))?;
+
+                    // Acquire an in-flight network permit only during the actual
+                    // send attempt, releasing it before forced refresh / backoff.
+                    let _send_permit = self
+                        .in_flight_permits
+                        .clone()
+                        .acquire_owned()
+                        .await
                         .map_err(|_| {
                             (
                                 SqsError::AwsSdk("SQS send semaphore closed".to_string()),
@@ -420,55 +436,73 @@ impl SqsEventPublisher {
                             )
                         })?;
 
-                let req = client
-                    .send_message()
-                    .queue_url(&self.queue_url)
-                    .message_body(&message_body);
-
-                let send_result = if let Some(creds) = dynamic_creds {
-                    req.customize()
-                        .config_override(aws_sdk_sqs::Config::builder().credentials_provider(creds))
-                        .send()
-                        .await
-                } else {
-                    req.send().await
-                };
-
-                send_result.map(|_| ()).map_err(|e| {
-                    let auth_err = is_credential_error(&e);
-                    (SqsError::AwsSdk(e.to_string()), true, auth_err)
-                })
-            }
-            .await;
-
-            match attempt {
-                Ok(()) => break Ok(()),
-                Err((err, false, _)) => break Err(err),
-                Err((err, true, auth_err)) => {
-                    if auth_err {
-                        self.invalidate_credentials_on_auth_error().await;
-                    }
-                    // Apply +/-50% uniform jitter matching ExponentialBackoff::default(),
-                    // and reject any wait that would exceed the total retry budget.
-                    let rand_bits = u64::from_le_bytes(crate::encrypt::generate_random::<8>());
-                    let unit = (rand_bits as f64) / (u64::MAX as f64);
-                    let Some(delay) = next_retry_delay(
-                        started_at.elapsed(),
-                        max_elapsed,
-                        current_interval_ms,
-                        unit,
-                    ) else {
-                        break Err(err);
+                    // Re-read the latest cached credential snapshot after send-slot
+                    // admission so queued tasks pick up any concurrent refresh.
+                    let dynamic_creds = match initial_creds {
+                        Some(fallback) => Some(
+                            self.latest_cached_enclave_credentials()
+                                .await
+                                .unwrap_or(fallback),
+                        ),
+                        None => None,
                     };
-                    tokio::time::sleep(delay).await;
-                    if started_at.elapsed() >= max_elapsed {
-                        break Err(err);
+
+                    let req = client
+                        .send_message()
+                        .queue_url(&self.queue_url)
+                        .message_body(&message_body);
+
+                    let send_result = if let Some(creds) = dynamic_creds {
+                        req.customize()
+                            .config_override(
+                                aws_sdk_sqs::Config::builder().credentials_provider(creds),
+                            )
+                            .send()
+                            .await
+                    } else {
+                        req.send().await
+                    };
+
+                    send_result.map(|_| ()).map_err(|e| {
+                        let auth_err = is_credential_error(&e);
+                        (SqsError::AwsSdk(e.to_string()), true, auth_err)
+                    })
+                }
+                .await;
+
+                match attempt {
+                    Ok(()) => break Ok(()),
+                    Err((err, false, _)) => break Err(err),
+                    Err((err, true, auth_err)) => {
+                        if auth_err {
+                            self.invalidate_credentials_on_auth_error().await;
+                        }
+                        // Apply +/-50% uniform jitter matching ExponentialBackoff::default(),
+                        // and reject any wait that would exceed the total retry budget.
+                        let rand_bits = u64::from_le_bytes(crate::encrypt::generate_random::<8>());
+                        let unit = (rand_bits as f64) / (u64::MAX as f64);
+                        let Some(delay) = next_retry_delay(
+                            started_at.elapsed(),
+                            max_elapsed,
+                            current_interval_ms,
+                            unit,
+                        ) else {
+                            break Err(err);
+                        };
+                        tokio::time::sleep(delay).await;
+                        if started_at.elapsed() >= max_elapsed {
+                            break Err(err);
+                        }
+                        current_interval_ms =
+                            current_interval_ms.saturating_mul(2).min(MAX_INTERVAL_MS);
                     }
-                    current_interval_ms =
-                        current_interval_ms.saturating_mul(2).min(MAX_INTERVAL_MS);
                 }
             }
         };
+
+        let result = tokio::time::timeout_at(deadline, publish_loop)
+            .await
+            .unwrap_or_else(|_| Err(SqsError::AwsSdk("Retry budget exhausted".to_string())));
 
         match result {
             Ok(_) => {
@@ -707,5 +741,163 @@ mod retry_tests {
             srv.abort();
             let _ = srv.await;
         }
+    }
+
+    #[tokio::test]
+    async fn publish_event_enforces_end_to_end_deadline_and_releases_permits() {
+        let manager = AwsCredentialManager::new();
+        manager
+            .set_credentials(crate::aws_credentials::AwsCredentials {
+                access_key_id: "k".to_string(),
+                secret_access_key: "s".to_string(),
+                token: "t".to_string(),
+                region: DEFAULT_REGION.to_string(),
+            })
+            .await;
+
+        let pending = Arc::new(Semaphore::new(1));
+        let in_flight = Arc::new(Semaphore::new(1));
+        // Hold the sole in-flight send permit so publish must wait and hit the deadline.
+        let _held_send = in_flight.clone().acquire_owned().await.unwrap();
+
+        let (ok_url, ok_srv) = spawn_fake_sqs(
+            StatusCode::OK,
+            r#"{"MessageId":"ok","MD5OfMessageBody":"5d41402abc4b2a76b9719d911017c592"}"#,
+        )
+        .await;
+        let client_cell = Arc::new(OnceCell::new());
+        let _ = client_cell.set(SqsClient::from_conf(
+            aws_sdk_sqs::Config::builder()
+                .behavior_version_latest()
+                .region(Region::new(DEFAULT_REGION))
+                .endpoint_url(&ok_url)
+                .timeout_config(sqs_timeout_config())
+                .retry_config(RetryConfig::disabled())
+                .build(),
+        ));
+
+        let publisher = SqsEventPublisher {
+            queue_url: format!("{ok_url}/q"),
+            aws_credential_manager: Arc::new(RwLock::new(Some(manager))),
+            region: DEFAULT_REGION.to_string(),
+            client: client_cell,
+            pending_permits: Arc::clone(&pending),
+            in_flight_permits: Arc::clone(&in_flight),
+        };
+
+        let start = Instant::now();
+        let err = publisher
+            .publish_event_with_budget(sample_event(), Duration::from_millis(80))
+            .await
+            .expect_err("stalled send must respect end-to-end deadline");
+        assert!(matches!(err, SqsError::AwsSdk(_)));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            pending.available_permits(),
+            1,
+            "pending permit must be released when deadline expires"
+        );
+
+        ok_srv.abort();
+        let _ = ok_srv.await;
+    }
+
+    #[tokio::test]
+    async fn publish_event_rotates_signed_credentials_between_attempts_on_same_client() {
+        let manager = AwsCredentialManager::new();
+        manager
+            .set_credentials(crate::aws_credentials::AwsCredentials {
+                access_key_id: "key-1".to_string(),
+                secret_access_key: "secret-1".to_string(),
+                token: "stale-session-token".to_string(),
+                region: DEFAULT_REGION.to_string(),
+            })
+            .await;
+
+        let seen_tokens = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_ref = Arc::clone(&seen_tokens);
+        let mgr_for_server = manager.clone();
+
+        let app = Router::new().route(
+            "/",
+            post(move |headers: axum::http::HeaderMap| {
+                let seen_ref = Arc::clone(&seen_ref);
+                let mgr_for_server = mgr_for_server.clone();
+                async move {
+                    let token = headers
+                        .get("x-amz-security-token")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    seen_ref.lock().unwrap().push(token.clone());
+                    if token == "stale-session-token" {
+                        // Simulate fresh credentials becoming available in the
+                        // manager before the retry attempt signs its request.
+                        mgr_for_server
+                            .set_credentials(crate::aws_credentials::AwsCredentials {
+                                access_key_id: "key-2".to_string(),
+                                secret_access_key: "secret-2".to_string(),
+                                token: "fresh-session-token".to_string(),
+                                region: DEFAULT_REGION.to_string(),
+                            })
+                            .await;
+                        (
+                            StatusCode::BAD_REQUEST,
+                            [(header::CONTENT_TYPE, "application/x-amz-json-1.0")],
+                            r#"{"__type":"com.amazonaws.sqs#ExpiredTokenException","message":"expired"}"#,
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/x-amz-json-1.0")],
+                            r#"{"MessageId":"rotated-ok","MD5OfMessageBody":"5d41402abc4b2a76b9719d911017c592"}"#,
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind rotating sqs");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client_cell = Arc::new(OnceCell::new());
+        let _ = client_cell.set(SqsClient::from_conf(
+            aws_sdk_sqs::Config::builder()
+                .behavior_version_latest()
+                .region(Region::new(DEFAULT_REGION))
+                .endpoint_url(&url)
+                .timeout_config(sqs_timeout_config())
+                .retry_config(RetryConfig::disabled())
+                .build(),
+        ));
+
+        let publisher = SqsEventPublisher {
+            queue_url: format!("{url}/q"),
+            aws_credential_manager: Arc::new(RwLock::new(Some(manager))),
+            region: DEFAULT_REGION.to_string(),
+            client: client_cell,
+            pending_permits: Arc::new(Semaphore::new(4)),
+            in_flight_permits: Arc::new(Semaphore::new(4)),
+        };
+
+        publisher
+            .publish_event_with_budget(sample_event(), Duration::from_secs(5))
+            .await
+            .expect("retry after credential rotation must succeed");
+
+        let tokens = seen_tokens.lock().unwrap().clone();
+        assert_eq!(
+            tokens,
+            vec![
+                "stale-session-token".to_string(),
+                "fresh-session-token".to_string()
+            ],
+            "reused SqsClient must sign attempt 2 with the rotated credentials"
+        );
+
+        server.abort();
+        let _ = server.await;
     }
 }

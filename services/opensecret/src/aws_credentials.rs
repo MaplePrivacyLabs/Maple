@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::io::{Read, Write};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, Semaphore};
 use vsock::{VsockAddr, VsockStream};
 
 pub(crate) const PARENT_CID: u32 = 3;
@@ -11,6 +11,10 @@ pub(crate) const CREDENTIAL_REQUESTER_PORT: u32 = 8003;
 pub(crate) const MAX_VSOCK_RESPONSE_BYTES: u64 = 256 * 1024;
 const VSOCK_SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 const VSOCK_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
+
+static VSOCK_FETCH_SEMAPHORE: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(1)));
 
 pub(crate) fn set_vsock_timeouts(
     stream: &VsockStream,
@@ -89,6 +93,20 @@ pub enum AwsCredentialError {
     ResponseTooLarge { max_bytes: u64 },
 }
 
+impl AwsCredentialError {
+    /// Fixed error category safe for operational logs without echoing malformed
+    /// JSON or response payloads.
+    pub fn category(&self) -> &'static str {
+        match self {
+            Self::Io(_) => "io",
+            Self::Json(_) => "json",
+            Self::Authentication => "authentication",
+            Self::Timeout => "timeout",
+            Self::ResponseTooLarge { .. } => "response_too_large",
+        }
+    }
+}
+
 #[derive(Clone)]
 struct CachedCredentials {
     credentials: AwsCredentials,
@@ -99,7 +117,7 @@ struct CachedCredentials {
 pub struct AwsCredentialManager {
     credentials: Arc<RwLock<Option<CachedCredentials>>>,
     refresh_lock: Arc<Mutex<()>>,
-    last_refresh_attempt: Arc<RwLock<Option<Instant>>>,
+    last_refresh_failure: Arc<RwLock<Option<Instant>>>,
 }
 
 impl AwsCredentialManager {
@@ -107,7 +125,7 @@ impl AwsCredentialManager {
         Self {
             credentials: Arc::new(RwLock::new(None)),
             refresh_lock: Arc::new(Mutex::new(())),
-            last_refresh_attempt: Arc::new(RwLock::new(None)),
+            last_refresh_failure: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -122,21 +140,28 @@ impl AwsCredentialManager {
             credentials,
             fetched_at: Instant::now(),
         });
+        *self.last_refresh_failure.write().await = None;
     }
 
     /// Returns cached credentials if fresher than `max_age`, otherwise performs
-    /// a single-flight non-blocking vsock refresh (M-18).
+    /// a single-flight non-blocking vsock refresh with completion-stamped
+    /// failure coalescing (M-18).
     pub async fn get_or_refresh_credentials(
         &self,
         max_age: Duration,
     ) -> Result<AwsCredentials, AwsCredentialError> {
-        self.get_or_refresh_with(max_age, Self::fetch_credentials_from_vsock)
-            .await
+        self.get_or_refresh_with(
+            max_age,
+            DEFAULT_FAILURE_COOLDOWN,
+            Self::fetch_credentials_from_vsock,
+        )
+        .await
     }
 
     pub(crate) async fn get_or_refresh_with<F, Fut>(
         &self,
         max_age: Duration,
+        failure_cooldown: Duration,
         fetcher: F,
     ) -> Result<AwsCredentials, AwsCredentialError>
     where
@@ -162,15 +187,29 @@ impl AwsCredentialManager {
             }
         }
 
-        *self.last_refresh_attempt.write().await = Some(Instant::now());
-        let creds = fetcher().await?;
-        self.set_credentials(creds.clone()).await;
-        Ok(creds)
+        // Coalesce concurrent waiters after a recent refresh failure so an
+        // unreachable parent host does not trigger sequential vsock stalls.
+        if let Some(failed_at) = *self.last_refresh_failure.read().await {
+            if failed_at.elapsed() < failure_cooldown {
+                return Err(AwsCredentialError::Authentication);
+            }
+        }
+
+        match fetcher().await {
+            Ok(creds) => {
+                self.set_credentials(creds.clone()).await;
+                Ok(creds)
+            }
+            Err(err) => {
+                *self.last_refresh_failure.write().await = Some(Instant::now());
+                Err(err)
+            }
+        }
     }
 
     /// Forces a single-flight credential refresh after an AWS authentication or
-    /// expired-token failure, coalescing concurrent callers and rate-limiting
-    /// repeated vsock probes to at most once per `min_interval` (M-18).
+    /// expired-token failure, coalescing both successful and failed concurrent
+    /// refreshes with a completion-stamped `min_interval` cooldown (M-18).
     pub async fn force_refresh_credentials(
         &self,
         min_interval: Duration,
@@ -201,28 +240,39 @@ impl AwsCredentialManager {
             }
         }
 
-        // Back off repeated failed refresh attempts to avoid storming vsock.
-        if let Some(last_attempt) = *self.last_refresh_attempt.read().await {
-            if last_attempt.elapsed() < min_interval {
-                return self
-                    .get_credentials()
-                    .await
-                    .ok_or(AwsCredentialError::Authentication);
+        // Back off repeated failed refresh attempts measured from completion so
+        // slow failures cannot bypass cooldown, and never hand back rejected
+        // stale credentials as `Ok`.
+        if let Some(failed_at) = *self.last_refresh_failure.read().await {
+            if failed_at.elapsed() < min_interval {
+                return Err(AwsCredentialError::Authentication);
             }
         }
 
-        *self.last_refresh_attempt.write().await = Some(Instant::now());
-        let creds = fetcher().await?;
-        self.set_credentials(creds.clone()).await;
-        Ok(creds)
+        match fetcher().await {
+            Ok(creds) => {
+                self.set_credentials(creds.clone()).await;
+                Ok(creds)
+            }
+            Err(err) => {
+                *self.last_refresh_failure.write().await = Some(Instant::now());
+                Err(err)
+            }
+        }
     }
 
     pub async fn fetch_credentials(&self) -> Result<AwsCredentials, AwsCredentialError> {
         let _refresh_guard = self.refresh_lock.lock().await;
-        *self.last_refresh_attempt.write().await = Some(Instant::now());
-        let creds = Self::fetch_credentials_from_vsock().await?;
-        self.set_credentials(creds.clone()).await;
-        Ok(creds)
+        match Self::fetch_credentials_from_vsock().await {
+            Ok(creds) => {
+                self.set_credentials(creds.clone()).await;
+                Ok(creds)
+            }
+            Err(err) => {
+                *self.last_refresh_failure.write().await = Some(Instant::now());
+                Err(err)
+            }
+        }
     }
 
     fn fetch_credentials_from_vsock_blocking() -> Result<AwsCredentials, AwsCredentialError> {
@@ -252,11 +302,26 @@ impl AwsCredentialManager {
     }
 
     async fn fetch_credentials_from_vsock() -> Result<AwsCredentials, AwsCredentialError> {
-        // Offload blocking vsock I/O off Tokio async workers with an explicit
-        // timeout so a stalled parent host never stalls request handling (M-18).
-        tokio::time::timeout(
-            VSOCK_FETCH_TIMEOUT,
-            tokio::task::spawn_blocking(Self::fetch_credentials_from_vsock_blocking),
+        // Offload blocking vsock I/O off Tokio async workers with a single
+        // deadline across permit acquisition and blocking work. Moving the
+        // permit into `spawn_blocking` ensures a timed-out call cannot overlap
+        // new blocking threads while it finishes exiting (M-18).
+        let deadline = tokio::time::Instant::now() + VSOCK_FETCH_TIMEOUT;
+        let permit = tokio::time::timeout_at(
+            deadline,
+            Arc::clone(&*VSOCK_FETCH_SEMAPHORE).acquire_owned(),
+        )
+        .await
+        .map_err(|_| AwsCredentialError::Timeout)?
+        .map_err(|_| AwsCredentialError::Timeout)?;
+
+        tokio::time::timeout_at(
+            deadline,
+            tokio::task::spawn_blocking(move || {
+                let result = Self::fetch_credentials_from_vsock_blocking();
+                drop(permit);
+                result
+            }),
         )
         .await
         .map_err(|_| AwsCredentialError::Timeout)?
@@ -335,11 +400,15 @@ mod tests {
             let mgr = manager.clone();
             let count = Arc::clone(&fetches);
             tasks.push(tokio::spawn(async move {
-                mgr.get_or_refresh_with(Duration::from_secs(60), || async move {
-                    count.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    Ok(sample_creds("token-1"))
-                })
+                mgr.get_or_refresh_with(
+                    Duration::from_secs(60),
+                    Duration::from_secs(5),
+                    || async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Ok(sample_creds("token-1"))
+                    },
+                )
                 .await
             }));
         }
@@ -351,7 +420,7 @@ mod tests {
 
         // Fresh cache hit skips fetcher.
         let cached = manager
-            .get_or_refresh_with(Duration::from_secs(60), || async {
+            .get_or_refresh_with(Duration::from_secs(60), Duration::from_secs(5), || async {
                 fetches.fetch_add(1, Ordering::SeqCst);
                 Ok(sample_creds("token-2"))
             })
@@ -362,7 +431,7 @@ mod tests {
 
         // Expired cache triggers refresh.
         let refreshed = manager
-            .get_or_refresh_with(Duration::ZERO, || async {
+            .get_or_refresh_with(Duration::ZERO, Duration::from_secs(5), || async {
                 fetches.fetch_add(1, Ordering::SeqCst);
                 Ok(sample_creds("token-2"))
             })
@@ -370,6 +439,58 @@ mod tests {
             .expect("expired refresh");
         assert_eq!(refreshed.token, "token-2");
         assert_eq!(fetches.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_failed_refreshes_coalesce_with_completion_stamped_cooldown() {
+        let manager = AwsCredentialManager::new();
+        manager.set_credentials(sample_creds("stale-token")).await;
+        manager
+            .credentials
+            .write()
+            .await
+            .as_mut()
+            .unwrap()
+            .fetched_at = Instant::now() - Duration::from_secs(60);
+
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        // Failure takes 40ms > 30ms cooldown: completion-stamped cooldown must
+        // still suppress every concurrent waiter instead of letting them retry.
+        for _ in 0..8 {
+            let mgr = manager.clone();
+            let count = Arc::clone(&fetches);
+            tasks.push(tokio::spawn(async move {
+                mgr.get_or_refresh_with(
+                    Duration::from_secs(10),
+                    Duration::from_millis(30),
+                    || async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        Err(AwsCredentialError::Timeout)
+                    },
+                )
+                .await
+            }));
+        }
+        for task in tasks {
+            assert!(task.await.unwrap().is_err());
+        }
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            1,
+            "all concurrent waiters must coalesce on the single failed refresh"
+        );
+
+        // Forced refresh during failure cooldown must also return Err (never stale Ok).
+        let forced = manager
+            .force_refresh_with(Duration::from_secs(5), || async {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                Ok(sample_creds("should-not-run"))
+            })
+            .await;
+        assert!(forced.is_err());
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
