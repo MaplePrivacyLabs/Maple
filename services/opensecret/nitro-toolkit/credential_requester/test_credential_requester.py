@@ -1,12 +1,36 @@
 """Offline contract tests for the host-side credential requester."""
 
 import json
+import socket
+import threading
 import unittest
 from unittest import mock
 
 import urllib3
 
 import credential_requester as requester
+
+
+def _serve_once(payload):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(1)
+
+    def serve():
+        try:
+            conn, _ = srv.accept()
+            with conn:
+                conn.settimeout(2.0)
+                conn.recv(4096)
+                conn.sendall(payload)
+        finally:
+            srv.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return port, thread
 
 
 class FakeConnection:
@@ -32,12 +56,35 @@ class FakeConnection:
 class CredentialRequesterTests(unittest.TestCase):
     def test_imdsv2_token_request(self):
         self.assertFalse(hasattr(requester, "requests"))
+        self.assertIs(type(requester.IMDS_HTTP), urllib3.PoolManager)
         retries = requester.IMDS_HTTP.connection_pool_kw.get("retries")
         self.assertIsInstance(retries, urllib3.Retry)
         self.assertIs(retries.total, False)
         self.assertEqual(retries.redirect, 0)
         self.assertGreater(requester.IMDS_TIMEOUT.connect_timeout, 0)
         self.assertGreater(requester.IMDS_TIMEOUT.read_timeout, 0)
+
+        with self.subTest("conflicting numeric Content-Length rejected"):
+            # Covers urllib3's numeric mismatch check over loopback; CPython's
+            # full RFC 9112 parser fix (CVE-2026-147483) is tracked in #1822.
+            payload = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Length: 5\r\n"
+                b"Content-Length: 10\r\n"
+                b"Connection: close\r\n"
+                b"\r\n"
+                b"helloWORLD"
+            )
+            port, thread = _serve_once(payload)
+            try:
+                with self.assertRaises(urllib3.exceptions.InvalidHeader):
+                    requester._imds_request(
+                        "GET",
+                        f"http://127.0.0.1:{port}/latest/api/token",
+                        headers={},
+                    )
+            finally:
+                thread.join(timeout=2.0)
 
         with self.subTest("token success"):
             response = mock.Mock(status=200, data=b"synthetic-token")

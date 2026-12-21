@@ -1,12 +1,38 @@
 """Offline contract tests for the host-side CloudWatch forwarder."""
 
 import os
+import socket
+import threading
 import unittest
 from unittest import mock
 
-from botocore.exceptions import ClientError
+import botocore.awsrequest
+from botocore.exceptions import ClientError, HTTPClientError
+import botocore.httpsession
 
 import cloudwatch_logger as logger
+
+
+def _serve_once(payload):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(1)
+
+    def serve():
+        try:
+            conn, _ = srv.accept()
+            with conn:
+                conn.settimeout(2.0)
+                conn.recv(4096)
+                conn.sendall(payload)
+        finally:
+            srv.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return port, thread
 
 
 class FakeConnection:
@@ -30,6 +56,34 @@ class CloudWatchLoggerTests(unittest.TestCase):
             self.assertIs(logger.create_cloudwatch_client(), make_client.return_value)
 
         make_client.assert_called_once_with("logs", region_name="us-west-2")
+
+        with self.subTest("botocore rejects conflicting numeric Content-Length"):
+            # Covers urllib3's numeric mismatch check through botocore's
+            # URLLib3Session over loopback; CPython's full RFC 9112 parser fix
+            # (CVE-2026-147483) is tracked in #1822.
+            payload = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Length: 5\r\n"
+                b"Content-Length: 10\r\n"
+                b"Connection: close\r\n"
+                b"\r\n"
+                b"helloWORLD"
+            )
+            port, thread = _serve_once(payload)
+            session = botocore.httpsession.URLLib3Session()
+            req = botocore.awsrequest.AWSPreparedRequest(
+                method="GET",
+                url=f"http://127.0.0.1:{port}/",
+                headers=botocore.awsrequest.HeadersDict(),
+                body=b"",
+                stream_output=False,
+            )
+            try:
+                with self.assertRaises(HTTPClientError):
+                    session.send(req)
+            finally:
+                session.close()
+                thread.join(timeout=2.0)
 
     def test_existing_group_and_stream_are_accepted(self):
         cloudwatch = mock.Mock()
