@@ -523,8 +523,12 @@ impl std::fmt::Debug for RecoveryCodeResponse {
 // API Key Management Types
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiKey {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_id: Option<Uuid>,
     pub name: String,
     pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -539,6 +543,8 @@ pub struct ApiKeyCreateRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiKeyCreateResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_id: Option<Uuid>,
     pub key: String, // UUID format with dashes, only returned on creation
     pub name: String,
     pub created_at: DateTime<Utc>,

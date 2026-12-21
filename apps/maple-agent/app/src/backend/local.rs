@@ -2509,7 +2509,7 @@ impl LocalBackend {
         Ok(plaintext)
     }
 
-    /// The account's API keys, newest first.
+    /// The account's active API keys, newest first.
     pub async fn list_api_keys_presented(
         &self,
         user_id: &str,
@@ -2518,6 +2518,22 @@ impl LocalBackend {
         let mut keys = session.list_api_keys().await.map_err(|error| {
             api_key_error_message(error, "Could not load the API keys", "keys-load")
         })?;
+        keys.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(keys)
+    }
+
+    /// Active and soft-deleted API keys for historical label lookup on Usage.
+    pub async fn list_api_keys_all_presented(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<MapleApiKey>, HostFailure> {
+        let session = self.session_for(user_id).await?;
+        let mut keys = session
+            .list_api_keys_with_revoked()
+            .await
+            .map_err(|error| {
+                api_key_error_message(error, "Could not load the API keys", "keys-load")
+            })?;
         keys.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         Ok(keys)
     }
@@ -2714,19 +2730,71 @@ impl LocalBackend {
         .map_err(|error| usage_failure(error, "Could not load usage"))
     }
 
+    /// Per-API-key spend totals, last-used timestamps, and configured spend caps.
+    pub async fn api_key_billing_presented(
+        &self,
+        user_id: &str,
+    ) -> Result<crate::billing::ApiKeyBillingList, HostFailure> {
+        self.billing_call_presented(user_id, |billing, token| async move {
+            billing.api_key_billing(&token).await
+        })
+        .await
+        .map_err(|error| usage_failure(error, "Could not load API key spend and limits"))
+    }
+
+    /// Set or update spend caps for an API key.
+    pub async fn update_api_key_caps_presented(
+        &self,
+        user_id: &str,
+        api_key_id: String,
+        caps: crate::billing::UpdateApiKeyCapsRequest,
+    ) -> Result<crate::billing::ApiKeyBillingItem, HostFailure> {
+        let api_key_id = Arc::new(api_key_id);
+        let caps = Arc::new(caps);
+        self.billing_call_presented(user_id, |billing, token| {
+            let api_key_id = Arc::clone(&api_key_id);
+            let caps = Arc::clone(&caps);
+            async move {
+                billing
+                    .update_api_key_caps(&token, &api_key_id, &caps)
+                    .await
+            }
+        })
+        .await
+        .map_err(|error| api_key_caps_failure(error, "Could not save API key spend limits"))
+    }
+
+    /// Remove spend caps for an API key while retaining usage history.
+    pub async fn delete_api_key_caps_presented(
+        &self,
+        user_id: &str,
+        api_key_id: String,
+    ) -> Result<(), HostFailure> {
+        let api_key_id = Arc::new(api_key_id);
+        self.billing_call_presented(user_id, |billing, token| {
+            let api_key_id = Arc::clone(&api_key_id);
+            async move { billing.delete_api_key_caps(&token, &api_key_id).await }
+        })
+        .await
+        .map_err(|error| usage_failure(error, "Could not clear API key spend limits"))
+    }
+
     /// One page of recent requests, newest first.
     pub async fn usage_requests_presented(
         &self,
         user_id: &str,
         cursor: Option<String>,
         limit: u32,
+        api_key_id: Option<String>,
     ) -> Result<crate::billing::UsageRequestsPage, HostFailure> {
         let cursor = Arc::new(cursor);
+        let api_key_id = Arc::new(api_key_id);
         self.billing_call_presented(user_id, |billing, token| {
             let cursor = Arc::clone(&cursor);
+            let api_key_id = Arc::clone(&api_key_id);
             async move {
                 billing
-                    .usage_requests(&token, cursor.as_deref(), limit)
+                    .usage_requests(&token, cursor.as_deref(), limit, api_key_id.as_deref())
                     .await
             }
         })
@@ -2925,7 +2993,7 @@ impl LocalBackend {
         cursor: Option<String>,
         limit: u32,
     ) -> Result<crate::billing::UsageRequestsPage, String> {
-        self.usage_requests_presented(user_id, cursor, limit)
+        self.usage_requests_presented(user_id, cursor, limit, None)
             .await
             .map_err(|failure| failure.message)
     }
@@ -4047,6 +4115,31 @@ fn billing_failure(error: HostFailure, fallback: &str, code: &str) -> HostFailur
 fn usage_failure(error: HostFailure, fallback: &str) -> HostFailure {
     log::warn!("{fallback}: {error}");
     HostFailure::new("usage-load", fallback)
+}
+
+/// Preserve actionable 4xx server error messages (e.g. validation or the
+/// per-account cap-config limit) when saving API key caps, while keeping
+/// transport/5xx details in logs.
+fn api_key_caps_failure(error: HostFailure, fallback: &str) -> HostFailure {
+    log::warn!("{fallback}: {error}");
+    let msg = error.message.as_str();
+    let is_client_status = msg.contains("(400 ")
+        || msg.contains("(409 ")
+        || msg.contains("(422 ")
+        || msg.contains("(429 ");
+    if is_client_status
+        && let Some(json_start) = msg.find('{')
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&msg[json_start..])
+        && let Some(detail) = parsed
+            .get("error")
+            .or_else(|| parsed.get("message"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return HostFailure::new("api-key-caps", detail.to_string());
+    }
+    HostFailure::new("api-key-caps", fallback)
 }
 
 /// Open the fixed pricing page while retaining typed browser failures.

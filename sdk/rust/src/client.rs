@@ -2749,9 +2749,21 @@ impl OpenSecretClient {
     }
 
     pub async fn list_api_keys(&self) -> Result<Vec<ApiKey>> {
-        let response: ApiKeyListResponse = self
-            .authenticated_api_call("/protected/api-keys", "GET", None::<()>)
-            .await?;
+        self.list_api_keys_filtered(false).await
+    }
+
+    pub async fn list_api_keys_with_revoked(&self) -> Result<Vec<ApiKey>> {
+        self.list_api_keys_filtered(true).await
+    }
+
+    async fn list_api_keys_filtered(&self, include_revoked: bool) -> Result<Vec<ApiKey>> {
+        let path = if include_revoked {
+            "/protected/api-keys?include_revoked=true"
+        } else {
+            "/protected/api-keys"
+        };
+        let response: ApiKeyListResponse =
+            self.authenticated_api_call(path, "GET", None::<()>).await?;
 
         // Sort by created_at descending (newest first)
         let mut keys = response.keys;

@@ -17,6 +17,7 @@ export type {
   ApiKey,
   ApiKeyCreateResponse,
   ApiKeyListResponse,
+  ListApiKeysOptions,
   ResponsesRetrieveResponse,
   ResponsesListResponse,
   ResponsesListParams,

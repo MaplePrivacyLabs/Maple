@@ -23,9 +23,11 @@ export const usageKeys = {
       query.range,
       query.tz,
       query.periodStart ?? null,
-      query.periodEnd ?? null
+      query.periodEnd ?? null,
+      query.apiKeyId ?? null
     ] as const,
-  requests: (accountId: string) => ["usage", accountId, "requests"] as const,
+  requests: (accountId: string, apiKeyId?: string) =>
+    ["usage", accountId, "requests", apiKeyId ?? null] as const,
   prices: ["usagePrices"] as const
 };
 
@@ -43,13 +45,14 @@ export function useUsageSummary(
   });
 }
 
-export function useUsageRequests(accountId: string | undefined) {
+export function useUsageRequests(accountId: string | undefined, apiKeyId?: string) {
   return useInfiniteQuery({
-    queryKey: usageKeys.requests(accountId ?? "signed-out"),
+    queryKey: usageKeys.requests(accountId ?? "signed-out", apiKeyId),
     queryFn: ({ pageParam }) =>
       getBillingService().getUsageRequests({
         cursor: pageParam,
-        limit: pageParam ? REQUESTS_MORE_PAGE_SIZE : REQUESTS_FIRST_PAGE_SIZE
+        limit: pageParam ? REQUESTS_MORE_PAGE_SIZE : REQUESTS_FIRST_PAGE_SIZE,
+        apiKeyId
       }),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (page) => page.next_cursor ?? undefined,

@@ -46,6 +46,14 @@ import type {
   ZapriteUpgradeStatusResponse
 } from "./zapriteUpgrade";
 import {
+  deleteApiKeyCaps,
+  fetchApiKeyBilling,
+  updateApiKeyCaps,
+  type ApiKeyBillingItem,
+  type ApiKeyBillingListResponse,
+  type UpdateApiKeyCapsRequest
+} from "./apiKeyBillingApi";
+import {
   fetchUsage,
   fetchUsagePrices,
   fetchUsageRequests,
@@ -232,13 +240,29 @@ export class BillingService {
     return this.executeWithToken((token) => updateApiCreditSettings(token, data));
   }
 
+  // Per-API-key billing & spend caps
+  async getApiKeyBilling(): Promise<ApiKeyBillingListResponse> {
+    return this.executeWithToken((token) => fetchApiKeyBilling(token));
+  }
+
+  async updateApiKeyCaps(
+    apiKeyId: string,
+    caps: UpdateApiKeyCapsRequest
+  ): Promise<ApiKeyBillingItem> {
+    return this.executeWithToken((token) => updateApiKeyCaps(token, apiKeyId, caps));
+  }
+
+  async deleteApiKeyCaps(apiKeyId: string): Promise<void> {
+    return this.executeWithToken((token) => deleteApiKeyCaps(token, apiKeyId));
+  }
+
   // Usage history
   async getUsage(query: UsageQuery): Promise<UsageResponse> {
     return this.executeWithToken((token) => fetchUsage(token, query));
   }
 
   async getUsageRequests(
-    query: { cursor?: string; limit?: number } = {}
+    query: { cursor?: string; limit?: number; apiKeyId?: string } = {}
   ): Promise<UsageRequestsPage> {
     return this.executeWithToken((token) => fetchUsageRequests(token, query));
   }

@@ -325,6 +325,13 @@ settings-api-keys-copy-the-key-now-for-your-privacy-it-is-not-stored-anywhere-yo
 settings-api-keys-done = Listo
 settings-api-keys-deleting = Eliminando…
 settings-api-keys-confirm-delete = Confirmar eliminación
+settings-api-keys-limits = Límites
+settings-api-keys-limits-footnote = $1.00 = 1,000 créditos · Reinicio mensual el día 1 UTC · $0 pausa al instante · El uso se liquida de forma asíncrona.
+settings-api-keys-retry-limits = Reintentar límites
+settings-api-keys-pause-zero = Pausar ($0)
+settings-api-keys-remove-limits = Quitar límites
+settings-api-keys-save-limits = Guardar límites
+settings-usage-show-all-usage = Mostrar todo el uso
 settings-billing-opened-the-subscription-portal-in-your-browser-refresh-after-maki = Se abrió el portal de suscripción en tu navegador. Esta página se actualiza cuando vuelvas.
 settings-billing-opened-the-pricing-page-in-your-browser = Se abrió la página de precios en tu navegador.
 settings-billing-opened-checkout-in-your-browser-refresh-after-paying-to-see-the-n = Se abrió el pago en tu navegador. Esta página se actualiza cuando vuelvas.

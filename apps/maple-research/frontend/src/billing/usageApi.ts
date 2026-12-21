@@ -47,11 +47,23 @@ export type UsageCurrentPeriod = {
   days: Array<{ date: string; plan_credits: number; extra_credits?: number }>;
 };
 
+export type UsageApiKeySummary = {
+  api_key_id: string;
+  requests: number;
+  uncached_input_tokens: number;
+  cached_input_tokens: number;
+  output_tokens: number;
+  credits: number;
+  plan_credits: number;
+  extra_credits: number;
+};
+
 export type UsageResponse = {
   range: { kind: string; tz: string; start_date: string; end_date: string };
   models: UsageModelLabels;
   days: UsageDayRow[];
   months: UsageMonthRow[];
+  api_keys: UsageApiKeySummary[];
   current_period: UsageCurrentPeriod | null;
 };
 
@@ -60,6 +72,7 @@ export type UsageRequest = {
   model: string;
   source: UsageSource;
   client_app?: UsageClientApp | null;
+  api_key_id?: string | null;
   pool: UsagePool;
   uncached_input_tokens: number;
   /** null when the provider did not report a cached count. */
@@ -96,6 +109,8 @@ export type UsageQuery = {
   /** The status usage window; billing returns `current_period` for it. */
   periodStart?: string;
   periodEnd?: string;
+  /** Optional OpenSecret API key `public_id` filter. */
+  apiKeyId?: string;
 };
 
 function billingUrl(path: string): URL {
@@ -131,6 +146,9 @@ export async function fetchUsage(
     url.searchParams.set("period_start", query.periodStart);
     url.searchParams.set("period_end", query.periodEnd);
   }
+  if (query.apiKeyId) {
+    url.searchParams.set("api_key_id", query.apiKeyId);
+  }
   const response = await fetch(url.toString(), { headers: authHeaders(thirdPartyToken) });
   const body = await readJson<Partial<UsageResponse>>(response, "usage");
   return {
@@ -138,6 +156,7 @@ export async function fetchUsage(
     models: body.models ?? {},
     days: body.days ?? [],
     months: body.months ?? [],
+    api_keys: body.api_keys ?? [],
     current_period: body.current_period
       ? { ...body.current_period, days: body.current_period.days ?? [] }
       : null
@@ -146,11 +165,12 @@ export async function fetchUsage(
 
 export async function fetchUsageRequests(
   thirdPartyToken: string,
-  query: { cursor?: string; limit?: number } = {}
+  query: { cursor?: string; limit?: number; apiKeyId?: string } = {}
 ): Promise<UsageRequestsPage> {
   const url = billingUrl("/usage/requests");
   if (query.limit !== undefined) url.searchParams.set("limit", String(query.limit));
   if (query.cursor) url.searchParams.set("cursor", query.cursor);
+  if (query.apiKeyId) url.searchParams.set("api_key_id", query.apiKeyId);
   const response = await fetch(url.toString(), { headers: authHeaders(thirdPartyToken) });
   const body = await readJson<Partial<UsageRequestsPage>>(response, "recent requests");
   return {

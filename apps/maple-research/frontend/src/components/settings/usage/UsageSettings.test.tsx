@@ -85,6 +85,7 @@ const usage: UsageResponse = {
     }
   ],
   months: [],
+  api_keys: [],
   current_period: { start: windowStart, end: windowEnd, days: [{ date: today, plan_credits: 55 }] }
 };
 

@@ -1347,8 +1347,10 @@ export type DocumentUploadInitResponse = {
 };
 
 export type ApiKey = {
+  public_id?: string;
   name: string;
   created_at: string;
+  revoked_at?: string | null;
 };
 
 export type ApiKeyCreateResponse = ApiKey & {
@@ -1356,6 +1358,10 @@ export type ApiKeyCreateResponse = ApiKey & {
 };
 
 export type ApiKeyListResponse = ApiKey[];
+
+export type ListApiKeysOptions = {
+  includeRevoked?: boolean;
+};
 
 export type DocumentStatusRequest = {
   task_id: string;
@@ -1428,9 +1434,14 @@ export async function createApiKey(name: string): Promise<ApiKeyCreateResponse> 
  * });
  * ```
  */
-export async function listApiKeys(): Promise<{ keys: ApiKeyListResponse }> {
+export async function listApiKeys(
+  options?: ListApiKeysOptions
+): Promise<{ keys: ApiKeyListResponse }> {
+  const url = options?.includeRevoked
+    ? `${apiUrl}/protected/api-keys?include_revoked=true`
+    : `${apiUrl}/protected/api-keys`;
   const response = await authenticatedApiCall<void, { keys: ApiKeyListResponse }>(
-    `${apiUrl}/protected/api-keys`,
+    url,
     "GET",
     undefined,
     "Failed to list API keys"

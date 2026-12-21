@@ -14,6 +14,7 @@ mod plan;
 mod sections;
 mod ui;
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use chrono::{Datelike, NaiveDate, Weekday};
@@ -26,9 +27,13 @@ use self::model::{
     SeriesKey, Split, TokenKind, UsageRange, fmt_compact, fmt_count, fmt_price, percent,
 };
 use self::ui::*;
+use super::api_keys::{build_api_key_label_map, format_usd_from_credits, resolve_api_key_label};
 use super::billing::BillingTarget;
 use super::{Section, SettingMenu, SettingsScreen, SettingsTarget, subsection_title};
-use crate::billing::{UsageModelLabels, UsagePrices, UsageQuery, UsageRequest, UsageSummary};
+use crate::backend::MapleApiKey;
+use crate::billing::{
+    UsageApiKeySummary, UsageModelLabels, UsagePrices, UsageQuery, UsageRequest, UsageSummary,
+};
 use crate::ui::i18n::tr;
 use crate::ui::icons::{icon, spinner};
 use crate::ui::{theme, widgets};
@@ -70,11 +75,13 @@ pub(super) struct UsageState {
     pub(super) range: UsageRange,
     pub(super) metric: Metric,
     pub(super) split: Split,
+    pub(super) selected_api_key_id: Option<String>,
+    pub(super) api_key_labels: Option<HashMap<String, String>>,
     summary: Option<UsageSummary>,
-    /// The range `summary` answers.
-    summary_range: Option<UsageRange>,
-    /// The range whose last load failed, until a load succeeds.
-    failed_range: Option<UsageRange>,
+    /// The `(range, api_key_id)` pair `summary` answers.
+    summary_range: Option<(UsageRange, Option<String>)>,
+    /// The `(range, api_key_id)` pair whose last load failed, until a load succeeds.
+    failed_range: Option<(UsageRange, Option<String>)>,
     summary_loading: bool,
     summary_seq: u64,
     requests: RequestsState,
@@ -93,6 +100,8 @@ impl UsageState {
             range: UsageRange::Last30Days,
             metric: Metric::Credits,
             split: Split::Model,
+            selected_api_key_id: None,
+            api_key_labels: None,
             summary: None,
             summary_range: None,
             failed_range: None,
@@ -111,9 +120,14 @@ impl UsageState {
         status.is_some_and(|status| model::plan_kind(status) != PlanKind::Free)
     }
 
+    /// The selected `(range, api_key_id)` key for summary matching.
+    pub(super) fn selected_summary_key(&self) -> (UsageRange, Option<String>) {
+        (self.range, self.selected_api_key_id.clone())
+    }
+
     /// The selected range's last load failed and no retry is running.
     pub(super) fn range_failed(&self) -> bool {
-        !self.summary_loading && self.failed_range == Some(self.range)
+        !self.summary_loading && self.failed_range.as_ref() == Some(&self.selected_summary_key())
     }
 }
 
@@ -172,9 +186,42 @@ impl SettingsScreen {
         if !self.usage.shows_insights(self.billing.status.as_ref()) {
             return;
         }
+        self.load_usage_api_key_labels(cx);
         self.load_usage_summary(cx);
         self.load_usage_requests(true, cx);
         self.load_usage_prices(cx);
+    }
+
+    fn load_usage_api_key_labels(&self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        let user_id = self.user_id.clone();
+        self.call_presented(
+            async move {
+                backend
+                    .call_presented::<Vec<MapleApiKey>>("list_api_keys_all", (&user_id,))
+                    .await
+            },
+            cx,
+            |this, result, cx| {
+                if let Ok(keys) = result {
+                    this.usage.api_key_labels = Some(build_api_key_label_map(&keys));
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    pub(super) fn choose_usage_api_key(
+        &mut self,
+        api_key_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.usage.selected_api_key_id == api_key_id {
+            return;
+        }
+        self.usage.selected_api_key_id = api_key_id;
+        self.load_usage_summary(cx);
+        self.load_usage_requests(true, cx);
     }
 
     /// Today's model prices; fetched once, or again after a failure.
@@ -214,10 +261,11 @@ impl SettingsScreen {
             tz: self.usage.tz.clone(),
             period_start: window.as_ref().map(|window| window.start_raw.clone()),
             period_end: window.map(|window| window.end_raw),
+            api_key_id: self.usage.selected_api_key_id.clone(),
         };
         self.usage.summary_seq += 1;
         let seq = self.usage.summary_seq;
-        let range = self.usage.range;
+        let summary_key = self.usage.selected_summary_key();
         self.usage.summary_loading = true;
         let backend = self.backend.clone();
         let user_id = self.user_id.clone();
@@ -237,10 +285,10 @@ impl SettingsScreen {
                 match result {
                     Ok(summary) => {
                         this.usage.summary = Some(summary);
-                        this.usage.summary_range = Some(range);
+                        this.usage.summary_range = Some(summary_key);
                         this.usage.failed_range = None;
                     }
-                    Err(_) => this.usage.failed_range = Some(range),
+                    Err(_) => this.usage.failed_range = Some(summary_key),
                 }
                 this.rebuild_usage_data();
                 this.usage_changed(cx);
@@ -271,12 +319,13 @@ impl SettingsScreen {
         requests.more_failed = false;
         let backend = self.backend.clone();
         let user_id = self.user_id.clone();
+        let api_key_id = self.usage.selected_api_key_id.clone();
         self.call_presented(
             async move {
                 backend
                     .call_presented::<crate::billing::UsageRequestsPage>(
                         "usage_requests",
-                        (&user_id, cursor, limit),
+                        (&user_id, cursor, limit, api_key_id),
                     )
                     .await
             },
@@ -391,10 +440,10 @@ impl SettingsScreen {
             used,
             allowance,
         };
-        // While a range loads, the last answer stands in, dimmed, as on the
-        // web, unless this range already failed; after its own load fails,
-        // only the error shows.
-        let selected = Some(self.usage.range);
+        // While a range or API key filter loads, the last answer stands in,
+        // dimmed, as on the web, unless this selection already failed; after
+        // its own load fails, only the error shows.
+        let selected = Some(self.usage.selected_summary_key());
         let shown = summary.filter(|_| {
             self.usage.summary_range == selected
                 || (self.usage.summary_loading && self.usage.failed_range != selected)
@@ -711,7 +760,7 @@ mod tests {
                 current_period: Some(UsageCurrentPeriod::default()),
                 ..UsageSummary::default()
             });
-            this.usage.summary_range = Some(this.usage.range);
+            this.usage.summary_range = Some((this.usage.range, None));
             this.rebuild_usage_data();
             cx.notify();
         });
@@ -825,7 +874,7 @@ mod tests {
                 current_period: Some(UsageCurrentPeriod::default()),
                 ..UsageSummary::default()
             });
-            this.usage.summary_range = Some(UsageRange::Last30Days);
+            this.usage.summary_range = Some((UsageRange::Last30Days, None));
             this.usage.requests.rows = vec![crate::billing::UsageRequest {
                 time: format!("{today}T12:00:00Z"),
                 model: "glm-5-3".into(),
@@ -883,7 +932,7 @@ mod tests {
                 days: vec![day(today, "glm-5-3", Some("work"), "plan", 200.0)],
                 ..UsageSummary::default()
             });
-            this.usage.summary_range = Some(earlier);
+            this.usage.summary_range = Some((earlier, None));
             this.load_usage_summary(cx);
         });
         settle(&settings, cx, |this| !this.usage.summary_loading);
