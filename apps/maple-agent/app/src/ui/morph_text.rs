@@ -30,6 +30,9 @@ pub struct MorphText {
     instant: bool,
     shine: Option<(Duration, Hsla)>,
     shine_band: ShineBand,
+    /// The color the last paint drew the text in, for tests.
+    #[cfg(test)]
+    painted_color: Option<std::rc::Rc<std::cell::Cell<Option<Hsla>>>>,
 }
 
 /// How wide the shine's band is and how long it rests between passes.
@@ -60,10 +63,22 @@ pub fn morph_text(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Mo
         instant: false,
         shine: None,
         shine_band: ShineBand::default(),
+        #[cfg(test)]
+        painted_color: None,
     }
 }
 
 impl MorphText {
+    /// Record the color each paint draws the text in.
+    #[cfg(test)]
+    pub(crate) fn observe_color(
+        mut self,
+        seen: std::rc::Rc<std::cell::Cell<Option<Hsla>>>,
+    ) -> Self {
+        self.painted_color = Some(seen);
+        self
+    }
+
     /// Paint in `color` rather than the inherited text colour; a change of
     /// colour eases along with the letters.
     pub fn color(mut self, color: impl Into<Hsla>) -> Self {
@@ -184,11 +199,11 @@ impl State {
         }
     }
 
-    fn visual_color(&self, eased: Option<f32>, fallback: Hsla) -> Hsla {
-        let color = self.color.unwrap_or(fallback);
+    /// The color drawn: `target`, eased from where a morph started.
+    fn visual_color(&self, eased: Option<f32>, target: Hsla) -> Hsla {
         match (&self.morph, eased) {
-            (Some(morph), Some(eased)) => mix(morph.from_color, color, eased),
-            _ => color,
+            (Some(morph), Some(eased)) => mix(morph.from_color, target, eased),
+            _ => target,
         }
     }
 }
@@ -297,7 +312,7 @@ impl Element for MorphText {
                         from,
                         leaving,
                         from_width: state.visual_width(eased),
-                        from_color: state.visual_color(eased, color),
+                        from_color: state.visual_color(eased, state.color.unwrap_or(color)),
                     })
                 };
                 state.text = text.clone();
@@ -358,7 +373,14 @@ impl Element for MorphText {
             let state = state.unwrap_or_default();
             let progress = state.progress(Instant::now());
             let eased = progress.map(ease);
-            let color = state.visual_color(eased, fallback);
+            // Text with no color of its own takes the one it inherits now,
+            // at paint, where a pressed or hovered parent's color applies;
+            // layout's would miss it.
+            let color = state.visual_color(eased, self.color.unwrap_or(fallback));
+            #[cfg(test)]
+            if let Some(seen) = &self.painted_color {
+                seen.set(Some(color));
+            }
             // A letter `x` along the line takes the shine where the band is.
             let tint = |x: Pixels| match passing {
                 Some((phase, shine)) if state.width > px(0.) => {
@@ -518,5 +540,66 @@ mod tests {
         assert!((shine_level(0.5, 0.35, band) - 1.).abs() < 1e-4);
         // Without a rest the default band never pauses.
         assert!(shine_level(1., 0.95, ShineBand::default()) > 0.);
+    }
+
+    /// Text with no color of its own paints in the color it inherits at
+    /// paint, so a parent's pressed color reaches it (the model chip's
+    /// effort word takes a stronger ink while the chip is pressed).
+    #[gpui::test]
+    fn uncolored_text_paints_its_parents_pressed_color(cx: &mut gpui::TestAppContext) {
+        use gpui::{Context, IntoElement, Render, Window, div, prelude::*};
+        use std::{cell::Cell, rc::Rc};
+        struct Chip {
+            seen: Rc<Cell<Option<Hsla>>>,
+            rest: Hsla,
+            pressed: Hsla,
+        }
+        impl Render for Chip {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let pressed = self.pressed;
+                div()
+                    .id("chip")
+                    .group("chip")
+                    .debug_selector(|| "chip".to_string())
+                    .size(px(120.))
+                    .child(
+                        div()
+                            .id("detail")
+                            .text_color(self.rest)
+                            .group_active("chip", move |style| style.text_color(pressed))
+                            .child(morph_text("effort", "High").observe_color(self.seen.clone())),
+                    )
+            }
+        }
+        let seen = Rc::new(Cell::new(None));
+        let rest: Hsla = gpui::rgb(0x777777).into();
+        let pressed: Hsla = gpui::rgb(0xdddddd).into();
+        let window = cx.add_window(|_, _| Chip {
+            seen: seen.clone(),
+            rest,
+            pressed,
+        });
+        let cx = &mut gpui::VisualTestContext::from_window(*window, cx);
+        cx.run_until_parked();
+        assert_eq!(seen.get(), Some(rest));
+        let chip = cx.debug_bounds("chip").expect("the chip renders");
+        cx.simulate_mouse_down(
+            chip.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            seen.get(),
+            Some(pressed),
+            "pressed, it takes the chip's color"
+        );
+        cx.simulate_mouse_up(
+            chip.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        assert_eq!(seen.get(), Some(rest));
     }
 }

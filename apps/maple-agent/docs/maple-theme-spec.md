@@ -226,9 +226,30 @@ SF Mono, Menlo, Consolas.
 Every top-level window (main window, quit prompt, native dialogs, startup
 error) calls `theme::sync_window` first in render and on OS appearance changes,
 and the Linux portal update calls `theme::sync`, so a theme switch, or an OS
-change while only a dialog is open, repaints every window. Fixed themes set the
-native window appearance to their lightness. Translucent overlays, shadows and
-monochrome marks still choose black or white from `theme::is_light()`.
+change while only a dialog is open, repaints every window.
+`text_roles_read_on_every_surface` and
+`rendered_pairs_meet_their_floors` pin the pairs the app actually draws: 4.5:1
+for body text and labels; 3:1 for the status and link colors, which carry
+short labels, and for marks, knobs and focus rings. Error and success fills take
+`on_error`/`on_success`, the switch's off knob and the slider thumb have their
+own roles, and the legacy accent button fills with `accent_fill`
+(`accent_fill_active` while pressed). `accent` is for marks, borders and
+focus rings; text in the accent hue (slash commands, status badges such as
+Updating and the sandbox's, the composer's Full access chip and the Manage
+integrations row) uses `accent_ink`, held to 4.5:1 on the surfaces it sits on.
+On Cloud that darkens slash commands and those badges from the bare accent,
+which read at about 2:1. Accent ink that must also read on the chrome fills a
+control takes hovered, open or pressed (the model chip's top effort, a menu's
+current-item check) uses `accent_ink_strong`, the same but on Cloud, where it
+is maple-900. The pairs cover those states too: a pressed chip or menu row
+draws its quieter text (the effort word, a note) in secondary text on the
+selected fill, where muted text falls short; a selected row's project line
+takes the title's ink while hovered; a failed task's mark takes
+`sidebar_failed`. The stock palettes predate these checks; their known
+shortfalls are listed in the test rather than changed. Fixed themes set the native window appearance to their
+lightness. Translucent overlays, shadows and monochrome marks still choose
+black or white from `theme::is_light()`; the usage chart's series colors keep
+their validated light and dark sets, while its gridlines follow the palette.
 
 Like the language preference, the theme lives in the local store's settings
 and has no plaintext copy. At launch the main window waits, for at most

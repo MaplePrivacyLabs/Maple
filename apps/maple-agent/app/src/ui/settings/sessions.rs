@@ -784,7 +784,7 @@ impl SettingsScreen {
             format!("session-category-{}", row.session_id),
             row.category_label.clone(),
             if row.is_managed_host {
-                theme::accent()
+                theme::accent_ink()
             } else {
                 theme::text_muted()
             },

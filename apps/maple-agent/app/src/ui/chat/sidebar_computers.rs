@@ -2563,7 +2563,19 @@ impl Sidebar {
                                 column.child(
                                     row_line(task.metadata.clone(), hover_group, row_bg, hover_bg)
                                         .text_xs()
-                                        .text_color(gpui::rgb(theme::text_secondary())),
+                                        // The title's ink on a selected
+                                        // row's hover fill, as a local
+                                        // task row's.
+                                        .text_color(gpui::rgb(
+                                            if (selected || bulk_selected) && menu_open {
+                                                theme::text_sidebar()
+                                            } else {
+                                                theme::text_secondary()
+                                            },
+                                        ))
+                                        .when(selected || bulk_selected, |line| {
+                                            selected_detail_on_hover(line, hover_group)
+                                        }),
                                 )
                             }),
                     )

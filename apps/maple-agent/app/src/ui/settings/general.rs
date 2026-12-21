@@ -339,14 +339,17 @@ impl SettingsScreen {
     fn chat_appearance_preview(&self) -> Div {
         let family = crate::ui::typography::ChatFontFamily::parse(&self.settings.chat_font_family);
         let size = crate::ui::typography::clamp_chat_font_size(self.settings.chat_font_size);
-        let speaker = |name: gpui::SharedString| {
+        let speaker = |name: gpui::SharedString, color: u32| {
             div()
                 .text_xs()
                 .font_family(crate::assets::FONT_BODY)
                 .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(gpui::rgb(theme::text_muted()))
+                .text_color(gpui::rgb(color))
                 .child(name)
         };
+        // Muted text falls short on the bubble's fill, so your name is
+        // secondary.
+        let your_name = theme::text_secondary();
         // The settings pane and user bubbles both sit on elevated fills in
         // dark mode. Recess a real chat well (`bg_app`) so assistant text
         // and the user bubble separate from the card, matching the transcript.
@@ -388,7 +391,10 @@ impl SettingsScreen {
                             .flex_col()
                             .gap_1()
                             .text_color(gpui::rgb(theme::text_primary()))
-                            .child(speaker(tr("settings-preview-assistant")))
+                            .child(speaker(
+                                tr("settings-preview-assistant"),
+                                theme::text_muted(),
+                            ))
                             .child(tr("settings-preview-text"))
                             .child(
                                 div()
@@ -409,7 +415,7 @@ impl SettingsScreen {
                                 .flex_col()
                                 .gap_1()
                                 .text_color(gpui::rgb(theme::text_primary()))
-                                .child(speaker(tr("settings-preview-you")))
+                                .child(speaker(tr("settings-preview-you"), your_name))
                                 .child(tr("settings-preview-reply")),
                         ),
                     ),

@@ -552,14 +552,23 @@ impl ChatScreen {
         let chosen = self.effort_chosen();
         let level = chosen.map(thinking_label);
         // At a model's top level the effort word stays warm, as the
-        // panel's slider does.
-        let detail_color: gpui::Hsla = match (self.thinking.as_ref(), chosen) {
+        // panel's slider does, in coral ink that reads on the chip's hover
+        // and open fills too: the slider's heat is too faint for a label
+        // there. Pressed, the selected fill is too dark for muted text, so
+        // the word takes secondary text.
+        let top = matches!(
+            (self.thinking.as_ref(), chosen),
             (Some(state), Some(chosen))
-                if state.levels.len() > 1 && state.levels.last() == Some(&chosen) =>
-            {
-                crate::ui::effort_slider::heat_color(super::effort::level_heat(chosen))
-            }
-            _ => gpui::rgb(theme::text_muted()).into(),
+                if state.levels.len() > 1 && state.levels.last() == Some(&chosen)
+        );
+        let detail_color = ChipDetail {
+            rest: gpui::rgb(if top {
+                theme::accent_ink_strong()
+            } else {
+                theme::text_muted()
+            })
+            .into(),
+            pressed: gpui::rgb(theme::text_secondary()).into(),
         };
         let mut button = chip(
             "model-picker",
@@ -1170,7 +1179,7 @@ impl ChatScreen {
                     .child(
                         div()
                             .font_family(crate::assets::FONT_MONO)
-                            .text_color(gpui::rgb(theme::accent()))
+                            .text_color(gpui::rgb(theme::accent_ink()))
                             .child(format!("/{}", entry.name)),
                     )
                     .child(
@@ -2206,6 +2215,14 @@ pub(super) fn slash_entries_for(token: &str, skills: &[AgentSlashCommand]) -> Ve
         .collect()
 }
 
+/// A chip's detail colors: at rest, hovered and open, and while the chip
+/// is pressed, on its darkest fill.
+#[derive(Clone, Copy)]
+struct ChipDetail {
+    rest: gpui::Hsla,
+    pressed: gpui::Hsla,
+}
+
 /// The model chip beside `+` in the composer, with its menu's chevron.
 /// `detail` is a second, quieter value after the label (the model's
 /// effort); with one, the label gives way first when the row runs out of
@@ -2213,7 +2230,7 @@ pub(super) fn slash_entries_for(token: &str, skills: &[AgentSlashCommand]) -> Ve
 fn chip(
     id: &'static str,
     label: impl Into<SharedString>,
-    detail: Option<(SharedString, gpui::Hsla, usize)>,
+    detail: Option<(SharedString, ChipDetail, usize)>,
     active: bool,
 ) -> crate::ui::motion::HoverBackground {
     let label = label.into();
@@ -2228,11 +2245,16 @@ fn chip(
         )
         // The detail morphs from one value to the next (High to Maximum)
         // while `subject` stays the same; another subject's value swaps in.
+        // It paints in the color its box gives it, which a press on the
+        // chip (its group) changes.
         .children(detail.map(|(detail, color, subject)| {
             div()
+                .id("chip-detail")
                 .flex_none()
                 .whitespace_nowrap()
-                .child(crate::ui::morph_text::morph_text((id, subject), detail).color(color))
+                .text_color(color.rest)
+                .group_active(id, move |style| style.text_color(color.pressed))
+                .child(crate::ui::morph_text::morph_text((id, subject), detail))
         }))
         .child(icon("chevron-down", px(14.), chip_color(active)).flex_none())
 }
@@ -2428,6 +2450,8 @@ fn chip_frame(
     let color = chip_color(active);
     div()
         .id(id)
+        // A group of its own, so what it holds can answer its press.
+        .group(id)
         .debug_selector(|| id.to_string())
         .role(gpui::Role::Button)
         .aria_label(name)

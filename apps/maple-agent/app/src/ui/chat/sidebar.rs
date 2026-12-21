@@ -4407,11 +4407,21 @@ impl Sidebar {
                         column.child(
                             row_line(row.metadata.clone(), hover_group, row_bg, hover_bg)
                                 .text_xs()
-                                .text_color(gpui::rgb(if is_selected {
-                                    theme::text_secondary()
-                                } else {
-                                    theme::text_muted()
-                                })),
+                                // Muted text falls short on the selected
+                                // fill, which a bulk selection wears too,
+                                // and secondary text on its hover fill.
+                                .text_color(gpui::rgb(
+                                    if (is_selected || bulk_selected) && menu_open {
+                                        theme::text_sidebar()
+                                    } else if is_selected || bulk_selected {
+                                        theme::text_secondary()
+                                    } else {
+                                        theme::text_muted()
+                                    },
+                                ))
+                                .when(is_selected || bulk_selected, |line| {
+                                    selected_detail_on_hover(line, hover_group)
+                                }),
                         )
                     }),
             )
@@ -4616,6 +4626,18 @@ fn row_line(
         )
 }
 
+/// A selected row's project line while the row is hovered: the title's
+/// ink, since secondary text falls short on the selected row's hover fill
+/// in some looks. `group` is the row's hover group, `None` while the row
+/// shows no hover.
+fn selected_detail_on_hover(line: Div, group: Option<&SharedString>) -> Div {
+    line.when_some(group, |line, group| {
+        line.group_hover(group.clone(), |style| {
+            style.text_color(gpui::rgb(theme::text_sidebar()))
+        })
+    })
+}
+
 /// Left to right from clear to `color`.
 fn row_fade_background(color: u32) -> gpui::Background {
     let color = gpui::rgb(color);
@@ -4713,7 +4735,7 @@ fn activity_indicator(spinner_id: &SharedString, activity: SessionActivity) -> A
             icon("message-square", px(13.), theme::status_warning()).into_any_element()
         }))
         .child(layer("failed", SessionActivity::Failed, || {
-            icon("circle-alert", px(13.), theme::status_error()).into_any_element()
+            icon("circle-alert", px(13.), theme::sidebar_failed()).into_any_element()
         }))
         .child(layer("completed", SessionActivity::CompletedUnread, || {
             div()

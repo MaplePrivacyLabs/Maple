@@ -59,6 +59,9 @@ enum PaletteId {
 }
 
 impl PaletteId {
+    #[cfg(test)]
+    const ALL: [Self; 2] = [Self::Dark, Self::Light];
+
     fn to_u8(self) -> u8 {
         match self {
             Self::Dark => 0,
@@ -421,9 +424,16 @@ tokens! {
     on_accent: 0xf7f7f9, 0xf7f7f9;
     /// Soft coral container (maple-100 / a dark coral tint).
     accent_container: 0x3a2118, 0xffe8e0;
-    /// Coral for an icon on a coral container: maple-500 on dark,
-    /// maple-800 on light, where lighter steps wash out (3:1 or better).
+    /// Coral for text in the accent hue (slash commands, status badges,
+    /// the Full access chip) and for an icon on a coral container:
+    /// maple-500 on dark, maple-800 on light, where lighter steps wash out.
     accent_ink: 0xff9771, 0xd04926;
+    /// `accent_ink` where it must also read on the chrome fills a control
+    /// takes when hovered, open or pressed (the pill, the selected row's
+    /// fill): the model chip's top effort, a menu's current-item check.
+    /// The same as `accent_ink` but on Cloud, where maple-800 falls short
+    /// on those fills and this takes maple-900.
+    accent_ink_strong: 0xff9771, 0xa83515;
 
     status_running: 0xbabccb, 0xa3a3a3;
     status_success: 0x8fa35a, 0x7b8f4a;
@@ -477,6 +487,9 @@ tokens! {
     /// The dot of a task that finished while unseen: a clearer success
     /// green than `status_success`'s olive, which read as dull at 8 px.
     sidebar_finished: 0x4fc298, 0x18a44e;
+    /// The mark of a task that failed: `status_error`, a step lighter where
+    /// that red falls short on a selected row's fill.
+    sidebar_failed: 0xe07052, 0xd05e41;
 
     /// Display headings (Array face): pebble-300 on dark, pebble-800 on
     /// light, as the brand kit sets its section titles.
@@ -499,23 +512,74 @@ tokens! {
     bg_default_button_hover: 0xf7f7f9, 0x2c2c34;
     bg_default_button_active: 0xd1d2dc, 0x404040;
     text_on_default_button: 0x18181c, 0xf7f7f9;
+
+    /// Usage chart gridlines and axis rule.
+    chart_grid: 0x262626, 0xededed;
+    chart_axis: 0x3a3a3a, 0xd4d4d4;
+
+    /// Text and icons on a `status_error` fill (destructive buttons) and on
+    /// a `status_success` fill (a completed plan step). Stock palettes keep
+    /// the accent foreground they used.
+    on_error: 0xf7f7f9, 0xf7f7f9;
+    on_success: 0xf7f7f9, 0xf7f7f9;
+    /// A switch's knob while it is off, on the off track. When on, the knob
+    /// takes `on_accent` on the accent track.
+    switch_knob_off: 0xf7f7f9, 0xf7f7f9;
+    /// The effort slider's thumb, drawn against the send-gradient fill.
+    slider_thumb: 0xf7f7f9, 0xf7f7f9;
+    /// Fill of the legacy accent action button behind an `on_accent` label.
+    /// It equals the accent except where a theme's accent must stay bright
+    /// for focus rings and marks, too bright for a readable label.
+    accent_fill: 0xff9771, 0xff9771;
+    accent_fill_hover: 0xffa88a, 0xf67d57;
+    /// The accent button's fill while pressed, behind its `on_accent` label.
+    accent_fill_active: 0xe8633d, 0xe8633d;
 }
 
-/// Translucent selection highlight in text inputs: the coral primary at a
-/// low alpha, a little stronger on light where the white field washes it
+/// Translucent selection highlight in text inputs: the palette's accent at
+/// a low alpha, a little stronger on light where the pale field washes it
 /// out.
 pub fn text_selection() -> gpui::Rgba {
-    if is_light() {
-        gpui::rgba(0xff977159)
-    } else {
-        gpui::rgba(0xff977147)
-    }
+    accent_alpha(if is_light() { 0x59 } else { 0x47 })
+}
+
+/// Background drawn under selected transcript text: the accent at ~40%.
+pub fn transcript_selection() -> gpui::Rgba {
+    accent_alpha(0x66)
+}
+
+fn accent_alpha(alpha: u8) -> gpui::Rgba {
+    gpui::rgba((accent() << 8) | u32::from(alpha))
 }
 
 /// Dimming layer behind a modal or the image lightbox. One opacity for
 /// every overlay, so a dialog and the lightbox darken the app equally.
 pub fn scrim() -> gpui::Rgba {
     gpui::rgba(0x000000a0)
+}
+
+/// Opacity of a sign-in form while its request runs.
+pub const BUSY_FORM_OPACITY: f32 = 0.7;
+
+/// The busy submit button of a sign-in form: a neutral pill whose label
+/// reads at 4.5:1 even with the form at [`BUSY_FORM_OPACITY`].
+pub fn busy_button_fill() -> u32 {
+    busy_pair(palette()).0
+}
+
+pub fn busy_button_text() -> u32 {
+    busy_pair(palette()).1
+}
+
+/// Fill and label of a busy submit, shared with the contrast test.
+fn busy_pair(palette: &Palette) -> (u32, u32) {
+    (palette.bg_sidebar_pill, palette.text_primary)
+}
+
+/// Icons drawn over the dimming [`scrim`], such as the lightbox close
+/// button: the scrim is black in every palette, so this stays light.
+pub fn on_scrim() -> u32 {
+    0xf7f7f9
 }
 
 /// Translucent fill for hover states and inline code over any surface.
@@ -611,15 +675,17 @@ mod contrast_tests {
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
-    /// Every text role must read on every resting surface in both
-    /// palettes: 4.5:1 for body roles (WCAG AA), 3:1 for status and link
-    /// colors, which the brand kit fixes and which carry short labels.
-    /// `text_faint` is decorative and not held to a ratio. Hover and
-    /// selection fills are transient and not checked.
+    /// Every text role must read on every resting surface in every shipped
+    /// palette: 4.5:1 for body roles (WCAG AA), 3:1 for status and link
+    /// colors, which carry short labels. `text_faint` is decorative and not
+    /// held to a ratio. Hover fills are transient and not checked; the
+    /// selected sidebar row persists, so its text is.
     #[test]
     fn text_roles_read_on_every_surface() {
         let mut failures = Vec::new();
-        for (name, palette) in [("dark", &DARK), ("light", &LIGHT)] {
+        for id in PaletteId::ALL {
+            let name = format!("{id:?}");
+            let palette = id.palette();
             let surfaces = [
                 ("bg_app", palette.bg_app),
                 ("bg_sidebar", palette.bg_sidebar),
@@ -666,6 +732,20 @@ mod contrast_tests {
             if ratio < 4.5 {
                 failures.push(format!("{name}: badge_text on badge_fill is {ratio:.2}:1"));
             }
+            // A selected row's title, and its project line, a bulk
+            // selection's included.
+            for (role, color) in [
+                ("text_sidebar", palette.text_sidebar),
+                ("text_primary", palette.text_primary),
+                ("text_secondary", palette.text_secondary),
+            ] {
+                let ratio = contrast(color, palette.bg_sidebar_row_selected);
+                if ratio < 4.5 {
+                    failures.push(format!(
+                        "{name}: {role} on bg_sidebar_row_selected is {ratio:.2}:1"
+                    ));
+                }
+            }
             for (label, fg, bg) in [
                 (
                     "default_button",
@@ -690,5 +770,398 @@ mod contrast_tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// `color` drawn at `alpha` over `under`, per channel, as gpui paints
+    /// each primitive of an element with reduced opacity.
+    fn over(color: u32, under: u32, alpha: f32) -> u32 {
+        let channel = |shift: u32| {
+            let top = f64::from((color >> shift) & 0xff);
+            let bottom = f64::from((under >> shift) & 0xff);
+            ((top * f64::from(alpha) + bottom * (1. - f64::from(alpha))).round() as u32) << shift
+        };
+        channel(16) | channel(8) | channel(0)
+    }
+
+    /// The busy submit of a sign-in form is drawn inside a card at
+    /// `BUSY_FORM_OPACITY`: the card over the canvas, the pill over the card
+    /// and the label over the pill, each faded. Its label still reads at
+    /// 4.5:1 in every palette.
+    #[test]
+    fn busy_sign_in_label_reads_inside_the_faded_form() {
+        let mut failures = Vec::new();
+        for id in PaletteId::ALL {
+            let p = id.palette();
+            let (fill, text) = busy_pair(p);
+            let card = over(p.bg_elevated, p.bg_app, BUSY_FORM_OPACITY);
+            let pill = over(fill, card, BUSY_FORM_OPACITY);
+            let label = over(text, pill, BUSY_FORM_OPACITY);
+            let ratio = contrast(label, pill);
+            if ratio < 4.5 {
+                failures.push(format!("{id:?}: busy label is {ratio:.2}:1"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Foreground and fill pairs as the app draws them. Labels hold 4.5:1;
+    /// icons, marks, knobs and focus rings hold 3:1 (WCAG non-text
+    /// contrast); chart rules only need to separate from their card.
+    ///
+    /// The stock palettes predate this check. Their known shortfalls (the
+    /// coral fill under a light label, coral text on light surfaces, the pale
+    /// light-theme track and running label, the near-invisible dark chart
+    /// grid) are listed in
+    /// `STOCK_EXEMPT` rather than changed here.
+    #[test]
+    fn rendered_pairs_meet_their_floors() {
+        const TEXT: f64 = 4.5;
+        const MARK: f64 = 3.;
+        const STOCK_EXEMPT: &[(PaletteId, &str)] = &[
+            (PaletteId::Dark, "destructive button label"),
+            (PaletteId::Dark, "accent button label"),
+            (PaletteId::Dark, "accent button label (hover)"),
+            (PaletteId::Dark, "accent button label (pressed)"),
+            (PaletteId::Dark, "completed plan check"),
+            (PaletteId::Dark, "recording stop square"),
+            (PaletteId::Dark, "send arrow (top)"),
+            (PaletteId::Dark, "checkbox mark"),
+            (PaletteId::Dark, "switch knob (on)"),
+            (PaletteId::Dark, "chart grid"),
+            (PaletteId::Dark, "chart axis"),
+            (PaletteId::Light, "destructive button label"),
+            (PaletteId::Light, "accent button label"),
+            (PaletteId::Light, "accent button label (hover)"),
+            (PaletteId::Light, "accent button label (pressed)"),
+            (PaletteId::Light, "accent ink text on bg_composer_tray"),
+            (PaletteId::Light, "accent ink text on bg_sidebar_row_hover"),
+            (PaletteId::Light, "accent ink text on bg_sidebar_pill"),
+            (
+                PaletteId::Light,
+                "accent ink text on bg_sidebar_row_selected",
+            ),
+            (PaletteId::Light, "running label on bg_tool_card"),
+            (PaletteId::Light, "running label on bg_app"),
+            (PaletteId::Light, "running label on bg_elevated"),
+            (PaletteId::Light, "send arrow (top)"),
+            (PaletteId::Light, "checkbox mark"),
+            (PaletteId::Light, "switch knob (off)"),
+            (PaletteId::Light, "switch knob (on)"),
+            (PaletteId::Light, "focus ring on bg_app"),
+            (PaletteId::Light, "focus ring on bg_elevated"),
+            (PaletteId::Light, "focus ring on bg_tool_card"),
+            (PaletteId::Light, "focus ring on bg_user_bubble"),
+            (PaletteId::Light, "focus ring on bg_input"),
+            (PaletteId::Light, "focus ring on bg_sidebar"),
+            (PaletteId::Light, "chart grid"),
+            (PaletteId::Light, "chart axis"),
+            (PaletteId::Light, "running dot on bg_sidebar_row_selected"),
+            (PaletteId::Light, "finished dot on bg_sidebar_row_selected"),
+            (
+                PaletteId::Light,
+                "running dot on bg_sidebar_row_selected_hover",
+            ),
+            (
+                PaletteId::Light,
+                "finished dot on bg_sidebar_row_selected_hover",
+            ),
+            (PaletteId::Light, "failed mark on bg_sidebar_row_selected"),
+            (
+                PaletteId::Light,
+                "failed mark on bg_sidebar_row_selected_hover",
+            ),
+            (
+                PaletteId::Light,
+                "needs-you mark on bg_sidebar_row_selected_hover",
+            ),
+            (PaletteId::Light, "menu note on bg_sidebar_row_hover"),
+            (PaletteId::Light, "model chip effort on bg_sidebar_pill"),
+        ];
+        let mut failures = Vec::new();
+        let mut exempt_used = Vec::new();
+        for id in PaletteId::ALL {
+            let p = id.palette();
+            let mut pairs: Vec<(String, u32, u32, f64)> = vec![
+                // widgets::danger_button
+                (
+                    "destructive button label".into(),
+                    p.on_error,
+                    p.status_error,
+                    TEXT,
+                ),
+                // login submit while signing in, opaque; the faded form is
+                // busy_sign_in_label_reads_inside_the_faded_form
+                (
+                    "busy sign-in label".into(),
+                    busy_pair(p).1,
+                    busy_pair(p).0,
+                    TEXT,
+                ),
+                // widgets::primary_button
+                (
+                    "accent button label".into(),
+                    p.on_accent,
+                    p.accent_fill,
+                    TEXT,
+                ),
+                (
+                    "accent button label (hover)".into(),
+                    p.on_accent,
+                    p.accent_fill_hover,
+                    TEXT,
+                ),
+                // transcript plan step, composer dictation, send button
+                (
+                    "completed plan check".into(),
+                    p.on_success,
+                    p.status_success,
+                    MARK,
+                ),
+                (
+                    "recording stop square".into(),
+                    p.on_accent,
+                    p.status_error,
+                    MARK,
+                ),
+                ("send arrow (top)".into(), p.on_accent, p.send_top, MARK),
+                (
+                    "send arrow (bottom)".into(),
+                    p.on_accent,
+                    p.send_bottom,
+                    MARK,
+                ),
+                // widgets::checkbox and widgets::switch_track
+                ("checkbox mark".into(), p.on_accent, p.accent, MARK),
+                (
+                    "switch knob (off)".into(),
+                    p.switch_knob_off,
+                    p.bg_sidebar_row_selected,
+                    MARK,
+                ),
+                ("switch knob (on)".into(), p.on_accent, p.accent, MARK),
+                // The effort slider's thumb sits where the fill meets the
+                // track; it must stand out from at least one of them. The
+                // pair listed is whichever it contrasts with more.
+                if contrast(p.slider_thumb, p.send_bottom)
+                    >= contrast(p.slider_thumb, p.bg_sidebar_pill)
+                {
+                    ("slider thumb".into(), p.slider_thumb, p.send_bottom, MARK)
+                } else {
+                    (
+                        "slider thumb".into(),
+                        p.slider_thumb,
+                        p.bg_sidebar_pill,
+                        MARK,
+                    )
+                },
+                // transcript::user_bubble
+                (
+                    "your message's text".into(),
+                    p.text_primary,
+                    p.bg_user_bubble,
+                    TEXT,
+                ),
+                // the Appearance preview's name over your message
+                (
+                    "your name on your message".into(),
+                    p.text_secondary,
+                    p.bg_user_bubble,
+                    TEXT,
+                ),
+                // usage chart rules on the chart card
+                ("chart grid".into(), p.chart_grid, p.bg_elevated, 1.25),
+                ("chart axis".into(), p.chart_axis, p.bg_elevated, 1.5),
+            ];
+            // widgets::primary_button while pressed
+            pairs.push((
+                "accent button label (pressed)".into(),
+                p.on_accent,
+                p.accent_fill_active,
+                TEXT,
+            ));
+            // Slash commands (panel, highlighted and selected rows), status
+            // badges such as Updating (pill), the composer's Full access chip
+            // (on the tray, the pill when open or hovered, the selected fill
+            // pressed) and its menu row, the Manage integrations and update
+            // menu rows (row hover), and the attach drop hint. All predate
+            // these checks; Cloud's shortfalls among them are exempt above.
+            for (surface, fill) in [
+                ("bg_input", p.bg_input),
+                ("bg_composer_tray", p.bg_composer_tray),
+                ("bg_elevated", p.bg_elevated),
+                ("bg_sidebar_row_hover", p.bg_sidebar_row_hover),
+                ("bg_sidebar_pill", p.bg_sidebar_pill),
+                ("bg_sidebar_row_selected", p.bg_sidebar_row_selected),
+            ] {
+                pairs.push((
+                    format!("accent ink text on {surface}"),
+                    p.accent_ink,
+                    fill,
+                    TEXT,
+                ));
+            }
+            for (surface, fill) in [
+                ("bg_tool_card", p.bg_tool_card),
+                ("bg_app", p.bg_app),
+                ("bg_elevated", p.bg_elevated),
+            ] {
+                // tool status label
+                pairs.push((
+                    format!("running label on {surface}"),
+                    p.status_running,
+                    fill,
+                    TEXT,
+                ));
+            }
+            for (surface, fill) in [
+                ("bg_app", p.bg_app),
+                ("bg_elevated", p.bg_elevated),
+                ("bg_tool_card", p.bg_tool_card),
+                ("bg_user_bubble", p.bg_user_bubble),
+                ("bg_input", p.bg_input),
+                ("bg_sidebar", p.bg_sidebar),
+            ] {
+                // widgets::focus_ring and the composer's focus border
+                pairs.push((format!("focus ring on {surface}"), p.accent, fill, MARK));
+            }
+            for (surface, fill) in [
+                ("bg_sidebar", p.bg_sidebar),
+                ("bg_sidebar_row_selected", p.bg_sidebar_row_selected),
+            ] {
+                // sidebar::activity_indicator's dots
+                pairs.push((
+                    format!("running dot on {surface}"),
+                    p.sidebar_running,
+                    fill,
+                    MARK,
+                ));
+                pairs.push((
+                    format!("finished dot on {surface}"),
+                    p.sidebar_finished,
+                    fill,
+                    MARK,
+                ));
+            }
+            // The other marks on a row, a bulk selection's included, and
+            // every mark while a selected row is hovered.
+            for (surface, fill) in [
+                ("bg_sidebar", p.bg_sidebar),
+                ("bg_sidebar_row_selected", p.bg_sidebar_row_selected),
+                (
+                    "bg_sidebar_row_selected_hover",
+                    p.bg_sidebar_row_selected_hover,
+                ),
+            ] {
+                pairs.push((
+                    format!("failed mark on {surface}"),
+                    p.sidebar_failed,
+                    fill,
+                    MARK,
+                ));
+                pairs.push((
+                    format!("needs-you mark on {surface}"),
+                    p.status_warning,
+                    fill,
+                    MARK,
+                ));
+            }
+            for (label, fg) in [
+                ("running dot", p.sidebar_running),
+                ("finished dot", p.sidebar_finished),
+            ] {
+                pairs.push((
+                    format!("{label} on bg_sidebar_row_selected_hover"),
+                    fg,
+                    p.bg_sidebar_row_selected_hover,
+                    MARK,
+                ));
+            }
+            // A selected row's project line brightens to the title's ink
+            // while the row is hovered or holds its menu open
+            // (sidebar::selected_detail_on_hover).
+            pairs.push((
+                "selected project line (hover)".into(),
+                p.text_sidebar,
+                p.bg_sidebar_row_selected_hover,
+                TEXT,
+            ));
+            // A menu row's note, on the menu, the hovered row and, pressed,
+            // in secondary text on the pressed fill; the current item's
+            // check on all three.
+            pairs.push(("menu note".into(), p.text_muted, p.bg_elevated, TEXT));
+            pairs.push((
+                "menu note on bg_sidebar_row_hover".into(),
+                p.text_muted,
+                p.bg_sidebar_row_hover,
+                TEXT,
+            ));
+            pairs.push((
+                "menu note (pressed)".into(),
+                p.text_secondary,
+                p.bg_sidebar_row_selected,
+                TEXT,
+            ));
+            for (surface, fill) in [
+                ("bg_elevated", p.bg_elevated),
+                ("bg_sidebar_row_hover", p.bg_sidebar_row_hover),
+                ("bg_sidebar_row_selected", p.bg_sidebar_row_selected),
+            ] {
+                pairs.push((
+                    format!("menu check on {surface}"),
+                    p.accent_ink_strong,
+                    fill,
+                    MARK,
+                ));
+            }
+            // The model chip's effort word: muted, or at the top level
+            // `accent_ink_strong`, on the composer box, its tray and the
+            // pill the chip takes hovered or open; pressed, the chip draws
+            // it in secondary text on the selected fill.
+            for (surface, fill) in [
+                ("bg_input", p.bg_input),
+                ("bg_composer_tray", p.bg_composer_tray),
+                ("bg_sidebar_pill", p.bg_sidebar_pill),
+            ] {
+                pairs.push((
+                    format!("model chip effort on {surface}"),
+                    p.text_muted,
+                    fill,
+                    TEXT,
+                ));
+                pairs.push((
+                    format!("model chip top effort on {surface}"),
+                    p.accent_ink_strong,
+                    fill,
+                    TEXT,
+                ));
+            }
+            pairs.push((
+                "model chip effort (pressed)".into(),
+                p.text_secondary,
+                p.bg_sidebar_row_selected,
+                TEXT,
+            ));
+            for (label, fg, bg, floor) in pairs {
+                let ratio = contrast(fg, bg);
+                if ratio >= floor {
+                    continue;
+                }
+                if STOCK_EXEMPT.contains(&(id, label.as_str())) {
+                    exempt_used.push((id, label));
+                } else {
+                    failures.push(format!("{id:?}: {label} is {ratio:.2}:1 (< {floor}:1)"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        // An exemption that no longer fails should be removed from the list.
+        for (id, label) in STOCK_EXEMPT {
+            assert!(
+                exempt_used
+                    .iter()
+                    .any(|(used, used_label)| used == id && used_label == label),
+                "{id:?}: {label} now passes; drop its exemption"
+            );
+        }
     }
 }
