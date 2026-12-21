@@ -1401,6 +1401,8 @@ fn item_row<V: 'static, K: Clone + PartialEq + 'static>(
     let row_element = div()
         .debug_selector(|| id.to_string())
         .id(id)
+        // Only a row that shows a press tells its quiet text of one.
+        .when(enabled && !plain, |row| row.group(ROW_GROUP))
         .role(role)
         .aria_label(label.clone())
         .when(opens_submenu, |row| row.aria_expanded(expanded))
@@ -1518,12 +1520,7 @@ fn item_row<V: 'static, K: Clone + PartialEq + 'static>(
                             })
                             .child(label),
                     )
-                    .children(note.map(|note| {
-                        div()
-                            .text_xs()
-                            .text_color(gpui::rgb(theme::text_muted()))
-                            .child(note)
-                    })),
+                    .children(note.map(|note| quiet_text("note", note).text_xs())),
             ),
         })
         .children(trailing.map(|trailing| {
@@ -1544,18 +1541,18 @@ fn item_row<V: 'static, K: Clone + PartialEq + 'static>(
                     .flex_none()
                     .size(widgets::ROW_ICON)
                     .when(current, |mark| {
-                        mark.child(icon("check", widgets::ROW_ICON, theme::accent()))
+                        mark.child(icon("check", widgets::ROW_ICON, theme::accent_ink_strong()))
                     })
                     .into_any_element(),
                 ItemState::Switch(on) => widgets::switch_track(on).into_any_element(),
             }
         }))
         .when_some(submenu, |row, submenu| {
-            row.children(submenu.value.map(|value| {
-                div()
-                    .text_color(gpui::rgb(theme::text_muted()))
-                    .child(value)
-            }))
+            row.children(
+                submenu
+                    .value
+                    .map(|value| quiet_text("submenu-value", value)),
+            )
             .child(icon(
                 "chevron-right",
                 widgets::ROW_ICON,
@@ -1579,6 +1576,22 @@ fn item_row<V: 'static, K: Clone + PartialEq + 'static>(
         .highlighted(highlighted)
         .instant(keyboard)
         .into_any_element()
+}
+
+/// The group every menu row forms, so what it holds can answer its press.
+const ROW_GROUP: &str = "popup-row";
+
+/// A menu row's quieter text, such as a note or a submenu's value: muted,
+/// and secondary while the row is pressed, where muted text falls short
+/// on the pressed fill.
+fn quiet_text(id: &'static str, text: SharedString) -> Stateful<Div> {
+    div()
+        .id(id)
+        .text_color(gpui::rgb(theme::text_muted()))
+        .group_active(ROW_GROUP, |style| {
+            style.text_color(gpui::rgb(theme::text_secondary()))
+        })
+        .child(text)
 }
 
 #[derive(Clone, Copy)]

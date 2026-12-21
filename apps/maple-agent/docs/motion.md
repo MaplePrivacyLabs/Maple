@@ -59,6 +59,7 @@ that spring takes to come to rest from a standstill.
 | `ENTER` | 180 ms | ease-out quint | 270 ms | live transcript rows, notices and cards above the composer, dialogs |
 | `PANEL` | 200 ms | ease-out cubic | 320 ms | sidebar, composer expand and shrink |
 | `resize(distance)` | 120–200 ms | ease-out cubic | 190–320 ms | text fields growing and shrinking with their text, by distance |
+| `RECOLOR` | 240 ms | ease-out cubic | — | the whole palette changing when a look is chosen in Settings |
 
 `DAMPING_RATIO` sets how every spring is damped. At 1 a spring is the
 fastest that does not overshoot from rest. Below 1 it overshoots and comes
@@ -109,6 +110,7 @@ and a plain title.
 | The attach popover's well | the tile lightens and the clip tilts on hover, `REVEAL`; files dragged over it swap its text | same, reversed |
 | Switches and checkboxes | knob slides, fill cross-fades, `TOGGLE` | same, reversed |
 | Disclosure chevrons | rotate 90°, `TOGGLE` | same, reversed |
+| Look chosen in Settings | every color eases from the one on screen to the new palette, `RECOLOR`; a second choice starts from what is on screen, and the same choice again lets the fade finish | — |
 | Sidebar collapse | width eases, `PANEL` | same, reversed |
 | Task status in the sidebar, project folders | indicators and folder icons cross-fade, `TOGGLE` | same |
 | A running task in the sidebar | grey dot breathes, `RUNNING_BREATH` (2.4 s); on dark a soft band crosses the title, then rests, `RUNNING_SHINE` (4.8 s) | stops at once when the run ends |
@@ -135,6 +137,11 @@ spinner.
 - Starting the app with `MAPLE_MOTION=eased` runs reversible values on their
   token's duration and curve instead of a spring, restarting the curve from
   the value on screen. It exists to compare the two in one build.
+- `theme::transition_to` fades the whole palette: every top-level window's
+  `theme::sync_window` mixes the frame's colors once from the palette on
+  screen, which the color getters then read, and asks for the next frame with
+  `cx.refresh_windows()`, so cached views repaint too, and once more after it
+  ends. Reduce motion turned on mid-fade lands the fade at the next sync.
 - `animated(id, target, ...)` keeps a `Tween` in element state for render code
   that owns no state (chevrons, switches, icon swaps). It never animates on
   mount.

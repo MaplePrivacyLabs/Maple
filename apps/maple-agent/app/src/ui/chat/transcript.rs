@@ -262,7 +262,7 @@ impl ChatScreen {
                     .when(application_selected, |row| {
                         row.rounded(theme::RADIUS_SM)
                             .border_l_2()
-                            .border_color(gpui::rgb(theme::accent()))
+                            .border_color(gpui::rgb(theme::accent_ink()))
                     })
                     .child(row)
             };
@@ -1208,6 +1208,23 @@ fn timestamp_label(item: &AgentTimelineItem, group: &SharedString, messages: &Me
 // let an image's intrinsic dimensions escape the transcript's measured row.
 pub(super) const ATTACHMENT_THUMBNAIL_SIZE: Pixels = px(72.);
 
+/// `bubble` worn as your message's bubble: its fill, line, relief, text
+/// color and any metal set into it, shaped as the material shapes cards.
+/// The transcript, the message being sent and a side question all wear
+/// this one, so none drifts from the others. The metal is its first child:
+/// add content after.
+pub(super) fn user_bubble(bubble: Div) -> Div {
+    bubble
+        .relative()
+        .map(|bubble| theme::plate(bubble, theme::RADIUS_MD))
+        .bg(gpui::rgb(theme::bg_user_bubble()))
+        .shadow(theme::relief(theme::Part::Card))
+        .border_1()
+        .border_color(gpui::rgb(theme::user_bubble_border()))
+        .text_color(gpui::rgb(theme::bubble_text()))
+        .children(theme::bubble_inlay(theme::RADIUS_MD - px(1.)))
+}
+
 /// The row of a user message's attachments, above its text. The message
 /// being sent draws the same row with the same pieces, so the real row
 /// changes nothing on screen when it takes over.
@@ -1466,7 +1483,7 @@ fn render_message(item: &AgentTimelineItem, revision: u64, transcript: &Transcri
             })
             .when(!text.trim().is_empty(), |message| {
                 message.child(
-                    typography::chat_reading(div())
+                    user_bubble(typography::chat_reading(div()))
                         .debug_selector({
                             let id = item.id.clone();
                             move || format!("message-bubble-{id}")
@@ -1474,11 +1491,6 @@ fn render_message(item: &AgentTimelineItem, revision: u64, transcript: &Transcri
                         .max_w(gpui::relative(0.75))
                         .px_4()
                         .py_2()
-                        .rounded(theme::RADIUS_MD)
-                        .bg(gpui::rgb(theme::bg_user_bubble()))
-                        .border_1()
-                        .border_color(gpui::rgb(theme::user_bubble_border()))
-                        .text_color(gpui::rgb(theme::text_primary()))
                         .child(rich_text::plain_paragraph(
                             display.clone(),
                             ordinal,
@@ -2082,8 +2094,9 @@ fn render_diff(lines: &[(char, SharedString)]) -> Option<Div> {
     Some(
         diff_rows(lines)
             .mt_1()
-            .rounded(theme::RADIUS_SM)
+            .map(|diff| theme::plate(diff, theme::RADIUS_SM))
             .bg(gpui::rgb(theme::bg_code_block()))
+            .shadow(theme::relief(theme::Part::Code))
             .border_1()
             .border_color(gpui::rgb(theme::border_subtle())),
     )
@@ -2643,8 +2656,9 @@ fn render_permission_row(item: &AgentTimelineItem) -> Div {
         .items_center()
         .px_3()
         .py_2()
-        .rounded(theme::RADIUS_SM)
+        .map(|card| theme::plate(card, theme::RADIUS_SM))
         .bg(gpui::rgb(theme::permission_fill()))
+        .shadow(theme::relief(theme::Part::Card))
         .border_1()
         .border_color(gpui::rgb(theme::permission_border()))
         .child(

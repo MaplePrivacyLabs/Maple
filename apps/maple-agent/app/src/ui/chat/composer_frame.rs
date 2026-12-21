@@ -319,7 +319,7 @@ fn strip_button(id: &'static str, open: bool) -> motion::HoverBackground {
         .flex()
         .items_center()
         .gap_1p5()
-        .rounded(STRIP_BUTTON_RADIUS)
+        .map(|button| theme::plate(button, STRIP_BUTTON_RADIUS))
         .text_xs()
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(gpui::rgb(theme::text_secondary()))
@@ -349,13 +349,15 @@ impl ChatScreen {
             .mx(-FRAME_INSET)
             .px(FRAME_INSET)
             .pb(FRAME_INSET)
-            .rounded(FRAME_RADIUS)
+            // A material that cuts the box as a plate cuts the frame to
+            // match, so the box's cut corners stay inside it.
+            .map(|frame| theme::plate(frame, FRAME_RADIUS))
             .when(fills, |frame| frame.flex_1().min_h_0())
             .child(
                 div()
                     .absolute()
                     .inset_0()
-                    .rounded(FRAME_RADIUS)
+                    .map(|frame| theme::plate(frame, FRAME_RADIUS))
                     .bg(gpui::rgb(theme::bg_composer_tray()))
                     .border_1()
                     .border_color(gpui::rgb(theme::composer_frame_border()))
@@ -678,7 +680,7 @@ impl ChatScreen {
         let ink = if chip.is_pending || chip.read_only_unsupported {
             theme::text_muted()
         } else if mode == AgentPermissionMode::FullAccess {
-            theme::accent_ink()
+            theme::accent_ink_strong()
         } else {
             theme::text_secondary()
         };
@@ -784,7 +786,7 @@ impl ChatScreen {
                 theme::text_muted()
             } else {
                 match (current, each) {
-                    (true, AgentPermissionMode::FullAccess) => theme::accent_ink(),
+                    (true, AgentPermissionMode::FullAccess) => theme::accent_ink_strong(),
                     (true, _) => theme::text_heading(),
                     (false, _) => theme::text_muted(),
                 }
@@ -888,7 +890,7 @@ impl ChatScreen {
                         cx.emit(OpenSettingsSection(Section::Remote));
                     },
                 )
-                .style(|row| row.text_color(gpui::rgb(theme::accent_ink()))),
+                .style(|row| row.text_color(gpui::rgb(theme::accent_ink_strong()))),
             )
         } else {
             menu
@@ -969,7 +971,7 @@ impl ChatScreen {
                 cx.emit(OpenSettingsSection(Section::Integrations));
             },
         )
-        .style(|row| row.text_color(gpui::rgb(theme::accent_ink())))
+        .style(|row| row.text_color(gpui::rgb(theme::accent_ink_strong())))
     }
 
     /// The task's integrations, each with a switch, in one compact list

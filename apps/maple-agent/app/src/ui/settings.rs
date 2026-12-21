@@ -1493,9 +1493,9 @@ impl SettingsScreen {
             move |settings| settings.theme = preference.as_str().to_string(),
             cx,
         );
-        // The root view resolves the palette on its next render and
-        // refreshes every view when it changed.
-        crate::ui::theme::apply_preference(preference, cx);
+        // Every color eases from the one on screen; the root view's render
+        // draws each frame of the fade.
+        crate::ui::theme::transition_to(preference, cx);
     }
 
     fn choose_chat_font(
@@ -2073,7 +2073,7 @@ impl Render for SettingsScreen {
             .flex()
             .flex_row()
             .bg(gpui::rgb(theme::bg_app()))
-            .child(self.render_sidebar(cx))
+            .child(self.render_sidebar(window, cx))
             .child(
                 div()
                     .flex_1()
@@ -2156,13 +2156,16 @@ impl SettingsScreen {
             } else {
                 theme::text_secondary()
             }))
-            .bg(gpui::rgb(if selected {
-                theme::bg_elevated()
-            } else {
-                theme::bg_sidebar()
-            }))
+            .when(selected || !theme::sheet_worn(), |row| {
+                row.bg(gpui::rgb(if selected {
+                    theme::bg_elevated()
+                } else {
+                    theme::bg_sidebar()
+                }))
+            })
             .when(application_selected, |row| {
-                row.border_l_2().border_color(gpui::rgb(theme::accent()))
+                row.border_l_2()
+                    .border_color(gpui::rgb(theme::accent_ink()))
             })
             .hover(|style| style.cursor_pointer())
             .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -2200,7 +2203,7 @@ impl SettingsScreen {
     /// where the task screen's toolbar starts and the screen's title where
     /// its wordmark sits: beside traffic lights Back joins them in the
     /// title bar; without them it leads the title's row.
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn render_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let back_in_title_bar = crate::ui::titlebar::TRANSPARENT_TITLEBAR;
         let back = self.render_back(cx);
         let (row_back, bar_back) = if back_in_title_bar {
@@ -2217,6 +2220,11 @@ impl SettingsScreen {
             .flex()
             .flex_col()
             .bg(gpui::rgb(theme::bg_sidebar()))
+            // The worn material's metal, under everything in the sidebar.
+            .children(theme::sheet(
+                px(0.),
+                crate::ui::titlebar::page_height(window, cx),
+            ))
             .child(crate::ui::titlebar::drag_region(
                 div()
                     .id("settings-sidebar-top-row")
@@ -2283,7 +2291,9 @@ impl SettingsScreen {
             .flex_col()
             .gap_1()
             .p_3()
-            .bg(gpui::rgb(theme::bg_sidebar()))
+            .when(!theme::sheet_worn(), |nav| {
+                nav.bg(gpui::rgb(theme::bg_sidebar()))
+            })
             .child(
                 widgets::input_frame()
                     .mb_2()
@@ -4335,25 +4345,7 @@ fn portable_keystroke_token(keystroke: &gpui::Keystroke) -> String {
 
 /// Title and description column shared by every settings row.
 pub(crate) fn setting_copy(title: impl AsRef<str>, description: impl AsRef<str>) -> Div {
-    let (title, description) = (title.as_ref(), description.as_ref());
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .min_w_0()
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(gpui::rgb(theme::text_primary()))
-                .child(title.to_string()),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(gpui::rgb(theme::text_muted()))
-                .child(description.to_string()),
-        )
+    widgets::title_and_description(title.as_ref().to_string(), description.as_ref().to_string())
 }
 
 /// One dropdown choice as data: the label shown in the menu and whether
