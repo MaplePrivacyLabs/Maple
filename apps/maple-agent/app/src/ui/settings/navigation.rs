@@ -45,6 +45,7 @@ pub(super) enum GeneralTarget {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum AppearanceTarget {
+    ThemeToggle,
     Theme(crate::ui::theme::Preference),
     ReduceMotion,
     ChatFont,
@@ -225,19 +226,27 @@ impl SettingsScreen {
                     .map(|_| SettingsTarget::General(GeneralTarget::CommandLine)),
             )
             .collect(),
-            Section::Appearance => [
-                AppearanceTarget::Theme(crate::ui::theme::Preference::System),
-                AppearanceTarget::Theme(crate::ui::theme::Preference::Dark),
-                AppearanceTarget::Theme(crate::ui::theme::Preference::Light),
-                AppearanceTarget::ReduceMotion,
-                AppearanceTarget::ChatFont,
-                AppearanceTarget::ChatSize,
-                AppearanceTarget::ToolDetails,
-                AppearanceTarget::ToolSummaries,
-            ]
-            .into_iter()
-            .map(SettingsTarget::Appearance)
-            .collect(),
+            Section::Appearance => {
+                let mut targets = vec![AppearanceTarget::ThemeToggle];
+                if self.theme_picker_open {
+                    targets.extend(
+                        crate::ui::theme::Preference::ALL
+                            .into_iter()
+                            .map(AppearanceTarget::Theme),
+                    );
+                }
+                targets.extend([
+                    AppearanceTarget::ReduceMotion,
+                    AppearanceTarget::ChatFont,
+                    AppearanceTarget::ChatSize,
+                    AppearanceTarget::ToolDetails,
+                    AppearanceTarget::ToolSummaries,
+                ]);
+                targets
+                    .into_iter()
+                    .map(SettingsTarget::Appearance)
+                    .collect()
+            }
             Section::Account => self.account_targets(),
             Section::Usage => self.usage_targets(),
             Section::Billing => self.billing_targets(),
@@ -590,6 +599,7 @@ impl SettingsScreen {
 
     fn activate_appearance_target(&mut self, target: AppearanceTarget, cx: &mut Context<Self>) {
         match target {
+            AppearanceTarget::ThemeToggle => self.toggle_theme_picker(cx),
             AppearanceTarget::Theme(preference) => self.choose_theme(preference, cx),
             AppearanceTarget::ReduceMotion => self.toggle_reduce_motion(cx),
             AppearanceTarget::ChatFont => self.toggle_setting_menu(SettingMenu::ChatFont, cx),
@@ -1778,7 +1788,7 @@ mod tests {
             this.select_section(Section::Appearance, cx);
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("setting-appearance-system").is_some());
+        assert!(cx.debug_bounds("setting-appearance-toggle").is_some());
         assert!(cx.debug_bounds("setting-value-text-size").is_some());
         settings.update(cx, |this, cx| {
             assert_eq!(this.menu_value(SettingMenu::ChatFont), "Sistema");
@@ -2529,10 +2539,13 @@ mod tests {
     }
 
     #[gpui::test]
-    fn appearance_segmented_theme_switches_on_pointer_and_vim_activation(cx: &mut TestAppContext) {
+    fn appearance_theme_gallery_collapses_by_default_and_switches_on_pointer_and_vim_activation(
+        cx: &mut TestAppContext,
+    ) {
         let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
         crate::settings::install_test_settings(crate::settings::AppSettings::default());
         let (settings, cx) = dropdown_window(cx, true);
+        cx.update(|_, app| app.set_reduce_motion(true));
         // The Settings header Sign out is removed; Sign out lives only in Account.
         assert!(cx.debug_bounds("settings-sign-out").is_none());
 
@@ -2541,14 +2554,28 @@ mod tests {
         });
         cx.run_until_parked();
 
-        let dark = cx
-            .debug_bounds("setting-appearance-dark")
-            .expect("Dark segmented pill renders");
-        cx.simulate_click(dark.center(), gpui::Modifiers::default());
+        // Collapsed by default: the compact toggle renders without expanding all 12 cards.
+        settings.update(cx, |this, _| {
+            assert!(!this.theme_picker_open);
+        });
+        assert!(cx.debug_bounds("setting-appearance-dracula").is_none());
+        let toggle = cx
+            .debug_bounds("setting-appearance-toggle")
+            .expect("Theme picker toggle renders");
+        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
         cx.run_until_parked();
         settings.update(cx, |this, _| {
-            assert_eq!(this.settings.theme, "dark");
-            assert_eq!(this.theme, crate::ui::theme::Preference::Dark);
+            assert!(this.theme_picker_open);
+        });
+
+        let dracula = cx
+            .debug_bounds("setting-appearance-dracula")
+            .expect("Dracula theme card renders when expanded");
+        cx.simulate_click(dracula.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        settings.update(cx, |this, _| {
+            assert_eq!(this.settings.theme, "dracula");
+            assert_eq!(this.theme, crate::ui::theme::Preference::Dracula);
         });
 
         cx.update(|window, app| {
@@ -2565,34 +2592,40 @@ mod tests {
         crate::settings::discard_decrypted_cache();
     }
 
-    /// Without Application Vim, the pills are ordinary tab stops: Tab walks
-    /// them and Space or Enter presses the focused one. (Under Application
-    /// Vim, Space is the leader prefix and Enter activates the Vim target.)
+    /// Without Application Vim, the theme toggle and expanded theme cards are
+    /// ordinary tab stops: Tab walks them and Space or Enter activates them.
     #[gpui::test]
-    fn appearance_theme_pills_are_keyboard_tab_stops(cx: &mut TestAppContext) {
+    fn appearance_theme_cards_are_keyboard_tab_stops(cx: &mut TestAppContext) {
         let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
         crate::settings::install_test_settings(crate::settings::AppSettings::default());
         let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, app| app.set_reduce_motion(true));
         settings.update(cx, |this, cx| {
             this.select_section(Section::Appearance, cx);
         });
         cx.run_until_parked();
 
-        // Clicking Dark focuses it; Tab then reaches Light.
-        let dark = cx
-            .debug_bounds("setting-appearance-dark")
-            .expect("Dark segmented pill renders");
-        cx.simulate_click(dark.center(), gpui::Modifiers::default());
+        let toggle = cx
+            .debug_bounds("setting-appearance-toggle")
+            .expect("Theme picker toggle renders");
+        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        // Clicking Cloud (`light`) focuses it; Tab then reaches Graphite (`dark`).
+        let light = cx
+            .debug_bounds("setting-appearance-light")
+            .expect("Cloud theme card renders");
+        cx.simulate_click(light.center(), gpui::Modifiers::default());
         cx.simulate_keystrokes("tab space");
         cx.run_until_parked();
         settings.update(cx, |this, _| {
-            assert_eq!(this.settings.theme, "light");
-            assert_eq!(this.theme, crate::ui::theme::Preference::Light);
+            assert_eq!(this.settings.theme, "dark");
+            assert_eq!(this.theme, crate::ui::theme::Preference::Dark);
         });
         cx.simulate_keystrokes("shift-tab enter");
         cx.run_until_parked();
         settings.update(cx, |this, _| {
-            assert_eq!(this.settings.theme, "dark");
+            assert_eq!(this.settings.theme, "light");
         });
         crate::settings::discard_decrypted_cache();
     }

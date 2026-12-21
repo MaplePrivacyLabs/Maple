@@ -294,6 +294,9 @@ pub struct SettingsScreen {
     update: crate::update::Snapshot,
     /// `settings.theme` parsed once; render only reads the label.
     theme: theme::Preference,
+    /// Whether the inline 4×3 Appearance theme gallery is unfolded. Collapsed
+    /// by default so Settings → Appearance stays compact unless changing themes.
+    theme_picker_open: bool,
     section: Section,
     #[cfg(feature = "acp")]
     developer_tab: DeveloperTab,
@@ -676,6 +679,7 @@ impl SettingsScreen {
             remote_screen,
             user_id,
             theme: theme::Preference::parse(&settings.theme),
+            theme_picker_open: false,
             settings,
             update: crate::update::Snapshot::initial(),
             section,
@@ -1419,6 +1423,11 @@ impl SettingsScreen {
         self.close_setting_menu(cx);
     }
 
+    fn toggle_theme_picker(&mut self, cx: &mut Context<Self>) {
+        self.theme_picker_open = !self.theme_picker_open;
+        cx.notify();
+    }
+
     fn choose_theme(&mut self, preference: theme::Preference, cx: &mut Context<Self>) {
         self.theme = preference;
         self.edit_setting(
@@ -1810,6 +1819,9 @@ impl SettingsScreen {
             return;
         }
         self.section_history.clear();
+        if section != Section::Appearance {
+            self.theme_picker_open = false;
+        }
         if section != Section::Account {
             self.advanced.form = None;
             self.advanced_subscriptions.clear();

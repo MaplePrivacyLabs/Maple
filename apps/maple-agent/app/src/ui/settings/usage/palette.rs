@@ -1,65 +1,11 @@
-//! Chart colors, from the web Usage page's `.usage-viz` variables, which
-//! were validated against light and dark cards (adjacent color-vision ΔE of
-//! at least 8). Coral stays with the plan meter and Chat; models never use
-//! it.
+//! Chart colors resolved from the active Maple Work theme (`ui::theme::chart`),
+//! preserving adjacent color-vision ΔE separation across light and dark themes.
 
 use super::model::{Origin, SeriesKey, TokenKind};
 use crate::ui::theme;
 
-struct Palette {
-    series: [u32; 5],
-    more_models: u32,
-    chat: u32,
-    work: u32,
-    proxy: u32,
-    api: u32,
-    plan: u32,
-    extra: u32,
-    input: u32,
-    cached: u32,
-    output: u32,
-    grid: u32,
-    axis: u32,
-}
-
-const LIGHT: Palette = Palette {
-    series: [0x2f7ed8, 0x1a9e7a, 0xe09b12, 0x7a5cc8, 0xd2578f],
-    more_models: 0xa3a3a3,
-    chat: 0xe5683f,
-    work: 0x0e9fb3,
-    proxy: 0x7f9a1a,
-    api: 0x3f3f46,
-    plan: 0x8a8b9a,
-    extra: 0xe5683f,
-    input: 0x64748b,
-    cached: 0x94a3b8,
-    output: 0x334155,
-    grid: 0xededed,
-    axis: 0xd4d4d4,
-};
-
-const DARK: Palette = Palette {
-    series: [0x3987e5, 0x199e70, 0xc98500, 0x9085e9, 0xd55181],
-    more_models: 0x6b6b6b,
-    chat: 0xdd6236,
-    work: 0x17a2b8,
-    proxy: 0x899d1b,
-    api: 0xd4d4d8,
-    plan: 0x8a8b9a,
-    extra: 0xdd6236,
-    input: 0x7c8ba1,
-    cached: 0x475569,
-    output: 0xcbd5e1,
-    grid: 0x262626,
-    axis: 0x3a3a3a,
-};
-
-fn palette() -> &'static Palette {
-    if theme::is_light() { &LIGHT } else { &DARK }
-}
-
 pub(super) fn series(key: SeriesKey) -> u32 {
-    let palette = palette();
+    let palette = theme::chart();
     match key {
         // A slot past the palette draws as the rest rather than panicking.
         SeriesKey::Model(slot) => palette
@@ -76,7 +22,7 @@ pub(super) fn series(key: SeriesKey) -> u32 {
 }
 
 pub(super) fn origin(origin: Origin) -> u32 {
-    let palette = palette();
+    let palette = theme::chart();
     match origin {
         Origin::Chat => palette.chat,
         Origin::Work => palette.work,
@@ -86,7 +32,7 @@ pub(super) fn origin(origin: Origin) -> u32 {
 }
 
 pub(super) fn token(kind: TokenKind) -> u32 {
-    let palette = palette();
+    let palette = theme::chart();
     match kind {
         TokenKind::Input => palette.input,
         TokenKind::Cached => palette.cached,
@@ -105,9 +51,9 @@ pub(super) fn model(model: &str, named_models: &[String]) -> u32 {
 }
 
 pub(super) fn grid() -> u32 {
-    palette().grid
+    theme::chart().grid
 }
 
 pub(super) fn axis() -> u32 {
-    palette().axis
+    theme::chart().axis
 }

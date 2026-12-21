@@ -2429,10 +2429,7 @@ impl Render for MapleApp {
             self.recheck_plan_on_activation(cx);
         }
         remember_window_state(window, cx);
-        if ui::theme::resolve(window.appearance()) {
-            // Every view reads the palette in render; make them all redo it.
-            cx.refresh_windows();
-        }
+        ui::theme::sync_window(window, cx);
         let titlebar = self.titlebar.clone();
         // The screen fades in when it changes kind; the first screen and a
         // screen that only re-renders draw at once.
@@ -3303,7 +3300,8 @@ impl NativeDialog {
 }
 
 impl Render for NativeDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        ui::theme::sync_window(window, cx);
         let mut actions = div()
             .mt_4()
             .flex()
@@ -3598,7 +3596,8 @@ impl QuitPrompt {
     }
 }
 impl Render for QuitPrompt {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        ui::theme::sync_window(window, cx);
         // The prompt: an Array headline, one calm sentence about the live
         // work, and a quiet Keep open beside the single accent Quit pill.
         // The window sets its own body font: nothing else in this OS window
@@ -4187,7 +4186,7 @@ impl Render for StartupError {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // This window never renders MapleApp, which is where the palette
         // otherwise resolves; follow the OS appearance here, every frame.
-        ui::theme::resolve(window.appearance());
+        ui::theme::sync_window(window, cx);
         // A status that replaces the failure adds its own sentence and a
         // details pane; the failure-only window is sized for neither.
         // Grow once, when the status first appears, and never again: the

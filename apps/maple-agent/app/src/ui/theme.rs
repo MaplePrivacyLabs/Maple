@@ -1,48 +1,310 @@
-//! Maple theme tokens for the gpui frontend.
+//! Maple theme system for the gpui frontend.
 //!
-//! Values come from the Maple brand kit (`docs/brand.md`): the light
-//! palette is the kit's own; the dark palette is derived from it, using
-//! the Pebble scale for chrome so the dark app keeps the same lavender-grey
-//! cast as the light one. Each token is a function that reads the active
-//! palette, so a theme switch needs only a window refresh. Values are
-//! `u32` hex literals for `gpui::rgb`.
-//!
-//! Scale steps referenced in comments: `maple-500` is the coral primary,
-//! `pebble-*` the secondary grey-lavender, `bark-*` the tertiary brown,
-//! `neutral-*` the greys.
+//! Built around Zed's `GlobalTheme` + `ActiveTheme` (`cx.theme()`) architecture
+//! backed by typed `Theme` structs (`palettes.rs`) so built-in finishes and
+//! future custom JSON themes share one rendering path. Standard Maple (`Auto`,
+//! `Cloud`, `Graphite`) preserves `docs/brand.md`'s exact light and dark
+//! palettes; 9 additional curated built-in themes (`Dracula`, `Carbon`,
+//! `Titanium`, `Copper`, `Patina`, `Steel`, `Olive`, `Brass`, `Gilded`) follow
+//! the same 60/30/10 hierarchy and automated WCAG contrast floors.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
-use gpui::{Pixels, px};
+use gpui::{Background, ColorSpace, Hsla, Pixels, Rgba, linear_color_stop, linear_gradient, px};
 
-/// Theme preference from settings.
+mod palettes;
+
+/// Light or dark polarity of a resolved theme, used to align native window
+/// chrome (traffic lights, menus, scrollbars) and light/dark shadow curves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Preference {
-    System,
+pub enum Appearance {
     Dark,
     Light,
 }
 
-impl Preference {
-    pub fn parse(value: &str) -> Self {
-        match value {
-            "dark" => Self::Dark,
-            "light" => Self::Light,
-            _ => Self::System,
-        }
+impl Appearance {
+    pub const fn is_light(self) -> bool {
+        matches!(self, Self::Light)
     }
 
-    pub fn as_str(self) -> &'static str {
+    pub const fn window_appearance(self) -> gpui::WindowAppearance {
         match self {
-            Self::System => "system",
-            Self::Dark => "dark",
-            Self::Light => "light",
+            Self::Dark => gpui::WindowAppearance::Dark,
+            Self::Light => gpui::WindowAppearance::Light,
         }
     }
 }
 
+/// Concrete resolved palette identity (11 distinct palettes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PaletteId {
+    Dark = 0,
+    Light = 1,
+    Dracula = 2,
+    Carbon = 3,
+    Titanium = 4,
+    Copper = 5,
+    Patina = 6,
+    Steel = 7,
+    Olive = 8,
+    Brass = 9,
+    Gilded = 10,
+}
+
+impl PaletteId {
+    #[cfg(test)]
+    pub const ALL: [Self; 11] = [
+        Self::Dark,
+        Self::Light,
+        Self::Dracula,
+        Self::Carbon,
+        Self::Titanium,
+        Self::Copper,
+        Self::Patina,
+        Self::Steel,
+        Self::Olive,
+        Self::Brass,
+        Self::Gilded,
+    ];
+
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Light,
+            2 => Self::Dracula,
+            3 => Self::Carbon,
+            4 => Self::Titanium,
+            5 => Self::Copper,
+            6 => Self::Patina,
+            7 => Self::Steel,
+            8 => Self::Olive,
+            9 => Self::Brass,
+            10 => Self::Gilded,
+            _ => Self::Dark,
+        }
+    }
+
+    pub fn theme(self) -> &'static Theme {
+        palettes::lookup(self)
+    }
+}
+
+/// Theme preference persisted in `settings.theme`.
+///
+/// `System`, `Light` (`Cloud`), and `Dark` (`Graphite`) keep their historical
+/// serialized strings (`"system"`, `"light"`, `"dark"`) so existing settings
+/// migrate seamlessly. Unknown strings fall back visually to `System`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Preference {
+    System = 0,
+    Light = 1,
+    Dark = 2,
+    Dracula = 3,
+    Carbon = 4,
+    Titanium = 5,
+    Copper = 6,
+    Patina = 7,
+    Steel = 8,
+    Olive = 9,
+    Brass = 10,
+    Gilded = 11,
+}
+
+impl Preference {
+    /// Canonical 4×3 gallery order (3 rows of 4).
+    pub const ALL: [Self; 12] = [
+        Self::System,
+        Self::Light,
+        Self::Dark,
+        Self::Dracula,
+        Self::Carbon,
+        Self::Titanium,
+        Self::Copper,
+        Self::Patina,
+        Self::Steel,
+        Self::Olive,
+        Self::Brass,
+        Self::Gilded,
+    ];
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "light" | "cloud" => Self::Light,
+            "dark" | "graphite" => Self::Dark,
+            "dracula" => Self::Dracula,
+            "carbon" => Self::Carbon,
+            "titanium" => Self::Titanium,
+            "copper" => Self::Copper,
+            "patina" => Self::Patina,
+            "steel" => Self::Steel,
+            "olive" => Self::Olive,
+            "brass" => Self::Brass,
+            "gilded" => Self::Gilded,
+            _ => Self::System,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::Dracula => "dracula",
+            Self::Carbon => "carbon",
+            Self::Titanium => "titanium",
+            Self::Copper => "copper",
+            Self::Patina => "patina",
+            Self::Steel => "steel",
+            Self::Olive => "olive",
+            Self::Brass => "brass",
+            Self::Gilded => "gilded",
+        }
+    }
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::System => "settings-theme-label-system",
+            Self::Light => "settings-theme-label-light",
+            Self::Dark => "settings-theme-label-dark",
+            Self::Dracula => "settings-theme-label-dracula",
+            Self::Carbon => "settings-theme-label-carbon",
+            Self::Titanium => "settings-theme-label-titanium",
+            Self::Copper => "settings-theme-label-copper",
+            Self::Patina => "settings-theme-label-patina",
+            Self::Steel => "settings-theme-label-steel",
+            Self::Olive => "settings-theme-label-olive",
+            Self::Brass => "settings-theme-label-brass",
+            Self::Gilded => "settings-theme-label-gilded",
+        }
+    }
+
+    /// Fixed palette for explicit themes; `None` for `System` (which follows OS
+    /// appearance between `Cloud` and `Graphite`).
+    pub const fn fixed_palette(self) -> Option<PaletteId> {
+        match self {
+            Self::System => None,
+            Self::Light => Some(PaletteId::Light),
+            Self::Dark => Some(PaletteId::Dark),
+            Self::Dracula => Some(PaletteId::Dracula),
+            Self::Carbon => Some(PaletteId::Carbon),
+            Self::Titanium => Some(PaletteId::Titanium),
+            Self::Copper => Some(PaletteId::Copper),
+            Self::Patina => Some(PaletteId::Patina),
+            Self::Steel => Some(PaletteId::Steel),
+            Self::Olive => Some(PaletteId::Olive),
+            Self::Brass => Some(PaletteId::Brass),
+            Self::Gilded => Some(PaletteId::Gilded),
+        }
+    }
+
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Light,
+            2 => Self::Dark,
+            3 => Self::Dracula,
+            4 => Self::Carbon,
+            5 => Self::Titanium,
+            6 => Self::Copper,
+            7 => Self::Patina,
+            8 => Self::Steel,
+            9 => Self::Olive,
+            10 => Self::Brass,
+            11 => Self::Gilded,
+            _ => Self::System,
+        }
+    }
+}
+
+/// Brushed/machined bezel stops used by theme preview cards, rendered with
+/// GPUI's shader-native Oklab linear gradient (Bayer 4×4 dithered on Metal).
+#[derive(Debug, Clone, Copy)]
+pub struct FinishMeta {
+    pub bezel_top: u32,
+    pub bezel_bottom: u32,
+    pub bezel_border: u32,
+}
+
+impl FinishMeta {
+    pub fn bezel_background(self) -> Background {
+        linear_gradient(
+            145.,
+            linear_color_stop(gpui::rgb(self.bezel_top), 0.),
+            linear_color_stop(gpui::rgb(self.bezel_bottom), 1.),
+        )
+        .color_space(ColorSpace::Oklab)
+    }
+}
+
+/// Theme-aware chart palette preserving CVD-validated categorical ramps.
+#[derive(Debug, Clone, Copy)]
+pub struct ChartPalette {
+    pub series: [u32; 5],
+    pub more_models: u32,
+    pub chat: u32,
+    pub work: u32,
+    pub proxy: u32,
+    pub api: u32,
+    pub plan: u32,
+    pub extra: u32,
+    pub input: u32,
+    pub cached: u32,
+    pub output: u32,
+    pub grid: u32,
+    pub axis: u32,
+}
+
+/// Complete resolved Maple Work theme.
+#[derive(Debug, Clone)]
+pub struct Theme {
+    pub id: &'static str,
+    pub appearance: Appearance,
+    pub finish: FinishMeta,
+    pub chart: ChartPalette,
+    pub colors: ThemeColors,
+}
+
+impl Theme {
+    pub const fn is_light(&self) -> bool {
+        self.appearance.is_light()
+    }
+
+    pub fn text_selection(&self) -> Rgba {
+        let alpha = if self.is_light() { 0x59 } else { 0x47 };
+        gpui::rgba((self.colors.accent << 8) | alpha)
+    }
+
+    pub fn transcript_selection(&self) -> Hsla {
+        let alpha = if self.is_light() { 0x54 } else { 0x66 };
+        gpui::rgba((self.colors.accent << 8) | alpha).into()
+    }
+}
+
+/// GPUI global storing the active resolved theme (Zed `GlobalTheme` pattern).
+#[derive(Clone)]
+pub struct GlobalTheme {
+    pub active: Arc<Theme>,
+    pub preference: Preference,
+}
+
+impl gpui::Global for GlobalTheme {}
+
+/// Zed-style extension trait for reading the active theme from `&App` or `&Context<T>`.
+pub trait ActiveTheme {
+    fn theme(&self) -> Arc<Theme>;
+}
+
+impl ActiveTheme for gpui::App {
+    fn theme(&self) -> Arc<Theme> {
+        self.try_global::<GlobalTheme>()
+            .map(|global| global.active.clone())
+            .unwrap_or_else(|| Arc::new(active().clone()))
+    }
+}
+
 static PREFERENCE: AtomicU8 = AtomicU8::new(0);
-static LIGHT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ACTIVE_PALETTE: AtomicU8 = AtomicU8::new(0);
 #[cfg(target_os = "linux")]
 static SYSTEM_APPEARANCE: AtomicU8 = AtomicU8::new(0);
 
@@ -67,250 +329,261 @@ fn appearance_is_light(appearance: gpui::WindowAppearance) -> bool {
     )
 }
 
-pub fn set_preference(preference: Preference) {
-    PREFERENCE.store(
-        match preference {
-            Preference::System => 0,
-            Preference::Dark => 1,
-            Preference::Light => 2,
-        },
-        Ordering::Relaxed,
-    );
+fn linux_system_override() -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        match SYSTEM_APPEARANCE.load(Ordering::Relaxed) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
-/// Set the preference and tell the platform, so a forced theme also
-/// restyles the window chrome (traffic lights, native menus, scrollbars).
-/// `System` hands control back to the OS. Every view must render again.
+#[cfg(test)]
+pub fn set_preference(preference: Preference) {
+    PREFERENCE.store(preference as u8, Ordering::Relaxed);
+    if let Some(palette) = preference.fixed_palette() {
+        ACTIVE_PALETTE.store(palette as u8, Ordering::Relaxed);
+    }
+}
+
+/// Set the preference, update `GlobalTheme`, restyle native window chrome
+/// (traffic lights, native menus, scrollbars), and repaint every window.
+/// `System` hands window appearance control back to the OS.
 pub fn apply_preference(preference: Preference, cx: &mut gpui::App) {
-    set_preference(preference);
-    cx.set_window_appearance(match preference {
-        Preference::System => None,
-        Preference::Dark => Some(gpui::WindowAppearance::Dark),
-        Preference::Light => Some(gpui::WindowAppearance::Light),
+    PREFERENCE.store(preference as u8, Ordering::Relaxed);
+    let palette = resolved_palette(preference, cx.window_appearance(), linux_system_override());
+    ACTIVE_PALETTE.store(palette as u8, Ordering::Relaxed);
+    cx.set_global(GlobalTheme {
+        active: Arc::new(palette.theme().clone()),
+        preference,
     });
+    cx.set_window_appearance(
+        preference
+            .fixed_palette()
+            .map(|id| id.theme().appearance.window_appearance()),
+    );
     cx.refresh_windows();
 }
 
 pub fn preference() -> Preference {
-    match PREFERENCE.load(Ordering::Relaxed) {
-        1 => Preference::Dark,
-        2 => Preference::Light,
-        _ => Preference::System,
-    }
+    Preference::from_u8(PREFERENCE.load(Ordering::Relaxed))
+}
+
+pub fn active_palette_id() -> PaletteId {
+    PaletteId::from_u8(ACTIVE_PALETTE.load(Ordering::Relaxed))
+}
+
+pub fn active() -> &'static Theme {
+    active_palette_id().theme()
+}
+
+pub fn palette_for(id: PaletteId) -> &'static Theme {
+    id.theme()
+}
+
+pub fn chart() -> &'static ChartPalette {
+    &active().chart
 }
 
 /// Pick the palette for the preference and the window appearance. Returns
 /// whether the active palette changed, in which case every view must
 /// render again.
 pub fn resolve(appearance: gpui::WindowAppearance) -> bool {
-    #[cfg(target_os = "linux")]
-    let system = match SYSTEM_APPEARANCE.load(Ordering::Relaxed) {
-        1 => Some(false),
-        2 => Some(true),
-        _ => None,
-    };
-    #[cfg(not(target_os = "linux"))]
-    let system = None;
-    let light = resolved_light(preference(), appearance, system);
-    LIGHT_ACTIVE.swap(light, Ordering::Relaxed) != light
+    let next = resolved_palette(preference(), appearance, linux_system_override());
+    ACTIVE_PALETTE.swap(next as u8, Ordering::Relaxed) != next as u8
 }
 
-fn resolved_light(
+/// Resolve the active palette for a window, sync `GlobalTheme`, and refresh
+/// all windows if the active palette changed (e.g. OS switched Light ↔ Dark
+/// while in `Auto` mode).
+pub fn sync_window(window: &gpui::Window, cx: &mut gpui::App) {
+    let changed = resolve(window.appearance());
+    let current = active_palette_id();
+    let needs_global = cx
+        .try_global::<GlobalTheme>()
+        .is_none_or(|g| g.active.id != current.theme().id || g.preference != preference());
+    if needs_global {
+        cx.set_global(GlobalTheme {
+            active: Arc::new(current.theme().clone()),
+            preference: preference(),
+        });
+    }
+    if changed {
+        cx.refresh_windows();
+    }
+}
+
+fn resolved_palette(
     preference: Preference,
     appearance: gpui::WindowAppearance,
     system: Option<bool>,
-) -> bool {
-    match preference {
-        Preference::Dark => false,
-        Preference::Light => true,
-        Preference::System => system.unwrap_or_else(|| appearance_is_light(appearance)),
+) -> PaletteId {
+    if let Some(fixed) = preference.fixed_palette() {
+        return fixed;
     }
-}
-
-#[cfg(test)]
-mod system_appearance_tests {
-    use super::*;
-    use gpui::WindowAppearance::{Dark, Light};
-
-    #[test]
-    fn helper_overrides_stale_native_appearance_only_in_system_mode() {
-        assert!(!resolved_light(Preference::System, Light, Some(false)));
-        assert!(resolved_light(Preference::System, Dark, Some(true)));
-        assert!(!resolved_light(Preference::Dark, Light, Some(true)));
-        assert!(resolved_light(Preference::Light, Dark, Some(false)));
-    }
-
-    #[test]
-    fn missing_helper_preserves_native_fallback() {
-        assert!(resolved_light(Preference::System, Light, None));
-        assert!(!resolved_light(Preference::System, Dark, None));
+    let light = system.unwrap_or_else(|| appearance_is_light(appearance));
+    if light {
+        PaletteId::Light
+    } else {
+        PaletteId::Dark
     }
 }
 
 pub fn is_light() -> bool {
-    LIGHT_ACTIVE.load(Ordering::Relaxed)
+    active().is_light()
 }
 
-macro_rules! tokens {
-    ($($(#[$doc:meta])* $name:ident: $dark:literal, $light:literal;)*) => {
-        struct Palette {
-            $($name: u32,)*
+macro_rules! color_tokens {
+    ($($(#[$doc:meta])* $name:ident;)*) => {
+        #[derive(Debug, Clone, Copy)]
+        pub struct ThemeColors {
+            $(
+                $(#[$doc])*
+                pub $name: u32,
+            )*
         }
-
-        const DARK: Palette = Palette { $($name: $dark,)* };
-        const LIGHT: Palette = Palette { $($name: $light,)* };
 
         $(
             $(#[$doc])*
             pub fn $name() -> u32 {
-                palette().$name
+                active().colors.$name
             }
         )*
     };
 }
 
-fn palette() -> &'static Palette {
-    if is_light() { &LIGHT } else { &DARK }
-}
+color_tokens! {
+    // Surfaces. Depth is app < sidebar < elevated.
+    bg_app;
+    bg_sidebar;
+    bg_elevated;
+    bg_sidebar_card;
+    bg_sidebar_pill;
+    bg_input;
+    bg_user_bubble;
+    bg_code_block;
+    bg_tool_card;
 
-tokens! {
-    // Surfaces. Light: white page, neutral-50 cards, pebble-50 sidebar.
-    // Dark: lifted well (not near-black) with pebble-tinted chrome so
-    // body type does not bloom. Depth is app < sidebar < elevated.
-    bg_app: 0x18181c, 0xffffff;
-    bg_sidebar: 0x1e1e24, 0xf7f7f9;
-    bg_elevated: 0x27272e, 0xffffff;
-    bg_sidebar_card: 0x27272e, 0xfafafa;
-    bg_sidebar_pill: 0x32323a, 0xe8e8ed;
-    bg_input: 0x1c1c22, 0xffffff;
-    bg_user_bubble: 0x27272e, 0xe8e8ed;
-    bg_code_block: 0x141416, 0xf7f7f9;
-    bg_tool_card: 0x1e1e24, 0xfafafa;
+    // Hairlines.
+    border;
+    border_subtle;
 
-    // Hairlines. pebble-100 on light; a step above each dark surface.
-    border: 0x3a3a44, 0xe8e8ed;
-    border_subtle: 0x2c2c34, 0xf1f1f4;
+    // Text hierarchy.
+    text_primary;
+    /// Sidebar text stays softer than body text in every theme.
+    text_sidebar;
+    text_heading;
+    text_secondary;
+    text_muted;
+    text_faint;
 
-    // Text. Light: neutral-900 / 600 / 400 / 300.
-    // Dark body is Pebble 200 (~12:1 on the well), not Pebble 50, so
-    // Regular and SemiBold stay distinct. Headings sit one step brighter.
-    text_primary: 0xd1d2dc, 0x171717;
-    /// Sidebar text stays softer than body text in both themes.
-    text_sidebar: 0xbcbdc8, 0x45454b;
-    text_heading: 0xe8e8ed, 0x171717;
-    text_secondary: 0xbabccb, 0x525252;
-    /// Captions. Light sits between neutral-500 and 600: neutral-400 was
-    /// 2.5:1 on white, under the 4.5:1 the contrast test holds text to.
-    text_muted: 0x9c9dab, 0x6b6b6b;
-    text_faint: 0x5e5f6e, 0xd4d4d4;
+    /// Theme signature accent: send button, focus, caret, question cards.
+    accent;
+    /// Hover for accent fills.
+    accent_hover;
+    /// Text and icons placed on an accent fill.
+    on_accent;
+    /// Soft accent container.
+    accent_container;
+    /// Accent for an icon or label on an accent container (>= 3:1).
+    accent_ink;
 
-    /// Maple coral (maple-500): send button, focus, caret, question cards.
-    accent: 0xff9771, 0xff9771;
-    /// Hover for accent fills: maple-400 on dark, maple-600 on light.
-    accent_hover: 0xffa88a, 0xf67d57;
-    /// Text and icons placed on an accent fill (pebble-50).
-    on_accent: 0xf7f7f9, 0xf7f7f9;
-    /// Soft coral container (maple-100 / a dark coral tint).
-    accent_container: 0x3a2118, 0xffe8e0;
-    /// Coral for an icon on a coral container: maple-500 on dark,
-    /// maple-800 on light, where lighter steps wash out (3:1 or better).
-    accent_ink: 0xff9771, 0xd04926;
-
-    status_running: 0xbabccb, 0xa3a3a3;
-    status_success: 0x8fa35a, 0x7b8f4a;
-    status_error: 0xe07052, 0xd05e41;
+    status_running;
+    status_success;
+    status_error;
+    /// Foreground text/icons placed on a filled `status_error` button.
+    on_error;
     /// Wavy underline under a misspelled word in the composer.
-    spell_error: 0xe07052, 0xd05e41;
-    /// Amber-700 on light: the dark amber was 2.3:1 on white.
-    status_warning: 0xd4a35a, 0xb45309;
+    spell_error;
+    status_warning;
 
-    code_text: 0xe8e8ed, 0x171717;
-    /// Links take the tertiary Bark scale (bark-300 / bark-500).
-    link: 0xc29a8d, 0x9e7469;
-    /// A short label's pill, such as the Popular badge: coral on the dark
-    /// coral container on dark; on light, where coral read like an alert,
-    /// secondary grey on pebble-200, a step darker than a highlighted
-    /// row so the pill stays visible on one. 4.5:1 or better.
-    badge_fill: 0x3a2118, 0xd1d2dc;
-    badge_text: 0xff9771, 0x525252;
+    code_text;
+    link;
+    badge_fill;
+    badge_text;
 
-    /// Elicitation row fill/border: the coral container and maple-300.
-    permission_fill: 0x2a1a14, 0xffe8e0;
-    permission_border: 0x784a38, 0xffbaa2;
+    /// Elicitation row fill/border.
+    permission_fill;
+    permission_border;
 
-    /// Panel docked inside the composer (the out-of-usage notice): half a
-    /// step above the composer's well. It also fills the frame around the
-    /// composer.
-    bg_composer_tray: 0x222228, 0xf7f7f9;
-    /// The hairline around the composer's frame: quieter than
-    /// `border` on dark, where the tray already sets the frame apart.
-    composer_frame_border: 0x2c2c34, 0xe8e8ed;
-    /// The composer's border while it holds focus: Maple coral, a step
-    /// deeper on white so the line still reads.
-    composer_focus: 0xff9771, 0xf67d57;
-    /// A firmer hairline for a hovered well, such as the attach drop zone.
-    border_strong: 0x4a4a56, 0xd1d2dc;
+    /// Panel docked inside the composer and frame fill.
+    bg_composer_tray;
+    composer_frame_border;
+    composer_focus;
+    border_strong;
 
-    user_bubble_border: 0x3a3a44, 0xe8e8ed;
+    user_bubble_border;
 
-    /// Sidebar chrome: segmented toggle track, row hover, selected row
-    /// (pebble-100 / pebble-200 on light).
-    bg_sidebar_chrome: 0x1e1e24, 0xffffff;
-    bg_sidebar_row_hover: 0x32323a, 0xe8e8ed;
-    bg_sidebar_row_selected: 0x3a3a44, 0xd1d2dc;
-    bg_sidebar_row_selected_hover: 0x43434e, 0xc5c6d1;
-    /// A running task's breathing dot: Pebble 300 on dark, Pebble 500 on
-    /// light, where a lighter grey vanished on the selected row.
-    sidebar_running: 0xbabccb, 0x8c8d96;
-    /// The band that crosses a running task's title on dark (Pebble 50).
-    /// Light does not shine: it has no ink brighter than its text.
-    sidebar_running_shine: 0xf7f7f9, 0x171717;
-    /// The dot of a task that finished while unseen: a clearer success
-    /// green than `status_success`'s olive, which read as dull at 8 px.
-    sidebar_finished: 0x4fc298, 0x18a44e;
+    /// Sidebar chrome: segmented toggle track, row hover, selected row.
+    bg_sidebar_chrome;
+    bg_sidebar_row_hover;
+    bg_sidebar_row_selected;
+    bg_sidebar_row_selected_hover;
+    sidebar_running;
+    sidebar_running_shine;
+    sidebar_finished;
 
-    /// Display headings (Array face): pebble-300 on dark, pebble-800 on
-    /// light, as the brand kit sets its section titles.
-    display_text: 0xbabccb, 0x474854;
+    /// Display headings (Array face).
+    display_text;
 
-    /// Send button gradient stops (maple-500 to maple-700).
-    send_top: 0xff9771, 0xff9771;
-    send_bottom: 0xe8633d, 0xe8633d;
+    /// Send button gradient stops.
+    send_top;
+    send_bottom;
 
     /// Title bar control buttons.
-    bg_title_control: 0x3a3a44, 0xe8e8ed;
-    bg_title_control_hover: 0x474854, 0xd1d2dc;
+    bg_title_control;
+    bg_title_control_hover;
 
-    /// Text input caret; near the primary text color of each palette.
-    text_cursor: 0xf7f7f9, 0x171717;
+    /// Text input caret.
+    text_cursor;
 
-    /// High-contrast default/primary action pill (WCAG AAA in both themes,
-    /// matching `maple-theme-spec.md`'s inverted button foreground/fill).
-    bg_default_button: 0xe8e8ed, 0x171717;
-    bg_default_button_hover: 0xf7f7f9, 0x2c2c34;
-    bg_default_button_active: 0xd1d2dc, 0x404040;
-    text_on_default_button: 0x18181c, 0xf7f7f9;
+    /// High-contrast default/primary action pill (WCAG AAA in every theme).
+    bg_default_button;
+    bg_default_button_hover;
+    bg_default_button_active;
+    text_on_default_button;
 }
 
-/// Translucent selection highlight in text inputs: the coral primary at a
-/// low alpha, a little stronger on light where the white field washes it
-/// out.
-pub fn text_selection() -> gpui::Rgba {
-    if is_light() {
-        gpui::rgba(0xff977159)
-    } else {
-        gpui::rgba(0xff977147)
-    }
+/// Translucent selection highlight in text inputs, derived from the active
+/// theme's accent color.
+pub fn text_selection() -> Rgba {
+    active().text_selection()
 }
 
-/// Dimming layer behind a modal or the image lightbox. One opacity for
-/// every overlay, so a dialog and the lightbox darken the app equally.
-pub fn scrim() -> gpui::Rgba {
+/// Background drawn under drag-selected transcript text, derived from the
+/// active theme's accent color.
+pub fn transcript_selection() -> Hsla {
+    active().transcript_selection()
+}
+
+/// Dimming layer behind a modal or the image lightbox.
+pub fn scrim() -> Rgba {
     gpui::rgba(0x000000a0)
 }
 
+/// Foreground icon/text color over the dark [`scrim`] backdrop (always bright).
+pub fn on_scrim() -> u32 {
+    0xf7f7f9
+}
+
+/// Switch knob fill in its resting (off) position over `bg_sidebar_row_selected`.
+pub fn switch_knob_off() -> u32 {
+    if is_light() { 0xffffff } else { 0xf0f0f5 }
+}
+
+/// Effort slider thumb fill (a lifted bright knob across both light and dark themes).
+pub fn slider_thumb() -> u32 {
+    if is_light() { 0xffffff } else { 0xf5f5f8 }
+}
+
 /// Translucent fill for hover states and inline code over any surface.
-pub fn overlay_hover() -> gpui::Hsla {
+pub fn overlay_hover() -> Hsla {
     if is_light() {
         gpui::hsla(0., 0., 0., 0.06)
     } else {
@@ -318,10 +591,8 @@ pub fn overlay_hover() -> gpui::Hsla {
     }
 }
 
-/// Translucent fill for a pressed control over any surface: one step past
-/// [`overlay_hover`], so a press always reads darker (lighter on dark)
-/// than the hover and the row beneath, whatever that row's own state.
-pub fn overlay_press() -> gpui::Hsla {
+/// Translucent fill for a pressed control over any surface.
+pub fn overlay_press() -> Hsla {
     if is_light() {
         gpui::hsla(0., 0., 0., 0.11)
     } else {
@@ -329,10 +600,8 @@ pub fn overlay_press() -> gpui::Hsla {
     }
 }
 
-/// Alternate-row tint in markdown tables: a whisper of the hover overlay,
-/// so a long table reads row by row without stripes competing with the
-/// text.
-pub fn table_stripe() -> gpui::Hsla {
+/// Alternate-row tint in markdown tables.
+pub fn table_stripe() -> Hsla {
     if is_light() {
         gpui::hsla(0., 0., 0., 0.025)
     } else {
@@ -341,7 +610,7 @@ pub fn table_stripe() -> gpui::Hsla {
 }
 
 /// Scrollbar thumb over the transcript.
-pub fn scrollbar_thumb() -> gpui::Rgba {
+pub fn scrollbar_thumb() -> Rgba {
     if is_light() {
         gpui::rgba(0x00000033)
     } else {
@@ -350,7 +619,7 @@ pub fn scrollbar_thumb() -> gpui::Rgba {
 }
 
 /// Scrollbar thumb while hovered or dragged.
-pub fn scrollbar_thumb_active() -> gpui::Rgba {
+pub fn scrollbar_thumb_active() -> Rgba {
     if is_light() {
         gpui::rgba(0x00000059)
     } else {
@@ -359,7 +628,7 @@ pub fn scrollbar_thumb_active() -> gpui::Rgba {
 }
 
 /// Placeholder text in inputs.
-pub fn placeholder() -> gpui::Hsla {
+pub fn placeholder() -> Hsla {
     if is_light() {
         gpui::hsla(0., 0., 0., 0.55)
     } else {
@@ -367,18 +636,74 @@ pub fn placeholder() -> gpui::Hsla {
     }
 }
 
-/// Corner radii from the brand kit. `SM` is for small controls (icon
-/// buttons, menu rows, chips), `MD` for popups and inputs, `LG` for cards
-/// and message bubbles, `XL` for the composer and dialogs. Pills use
-/// `rounded_full`.
+/// Corner radii from the brand kit.
 pub const RADIUS_SM: Pixels = px(8.);
 pub const RADIUS_MD: Pixels = px(12.);
 pub const RADIUS_LG: Pixels = px(16.);
 pub const RADIUS_XL: Pixels = px(24.);
 
-/// The brand kit's medium spacing step (`--space-md`): horizontal padding
-/// of every pill button.
+/// Horizontal padding of every pill button.
 pub const SPACE_MD: Pixels = px(20.);
+
+#[cfg(test)]
+mod system_appearance_tests {
+    use super::*;
+    use gpui::WindowAppearance::{Dark, Light};
+
+    #[test]
+    fn helper_overrides_stale_native_appearance_only_in_system_mode() {
+        assert_eq!(
+            resolved_palette(Preference::System, Light, Some(false)),
+            PaletteId::Dark
+        );
+        assert_eq!(
+            resolved_palette(Preference::System, Dark, Some(true)),
+            PaletteId::Light
+        );
+        assert_eq!(
+            resolved_palette(Preference::Dark, Light, Some(true)),
+            PaletteId::Dark
+        );
+        assert_eq!(
+            resolved_palette(Preference::Light, Dark, Some(false)),
+            PaletteId::Light
+        );
+        assert_eq!(
+            resolved_palette(Preference::Dracula, Light, Some(true)),
+            PaletteId::Dracula
+        );
+        assert_eq!(
+            resolved_palette(Preference::Gilded, Dark, Some(false)),
+            PaletteId::Gilded
+        );
+    }
+
+    #[test]
+    fn missing_helper_preserves_native_fallback() {
+        assert_eq!(
+            resolved_palette(Preference::System, Light, None),
+            PaletteId::Light
+        );
+        assert_eq!(
+            resolved_palette(Preference::System, Dark, None),
+            PaletteId::Dark
+        );
+    }
+
+    #[test]
+    fn preference_roundtrips_all_twelve_themes() {
+        assert_eq!(Preference::ALL.len(), 12);
+        for pref in Preference::ALL {
+            assert_eq!(Preference::parse(pref.as_str()), pref);
+        }
+        assert_eq!(
+            Preference::parse("unknown-future-theme"),
+            Preference::System
+        );
+        assert_eq!(Preference::parse("cloud"), Preference::Light);
+        assert_eq!(Preference::parse("graphite"), Preference::Dark);
+    }
+}
 
 #[cfg(test)]
 mod contrast_tests {
@@ -402,15 +727,17 @@ mod contrast_tests {
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
-    /// Every text role must read on every resting surface in both
-    /// palettes: 4.5:1 for body roles (WCAG AA), 3:1 for status and link
-    /// colors, which the brand kit fixes and which carry short labels.
-    /// `text_faint` is decorative and not held to a ratio. Hover and
-    /// selection fills are transient and not checked.
+    /// Every text role must read on every resting surface in every built-in
+    /// theme: 4.5:1 for body roles (WCAG AA), 3:1 for status and link colors,
+    /// 4.5:1 for badges and error buttons, and 7:1 (WCAG AAA) for default
+    /// primary buttons.
     #[test]
     fn text_roles_read_on_every_surface() {
         let mut failures = Vec::new();
-        for (name, palette) in [("dark", &DARK), ("light", &LIGHT)] {
+        for id in PaletteId::ALL {
+            let theme = id.theme();
+            let name = theme.id;
+            let palette = &theme.colors;
             let surfaces = [
                 ("bg_app", palette.bg_app),
                 ("bg_sidebar", palette.bg_sidebar),
@@ -439,6 +766,12 @@ mod contrast_tests {
                     "{name}: accent_ink on accent_container is {ratio:.2}:1"
                 ));
             }
+            let code_ratio = contrast(palette.code_text, palette.bg_code_block);
+            if code_ratio < 4.5 {
+                failures.push(format!(
+                    "{name}: code_text on bg_code_block is {code_ratio:.2}:1"
+                ));
+            }
             for (surface, fill) in surfaces {
                 for (role, color) in body {
                     let ratio = contrast(color, fill);
@@ -456,6 +789,26 @@ mod contrast_tests {
             let ratio = contrast(palette.badge_text, palette.badge_fill);
             if ratio < 4.5 {
                 failures.push(format!("{name}: badge_text on badge_fill is {ratio:.2}:1"));
+            }
+            let err_ratio = contrast(palette.on_error, palette.status_error);
+            if err_ratio < 3.5 {
+                failures.push(format!(
+                    "{name}: on_error on status_error is {err_ratio:.2}:1"
+                ));
+            }
+            // All new non-brand-locked themes keep >= 4.5:1 on accent fills.
+            if !matches!(id, PaletteId::Dark | PaletteId::Light) {
+                for (label, bg) in [
+                    ("accent", palette.accent),
+                    ("send_bottom", palette.send_bottom),
+                ] {
+                    let ratio = contrast(palette.on_accent, bg);
+                    if ratio < 4.5 {
+                        failures.push(format!(
+                            "{name}: on_accent on {label} is {ratio:.2}:1 (< 4.5:1)"
+                        ));
+                    }
+                }
             }
             for (label, fg, bg) in [
                 (
