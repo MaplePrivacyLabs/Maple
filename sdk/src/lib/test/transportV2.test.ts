@@ -662,6 +662,23 @@ describe("Transport V2 protocol engine", () => {
     expect(fixture.attestation.requireTrustedPcr0).toHaveBeenCalledTimes(1);
   });
 
+  test("stops waiting for a legacy PCR0 gate that never settles at the establishment deadline", async () => {
+    const fixture = sessionFixture();
+    fixture.attestation.requireTrustedPcr0.mockImplementation(
+      () => new Promise<typeof PCR_TRUST>(() => {})
+    );
+    fixture.observe.mockReturnValueOnce(Promise.resolve(RELEASE_FAIL));
+    const dependencies = { ...fixture.dependencies, establishmentTimeoutMs: 200 };
+
+    await expect(
+      TransportV2Client.establish(
+        { apiUrl: API_URL, fetch: fixture.fetchImpl as typeof fetch },
+        dependencies
+      )
+    ).rejects.toThrow("session establishment timed out");
+    expect(fixture.attestation.requireTrustedPcr0).toHaveBeenCalledTimes(1);
+  });
+
   test("still runs the PCR0 gate for a static allowlist before decoding the server hello", async () => {
     const fixture = sessionFixture({}, ({ response }) => {
       response.server_hello = "invalid!";

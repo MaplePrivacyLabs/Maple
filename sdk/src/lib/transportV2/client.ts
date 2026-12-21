@@ -210,6 +210,17 @@ async function settleReleaseVerification(
   return result;
 }
 
+/** Rejects with the signal's reason once it aborts, or at once if it already has. */
+function rejectWhenAborted(signal: AbortSignal): Promise<never> {
+  return new Promise<never>((_, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+}
+
 /**
  * Waits for a session's required release verification and throws unless it
  * passed.
@@ -240,10 +251,10 @@ async function settleReleaseVerificationWithFallback(
   if (result.outcome === "pass") {
     return result;
   }
-  await legacyPcr0Gate();
-  // A legacy check that finishes after the deadline must not open a session;
-  // fail with the same timeout error the other deadline checks raise.
-  deadline.throwIfAborted();
+  // The legacy check must not run past the deadline or open a session after
+  // it; stop waiting the moment it passes, with the same timeout error the
+  // other deadline checks raise.
+  await Promise.race([legacyPcr0Gate(), rejectWhenAborted(deadline)]);
   console.warn(
     `release evidence: fallback environment=${result.environment} pcr0=${result.pcr0} ` +
       `category=${result.category} accepted by the signed PCR0 gate`
