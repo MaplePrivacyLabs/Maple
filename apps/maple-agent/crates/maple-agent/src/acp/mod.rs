@@ -528,7 +528,7 @@ impl AcpConnectionContext {
                 agent_client_protocol::Error::internal_error()
                     .data("The Maple ACP connection closed while loading models")
             ),
-            result = self.agent.available_model_ids() => result.map_err(internal_acp_error),
+            result = self.agent.available_acp_model_ids() => result.map_err(internal_acp_error),
             _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => Err(
                 agent_client_protocol::Error::internal_error()
                     .data("Maple model discovery timed out")

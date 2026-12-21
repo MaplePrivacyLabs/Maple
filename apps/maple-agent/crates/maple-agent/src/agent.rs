@@ -547,6 +547,7 @@ impl MapleAgentService {
                 questions: self.state.questions.clone(),
                 project_root: pending.runtime.project_root(),
                 model: pending.runtime.model.clone(),
+                explicit_model: pending.runtime.explicit_model.clone(),
             }))
         } else {
             None
@@ -919,8 +920,9 @@ impl AgentRuntimeHandle {
         });
         let project_root = resolve_project_root(request.project_root.as_deref(), &config)
             .map_err(|error| format!("Failed to resolve Agent Mode project root: {error}"))?;
-        let model = request
-            .model
+        let explicit_model = request.model;
+        let model = explicit_model
+            .clone()
             .unwrap_or_else(|| config.default_model.clone());
         let runtime = AgentRuntime::new(runtime::RuntimeParts {
             account_scope: self.account_scope.to_string(),
@@ -931,6 +933,7 @@ impl AgentRuntimeHandle {
             questions: self.service.state.questions.clone(),
             project_root: project_root.clone(),
             model: model.clone(),
+            explicit_model,
         });
         let status = runtime.desktop_status();
         // A crash can strand a task an ACP client created and never

@@ -80,6 +80,7 @@ pub(super) struct RuntimeParts {
     pub(super) questions: QuestionBroker,
     pub(super) project_root: PathBuf,
     pub(super) model: String,
+    pub(super) explicit_model: Option<String>,
 }
 
 /// How long a stopping runtime gives its external agents to end.
@@ -141,6 +142,10 @@ pub(super) struct AgentRuntime {
     project_root: Mutex<PathBuf>,
     /// The model new tasks start on.
     pub(super) model: String,
+    /// A model explicitly passed at runtime start (for example `MAPLE_MODEL`),
+    /// kept apart from `agent.defaults` so ACP never falls back to a desktop
+    /// model pick when the catalog is unavailable.
+    pub(super) explicit_model: Option<String>,
     /// Cancelled when the runtime stops; detached work ends with it.
     pub(super) lifetime: CancellationToken,
     /// The tasks whose sessions are loaded.
@@ -192,6 +197,7 @@ impl AgentRuntime {
             models,
             project_root: Mutex::new(parts.project_root),
             model: parts.model,
+            explicit_model: parts.explicit_model,
             lifetime,
             sessions: tokio::sync::Mutex::new(HashMap::new()),
             surfaces: Mutex::new(HashMap::new()),
@@ -1076,11 +1082,16 @@ impl AgentRuntime {
             Some(_) => self.switch_model(&session, row, model).await,
             None => {
                 // A task without messages starts as a new task on its model.
+                // ACP tasks start at the model's recommended default level
+                // instead of the desktop composer's saved New Task pick.
                 if row.message_count == 0 {
                     let recommended = self.recommended_level(&model).await;
-                    session
-                        .set_thinking_level(self.new_task_level(&model, recommended))
-                        .await;
+                    let level = if row.kind == TaskKind::Acp {
+                        recommended
+                    } else {
+                        self.new_task_level(&model, recommended)
+                    };
+                    session.set_thinking_level(level).await;
                 }
                 None
             }

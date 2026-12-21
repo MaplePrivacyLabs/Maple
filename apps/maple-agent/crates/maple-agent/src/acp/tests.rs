@@ -1255,6 +1255,125 @@ async fn session_setup_reports_every_models_reasoning_levels() {
     finish(serving).await;
 }
 
+/// `session/new` uses the catalog default model and that model's default
+/// thinking level rather than inheriting what the user last picked in the
+/// desktop New Task composer. Explicit ACP overrides still apply.
+#[tokio::test]
+async fn new_session_uses_catalog_default_model_and_thinking_ignoring_desktop_picks() {
+    let harness = Harness::new().await;
+    harness
+        .serve_catalog(json!({
+            "object": "list",
+            "data": [
+                {
+                    "id": "kimi-k3-1-pro",
+                    "reasoning": {"supported_efforts": ["low", "high", "max"], "default_effort": "max"}
+                },
+                {
+                    "id": "deepseek-v4-1-flash-1214",
+                    "reasoning": {"supported_efforts": ["low", "high", "max"], "default_effort": "high"}
+                },
+            ],
+            "aliases": [],
+            "defaults": {"agent": "deepseek-v4-1-flash-1214"},
+        }))
+        .await;
+
+    // Desktop user picked a different model and non-default effort on New Task.
+    harness
+        .handle
+        .set_thinking_level(None, "kimi-k3-1-pro", crate::agent::ThinkingLevel::Low)
+        .await
+        .unwrap();
+    assert_eq!(
+        harness.handle.available_model_ids().await.unwrap(),
+        ["kimi-k3-1-pro", "deepseek-v4-1-flash-1214"]
+    );
+
+    let project = harness.project.path().to_path_buf();
+    let (mut client, serving) = connect(&harness.handle, no_answers());
+    client.initialize(json!({})).await;
+
+    let option_value = |response: &Value, id: &str| -> String {
+        response["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|option| option["id"] == id)
+            .unwrap_or_else(|| panic!("missing {id} option: {response}"))["currentValue"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let first = client
+        .call("session/new", json!({"cwd": project, "mcpServers": []}))
+        .await;
+    let first_id = first["sessionId"].as_str().unwrap().to_string();
+    assert_eq!(option_value(&first, "model"), "deepseek-v4-1-flash-1214");
+    assert_eq!(
+        first["models"]["currentModelId"],
+        "deepseek-v4-1-flash-1214"
+    );
+    assert_eq!(option_value(&first, "thought_level"), "high");
+
+    harness.faux.push_text("First reply.");
+    client.prompt(&first_id, "Hello").await;
+    let first_request = harness.faux.requests().pop().unwrap();
+    assert_eq!(first_request.model.id, "deepseek-v4-1-flash-1214");
+    assert_eq!(
+        first_request.options.reasoning,
+        Some(crate::agent::ThinkingLevel::High)
+    );
+
+    // Even when the desktop New Task pick is on the default model itself, a
+    // new ACP session still starts at the model's recommended default level.
+    harness
+        .handle
+        .set_thinking_level(
+            None,
+            "deepseek-v4-1-flash-1214",
+            crate::agent::ThinkingLevel::Low,
+        )
+        .await
+        .unwrap();
+    let second = client
+        .call("session/new", json!({"cwd": project, "mcpServers": []}))
+        .await;
+    let second_id = second["sessionId"].as_str().unwrap().to_string();
+    assert_eq!(option_value(&second, "model"), "deepseek-v4-1-flash-1214");
+    assert_eq!(option_value(&second, "thought_level"), "high");
+
+    harness.faux.push_text("Second reply.");
+    client.prompt(&second_id, "Run at default").await;
+    let second_request = harness.faux.requests().pop().unwrap();
+    assert_eq!(second_request.model.id, "deepseek-v4-1-flash-1214");
+    assert_eq!(
+        second_request.options.reasoning,
+        Some(crate::agent::ThinkingLevel::High)
+    );
+
+    // Explicit ACP thinking selection on the session still takes effect.
+    let updated = client
+        .call(
+            "session/set_config_option",
+            json!({"sessionId": second_id, "configId": "thought_level", "value": "low"}),
+        )
+        .await;
+    assert_eq!(option_value(&updated, "thought_level"), "low");
+    harness.faux.push_text("Third reply.");
+    client.prompt(&second_id, "Run at low").await;
+    let third_request = harness.faux.requests().pop().unwrap();
+    assert_eq!(third_request.model.id, "deepseek-v4-1-flash-1214");
+    assert_eq!(
+        third_request.options.reasoning,
+        Some(crate::agent::ThinkingLevel::Low)
+    );
+
+    client.shutdown().await;
+    finish(serving).await;
+}
+
 /// A model picked elsewhere reaches the client with every option, the new
 /// model's thinking levels included: the update replaces the client's list.
 #[tokio::test]
