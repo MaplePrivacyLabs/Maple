@@ -169,7 +169,7 @@ provider calls, or Responses persistence. A Responses tool loop counts as one
 incoming request; this is not a provider-call, token, or concurrency limit.
 Retrieval, cancellation, models, and audio routes do not consume this bucket.
 
-The default is 100 admissions in a rolling 60-second window. The next request
+The default is 200 admissions in a rolling 60-second window. The next request
 starts a fixed 60-second cooldown; subsequent rejected requests do not extend
 it. Rejections carry logical HTTP 429, an OpenAI-shaped `rate_limit_exceeded`
 error, and integer `Retry-After` seconds rounded up from the remaining cooldown.
@@ -177,7 +177,7 @@ They do not carry the upstream `inference_capacity` or automatic-replay marker.
 Clients can inspect the header without a new SDK; this does not promise that
 every client automatically waits and retries.
 
-`INFERENCE_RATE_LIMIT_RPM` (1..1000, default 100) and
+`INFERENCE_RATE_LIMIT_RPM` (1..1000, default 200) and
 `INFERENCE_RATE_LIMIT_COOLDOWN_SECONDS` (1..3600, default 60) configure startup.
 Invalid values fail startup. At most 10,000 account buckets are retained.
 

@@ -43,7 +43,7 @@ test.skipIf(process.env.RUN_RATE_LIMIT_SMOKE !== "1")(
       });
     try {
       const started = Date.now();
-      for (let index = 0; index < 100; index += 1) {
+      for (let index = 0; index < 200; index += 1) {
         const request = requests[index % requests.length];
         // Responses is JWT-only; the other routes alternate keys and JWT.
         const fetcher =

@@ -1735,7 +1735,7 @@ mod tests {
                 "/v1/embeddings",
                 limits.inference.clone(),
                 Key::account(account),
-                100,
+                200,
                 "60",
                 true,
             ),
