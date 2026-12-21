@@ -22,7 +22,7 @@ const TEST_CLIENT_ID = process.env.VITE_TEST_CLIENT_ID;
 const API_URL = process.env.VITE_OPEN_SECRET_API_URL;
 // Live Chat Completions requires a paid account; Free accounts receive
 // `model_not_available_on_plan`.
-const CHAT_MODEL = process.env.VITE_TEST_CHAT_MODEL ?? "deepseek-v4-1-flash";
+const CHAT_MODEL = process.env.VITE_TEST_CHAT_MODEL ?? "deepseek-v4-1-flash-1214";
 const TTS_MODEL = process.env.VITE_TEST_TTS_MODEL ?? "voxtral-tts";
 
 if (!TEST_EMAIL || !TEST_PASSWORD || !TEST_CLIENT_ID || !API_URL) {

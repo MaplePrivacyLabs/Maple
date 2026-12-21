@@ -763,6 +763,15 @@ impl ModelConfigEntry {
         self
     }
 
+    /// Keep a model out of `/v1/models` and `/v1/models/catalog` while retaining
+    /// its internal metadata for Auto-tier fallback routing.
+    const fn unlisted_internal_fallback(mut self) -> Self {
+        self.listed = false;
+        self.api_listed = false;
+        self.available_in_agent = false;
+        self
+    }
+
     /// Maximum output tokens a single request can generate (including
     /// reasoning). Defaults to the context window when vLLM sets no separate
     /// output cap, and uses the model's generation cap when one is configured.
@@ -898,6 +907,20 @@ impl ModelPlan {
     }
 }
 
+/// Unlisted retired model IDs that transparently redirect to their current
+/// replacements across `/v1/chat/completions`, `/v1/responses`, plan checks,
+/// and model capabilities while staying omitted from `/v1/models` and
+/// `/v1/models/catalog`.
+pub(crate) fn deprecated_model_alias_target(model: &str) -> Option<&'static str> {
+    match model {
+        DEEPSEEK_V4_1_FLASH_MODEL_ID => Some(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID),
+        DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID => {
+            Some(DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID)
+        }
+        _ => None,
+    }
+}
+
 impl ModelAliasTargets {
     /// Fixed alias targets for the account plan. Resolving an alias does not
     /// grant access to its target model.
@@ -909,13 +932,7 @@ impl ModelAliasTargets {
     }
 
     pub(crate) fn resolve(self, model: &str) -> &str {
-        match model {
-            AUTO_QUICK_MODEL_ID => self.quick,
-            AUTO_POWERFUL_MODEL_ID => self.powerful,
-            AUTO_UTILITY_MODEL_ID => self.utility,
-            AUTO_VISION_MODEL_ID => self.vision,
-            _ => model,
-        }
+        self.target_for(model).unwrap_or(model)
     }
 
     fn target_for(self, alias: &str) -> Option<&'static str> {
@@ -924,7 +941,7 @@ impl ModelAliasTargets {
             AUTO_POWERFUL_MODEL_ID => Some(self.powerful),
             AUTO_UTILITY_MODEL_ID => Some(self.utility),
             AUTO_VISION_MODEL_ID => Some(self.vision),
-            _ => None,
+            other => deprecated_model_alias_target(other),
         }
     }
 }
@@ -1306,6 +1323,10 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
         Some("552B"),
         Some("16B"),
     )),
+    // Shared Tinfoil DeepSeek V4.1 Flash is retired from direct public selection
+    // (external callers are aliased to dedicated `deepseek-v4-1-flash-1214`),
+    // while kept unlisted for internal Auto-tier fallback (`auto:quick`,
+    // `auto:utility`, `auto:vision`) if dedicated i03 capacity is unavailable.
     ModelConfigEntry::new(
         DEEPSEEK_V4_1_FLASH_MODEL_ID,
         "DeepSeek V4.1 Flash",
@@ -1314,42 +1335,15 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
         ModelAccessTier::Free,
         ModelCapabilities::chat(true, true),
         &[],
-        true,
-        true,
         false,
+        true,
+        true,
         65,
         1_048_576,
         DEEPSEEK_V4_1_FLASH_RESPONSES_MODEL_CONFIG,
     )
+    .unlisted_internal_fallback()
     .with_reasoning(DEEPSEEK_V4_1_FLASH_REASONING)
-    .in_group(ModelGroup::Fast)
-    .with_catalog_metadata(ModelCatalogMetadata::new(
-        &["text", "image"],
-        &["text"],
-        Some("552B"),
-        Some("16B"),
-    )),
-    // Dealign's pinned 1017 derivative retains the base architecture, tokenizer,
-    // recommended sampling and reasoning protocol. Model card and revision:
-    // https://huggingface.co/dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-FP8/tree/c19ca5ca4eaeb79d29fdf08aea8327da95b1116a
-    ModelConfigEntry::new(
-        DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
-        "DeepSeek V4.1 Flash Uncensored",
-        "DeepSeek Uncensored",
-        "Dealign's uncensored DeepSeek 1017 reasoning and tool-use model.",
-        ModelAccessTier::Pro,
-        ModelCapabilities::chat(true, true),
-        &["Popular"],
-        true,
-        true,
-        false,
-        66,
-        1_048_576,
-        DEEPSEEK_V4_1_FLASH_RESPONSES_MODEL_CONFIG,
-    )
-    .with_reasoning(DEEPSEEK_V4_1_FLASH_REASONING)
-    .in_group(ModelGroup::Uncensored)
-    .with_catalog_provider("maple", DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID)
     .with_catalog_metadata(ModelCatalogMetadata::new(
         &["text", "image"],
         &["text"],
@@ -1357,19 +1351,21 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
         Some("16B"),
     )),
     // Ben's abliterated DeepSeek V4.1 Flash 1214 on hardened Gen-2 single-use DEP4 i04.
+    // Replaces retired `deepseek-v4-1-flash-1017-uncensored` (which transparently
+    // aliases here while draining legacy i01).
     // https://huggingface.co/benthecarman/DeepSeek-V4.1-Flash-1214-uncensored/tree/3f350fa866b86e1d97dec027dd6573c1be341bee
     ModelConfigEntry::new(
         DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
         "DeepSeek V4.1 Flash 1214 Uncensored",
         "DeepSeek 1214 Uncensored",
-        "Experimental: Ben's uncensored DeepSeek 1214 multimodal reasoning and parallel tool-use model.",
+        "Ben's uncensored DeepSeek 1214 multimodal reasoning and parallel tool-use model.",
         ModelAccessTier::Pro,
         ModelCapabilities::chat(true, true),
-        &["Experimental"],
+        &["New"],
         true,
         true,
         false,
-        68,
+        66,
         1_048_576,
         DEEPSEEK_V4_1_FLASH_RESPONSES_MODEL_CONFIG,
     )
@@ -1479,6 +1475,14 @@ pub(crate) fn enabled_api_completion_model_ids() -> impl Iterator<Item = &'stati
     MODEL_CONFIGS
         .iter()
         .filter(|entry| entry.api_listed && entry.enabled && entry.capabilities.chat)
+        .map(|entry| entry.id)
+}
+
+#[cfg(test)]
+pub(crate) fn enabled_routable_completion_model_ids() -> impl Iterator<Item = &'static str> {
+    MODEL_CONFIGS
+        .iter()
+        .filter(|entry| entry.enabled && entry.capabilities.chat)
         .map(|entry| entry.id)
 }
 
@@ -1655,7 +1659,8 @@ mod tests {
 
     #[test]
     fn uncensored_catalog_is_visible_on_every_plan_with_pro_access() {
-        let id = DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID;
+        let id = DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID;
+        let retired = DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID;
         for plan in [ModelPlan::Free, ModelPlan::Paid] {
             let catalog = model_catalog_response(plan);
             let derivative = catalog_model(&catalog, id);
@@ -1663,18 +1668,25 @@ mod tests {
             assert_eq!(derivative["provider_id"], id);
             assert_eq!(derivative["context_window"], 1_048_576);
             assert_eq!(derivative["access"], "pro");
-            assert_eq!(derivative["badges"], json!(["Popular"]));
+            assert_eq!(derivative["badges"], json!(["New"]));
             assert_eq!(catalog["defaults"]["quick"], AUTO_QUICK_MODEL_ID);
             assert_eq!(catalog["defaults"]["powerful"], AUTO_POWERFUL_MODEL_ID);
-            assert!(has_model(&catalog, DEEPSEEK_V4_1_FLASH_MODEL_ID));
+            assert!(has_model(&catalog, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID));
+            assert!(!has_model(&catalog, DEEPSEEK_V4_1_FLASH_MODEL_ID));
+            assert!(!has_model(&catalog, retired));
         }
 
         let models = openai_models_response();
         assert_eq!(catalog_model(&models, id)["access"], "pro");
-        assert!(has_model(&models, DEEPSEEK_V4_1_FLASH_MODEL_ID));
+        assert!(has_model(&models, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID));
+        assert!(!has_model(&models, DEEPSEEK_V4_1_FLASH_MODEL_ID));
+        assert!(!has_model(&models, retired));
         assert_eq!(resolve_public_model_id(id), Some(id));
+        assert_eq!(resolve_public_model_id(retired), Some(id));
         assert!(!ModelPlan::Free.allows_model(id));
         assert!(ModelPlan::Paid.allows_model(id));
+        assert!(!ModelPlan::Free.allows_model(retired));
+        assert!(ModelPlan::Paid.allows_model(retired));
     }
 
     /// `model_config` falls back to a prefix match, and one catalog id can
@@ -1768,13 +1780,6 @@ mod tests {
             (INKLING_2_SMALL_UNCENSORED_MODEL_ID, 1.0, 1.0, None, None),
             ("deepseek-v4-1-flash", 1.0, 1.0, None, None),
             (DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, 1.0, 1.0, None, None),
-            (
-                DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
-                1.0,
-                1.0,
-                None,
-                None,
-            ),
             (
                 DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
                 1.0,
@@ -1966,7 +1971,19 @@ mod tests {
         assert_eq!(resolve_public_model_id("deepseek-v4-flash"), None);
         assert_eq!(
             resolve_public_model_id("deepseek-v4-1-flash"),
-            Some("deepseek-v4-1-flash")
+            Some(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID)
+        );
+        assert_eq!(
+            resolve_public_model_id(DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID),
+            Some(DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID)
+        );
+        assert_eq!(
+            resolve_public_model_id(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID),
+            Some(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID)
+        );
+        assert_eq!(
+            resolve_public_model_id(DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID),
+            Some(DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID)
         );
         assert_eq!(resolve_public_model_id("unknown-model"), None);
     }
@@ -2089,9 +2106,9 @@ mod tests {
         for (id, group) in [
             (GLM_5_3_MODEL_ID, "capable"),
             (KIMI_K3_1_PRO_MODEL_ID, "capable"),
-            (DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID, "uncensored"),
             (DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID, "uncensored"),
-            (DEEPSEEK_V4_1_FLASH_MODEL_ID, "fast"),
+            (INKLING_2_SMALL_UNCENSORED_MODEL_ID, "uncensored"),
+            (DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, "fast"),
         ] {
             assert_eq!(catalog_model(&catalog, id)["group"], group, "{id}");
         }
@@ -2158,7 +2175,7 @@ mod tests {
                 KIMI_K3_1_PRO_MODEL_ID,
                 GLM_5_3_MODEL_ID,
                 GLM_5_3_FLASH_MODEL_ID,
-                DEEPSEEK_V4_1_FLASH_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
             ] {
                 assert_eq!(
                     targets.resolve(model),
@@ -2166,6 +2183,16 @@ mod tests {
                     "explicit model changed for plan={plan:?}"
                 );
             }
+            assert_eq!(
+                targets.resolve(DEEPSEEK_V4_1_FLASH_MODEL_ID),
+                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+                "retired 1017 stock alias changed for plan={plan:?}"
+            );
+            assert_eq!(
+                targets.resolve(DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID),
+                DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
+                "retired 1017 uncensored alias changed for plan={plan:?}"
+            );
         }
     }
 
@@ -2376,22 +2403,50 @@ mod tests {
     }
 
     #[test]
-    fn test_catalog_adds_deepseek_v4_1_flash_through_tinfoil_with_image_and_1m_context() {
-        let catalog = model_catalog_response(ModelPlan::Paid);
-        let deepseek = catalog_model(&catalog, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+    fn test_retired_1017_deepseek_models_are_unlisted_and_alias_to_1214() {
+        for catalog in [
+            model_catalog_response(ModelPlan::Free),
+            model_catalog_response(ModelPlan::Paid),
+            openai_models_response(),
+        ] {
+            assert!(!has_model(&catalog, DEEPSEEK_V4_1_FLASH_MODEL_ID));
+            assert!(!has_model(
+                &catalog,
+                DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID
+            ));
+            assert!(!has_model(&catalog, "deepseek-v4-flash"));
+            assert!(has_model(&catalog, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID));
+            assert!(has_model(
+                &catalog,
+                DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID
+            ));
+        }
 
-        assert_eq!(deepseek["provider"], "tinfoil");
-        assert_eq!(deepseek["provider_id"], DEEPSEEK_V4_1_FLASH_MODEL_ID);
-        assert_eq!(deepseek["display_name"], "DeepSeek V4.1 Flash");
-        assert_eq!(deepseek["access"], "free");
-        assert_eq!(deepseek["context_window"], 1_048_576);
-        assert_eq!(deepseek["input_modalities"], json!(["text", "image"]));
-        assert_eq!(deepseek["output_modalities"], json!(["text"]));
-        assert_eq!(deepseek["capabilities"]["vision"], true);
-        assert_eq!(deepseek["capabilities"]["reasoning"], true);
-        assert_eq!(deepseek["capabilities"]["tool_use"], true);
-        assert_eq!(deepseek["tasks"], json!(["generate", "vision"]));
-        assert!(!has_model(&catalog, "deepseek-v4-flash"));
+        // Retired 1017 stock ID remains in MODEL_CONFIGS only as an unlisted
+        // internal fallback so Auto-tier metadata and reasoning intersection stay
+        // intact when dedicated i03 capacity is unavailable.
+        let fallback = model_entry(DEEPSEEK_V4_1_FLASH_MODEL_ID).expect("internal fallback");
+        assert!(!fallback.listed);
+        assert!(!fallback.api_listed);
+        assert!(!fallback.available_in_agent);
+        assert!(fallback.enabled);
+        assert!(fallback.deprecated);
+        assert_eq!(fallback.config.context_window, 1_048_576);
+        assert!(model_reasoning(DEEPSEEK_V4_1_FLASH_MODEL_ID).is_some());
+        assert!(model_entry(DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID).is_none());
+
+        assert_eq!(
+            deprecated_model_alias_target(DEEPSEEK_V4_1_FLASH_MODEL_ID),
+            Some(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID)
+        );
+        assert_eq!(
+            deprecated_model_alias_target(DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID),
+            Some(DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID)
+        );
+        assert_eq!(
+            deprecated_model_alias_target("deepseek-v4-1-flash-1017"),
+            None
+        );
     }
 
     #[test]
@@ -2401,7 +2456,8 @@ mod tests {
 
         for model in [
             "kimi-k3-1-pro",
-            "deepseek-v4-1-flash",
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+            DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
             GLM_5_3_FLASH_MODEL_ID,
             QUICK_MODEL_ID,
         ] {
@@ -2445,10 +2501,10 @@ mod tests {
     fn test_new_badges_match_the_currently_launched_models() {
         let expected = vec![
             DEEPSEEK_V4_1_FLASH_1214_MODEL_ID.to_string(),
+            DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID.to_string(),
             INKLING_2_SMALL_MODEL_ID.to_string(),
             INKLING_2_SMALL_UNCENSORED_MODEL_ID.to_string(),
         ];
-        let expected_experimental = vec![DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID.to_string()];
 
         assert_eq!(
             model_ids_with_badge(&model_catalog_response(ModelPlan::Free), "New"),
@@ -2458,14 +2514,11 @@ mod tests {
             model_ids_with_badge(&openai_models_response(), "New"),
             expected
         );
-        assert_eq!(
-            model_ids_with_badge(&model_catalog_response(ModelPlan::Free), "Experimental"),
-            expected_experimental
+        assert!(
+            model_ids_with_badge(&model_catalog_response(ModelPlan::Free), "Experimental")
+                .is_empty()
         );
-        assert_eq!(
-            model_ids_with_badge(&openai_models_response(), "Experimental"),
-            expected_experimental
-        );
+        assert!(model_ids_with_badge(&openai_models_response(), "Experimental").is_empty());
         assert!(
             model_ids_with_badge(&model_catalog_response(ModelPlan::Free), "Reasoning").is_empty()
         );
@@ -2474,11 +2527,12 @@ mod tests {
         let paid_catalog = model_catalog_response(ModelPlan::Paid);
         let ds1214_unc = catalog_model(&paid_catalog, DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID);
         assert_eq!(ds1214_unc["group"], "uncensored");
-        assert_eq!(ds1214_unc["badges"], json!(["Experimental"]));
-        assert!(ds1214_unc["description"]
+        assert_eq!(ds1214_unc["badges"], json!(["New"]));
+        assert!(!ds1214_unc["description"]
             .as_str()
             .unwrap()
             .contains("Experimental"));
+        assert_eq!(ds1214_unc["sort_order"], 66);
         assert_eq!(ds1214_unc["context_window"], 1_048_576);
         assert_eq!(
             ds1214_unc["max_completion_tokens"],
@@ -2549,11 +2603,15 @@ mod tests {
         assert_eq!(kimi["tasks"], json!(["generate", "vision"]));
 
         assert!(!has_model(&catalog, "deepseek-v4-flash"));
+        assert!(!has_model(&catalog, DEEPSEEK_V4_1_FLASH_MODEL_ID));
 
-        let deepseek_v41 = catalog_model(&catalog, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+        let deepseek_v41 = catalog_model(&catalog, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID);
         assert_eq!(deepseek_v41["access"], "free");
-        assert_eq!(deepseek_v41["provider_id"], DEEPSEEK_V4_1_FLASH_MODEL_ID);
-        assert_eq!(deepseek_v41["display_name"], "DeepSeek V4.1 Flash");
+        assert_eq!(
+            deepseek_v41["provider_id"],
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
+        );
+        assert_eq!(deepseek_v41["display_name"], "DeepSeek V4.1 Flash 1214");
         assert_eq!(deepseek_v41["context_window"], 1_048_576);
         assert_eq!(deepseek_v41["input_modalities"], json!(["text", "image"]));
         assert_eq!(deepseek_v41["output_modalities"], json!(["text"]));
@@ -2580,7 +2638,7 @@ mod tests {
             Option<&'static [&'static str]>,
             Option<&'static str>,
         );
-        let expected: [Expected; 13] = [
+        let expected: [Expected; 12] = [
             (
                 "gpt-oss-120b",
                 true,
@@ -2646,13 +2704,6 @@ mod tests {
                 Some("high"),
             ),
             (
-                DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
-                false,
-                true,
-                Some(&["max", "xhigh", "high", "low"]),
-                Some("high"),
-            ),
-            (
                 DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
                 false,
                 true,
@@ -2670,13 +2721,25 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|listed| listed["id"] == model)
-                .expect("listed model");
+                .find(|listed| listed["id"] == model);
             assert!(
                 entry.config.max_completion_tokens > 0
                     && entry.config.max_completion_tokens <= entry.config.context_window,
                 "{model}"
             );
+            if !entry.api_listed {
+                assert!(
+                    listed.is_none(),
+                    "unlisted fallback {model} must stay hidden"
+                );
+                if let Some(reasoning) = entry.config.reasoning {
+                    assert!(entry.capabilities.reasoning, "{model}");
+                    assert_eq!(reasoning.mandatory, mandatory, "{model}");
+                    assert_eq!(reasoning.default_enabled, default_enabled, "{model}");
+                }
+                continue;
+            }
+            let listed = listed.expect("listed model");
             assert_eq!(
                 listed["max_completion_tokens"],
                 json!(entry.config.max_completion_tokens),
@@ -2846,57 +2909,67 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_catalog_lists_only_the_canonical_public_model() {
+    fn deepseek_catalog_lists_only_the_1214_public_models() {
         for catalog in [
             model_catalog_response(ModelPlan::Free),
             model_catalog_response(ModelPlan::Paid),
             openai_models_response(),
         ] {
-            assert!(has_model(&catalog, DEEPSEEK_V4_1_FLASH_MODEL_ID));
+            assert!(has_model(&catalog, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID));
+            assert!(has_model(
+                &catalog,
+                DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID
+            ));
+            assert!(!has_model(&catalog, DEEPSEEK_V4_1_FLASH_MODEL_ID));
+            assert!(!has_model(
+                &catalog,
+                DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID
+            ));
             assert!(!has_model(&catalog, "deepseek-v4-1-flash-1017"));
-            assert_eq!(
-                catalog["data"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|entry| entry["id"] == DEEPSEEK_V4_1_FLASH_MODEL_ID)
-                    .count(),
-                1
-            );
             assert_eq!(
                 model_ids_with_badge(&catalog, "New"),
                 vec![
                     DEEPSEEK_V4_1_FLASH_1214_MODEL_ID.to_string(),
+                    DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID.to_string(),
                     INKLING_2_SMALL_MODEL_ID.to_string(),
                     INKLING_2_SMALL_UNCENSORED_MODEL_ID.to_string(),
                 ]
             );
-            assert_eq!(
-                model_ids_with_badge(&catalog, "Experimental"),
-                vec![DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID.to_string()]
-            );
+            assert!(model_ids_with_badge(&catalog, "Experimental").is_empty());
         }
     }
 
     #[test]
-    fn deepseek_has_one_public_identity_without_a_checkpoint_alias() {
+    fn retired_1017_ids_alias_to_1214_while_unknown_checkpoint_ids_stay_rejected() {
         assert_eq!(
             resolve_public_model_id(DEEPSEEK_V4_1_FLASH_MODEL_ID),
-            Some(DEEPSEEK_V4_1_FLASH_MODEL_ID)
+            Some(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID)
+        );
+        assert_eq!(
+            resolve_public_model_id(DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID),
+            Some(DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID)
         );
         for retired in ["deepseek-v4-1-flash-1017", "deepseek-v4-1-flash-1017-extra"] {
             assert_eq!(resolve_public_model_id(retired), None);
             assert!(!enabled_api_completion_model_ids().any(|model| model == retired));
         }
+        assert!(enabled_api_completion_model_ids()
+            .any(|model| model == DEEPSEEK_V4_1_FLASH_1214_MODEL_ID));
+        assert!(enabled_api_completion_model_ids()
+            .any(|model| model == DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID));
         assert!(
-            enabled_api_completion_model_ids().any(|model| model == DEEPSEEK_V4_1_FLASH_MODEL_ID)
+            !enabled_api_completion_model_ids().any(|model| model == DEEPSEEK_V4_1_FLASH_MODEL_ID)
         );
+        assert!(!enabled_api_completion_model_ids()
+            .any(|model| model == DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID));
+        assert!(enabled_routable_completion_model_ids()
+            .any(|model| model == DEEPSEEK_V4_1_FLASH_MODEL_ID));
+        assert!(!enabled_routable_completion_model_ids()
+            .any(|model| model == DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID));
         assert!(ModelPlan::Free.allows_model(DEEPSEEK_V4_1_FLASH_MODEL_ID));
         assert!(ModelPlan::Paid.allows_model(DEEPSEEK_V4_1_FLASH_MODEL_ID));
-        let catalog = model_catalog_response(ModelPlan::Paid);
-        let deepseek = catalog_model(&catalog, DEEPSEEK_V4_1_FLASH_MODEL_ID);
-        assert_eq!(deepseek["provider_id"], DEEPSEEK_V4_1_FLASH_MODEL_ID);
-        assert_eq!(deepseek["display_name"], "DeepSeek V4.1 Flash");
+        assert!(!ModelPlan::Free.allows_model(DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID));
+        assert!(ModelPlan::Paid.allows_model(DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID));
     }
 
     #[test]
