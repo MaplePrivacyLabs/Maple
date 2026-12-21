@@ -69,7 +69,7 @@ settings-filter-placeholder = Filter settings…
 settings-filter-empty = No matching sections.
 # Hidden filter terms per section: former page names and the controls that moved there. Comma-separated, matched as plain substrings.
 settings-keywords-general = defaults, language, notifications, vim, voice, speech, agent instructions, system prompt, command line, cli, maple-agent
-settings-keywords-appearance = theme, appearance, auto, dark, light, system, cloud, graphite, dracula, carbon, titanium, mecha, patina, steel, olive, enamel, gilded, motion, font, text size, tool details, summaries
+settings-keywords-appearance = theme, appearance, auto, dark, light, system, cloud, graphite, dracula, carbon, titanium, mecha, patina, steel, olive, enamel, gilded, motion, font, text size, tool details, summaries, christmas
 settings-keywords-shortcuts = keyboard, bindings, hotkeys
 settings-keywords-integrations = mcp, servers, coding agents, computer use, custom server
 settings-keywords-tools = web, python, terminal, shell, files, read, write, edit, search
@@ -113,6 +113,7 @@ settings-theme-label-mecha = Mecha
 settings-theme-label-dracula = Dracula
 settings-theme-label-carbon = Carbon
 settings-theme-label-titanium = Titanium
+settings-theme-label-christmas = Christmas
 settings-theme-label-patina = Patina
 settings-theme-label-steel = Steel
 settings-theme-label-olive = Olive
