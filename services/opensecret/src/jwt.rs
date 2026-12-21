@@ -4,7 +4,7 @@ use crate::auth_sessions::{
     MANAGED_HOST_ACCESS_MAX_SECS,
 };
 use crate::aws_credentials::AwsCredentialManager;
-use crate::encrypt::generate_random_bytes_from_enclave;
+use crate::encrypt::generate_random_enclave;
 use crate::models::auth_sessions::{NewAuthSessionRow, UserSessionIssuanceGuard};
 use crate::transport_v2::account::{AccountAuth, AccountDiagnostic};
 use crate::Error;
@@ -1123,24 +1123,10 @@ pub async fn generate_jwt_secret(
     aws_credential_manager: Arc<tokio::sync::RwLock<Option<AwsCredentialManager>>>,
 ) -> Result<Vec<u8>, Error> {
     tracing::info!("Generating new JWT secret");
-    if let Some(cred_manager) = aws_credential_manager.read().await.as_ref().cloned() {
-        let aws_creds = cred_manager
-            .get_credentials()
-            .await
-            .expect("should have creds");
-
-        generate_random_bytes_from_enclave(
-            &aws_creds.region,
-            &aws_creds.access_key_id,
-            &aws_creds.secret_access_key,
-            &aws_creds.token,
-            32,
-        )
+    generate_random_enclave::<32>(aws_credential_manager)
         .await
+        .map(|bytes| bytes.to_vec())
         .map_err(|e| Error::EncryptionError(e.to_string()))
-    } else {
-        Ok(crate::encrypt::generate_random::<32>().to_vec())
-    }
 }
 
 /// The bearer token the Transport V2 gateway decrypted from the request

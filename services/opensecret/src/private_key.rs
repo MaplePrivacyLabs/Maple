@@ -7,6 +7,7 @@ use bitcoin::{
 use secp256k1::SecretKey;
 use std::{str::FromStr, sync::Arc};
 use tracing::error;
+use zeroize::Zeroizing;
 
 use crate::{
     aws_credentials::AwsCredentialManager, encrypt::generate_random_enclave,
@@ -24,10 +25,17 @@ pub async fn generate_twelve_word_seed(
 ) -> Result<Mnemonic, Error> {
     // the bip39 library supports 12. 15, 18, 21, and 24 word mnemonics
     // we only support 12 words, which is 16 bytes of entropy
-    let random_bytes: [u8; 16] = generate_random_enclave::<16>(aws_credential_manager).await;
+    let random_bytes = Zeroizing::new(
+        generate_random_enclave::<16>(aws_credential_manager)
+            .await
+            .map_err(|e| {
+                error!("Failed to generate seed entropy: {}", e);
+                Error::PrivateKeyGenerationFailure
+            })?,
+    );
 
     let mnemonic =
-        Mnemonic::from_entropy(&random_bytes).map_err(|_| Error::PrivateKeyGenerationFailure)?;
+        Mnemonic::from_entropy(&*random_bytes).map_err(|_| Error::PrivateKeyGenerationFailure)?;
     Ok(mnemonic)
 }
 

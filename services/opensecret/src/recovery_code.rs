@@ -1,5 +1,5 @@
 use crate::aws_credentials::AwsCredentialManager;
-use crate::encrypt::{generate_random, generate_random_enclave};
+use crate::encrypt::{generate_random, generate_random_enclave, EncryptError};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -32,14 +32,16 @@ pub struct RecoveryCode {
 }
 
 impl RecoveryCode {
-    pub async fn generate(credentials: Option<Arc<RwLock<Option<AwsCredentialManager>>>>) -> Self {
+    pub async fn generate(
+        credentials: Option<Arc<RwLock<Option<AwsCredentialManager>>>>,
+    ) -> Result<Self, EncryptError> {
         let secret = match credentials {
-            Some(creds) => generate_random_enclave::<32>(creds).await,
+            Some(creds) => generate_random_enclave::<32>(creds).await?,
             None => generate_random::<32>(),
         };
-        Self {
+        Ok(Self {
             secret: Zeroizing::new(secret),
-        }
+        })
     }
 
     /// Parses a user-submitted code, rejecting malformed input before any
@@ -281,7 +283,7 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_code_generate_roundtrip() {
-        let code = RecoveryCode::generate(None).await;
+        let code = RecoveryCode::generate(None).await.expect("generate code");
         let displayed = code.display();
         let parsed = RecoveryCode::parse(&displayed).unwrap();
         assert_eq!(*code.secret_bytes(), *parsed.secret_bytes());

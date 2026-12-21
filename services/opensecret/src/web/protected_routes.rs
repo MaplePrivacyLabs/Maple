@@ -1242,7 +1242,12 @@ pub async fn create_api_key(
 
     // Generate a random UUID for the API key
     let random_bytes: [u8; 16] =
-        crate::encrypt::generate_random_enclave::<16>(data.aws_credential_manager.clone()).await;
+        crate::encrypt::generate_random_enclave::<16>(data.aws_credential_manager.clone())
+            .await
+            .map_err(|e| {
+                error!("Failed to generate API key entropy: {}", e);
+                ApiError::ServiceUnavailable
+            })?;
     let api_key_uuid = Uuid::from_bytes(random_bytes);
 
     // Hash the UUID string (with dashes) using SHA-256
@@ -1495,7 +1500,12 @@ pub async fn enroll_recovery(
         return Err(ApiError::Conflict);
     }
 
-    let code = RecoveryCode::generate(Some(data.aws_credential_manager.clone())).await;
+    let code = RecoveryCode::generate(Some(data.aws_credential_manager.clone()))
+        .await
+        .map_err(|e| {
+            error!("Failed to generate recovery code entropy: {}", e);
+            ApiError::ServiceUnavailable
+        })?;
 
     // Seals the wrap over the enrolled seed and verifies it byte-for-byte
     // before any database work. A sealing failure is an enclave-internal
@@ -1555,7 +1565,12 @@ pub async fn rotate_recovery(
         })?
         .ok_or(ApiError::BadRequest)?;
 
-    let code = RecoveryCode::generate(Some(data.aws_credential_manager.clone())).await;
+    let code = RecoveryCode::generate(Some(data.aws_credential_manager.clone()))
+        .await
+        .map_err(|e| {
+            error!("Failed to generate recovery code entropy: {}", e);
+            ApiError::ServiceUnavailable
+        })?;
 
     // Seals and verifies the replacement wrap byte-for-byte before any
     // database work.

@@ -6,13 +6,23 @@ use aes_gcm::{
     Aes256Gcm, Nonce as GcmNonce,
 };
 use aes_siv::{Aes256SivAead, Nonce as SivNonce};
+use aws_nitro_enclaves_nsm_api::{
+    api::{Request as NsmRequest, Response as NsmResponse},
+    driver::{nsm_exit, nsm_init, nsm_process_request},
+};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use hkdf::Hkdf;
 use secp256k1::SecretKey;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256, Sha512};
-use std::{process::Command, sync::Arc};
+use std::{
+    process::Command,
+    sync::{Arc, LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::aws_credentials::AwsCredentialManager;
 
@@ -34,6 +44,8 @@ pub enum EncryptError {
     DeserializationFailed(String),
     #[error("Key derivation failed")]
     KeyDerivationFailed,
+    #[error("Entropy generation failed: {0}")]
+    EntropyError(String),
 }
 
 pub async fn encrypt_with_key(encryption_key: &SecretKey, bytes: &[u8]) -> Vec<u8> {
@@ -502,35 +514,335 @@ pub fn create_new_encryption_key(
     parse_kmstool_genkey(&output_str)
 }
 
+const ENCLAVE_RNG_INFO: &[u8] = b"opensecret-enclave-rng-v1";
+const ENCLAVE_RNG_MIX_INFO: &[u8] = b"opensecret-enclave-rng-mix-v1";
+const ENCLAVE_RNG_MAX_OUTPUT_BYTES: usize = 4096;
+const NSM_RESEED_INTERVAL: Duration = Duration::from_secs(300);
+const NSM_RESEED_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+const NSM_RESEED_BYTES: usize = 64 * 1024;
+const NSM_RANDOM_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_NSM_RANDOM_CONCURRENCY: usize = 2;
+const KMSTOOL_GENRANDOM_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_KMSTOOL_GENRANDOM_CONCURRENCY: usize = 4;
+
+struct EnclaveRngState {
+    key: Zeroizing<[u8; 32]>,
+    counter: u64,
+    nsm_seeded: bool,
+    bytes_since_nsm_reseed: usize,
+    last_nsm_reseed: Option<Instant>,
+    next_reseed_attempt_after: Option<Instant>,
+}
+
+impl Default for EnclaveRngState {
+    fn default() -> Self {
+        Self {
+            key: Zeroizing::new([0u8; 32]),
+            counter: 0,
+            nsm_seeded: false,
+            bytes_since_nsm_reseed: 0,
+            last_nsm_reseed: None,
+            next_reseed_attempt_after: None,
+        }
+    }
+}
+
+/// Fast-key-erasure HKDF-SHA256 CSPRNG that mixes OS `getrandom` on every draw
+/// with mandatory Nitro Security Module (`Request::GetRandom`) hardware entropy
+/// in enclave mode and optional boot-time KMS HSM entropy.
+struct EnclaveRng {
+    state: Mutex<EnclaveRngState>,
+    reseed_lock: tokio::sync::Mutex<()>,
+}
+
+impl EnclaveRng {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(EnclaveRngState::default()),
+            reseed_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn needs_nsm_reseed(state: &EnclaveRngState, now: Instant) -> bool {
+        if !state.nsm_seeded {
+            return true;
+        }
+        if state
+            .next_reseed_attempt_after
+            .is_some_and(|retry_after| now < retry_after)
+        {
+            return false;
+        }
+        state.bytes_since_nsm_reseed >= NSM_RESEED_BYTES
+            || state
+                .last_nsm_reseed
+                .is_none_or(|last| now.saturating_duration_since(last) >= NSM_RESEED_INTERVAL)
+    }
+
+    /// Mixes additional high-entropy bytes (such as boot-time KMS `GenerateRandom`
+    /// output) into the CSPRNG key using HKDF-SHA256.
+    fn mix_external_entropy(&self, external: &[u8]) -> Result<(), EncryptError> {
+        if external.is_empty() {
+            return Ok(());
+        }
+        let mut os_entropy = Zeroizing::new([0u8; 32]);
+        getrandom::getrandom(&mut *os_entropy)
+            .map_err(|e| EncryptError::EntropyError(format!("OS getrandom failed: {e}")))?;
+
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| EncryptError::EntropyError("Enclave RNG lock poisoned".to_string()))?;
+
+        let mut ikm = Zeroizing::new(Vec::with_capacity(
+            os_entropy.len() + external.len() + std::mem::size_of::<u64>(),
+        ));
+        ikm.extend_from_slice(&*os_entropy);
+        ikm.extend_from_slice(external);
+        ikm.extend_from_slice(&state.counter.to_le_bytes());
+
+        let hkdf = Hkdf::<Sha256>::new(Some(&*state.key), &ikm);
+        let mut next_key = Zeroizing::new([0u8; 32]);
+        hkdf.expand(ENCLAVE_RNG_MIX_INFO, &mut *next_key)
+            .map_err(|_| EncryptError::KeyDerivationFailed)?;
+        state.key = next_key;
+        state.counter = state.counter.wrapping_add(1);
+        Ok(())
+    }
+
+    async fn fill_bytes_with_source<const LENGTH: usize, F, Fut>(
+        &self,
+        require_nsm: bool,
+        fetch_nsm: F,
+    ) -> Result<[u8; LENGTH], EncryptError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Zeroizing<[u8; 32]>, EncryptError>>,
+    {
+        if LENGTH > ENCLAVE_RNG_MAX_OUTPUT_BYTES {
+            return Err(EncryptError::EntropyError(format!(
+                "Requested random length {LENGTH} exceeds maximum {ENCLAVE_RNG_MAX_OUTPUT_BYTES}"
+            )));
+        }
+
+        let mut os_entropy = Zeroizing::new([0u8; 32]);
+        getrandom::getrandom(&mut *os_entropy)
+            .map_err(|e| EncryptError::EntropyError(format!("OS getrandom failed: {e}")))?;
+
+        let mut nsm_entropy: Option<Zeroizing<[u8; 32]>> = None;
+        if require_nsm {
+            let need_reseed = {
+                let state = self.state.lock().map_err(|_| {
+                    EncryptError::EntropyError("Enclave RNG lock poisoned".to_string())
+                })?;
+                Self::needs_nsm_reseed(&state, Instant::now())
+            };
+
+            if need_reseed {
+                let _reseed_guard = self.reseed_lock.lock().await;
+                let (still_needed, already_seeded) = {
+                    let state = self.state.lock().map_err(|_| {
+                        EncryptError::EntropyError("Enclave RNG lock poisoned".to_string())
+                    })?;
+                    (
+                        Self::needs_nsm_reseed(&state, Instant::now()),
+                        state.nsm_seeded,
+                    )
+                };
+
+                if still_needed {
+                    match fetch_nsm().await {
+                        Ok(bytes) => {
+                            nsm_entropy = Some(bytes);
+                        }
+                        Err(err) => {
+                            if !already_seeded {
+                                return Err(err);
+                            }
+                            tracing::warn!(
+                                "Periodic NSM entropy reseed failed; continuing with seeded CSPRNG + OS getrandom: {}",
+                                err
+                            );
+                            if let Ok(mut state) = self.state.lock() {
+                                state.next_reseed_attempt_after =
+                                    Some(Instant::now() + NSM_RESEED_RETRY_BACKOFF);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| EncryptError::EntropyError("Enclave RNG lock poisoned".to_string()))?;
+
+        let mut ikm = Zeroizing::new(Vec::with_capacity(
+            os_entropy.len()
+                + nsm_entropy.as_ref().map_or(0, |b| b.len())
+                + std::mem::size_of::<u64>() * 2,
+        ));
+        ikm.extend_from_slice(&*os_entropy);
+        if let Some(ref nsm_bytes) = nsm_entropy {
+            ikm.extend_from_slice(&**nsm_bytes);
+        }
+        ikm.extend_from_slice(&state.counter.to_le_bytes());
+        ikm.extend_from_slice(&(LENGTH as u64).to_le_bytes());
+
+        let hkdf = Hkdf::<Sha256>::new(Some(&*state.key), &ikm);
+        let mut okm = Zeroizing::new(vec![0u8; 32 + LENGTH]);
+        hkdf.expand(ENCLAVE_RNG_INFO, &mut okm)
+            .map_err(|_| EncryptError::KeyDerivationFailed)?;
+
+        let mut next_key = Zeroizing::new([0u8; 32]);
+        next_key.copy_from_slice(&okm[..32]);
+        let mut output = [0u8; LENGTH];
+        output.copy_from_slice(&okm[32..]);
+
+        state.key = next_key;
+        state.counter = state.counter.wrapping_add(1);
+        if nsm_entropy.is_some() {
+            let now = Instant::now();
+            state.nsm_seeded = true;
+            state.bytes_since_nsm_reseed = 0;
+            state.last_nsm_reseed = Some(now);
+            state.next_reseed_attempt_after = None;
+        } else if require_nsm {
+            state.bytes_since_nsm_reseed = state.bytes_since_nsm_reseed.saturating_add(LENGTH);
+        }
+
+        Ok(output)
+    }
+}
+
+static ENCLAVE_RNG: LazyLock<EnclaveRng> = LazyLock::new(EnclaveRng::new);
+static NSM_RANDOM_SEMAPHORE: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_NSM_RANDOM_CONCURRENCY)));
+static KMSTOOL_GENRANDOM_SEMAPHORE: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_KMSTOOL_GENRANDOM_CONCURRENCY)));
+
+fn fetch_nsm_random_bytes_blocking() -> Result<Zeroizing<[u8; 32]>, EncryptError> {
+    let nsm_fd = nsm_init();
+    if nsm_fd < 0 {
+        return Err(EncryptError::EntropyError(
+            "Failed to open /dev/nsm for hardware entropy".to_string(),
+        ));
+    }
+
+    let response = nsm_process_request(nsm_fd, NsmRequest::GetRandom);
+    nsm_exit(nsm_fd);
+
+    match response {
+        NsmResponse::GetRandom { random } => {
+            let random = Zeroizing::new(random);
+            if random.len() < 32 {
+                return Err(EncryptError::EntropyError(format!(
+                    "NSM GetRandom returned insufficient entropy ({} bytes)",
+                    random.len()
+                )));
+            }
+            let mut out = Zeroizing::new([0u8; 32]);
+            out.copy_from_slice(&random[..32]);
+            Ok(out)
+        }
+        NsmResponse::Error(err) => Err(EncryptError::EntropyError(format!(
+            "NSM GetRandom returned error: {err:?}"
+        ))),
+        _ => Err(EncryptError::EntropyError(
+            "NSM GetRandom returned unexpected response".to_string(),
+        )),
+    }
+}
+
+async fn fetch_nsm_random_bytes() -> Result<Zeroizing<[u8; 32]>, EncryptError> {
+    let permit = tokio::time::timeout(
+        NSM_RANDOM_TIMEOUT,
+        Arc::clone(&*NSM_RANDOM_SEMAPHORE).acquire_owned(),
+    )
+    .await
+    .map_err(|_| EncryptError::EntropyError("Timed out waiting for NSM random permit".to_string()))?
+    .map_err(|_| EncryptError::EntropyError("NSM random semaphore closed".to_string()))?;
+
+    tokio::time::timeout(
+        NSM_RANDOM_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            let result = fetch_nsm_random_bytes_blocking();
+            drop(permit);
+            result
+        }),
+    )
+    .await
+    .map_err(|_| EncryptError::EntropyError("NSM GetRandom timed out".to_string()))?
+    .map_err(|e| EncryptError::EntropyError(format!("NSM GetRandom task failed: {e}")))?
+}
+
 pub fn generate_random<const LENGTH: usize>() -> [u8; LENGTH] {
     let mut buffer = [0u8; LENGTH];
     getrandom::getrandom(&mut buffer).expect("Failed to generate random bytes");
     buffer
 }
 
+/// Generates cryptographic random bytes using the in-process fast-key-erasure
+/// HKDF-SHA256 CSPRNG seeded from Nitro Security Module hardware entropy
+/// (`Request::GetRandom`, fail-closed in enclave mode) and OS `getrandom` on
+/// every draw, plus boot-time KMS HSM entropy when available.
+///
+/// Never spawns per-request `kmstool_enclave_cli` subprocesses and never panics
+/// on entropy or credential faults (H-12).
 pub async fn generate_random_enclave<const LENGTH: usize>(
     aws_credential_manager: Arc<tokio::sync::RwLock<Option<AwsCredentialManager>>>,
-) -> [u8; LENGTH] {
-    let nonce = if let Some(cred_manager) = aws_credential_manager.read().await.as_ref().cloned() {
-        let aws_creds = cred_manager
-            .get_credentials()
-            .await
-            .expect("should have creds");
-
-        generate_random_bytes_from_enclave(
-            &aws_creds.region,
-            &aws_creds.access_key_id,
-            &aws_creds.secret_access_key,
-            &aws_creds.token,
-            LENGTH,
-        )
+) -> Result<[u8; LENGTH], EncryptError> {
+    let enclave_mode = aws_credential_manager.read().await.is_some();
+    ENCLAVE_RNG
+        .fill_bytes_with_source::<LENGTH, _, _>(enclave_mode, fetch_nsm_random_bytes)
         .await
-        .expect("should generate random bytes")
-    } else {
-        // Use OS random if aws_credential_manager is None
-        generate_random::<LENGTH>().to_vec()
+}
+
+/// Best-effort boot-time mix of 32 bytes from AWS KMS `GenerateRandom` into the
+/// enclave CSPRNG so non-local enclaves combine three independent entropy
+/// sources (NSM hardware RNG + kernel `getrandom` + KMS HSM) without spawning
+/// subprocesses on request paths.
+pub async fn seed_enclave_rng_from_kms(
+    aws_credential_manager: &Arc<tokio::sync::RwLock<Option<AwsCredentialManager>>>,
+) {
+    let Some(cred_manager) = aws_credential_manager.read().await.as_ref().cloned() else {
+        return;
     };
-    nonce.try_into().expect("Length mismatch")
+    let Some(aws_creds) = cred_manager.get_credentials().await else {
+        tracing::warn!(
+            "Skipping boot-time KMS entropy mix because AWS credentials are not cached yet"
+        );
+        return;
+    };
+
+    match generate_random_bytes_from_enclave(
+        &aws_creds.region,
+        &aws_creds.access_key_id,
+        &aws_creds.secret_access_key,
+        &aws_creds.token,
+        32,
+    )
+    .await
+    {
+        Ok(kms_bytes) => {
+            let kms_bytes = Zeroizing::new(kms_bytes);
+            if let Err(e) = ENCLAVE_RNG.mix_external_entropy(&kms_bytes) {
+                tracing::warn!(
+                    "Failed to mix boot-time KMS entropy into enclave RNG: {}",
+                    e
+                );
+            } else {
+                tracing::info!("Mixed boot-time KMS entropy into enclave CSPRNG");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                "Boot-time KMS GenerateRandom unavailable; enclave CSPRNG will rely on NSM + OS getrandom: {}",
+                e
+            );
+        }
+    }
 }
 
 pub async fn generate_random_bytes_from_enclave(
@@ -541,31 +853,45 @@ pub async fn generate_random_bytes_from_enclave(
     length: usize,
 ) -> Result<Vec<u8>, EncryptError> {
     tracing::debug!("Attempting to run kmstool_enclave_cli for random byte generation");
-    // An abandoned caller must not leave an orphaned helper process running.
-    let output = tokio::process::Command::new("/bin/kmstool_enclave_cli")
-        .kill_on_drop(true)
-        .arg("genrandom")
-        .arg("--region")
-        .arg(aws_region)
-        .arg("--proxy-port")
-        .arg("8000")
-        .arg("--aws-access-key-id")
-        .arg(aws_key_id)
-        .arg("--aws-secret-access-key")
-        .arg(aws_secret_key)
-        .arg("--aws-session-token")
-        .arg(aws_session_token)
-        .arg("--length")
-        .arg(length.to_string())
-        .output()
-        .await
-        .map_err(|e| {
-            tracing::error!(
-                "Failed to execute kmstool_enclave_cli for random byte generation: {}",
-                e
-            );
-            EncryptError::KmsError(e.to_string())
-        })?;
+    let _permit = tokio::time::timeout(
+        KMSTOOL_GENRANDOM_TIMEOUT,
+        Arc::clone(&*KMSTOOL_GENRANDOM_SEMAPHORE).acquire_owned(),
+    )
+    .await
+    .map_err(|_| {
+        EncryptError::KmsError("Timed out waiting for kmstool genrandom slot".to_string())
+    })?
+    .map_err(|_| EncryptError::KmsError("kmstool genrandom semaphore closed".to_string()))?;
+
+    // An abandoned or timed-out caller must not leave an orphaned helper process running.
+    let output = tokio::time::timeout(
+        KMSTOOL_GENRANDOM_TIMEOUT,
+        tokio::process::Command::new("/bin/kmstool_enclave_cli")
+            .kill_on_drop(true)
+            .arg("genrandom")
+            .arg("--region")
+            .arg(aws_region)
+            .arg("--proxy-port")
+            .arg("8000")
+            .arg("--aws-access-key-id")
+            .arg(aws_key_id)
+            .arg("--aws-secret-access-key")
+            .arg(aws_secret_key)
+            .arg("--aws-session-token")
+            .arg(aws_session_token)
+            .arg("--length")
+            .arg(length.to_string())
+            .output(),
+    )
+    .await
+    .map_err(|_| EncryptError::KmsError("kmstool genrandom timed out".to_string()))?
+    .map_err(|e| {
+        tracing::error!(
+            "Failed to execute kmstool_enclave_cli for random byte generation: {}",
+            e
+        );
+        EncryptError::KmsError(e.to_string())
+    })?;
 
     if !output.status.success() {
         return Err(EncryptError::KmsError(
@@ -757,5 +1083,120 @@ mod tests {
                 "accepted {wrong_length}-byte plaintext as an AES-256 key"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn enclave_rng_local_mode_draws_distinct_bytes_without_nsm() {
+        let rng = EnclaveRng::new();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+
+        let a = rng
+            .fill_bytes_with_source::<32, _, _>(false, || {
+                calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(Zeroizing::new([0xAAu8; 32])) }
+            })
+            .await
+            .expect("local draw should succeed");
+        let b = rng
+            .fill_bytes_with_source::<32, _, _>(false, || {
+                calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(Zeroizing::new([0xBBu8; 32])) }
+            })
+            .await
+            .expect("second local draw should succeed");
+
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_ne!(a, [0u8; 32]);
+        assert_ne!(b, [0u8; 32]);
+        assert_ne!(a, b);
+    }
+
+    #[tokio::test]
+    async fn enclave_rng_fails_closed_if_initial_nsm_seed_fails() {
+        let rng = EnclaveRng::new();
+        let err = rng
+            .fill_bytes_with_source::<16, _, _>(true, || async {
+                Err(EncryptError::EntropyError("no /dev/nsm".to_string()))
+            })
+            .await
+            .expect_err("initial enclave draw without NSM must fail closed");
+
+        assert!(matches!(err, EncryptError::EntropyError(_)));
+    }
+
+    #[tokio::test]
+    async fn enclave_rng_reuses_nsm_seed_reseeds_on_byte_limit_and_survives_transient_reseed_error()
+    {
+        let rng = EnclaveRng::new();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // Initial seed hits NSM once.
+        let c = Arc::clone(&calls);
+        let first = rng
+            .fill_bytes_with_source::<32, _, _>(true, || {
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(Zeroizing::new([0x42u8; 32])) }
+            })
+            .await
+            .expect("initial seeded draw");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Subsequent draw within byte/time thresholds reuses seeded CSPRNG (fast-key-erasure).
+        let key_after_first = *rng.state.lock().unwrap().key;
+        let c = Arc::clone(&calls);
+        let second = rng
+            .fill_bytes_with_source::<32, _, _>(true, || {
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(Zeroizing::new([0x99u8; 32])) }
+            })
+            .await
+            .expect("cached seeded draw");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_ne!(first, second);
+        assert_ne!(*rng.state.lock().unwrap().key, key_after_first);
+
+        // External (boot-time KMS) entropy mixes cleanly and rotates internal key.
+        let key_before_mix = *rng.state.lock().unwrap().key;
+        rng.mix_external_entropy(&[0x77u8; 32])
+            .expect("external entropy mix");
+        assert_ne!(*rng.state.lock().unwrap().key, key_before_mix);
+
+        // Exceeding byte threshold triggers one periodic reseed; transient failure
+        // degrades gracefully without panicking and backs off before retrying.
+        rng.state.lock().unwrap().bytes_since_nsm_reseed = NSM_RESEED_BYTES;
+        let c = Arc::clone(&calls);
+        let third = rng
+            .fill_bytes_with_source::<16, _, _>(true, || {
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Err(EncryptError::EntropyError("transient nsm busy".to_string())) }
+            })
+            .await
+            .expect("seeded CSPRNG should survive transient periodic reseed error");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_ne!(third, [0u8; 16]);
+
+        // Backoff prevents hammering NSM on the immediate next call.
+        let c = Arc::clone(&calls);
+        let _ = rng
+            .fill_bytes_with_source::<16, _, _>(true, || {
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(Zeroizing::new([0x11u8; 32])) }
+            })
+            .await
+            .expect("draw during backoff");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn enclave_rng_rejects_excessive_output_length_without_panicking() {
+        let rng = EnclaveRng::new();
+        let err = rng
+            .fill_bytes_with_source::<{ ENCLAVE_RNG_MAX_OUTPUT_BYTES + 1 }, _, _>(false, || async {
+                Ok(Zeroizing::new([0u8; 32]))
+            })
+            .await
+            .expect_err("oversized output request should return error");
+        assert!(matches!(err, EncryptError::EntropyError(_)));
     }
 }

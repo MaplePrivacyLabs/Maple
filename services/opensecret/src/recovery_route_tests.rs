@@ -1548,7 +1548,9 @@ async fn enroll_recovery_over_authenticated_seed(
     let seed = app_state
         .decrypt_seed_for_auth_context(user, auth_context)
         .expect("authenticated seed should open before enrollment");
-    let code = RecoveryCode::generate(None).await;
+    let code = RecoveryCode::generate(None)
+        .await
+        .expect("generate recovery code");
     let wrapping = new_recovery_seed_wrapping(&TEST_ROOT_KEY, user, &code, &seed)
         .expect("enrollment wrap should seal");
     app_state
@@ -2043,7 +2045,11 @@ async fn password_reset_v2_well_formed_wrong_code_consumes_only_the_selected_req
 
     // A well-formed code with a valid checksum that is simply wrong fails
     // AEAD and consumes exactly the selected request.
-    let wrong_code = RecoveryCode::generate(None).await.display().to_string();
+    let wrong_code = RecoveryCode::generate(None)
+        .await
+        .expect("generate recovery code")
+        .display()
+        .to_string();
     let wrong = complete_request(
         app,
         complete_body(&proof, new_password, preserve_mode(&wrong_code)),
@@ -2102,7 +2108,11 @@ async fn password_reset_v2_correct_completion_racing_a_failed_attempt_has_one_wi
     let proof = proof_fixture(&fixture.email, "PEEEEEE1", secret, project.client_id);
     let new_password = "recovery-race-attempt-password";
 
-    let wrong_code = RecoveryCode::generate(None).await.display().to_string();
+    let wrong_code = RecoveryCode::generate(None)
+        .await
+        .expect("generate recovery code")
+        .display()
+        .to_string();
     let (correct, wrong) = race(
         complete_request(
             app.clone(),

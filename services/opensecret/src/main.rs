@@ -4131,7 +4131,10 @@ async fn main() -> Result<(), Error> {
         )
         .await
         {
-            Ok(_) => tracing::info!("Initial AWS credentials fetched successfully"),
+            Ok(_) => {
+                tracing::info!("Initial AWS credentials fetched successfully");
+                encrypt::seed_enclave_rng_from_kms(&aws_credential_manager).await;
+            }
             Err(_) => {
                 tracing::error!("Timed out waiting for initial AWS credentials");
                 return Err(Error::AwsCredentialError(AwsCredentialError::Timeout));
