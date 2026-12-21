@@ -1096,7 +1096,7 @@ impl RemoteScreen {
                             provider_busy_label.unwrap_or_else(|| tr("settings-sandbox-connected")),
                         ),
                 )
-                .child(self.render_tinfoil_provider_menu(busy, window, cx))
+                .child(self.render_tinfoil_provider_menu(busy, oauth_available, window, cx))
         } else if self.sandbox.tinfoil_setup.is_some() {
             div().child(
                 widgets::ghost_button("sandbox-cancel-tinfoil-setup")
@@ -1236,13 +1236,14 @@ impl RemoteScreen {
     fn render_tinfoil_provider_menu(
         &self,
         busy: bool,
+        oauth_available: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let menu_key = "sandbox-provider:tinfoil_bunker".to_owned();
         let open = self.popup.is_open(&menu_key);
         let menu = open.then(|| {
-            let menu = Menu::new("sandbox-provider-menu-tinfoil", px(230.))
+            let mut menu = Menu::new("sandbox-provider-menu-tinfoil", px(230.))
                 .label(tr("settings-sandbox-provider-options"))
                 .item(
                     MenuItem::new(
@@ -1263,7 +1264,23 @@ impl RemoteScreen {
                     )
                     .icon("shield-check")
                     .enabled(!busy),
-                )
+                );
+            if oauth_available {
+                menu = menu.item(
+                    MenuItem::new(
+                        "sandbox-tf-menu-oauth",
+                        tr("settings-sandbox-tinfoil-prefer-oauth"),
+                        move |screen: &mut Self, _, cx| {
+                            screen.sandbox.tinfoil_setup = None;
+                            screen.sandbox.tinfoil_recovery = None;
+                            screen.sandbox_start_tinfoil_oauth(cx);
+                        },
+                    )
+                    .icon("external-link")
+                    .enabled(!busy),
+                );
+            }
+            let menu = menu
                 .item(
                     MenuItem::new(
                         "sandbox-tf-menu-replace-key",
@@ -1367,6 +1384,14 @@ impl RemoteScreen {
                     .text_color(gpui::rgb(theme::text_secondary()))
                     .child(tr("settings-sandbox-tinfoil-oauth-help")),
             )
+            .when(busy, |flow| {
+                flow.child(
+                    div()
+                        .text_xs()
+                        .text_color(gpui::rgb(theme::accent()))
+                        .child(tr("settings-sandbox-connecting")),
+                )
+            })
             .when(!busy, |flow| {
                 flow.child(
                     div().flex().items_center().gap_2().child(

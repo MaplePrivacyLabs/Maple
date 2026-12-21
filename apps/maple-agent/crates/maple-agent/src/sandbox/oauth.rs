@@ -1,5 +1,7 @@
 //! Reusable hardened provider OAuth PKCE (`S256`) helper for cloud sandbox
-//! providers (starting with Tinfoil Clerk OAuth at `https://clerk.tinfoil.sh`).
+//! providers (starting with Tinfoil's first-party OAuth Apps at
+//! `https://dash.tinfoil.sh/oauth/authorize` + `https://api.tinfoil.sh/oauth/{token,revoke}`
+//! with `scope=bunkers:manage`).
 //!
 //! Deliberately separate from `rmcp` MCP OAuth (`agent/mcp/oauth.rs`), which
 //! couples completion to MCP transport probing and rejects static public clients.
@@ -19,10 +21,17 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-pub const TINFOIL_CLERK_ISSUER: &str = "https://clerk.tinfoil.sh";
+pub const TINFOIL_AUTHORIZE_ORIGIN: &str = "https://dash.tinfoil.sh";
 pub const TINFOIL_API_ORIGIN: &str = "https://api.tinfoil.sh";
-pub const TINFOIL_OAUTH_SCOPES: &str = "offline_access user:org:read tinfoil:api email";
+/// Legacy Clerk issuer retained only for refreshing/revoking pre-existing stored
+/// `ClerkOAuth` credentials from earlier development builds.
+pub const TINFOIL_CLERK_ISSUER: &str = "https://clerk.tinfoil.sh";
+pub const TINFOIL_OAUTH_SCOPES: &str = "bunkers:manage";
 pub const TINFOIL_OAUTH_CALLBACK_PATH: &str = "/oauth/callback";
+/// Registered public Maple Work OAuth App client ID on Tinfoil (`dash.tinfoil.sh`).
+/// Public clients use PKCE (`S256`) with no client secret.
+pub const DEFAULT_TINFOIL_OAUTH_CLIENT_ID: &str =
+    "oauthc_SJfuonM4conTnsPGLGJaG5XvoPHX7sR0yvWablHpWp1oN27b";
 pub const TINFOIL_OAUTH_CLIENT_ID_ENV: &str = "MAPLE_TINFOIL_OAUTH_CLIENT_ID";
 pub const TINFOIL_OAUTH_REDIRECT_PORT_ENV: &str = "MAPLE_TINFOIL_OAUTH_REDIRECT_PORT";
 
@@ -30,33 +39,49 @@ const READ_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_REQUEST_BYTES: usize = 8192;
 pub const OAUTH_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// Returns the configured Tinfoil Clerk OAuth client ID if Maple Work has a
-/// registered client configured via `MAPLE_TINFOIL_OAUTH_CLIENT_ID`.
+/// Returns the active Tinfoil OAuth client ID for the current build profile.
 ///
-/// We intentionally do NOT reuse `tinfoil-cli`'s client ID (which hardcodes
-/// fixed port `49152` and shows "Tinfoil CLI" consent branding). Once Tinfoil
-/// registers Maple Work's dedicated public client, setting this value lights up
-/// 1-click "Sign in with Tinfoil" automatically.
-pub fn configured_tinfoil_oauth_client_id() -> Option<String> {
-    std::env::var(TINFOIL_OAUTH_CLIENT_ID_ENV)
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
+/// Packaged production builds always use the compiled `DEFAULT_TINFOIL_OAUTH_CLIENT_ID`.
+/// Non-production builds allow overriding via `MAPLE_TINFOIL_OAUTH_CLIENT_ID`.
+pub fn configured_tinfoil_oauth_client_id_for_profile(allow_env_override: bool) -> String {
+    if allow_env_override
+        && let Ok(val) = std::env::var(TINFOIL_OAUTH_CLIENT_ID_ENV)
+        && !val.trim().is_empty()
+    {
+        return val.trim().to_owned();
+    }
+    DEFAULT_TINFOIL_OAUTH_CLIENT_ID.to_owned()
 }
 
-/// Optional fixed loopback callback port when required by an IdP registration
+/// Returns the configured Tinfoil OAuth client ID (honoring env override if set,
+/// otherwise falling back to the compiled public Maple Work client ID).
+pub fn configured_tinfoil_oauth_client_id() -> Option<String> {
+    Some(configured_tinfoil_oauth_client_id_for_profile(true))
+}
+
+/// Optional fixed loopback callback port when required for local testing
 /// (defaults to `0` — dynamic ephemeral loopback port per RFC 8252).
+pub fn configured_tinfoil_oauth_redirect_port_for_profile(allow_env_override: bool) -> u16 {
+    if allow_env_override
+        && let Ok(val) = std::env::var(TINFOIL_OAUTH_REDIRECT_PORT_ENV)
+        && let Ok(port) = val.trim().parse::<u16>()
+    {
+        return port;
+    }
+    0
+}
+
 pub fn configured_tinfoil_oauth_redirect_port() -> u16 {
-    std::env::var(TINFOIL_OAUTH_REDIRECT_PORT_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u16>().ok())
-        .unwrap_or(0)
+    configured_tinfoil_oauth_redirect_port_for_profile(true)
 }
 
 /// Static OAuth provider endpoints and client registration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderOAuthConfig {
-    pub issuer: String,
+    pub authorize_url: String,
+    pub token_url: String,
+    pub revoke_url: String,
+    pub auth_context_url: String,
     pub client_id: String,
     pub scopes: String,
     pub resource: Option<String>,
@@ -65,31 +90,62 @@ pub struct ProviderOAuthConfig {
 }
 
 impl ProviderOAuthConfig {
+    /// First-party Tinfoil OAuth App configuration (`scope=bunkers:manage`).
     pub fn tinfoil(client_id: impl Into<String>) -> Self {
+        Self::tinfoil_for_profile(client_id, true)
+    }
+
+    pub fn tinfoil_for_profile(client_id: impl Into<String>, allow_env_override: bool) -> Self {
         Self {
-            issuer: TINFOIL_CLERK_ISSUER.to_owned(),
+            authorize_url: format!("{TINFOIL_AUTHORIZE_ORIGIN}/oauth/authorize"),
+            token_url: format!("{TINFOIL_API_ORIGIN}/oauth/token"),
+            revoke_url: format!("{TINFOIL_API_ORIGIN}/oauth/revoke"),
+            auth_context_url: format!("{TINFOIL_API_ORIGIN}/api/auth/context"),
             client_id: client_id.into(),
             scopes: TINFOIL_OAUTH_SCOPES.to_owned(),
-            resource: Some(TINFOIL_API_ORIGIN.to_owned()),
+            resource: None,
             callback_path: TINFOIL_OAUTH_CALLBACK_PATH.to_owned(),
-            fixed_port: configured_tinfoil_oauth_redirect_port(),
+            fixed_port: configured_tinfoil_oauth_redirect_port_for_profile(allow_env_override),
         }
     }
 
-    pub fn authorize_endpoint(&self) -> String {
-        format!("{}/oauth/authorize", self.issuer.trim_end_matches('/'))
+    /// Legacy Clerk OAuth configuration for refreshing/revoking previously stored
+    /// `ClerkOAuth` credentials.
+    pub fn tinfoil_clerk_legacy(issuer: impl Into<String>, client_id: impl Into<String>) -> Self {
+        let raw_issuer = issuer.into();
+        let trimmed = raw_issuer.trim().trim_end_matches('/');
+        let base = if trimmed.is_empty() {
+            TINFOIL_CLERK_ISSUER
+        } else {
+            trimmed
+        };
+        Self {
+            authorize_url: format!("{base}/oauth/authorize"),
+            token_url: format!("{base}/oauth/token"),
+            revoke_url: format!("{base}/oauth/token/revoke"),
+            auth_context_url: format!("{base}/oauth/userinfo"),
+            client_id: client_id.into(),
+            scopes: "offline_access user:org:read tinfoil:api email".to_owned(),
+            resource: Some(TINFOIL_API_ORIGIN.to_owned()),
+            callback_path: TINFOIL_OAUTH_CALLBACK_PATH.to_owned(),
+            fixed_port: 0,
+        }
     }
 
-    pub fn token_endpoint(&self) -> String {
-        format!("{}/oauth/token", self.issuer.trim_end_matches('/'))
+    pub fn authorize_endpoint(&self) -> &str {
+        &self.authorize_url
     }
 
-    pub fn userinfo_endpoint(&self) -> String {
-        format!("{}/oauth/userinfo", self.issuer.trim_end_matches('/'))
+    pub fn token_endpoint(&self) -> &str {
+        &self.token_url
     }
 
-    pub fn revoke_endpoint(&self) -> String {
-        format!("{}/oauth/token/revoke", self.issuer.trim_end_matches('/'))
+    pub fn auth_context_endpoint(&self) -> &str {
+        &self.auth_context_url
+    }
+
+    pub fn revoke_endpoint(&self) -> &str {
+        &self.revoke_url
     }
 }
 
@@ -153,15 +209,48 @@ impl std::fmt::Debug for OAuthTokenResponse {
     }
 }
 
-/// Non-secret user identity returned by `/oauth/userinfo`.
+/// Organization metadata nested inside `GET /api/auth/context`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OAuthUserInfo {
+pub struct TinfoilAuthOrganization {
     #[serde(default)]
-    pub sub: Option<String>,
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// Non-secret account context returned by `GET https://api.tinfoil.sh/api/auth/context`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TinfoilAuthContext {
+    #[serde(default)]
+    pub user_id: Option<String>,
     #[serde(default)]
     pub email: Option<String>,
     #[serde(default)]
-    pub name: Option<String>,
+    pub context_type: Option<String>,
+    #[serde(default)]
+    pub organization: Option<TinfoilAuthOrganization>,
+}
+
+impl TinfoilAuthContext {
+    /// Format a concise non-secret label for Settings → Remote computers.
+    pub fn display_label(&self) -> Option<String> {
+        let email = self
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let org_name = self
+            .organization
+            .as_ref()
+            .map(|o| o.name.trim())
+            .filter(|s| !s.is_empty());
+        match (email, org_name) {
+            (Some(e), Some(org)) => Some(format!("{e} ({org})")),
+            (Some(e), None) => Some(e.to_owned()),
+            (None, Some(org)) => Some(org.to_owned()),
+            (None, None) => None,
+        }
+    }
 }
 
 /// Hardened one-attempt loopback OAuth callback listener.
@@ -240,7 +329,7 @@ impl LoopbackOAuthListener {
         config: &ProviderOAuthConfig,
         pkce: &PkcePair,
     ) -> Result<String, String> {
-        let mut url = reqwest::Url::parse(&config.authorize_endpoint())
+        let mut url = reqwest::Url::parse(config.authorize_endpoint())
             .map_err(|e| format!("Invalid OAuth authorize URL: {e}"))?;
         {
             let mut pairs = url.query_pairs_mut();
@@ -462,11 +551,24 @@ pub async fn exchange_authorization_code(
             summarize_oauth_error(&body)
         ));
     }
-    serde_json::from_str::<OAuthTokenResponse>(&body)
-        .map_err(|e| format!("Invalid Tinfoil OAuth token response: {e}"))
+    let parsed = serde_json::from_str::<OAuthTokenResponse>(&body)
+        .map_err(|e| format!("Invalid Tinfoil OAuth token response: {e}"))?;
+    if parsed.access_token.trim().is_empty() {
+        return Err("Tinfoil OAuth token response did not include an access token.".to_owned());
+    }
+    if config.scopes == TINFOIL_OAUTH_SCOPES
+        && parsed.scope.as_deref().map(str::trim) != Some(TINFOIL_OAUTH_SCOPES)
+    {
+        return Err(format!(
+            "Tinfoil returned unexpected OAuth scope (expected '{}').",
+            TINFOIL_OAUTH_SCOPES
+        ));
+    }
+    Ok(parsed)
 }
 
-/// Refresh an OAuth access token using a stored refresh token.
+/// Refresh an OAuth access token using a stored refresh token (used for legacy
+/// Clerk OAuth credentials).
 pub async fn refresh_oauth_token(
     http: &reqwest::Client,
     config: &ProviderOAuthConfig,
@@ -502,31 +604,31 @@ pub async fn refresh_oauth_token(
         .map_err(|e| format!("Invalid Tinfoil refresh response: {e}"))
 }
 
-/// Fetch non-secret user identity from `/oauth/userinfo`.
-pub async fn fetch_userinfo(
+/// Fetch non-secret account and organization context from `GET /api/auth/context`.
+pub async fn fetch_auth_context(
     http: &reqwest::Client,
     config: &ProviderOAuthConfig,
     access_token: &str,
-) -> Result<OAuthUserInfo, String> {
+) -> Result<TinfoilAuthContext, String> {
     let response = http
-        .get(config.userinfo_endpoint())
+        .get(config.auth_context_endpoint())
         .bearer_auth(access_token)
         .send()
         .await
-        .map_err(|e| format!("Could not fetch Tinfoil profile: {e}"))?;
+        .map_err(|e| format!("Could not fetch Tinfoil account context: {e}"))?;
     let status = response.status();
     let body = response
         .text()
         .await
-        .map_err(|e| format!("Could not read Tinfoil profile response: {e}"))?;
+        .map_err(|e| format!("Could not read Tinfoil account context response: {e}"))?;
     if !status.is_success() {
         return Err(format!(
-            "Tinfoil profile lookup failed (HTTP {}).",
+            "Tinfoil account lookup failed (HTTP {}).",
             status.as_u16()
         ));
     }
-    serde_json::from_str::<OAuthUserInfo>(&body)
-        .map_err(|e| format!("Invalid Tinfoil profile response: {e}"))
+    serde_json::from_str::<TinfoilAuthContext>(&body)
+        .map_err(|e| format!("Invalid Tinfoil account context response: {e}"))
 }
 
 /// Best-effort RFC 7009 token revocation on disconnect.
@@ -616,12 +718,73 @@ mod tests {
         );
     }
 
+    #[test]
+    fn default_tinfoil_oauth_config_targets_bunkers_manage() {
+        let cfg = ProviderOAuthConfig::tinfoil(DEFAULT_TINFOIL_OAUTH_CLIENT_ID);
+        assert_eq!(
+            cfg.authorize_endpoint(),
+            "https://dash.tinfoil.sh/oauth/authorize"
+        );
+        assert_eq!(cfg.token_endpoint(), "https://api.tinfoil.sh/oauth/token");
+        assert_eq!(cfg.revoke_endpoint(), "https://api.tinfoil.sh/oauth/revoke");
+        assert_eq!(
+            cfg.auth_context_endpoint(),
+            "https://api.tinfoil.sh/api/auth/context"
+        );
+        assert_eq!(cfg.scopes, "bunkers:manage");
+        assert_eq!(cfg.resource, None);
+        assert_eq!(cfg.callback_path, "/oauth/callback");
+        assert_eq!(
+            configured_tinfoil_oauth_client_id_for_profile(false),
+            DEFAULT_TINFOIL_OAUTH_CLIENT_ID
+        );
+    }
+
+    #[test]
+    fn auth_context_display_label_handles_personal_and_org() {
+        let personal = TinfoilAuthContext {
+            user_id: Some("user_1".into()),
+            email: Some("alice@maple.ai".into()),
+            context_type: Some("personal".into()),
+            organization: None,
+        };
+        assert_eq!(personal.display_label().as_deref(), Some("alice@maple.ai"));
+
+        let org = TinfoilAuthContext {
+            user_id: Some("user_1".into()),
+            email: Some("alice@maple.ai".into()),
+            context_type: Some("organization".into()),
+            organization: Some(TinfoilAuthOrganization {
+                id: "org_1".into(),
+                name: "Maple".into(),
+            }),
+        };
+        assert_eq!(
+            org.display_label().as_deref(),
+            Some("alice@maple.ai (Maple)")
+        );
+
+        let org_only = TinfoilAuthContext {
+            user_id: Some("user_1".into()),
+            email: None,
+            context_type: Some("organization".into()),
+            organization: Some(TinfoilAuthOrganization {
+                id: "org_1".into(),
+                name: "Maple".into(),
+            }),
+        };
+        assert_eq!(org_only.display_label().as_deref(), Some("Maple"));
+    }
+
     #[tokio::test]
-    async fn loopback_listener_and_token_exchange_round_trip() {
+    async fn loopback_listener_bunkers_exchange_context_and_revoke_round_trip() {
         let listener = LoopbackOAuthListener::bind("/oauth/callback", 0).unwrap();
         let pkce = PkcePair::generate().unwrap();
         let expected_verifier = pkce.verifier().to_owned();
         let redirect_uri = listener.redirect_uri();
+        let revoked_tokens =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let revoked_capture = revoked_tokens.clone();
 
         let mock_app = Router::new()
             .route(
@@ -629,41 +792,50 @@ mod tests {
                 post(move |Form(form): Form<HashMap<String, String>>| {
                     let expected = expected_verifier.clone();
                     async move {
-                        if form.get("grant_type").map(String::as_str) == Some("authorization_code")
-                        {
-                            assert_eq!(form.get("code").map(String::as_str), Some("test-code-42"));
-                            assert_eq!(
-                                form.get("code_verifier").map(String::as_str),
-                                Some(expected.as_str())
-                            );
-                            Json(serde_json::json!({
-                                "access_token": "tok_access_1",
-                                "refresh_token": "tok_refresh_1",
-                                "expires_in": 3600,
-                                "token_type": "Bearer"
-                            }))
-                        } else {
-                            assert_eq!(
-                                form.get("refresh_token").map(String::as_str),
-                                Some("tok_refresh_1")
-                            );
-                            Json(serde_json::json!({
-                                "access_token": "tok_access_2",
-                                "refresh_token": "tok_refresh_2",
-                                "expires_in": 3600,
-                                "token_type": "Bearer"
-                            }))
-                        }
+                        assert_eq!(
+                            form.get("grant_type").map(String::as_str),
+                            Some("authorization_code")
+                        );
+                        assert_eq!(
+                            form.get("client_id").map(String::as_str),
+                            Some("oauthc_test")
+                        );
+                        assert_eq!(form.get("code").map(String::as_str), Some("test-code-42"));
+                        assert_eq!(
+                            form.get("code_verifier").map(String::as_str),
+                            Some(expected.as_str())
+                        );
+                        assert!(!form.contains_key("resource"));
+                        Json(serde_json::json!({
+                            "access_token": "bkr_test_token_1",
+                            "token_type": "Bearer",
+                            "scope": "bunkers:manage"
+                        }))
                     }
                 }),
             )
             .route(
-                "/oauth/userinfo",
+                "/api/auth/context",
                 get(|| async {
                     Json(serde_json::json!({
-                        "sub": "user_123",
-                        "email": "alice@maple.ai"
+                        "user_id": "user_123",
+                        "email": "alice@maple.ai",
+                        "context_type": "organization",
+                        "organization": { "id": "org_1", "name": "Maple" }
                     }))
+                }),
+            )
+            .route(
+                "/oauth/revoke",
+                post(move |Form(form): Form<HashMap<String, String>>| {
+                    let revoked_capture = revoked_capture.clone();
+                    async move {
+                        revoked_capture.lock().unwrap().push((
+                            form.get("client_id").cloned().unwrap_or_default(),
+                            form.get("token").cloned().unwrap_or_default(),
+                        ));
+                        axum::http::StatusCode::OK
+                    }
                 }),
             );
         let idp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -673,10 +845,13 @@ mod tests {
         });
 
         let config = ProviderOAuthConfig {
-            issuer: format!("http://{idp_addr}"),
-            client_id: "maple-work-test".to_owned(),
+            authorize_url: format!("http://{idp_addr}/oauth/authorize"),
+            token_url: format!("http://{idp_addr}/oauth/token"),
+            revoke_url: format!("http://{idp_addr}/oauth/revoke"),
+            auth_context_url: format!("http://{idp_addr}/api/auth/context"),
+            client_id: "oauthc_test".to_owned(),
             scopes: TINFOIL_OAUTH_SCOPES.to_owned(),
-            resource: Some(TINFOIL_API_ORIGIN.to_owned()),
+            resource: None,
             callback_path: "/oauth/callback".to_owned(),
             fixed_port: 0,
         };
@@ -688,6 +863,15 @@ mod tests {
             .unwrap()
             .1
             .into_owned();
+        assert_eq!(
+            parsed
+                .query_pairs()
+                .find(|(k, _)| k == "scope")
+                .map(|(_, v)| v.into_owned())
+                .as_deref(),
+            Some("bunkers:manage")
+        );
+        assert!(parsed.query_pairs().all(|(k, _)| k != "resource"));
 
         let callback_task = tokio::spawn(listener.wait_for_callback());
         let http = reqwest::Client::new();
@@ -720,19 +904,67 @@ mod tests {
             exchange_authorization_code(&http, &config, &code, &redirect_uri, pkce.verifier())
                 .await
                 .unwrap();
-        assert_eq!(tokens.access_token, "tok_access_1");
+        assert_eq!(tokens.access_token, "bkr_test_token_1");
+        assert_eq!(tokens.scope.as_deref(), Some("bunkers:manage"));
         assert!(format!("{tokens:?}").contains("[REDACTED]"));
-        assert!(!format!("{tokens:?}").contains("tok_access_1"));
+        assert!(!format!("{tokens:?}").contains("bkr_test_token_1"));
 
-        let info = fetch_userinfo(&http, &config, &tokens.access_token)
+        let ctx = fetch_auth_context(&http, &config, &tokens.access_token)
             .await
             .unwrap();
-        assert_eq!(info.email.as_deref(), Some("alice@maple.ai"));
+        assert_eq!(ctx.email.as_deref(), Some("alice@maple.ai"));
+        assert_eq!(
+            ctx.display_label().as_deref(),
+            Some("alice@maple.ai (Maple)")
+        );
 
-        let rotated = refresh_oauth_token(&http, &config, tokens.refresh_token.as_deref().unwrap())
+        revoke_oauth_token(&http, &config, &tokens.access_token)
             .await
             .unwrap();
-        assert_eq!(rotated.access_token, "tok_access_2");
-        assert_eq!(rotated.refresh_token.as_deref(), Some("tok_refresh_2"));
+        assert_eq!(
+            *revoked_tokens.lock().unwrap(),
+            vec![("oauthc_test".to_owned(), "bkr_test_token_1".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn exchange_rejects_unexpected_scope_for_bunkers() {
+        let mock_app = Router::new().route(
+            "/oauth/token",
+            post(|| async {
+                Json(serde_json::json!({
+                    "access_token": "tk_wrong_inference_key",
+                    "token_type": "Bearer"
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.unwrap();
+        });
+
+        let config = ProviderOAuthConfig {
+            authorize_url: format!("http://{addr}/oauth/authorize"),
+            token_url: format!("http://{addr}/oauth/token"),
+            revoke_url: format!("http://{addr}/oauth/revoke"),
+            auth_context_url: format!("http://{addr}/api/auth/context"),
+            client_id: "oauthc_test".to_owned(),
+            scopes: TINFOIL_OAUTH_SCOPES.to_owned(),
+            resource: None,
+            callback_path: "/oauth/callback".to_owned(),
+            fixed_port: 0,
+        };
+        let http = reqwest::Client::new();
+        let err = exchange_authorization_code(
+            &http,
+            &config,
+            "code123",
+            "http://127.0.0.1:41234/oauth/callback",
+            "verifier123",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("bunkers:manage"), "unexpected err: {err}");
     }
 }

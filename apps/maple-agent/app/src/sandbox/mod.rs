@@ -23,8 +23,8 @@ use maple_agent::sandbox::exe_dev::{
 };
 use maple_agent::sandbox::oauth::{
     CallbackOutcome, LoopbackOAuthListener, PkcePair, ProviderOAuthConfig,
-    configured_tinfoil_oauth_client_id, exchange_authorization_code, fetch_userinfo, now_unix_ms,
-    revoke_oauth_token,
+    configured_tinfoil_oauth_client_id_for_profile, exchange_authorization_code,
+    fetch_auth_context, now_unix_ms, revoke_oauth_token,
 };
 use maple_agent::sandbox::recovery::{
     RecoveredBunkerEntry, TinfoilRecoveryPayload, decrypt_recovery_bundle, encrypt_recovery_bundle,
@@ -314,7 +314,7 @@ impl Manager {
             account_label,
             setup_public_key: cred.map(|c| c.owner_public_key.clone()),
             setup_url: Some(TINFOIL_CONSOLE_URL.to_owned()),
-            oauth_available: configured_tinfoil_oauth_client_id().is_some(),
+            oauth_available: true,
         }
     }
 
@@ -500,11 +500,10 @@ impl Manager {
 
     pub async fn tinfoil_oauth_start(&self) -> Result<SandboxProviderStatus, String> {
         let (_user_id, account) = self.current_account()?;
-        let client_id = configured_tinfoil_oauth_client_id().ok_or_else(|| {
-            "Sign in with Tinfoil OAuth is not configured yet. Connect with an Admin API key instead."
-                .to_owned()
-        })?;
-        let config = ProviderOAuthConfig::tinfoil(client_id.clone());
+        let allow_env_overrides = crate::profile::PROFILE != "prod";
+        let client_id = configured_tinfoil_oauth_client_id_for_profile(allow_env_overrides);
+        let config =
+            ProviderOAuthConfig::tinfoil_for_profile(client_id.clone(), allow_env_overrides);
         let pkce = PkcePair::generate()?;
         let listener = LoopbackOAuthListener::bind(&config.callback_path, config.fixed_port)?;
         let redirect_uri = listener.redirect_uri();
@@ -529,6 +528,7 @@ impl Manager {
 
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
+            .user_agent("maple-work/sandbox")
             .build()
             .map_err(|e| format!("Could not initialize OAuth HTTP client: {e}"))?;
         let tokens = match exchange_authorization_code(
@@ -551,7 +551,7 @@ impl Manager {
                 return Err(err);
             }
         };
-        let userinfo = fetch_userinfo(&http, &config, &tokens.access_token)
+        let auth_context = fetch_auth_context(&http, &config, &tokens.access_token)
             .await
             .ok();
         let expires_at_ms = tokens
@@ -560,14 +560,11 @@ impl Manager {
             .unwrap_or(0);
 
         let existing = self.load_tinfoil_credential(account)?;
-        let cred = TinfoilCredential::new_clerk_oauth(
+        let cred = TinfoilCredential::new_bunker_oauth(
             tokens.access_token.clone(),
-            tokens.refresh_token.clone(),
             expires_at_ms,
             client_id,
-            config.issuer.clone(),
-            userinfo.as_ref().and_then(|u| u.sub.clone()),
-            userinfo.as_ref().and_then(|u| u.email.clone()),
+            auth_context.as_ref(),
             existing.as_ref().map(|c| c.owner_ed25519_seed),
             existing.as_ref().and_then(|c| c.registry_id.clone()),
         )?;
@@ -583,6 +580,7 @@ impl Manager {
                 label
             }
             Err(err) => {
+                let _ = revoke_oauth_token(&http, &config, &tokens.access_token).await;
                 responder
                     .finish_error(
                         "Tinfoil verification failed",
@@ -849,24 +847,36 @@ impl Manager {
         let store = self.database()?;
         if kind == SandboxProviderKind::TinfoilBunker {
             if let Ok(Some(mut cred)) = self.load_tinfoil_credential(account) {
-                if let Some(TinfoilAuth::ClerkOAuth {
-                    refresh_token,
-                    access_token,
-                    client_id,
-                    issuer,
-                    ..
-                }) = &cred.auth
-                    && !client_id.is_empty()
-                    && let Ok(http) = reqwest::Client::builder()
-                        .timeout(Duration::from_secs(10))
-                        .build()
+                if let Ok(http) = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(10))
+                    .user_agent("maple-work/sandbox")
+                    .build()
                 {
-                    let mut config = ProviderOAuthConfig::tinfoil(client_id.clone());
-                    if !issuer.is_empty() {
-                        config.issuer = issuer.clone();
+                    match &cred.auth {
+                        Some(TinfoilAuth::BunkerOAuth {
+                            access_token,
+                            client_id,
+                            ..
+                        }) if !client_id.is_empty() => {
+                            let config = ProviderOAuthConfig::tinfoil(client_id.clone());
+                            let _ = revoke_oauth_token(&http, &config, access_token).await;
+                        }
+                        Some(TinfoilAuth::ClerkOAuth {
+                            refresh_token,
+                            access_token,
+                            client_id,
+                            issuer,
+                            ..
+                        }) if !client_id.is_empty() => {
+                            let config = ProviderOAuthConfig::tinfoil_clerk_legacy(
+                                issuer.clone(),
+                                client_id.clone(),
+                            );
+                            let tok = refresh_token.as_deref().unwrap_or(access_token.as_str());
+                            let _ = revoke_oauth_token(&http, &config, tok).await;
+                        }
+                        _ => {}
                     }
-                    let tok = refresh_token.as_deref().unwrap_or(access_token.as_str());
-                    let _ = revoke_oauth_token(&http, &config, tok).await;
                 }
                 // Preserve irreplaceable owner_ed25519_seed and registry_id across Disconnect
                 // so reconnecting or rotating API keys never locks out existing Bunkers.
