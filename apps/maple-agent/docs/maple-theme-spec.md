@@ -219,3 +219,25 @@ SF Mono, Menlo, Consolas.
   (`#2F2F37` to `#FF9771`). Buttons show focus with a 2 px `#FF9771` ring.
 - The coral `#FF9771` is the same in both themes. Only the "on primary" text
   changes (`#0A0A0A` dark, `#FFFFFF` light).
+
+## 12. Themes
+
+`app/src/ui/theme.rs` resolves the choice to one complete palette by identity.
+Every top-level window (main window, quit prompt, native dialogs, startup
+error) calls `theme::sync_window` first in render and on OS appearance changes,
+and the Linux portal update calls `theme::sync`, so a theme switch, or an OS
+change while only a dialog is open, repaints every window. Fixed themes set the
+native window appearance to their lightness. Translucent overlays, shadows and
+monochrome marks still choose black or white from `theme::is_light()`.
+
+Like the language preference, the theme lives in the local store's settings
+and has no plaintext copy. At launch the main window waits, for at most
+`STARTUP_THEME_DEADLINE` (400 ms), while the desktop asks the host for the
+store status and, only when the store is Open, its settings snapshot; the
+saved theme is applied before the first frame, unless the store has locked
+since the read. A locked, damaged or otherwise unopened store, a host error or
+the deadline opens the window at once in Standard Maple, which stays until the
+store opens. A Quit made before the window opens holds it back; if that Quit
+is cancelled or fails, the window opens then. Store lifecycle
+events are handled unchanged; while the store is in transient Maintenance the
+chosen palette stays on screen, and a lock resets it to Standard Maple.

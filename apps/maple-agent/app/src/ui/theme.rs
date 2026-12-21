@@ -11,7 +11,7 @@
 //! `pebble-*` the secondary grey-lavender, `bark-*` the tertiary brown,
 //! `neutral-*` the greys.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use gpui::{Pixels, px};
 
@@ -39,10 +39,54 @@ impl Preference {
             Self::Light => "light",
         }
     }
+
+    /// The fixed palette, or `None` when the choice follows the OS.
+    fn fixed_palette(self) -> Option<PaletteId> {
+        match self {
+            Self::System => None,
+            Self::Light => Some(PaletteId::Light),
+            Self::Dark => Some(PaletteId::Dark),
+        }
+    }
+}
+
+/// A complete palette. Two dark palettes are different palettes, so the
+/// resolver tracks identity rather than a light/dark flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaletteId {
+    Dark,
+    Light,
+}
+
+impl PaletteId {
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::Dark => 0,
+            Self::Light => 1,
+        }
+    }
+
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Light,
+            _ => Self::Dark,
+        }
+    }
+
+    fn is_light(self) -> bool {
+        matches!(self, Self::Light)
+    }
+
+    fn palette(self) -> &'static Palette {
+        match self {
+            Self::Dark => &DARK,
+            Self::Light => &LIGHT,
+        }
+    }
 }
 
 static PREFERENCE: AtomicU8 = AtomicU8::new(0);
-static LIGHT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ACTIVE_PALETTE: AtomicU8 = AtomicU8::new(0);
 #[cfg(target_os = "linux")]
 static SYSTEM_APPEARANCE: AtomicU8 = AtomicU8::new(0);
 
@@ -83,12 +127,40 @@ pub fn set_preference(preference: Preference) {
 /// `System` hands control back to the OS. Every view must render again.
 pub fn apply_preference(preference: Preference, cx: &mut gpui::App) {
     set_preference(preference);
-    cx.set_window_appearance(match preference {
-        Preference::System => None,
-        Preference::Dark => Some(gpui::WindowAppearance::Dark),
-        Preference::Light => Some(gpui::WindowAppearance::Light),
-    });
+    cx.set_window_appearance(preference.fixed_palette().map(|palette| {
+        if palette.is_light() {
+            gpui::WindowAppearance::Light
+        } else {
+            gpui::WindowAppearance::Dark
+        }
+    }));
+    // Resolve here rather than waiting for the main window's render, which
+    // may not exist (only a dialog open, or the main window in the tray).
+    resolve(cx.window_appearance());
     cx.refresh_windows();
+}
+
+/// Resolve against the app's appearance and repaint every window if the
+/// palette changed. For changes that arrive outside any render: the Linux
+/// portal helper reporting a new OS appearance. Other platforms deliver
+/// appearance changes to each window's `observe_window_appearance`.
+#[cfg(target_os = "linux")]
+pub fn sync(cx: &mut gpui::App) {
+    if resolve(cx.window_appearance()) {
+        cx.refresh_windows();
+    }
+}
+
+/// Resolve against one top-level window's appearance and repaint every
+/// window if the palette changed. Every top-level view calls this first in
+/// its render and on `observe_window_appearance`, so whichever windows are
+/// open (the main window, a quit prompt, a native dialog) keep the palette
+/// current; a change between two palettes of the same lightness repaints
+/// them all.
+pub fn sync_window(window: &gpui::Window, cx: &mut gpui::App) {
+    if resolve(window.appearance()) {
+        cx.refresh_windows();
+    }
 }
 
 pub fn preference() -> Preference {
@@ -111,19 +183,131 @@ pub fn resolve(appearance: gpui::WindowAppearance) -> bool {
     };
     #[cfg(not(target_os = "linux"))]
     let system = None;
-    let light = resolved_light(preference(), appearance, system);
-    LIGHT_ACTIVE.swap(light, Ordering::Relaxed) != light
+    let palette = resolved_palette(preference(), appearance, system).to_u8();
+    ACTIVE_PALETTE.swap(palette, Ordering::Relaxed) != palette
 }
 
-fn resolved_light(
+fn resolved_palette(
     preference: Preference,
     appearance: gpui::WindowAppearance,
     system: Option<bool>,
-) -> bool {
-    match preference {
-        Preference::Dark => false,
-        Preference::Light => true,
-        Preference::System => system.unwrap_or_else(|| appearance_is_light(appearance)),
+) -> PaletteId {
+    preference.fixed_palette().unwrap_or_else(|| {
+        if system.unwrap_or_else(|| appearance_is_light(appearance)) {
+            PaletteId::Light
+        } else {
+            PaletteId::Dark
+        }
+    })
+}
+
+/// Serializes tests that change the process-global theme and restores
+/// Standard Maple on a dark OS when the test ends, panics included, so a
+/// flip never leaks into another test that reads the palette.
+///
+/// Take it after any other test lock (`SETTINGS_IO_LOCK`, the localization
+/// guard) so the locks are always acquired in one order.
+#[cfg(test)]
+pub(crate) struct TestThemeGuard(#[allow(dead_code)] parking_lot::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl TestThemeGuard {
+    pub(crate) fn acquire() -> Self {
+        static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        Self(LOCK.lock())
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestThemeGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        SYSTEM_APPEARANCE.store(0, Ordering::Relaxed);
+        set_preference(Preference::System);
+        resolve(gpui::WindowAppearance::Dark);
+    }
+}
+
+#[cfg(test)]
+mod repaint_tests {
+    use super::*;
+    use gpui::{Context, IntoElement, Render, Styled as _, TestAppContext, Window, div};
+    use std::{cell::Cell, rc::Rc};
+
+    /// A top-level view that records the canvas color it last painted.
+    /// `syncs` mirrors the app's top-level views, which call `sync_window`
+    /// first in render; a view without it stands for a window that only
+    /// reads the palette.
+    struct Probe {
+        painted: Rc<Cell<u32>>,
+        syncs: bool,
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if self.syncs {
+                sync_window(window, cx);
+            }
+            self.painted.set(bg_app());
+            div().size_full().bg(gpui::rgb(bg_app()))
+        }
+    }
+
+    fn open(cx: &mut TestAppContext, syncs: bool) -> (gpui::WindowHandle<Probe>, Rc<Cell<u32>>) {
+        let painted = Rc::new(Cell::new(0));
+        let probe = painted.clone();
+        let window = cx.add_window(move |_, _| Probe {
+            painted: probe,
+            syncs,
+        });
+        (window, painted)
+    }
+
+    #[gpui::test]
+    fn a_theme_switch_repaints_every_window(cx: &mut TestAppContext) {
+        let _theme = TestThemeGuard::acquire();
+        cx.update(|cx| apply_preference(Preference::Dark, cx));
+        let (first, first_painted) = open(cx, true);
+        let (_second, second_painted) = open(cx, true);
+        cx.run_until_parked();
+        assert_eq!(first_painted.get(), DARK.bg_app);
+        assert_eq!(second_painted.get(), DARK.bg_app);
+
+        // Settings: Dark to Light.
+        cx.update(|cx| apply_preference(Preference::Light, cx));
+        cx.run_until_parked();
+        assert_eq!(first_painted.get(), LIGHT.bg_app);
+        assert_eq!(second_painted.get(), LIGHT.bg_app);
+
+        // A change only one window's render notices still repaints the
+        // other.
+        set_preference(Preference::Dark);
+        first
+            .update(cx, |_, _, cx| cx.notify())
+            .expect("first window is open");
+        cx.run_until_parked();
+        assert_eq!(first_painted.get(), DARK.bg_app);
+        assert_eq!(second_painted.get(), DARK.bg_app);
+    }
+
+    /// With the main window gone (closed to the tray), an OS appearance
+    /// change still reaches a remaining window that never resolves the
+    /// palette itself: the portal update resolves at app level.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn an_os_change_repaints_a_window_that_does_not_resolve(cx: &mut TestAppContext) {
+        let _theme = TestThemeGuard::acquire();
+        set_system_appearance(gpui::WindowAppearance::Dark);
+        cx.update(|cx| apply_preference(Preference::System, cx));
+        let (_dialog, painted) = open(cx, false);
+        cx.run_until_parked();
+        assert_eq!(painted.get(), DARK.bg_app);
+
+        // What the portal monitor does on a new color scheme.
+        set_system_appearance(gpui::WindowAppearance::Light);
+        cx.update(sync);
+        cx.run_until_parked();
+        assert_eq!(painted.get(), LIGHT.bg_app);
     }
 }
 
@@ -134,21 +318,46 @@ mod system_appearance_tests {
 
     #[test]
     fn helper_overrides_stale_native_appearance_only_in_system_mode() {
-        assert!(!resolved_light(Preference::System, Light, Some(false)));
-        assert!(resolved_light(Preference::System, Dark, Some(true)));
-        assert!(!resolved_light(Preference::Dark, Light, Some(true)));
-        assert!(resolved_light(Preference::Light, Dark, Some(false)));
+        assert_eq!(
+            resolved_palette(Preference::System, Light, Some(false)),
+            PaletteId::Dark
+        );
+        assert_eq!(
+            resolved_palette(Preference::System, Dark, Some(true)),
+            PaletteId::Light
+        );
+        assert_eq!(
+            resolved_palette(Preference::Dark, Light, Some(true)),
+            PaletteId::Dark
+        );
+        assert_eq!(
+            resolved_palette(Preference::Light, Dark, Some(false)),
+            PaletteId::Light
+        );
     }
 
     #[test]
     fn missing_helper_preserves_native_fallback() {
-        assert!(resolved_light(Preference::System, Light, None));
-        assert!(!resolved_light(Preference::System, Dark, None));
+        assert_eq!(
+            resolved_palette(Preference::System, Light, None),
+            PaletteId::Light
+        );
+        assert_eq!(
+            resolved_palette(Preference::System, Dark, None),
+            PaletteId::Dark
+        );
     }
 }
 
+/// Whether the active palette is a light one. Translucent overlays,
+/// shadows and monochrome marks pick black or white by this; colors pick
+/// from the palette itself.
 pub fn is_light() -> bool {
-    LIGHT_ACTIVE.load(Ordering::Relaxed)
+    active_palette().is_light()
+}
+
+fn active_palette() -> PaletteId {
+    PaletteId::from_u8(ACTIVE_PALETTE.load(Ordering::Relaxed))
 }
 
 macro_rules! tokens {
@@ -170,7 +379,7 @@ macro_rules! tokens {
 }
 
 fn palette() -> &'static Palette {
-    if is_light() { &LIGHT } else { &DARK }
+    active_palette().palette()
 }
 
 tokens! {

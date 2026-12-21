@@ -262,8 +262,9 @@ impl MapleApp {
             self.inline_password_completion = None;
             self.store_id = status.store_id.clone();
             self.screen = Screen::Restoring;
+            // The replaced store's look goes with it, Maintenance included.
+            self.clear_store_ui(standard_look(), cx);
             if status.state == maple_agent::store::StoreState::Open {
-                self.clear_store_ui(cx);
                 self.load_open_store(cx);
             } else {
                 self.show_store_state(status.state.clone(), cx);
@@ -803,7 +804,9 @@ impl MapleApp {
         self.forward_service_events(batch, cx);
     }
 
-    fn clear_store_ui(&mut self, cx: &mut Context<Self>) {
+    /// Clear the open store's UI and settings, and wear `look`: applied once,
+    /// so the window's appearance changes at most once.
+    fn clear_store_ui(&mut self, look: ui::theme::Preference, cx: &mut Context<Self>) {
         self.store_load_epoch = self.store_load_epoch.wrapping_add(1);
         self.password_settings_refresh_pending = false;
         self.store_ready = false;
@@ -812,7 +815,7 @@ impl MapleApp {
         ui::spell::clear_user_words();
         ui::i18n::clear_saved_preference();
         self.settings = crate::settings::AppSettings::default();
-        ui::theme::apply_preference(ui::theme::Preference::parse(&self.settings.theme), cx);
+        ui::theme::apply_preference(look, cx);
         ui::typography::apply(
             ui::typography::ChatFontFamily::parse(&self.settings.chat_font_family),
             self.settings.chat_font_size,
@@ -859,7 +862,18 @@ impl MapleApp {
             self.password_settings_refresh_pending = true;
             return;
         }
-        self.clear_store_ui(cx);
+        // Presentation only: Maintenance is transient (the host opening or
+        // converting the store), not a lock. Everything is still cleared,
+        // but the look on screen stays until the store reopens or reaches a
+        // locked or damaged state, which draw in Standard Maple. Without
+        // this, a Maintenance event replayed at startup would flash Standard
+        // Maple over a returning user's theme.
+        let look = if state == maple_agent::store::StoreState::Maintenance {
+            ui::theme::preference()
+        } else {
+            standard_look()
+        };
+        self.clear_store_ui(look, cx);
         self.set_store_resident(state == maple_agent::store::StoreState::Maintenance, cx);
         let gate = cx.new(|cx| ui::store_gate::StoreGate::new(self.backend.clone(), state, cx));
         cx.subscribe(
@@ -2429,10 +2443,9 @@ impl Render for MapleApp {
             self.recheck_plan_on_activation(cx);
         }
         remember_window_state(window, cx);
-        if ui::theme::resolve(window.appearance()) {
-            // Every view reads the palette in render; make them all redo it.
-            cx.refresh_windows();
-        }
+        // Every view reads the palette in render; a palette change makes
+        // them all redo it.
+        ui::theme::sync_window(window, cx);
         let titlebar = self.titlebar.clone();
         // The screen fades in when it changes kind; the first screen and a
         // screen that only re-renders draw at once.
@@ -3064,6 +3077,9 @@ fn show_quit_prompt(kind: QuitPromptKind, cx: &mut App) {
                 kind,
                 messages: Default::default(),
             });
+            window
+                .observe_window_appearance(|window, cx| ui::theme::sync_window(window, cx))
+                .detach();
             window.on_window_should_close(cx, move |_, cx| {
                 cancel_quit(cx);
                 set_quit_prompt_open(false, cx);
@@ -3303,7 +3319,9 @@ impl NativeDialog {
 }
 
 impl Render for NativeDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A native dialog can be the only window left open.
+        ui::theme::sync_window(window, cx);
         let mut actions = div()
             .mt_4()
             .flex()
@@ -3438,6 +3456,9 @@ fn show_native_dialog_with_default(
                 window,
                 cx,
             );
+            window
+                .observe_window_appearance(|window, cx| ui::theme::sync_window(window, cx))
+                .detach();
             let closing = dialog.downgrade();
             window.on_window_should_close(cx, move |_, cx| {
                 // Closing answers nothing, as dismissing the OS alert did.
@@ -3598,7 +3619,10 @@ impl QuitPrompt {
     }
 }
 impl Render for QuitPrompt {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The prompt can outlive the main window (Quit from the tray), so it
+        // resolves the palette itself.
+        ui::theme::sync_window(window, cx);
         // The prompt: an Array headline, one calm sentence about the live
         // work, and a quiet Keep open beside the single accent Quit pill.
         // The window sets its own body font: nothing else in this OS window
@@ -3803,7 +3827,8 @@ pub(crate) fn close_window(window: &mut Window, cx: &mut App) {
         .detach();
 }
 
-fn install_close_behavior(
+/// What a main window installs whether it opens at launch or from the tray.
+fn install_main_window_behavior(
     window: &mut Window,
     cx: &mut App,
     remote_enabled: Arc<std::sync::atomic::AtomicBool>,
@@ -3818,6 +3843,10 @@ fn install_close_behavior(
         close_window(window, cx);
         false
     });
+    // A system theme change must reach every view.
+    window
+        .observe_window_appearance(|window, cx| ui::theme::sync_window(window, cx))
+        .detach();
 }
 
 /// Shown only if a paint happens before `run` picks the first screen,
@@ -4187,7 +4216,7 @@ impl Render for StartupError {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // This window never renders MapleApp, which is where the palette
         // otherwise resolves; follow the OS appearance here, every frame.
-        ui::theme::resolve(window.appearance());
+        ui::theme::sync_window(window, cx);
         // A status that replaces the failure adds its own sentence and a
         // details pane; the failure-only window is sized for neither.
         // Grow once, when the status first appears, and never again: the
@@ -4509,10 +4538,9 @@ fn show_startup_error(error: String) {
                     finish_quit(cx);
                     true
                 });
-                // The window follows the OS appearance; redraw when it
-                // changes while the window is open.
+                // The window follows the OS appearance, as every window does.
                 window
-                    .observe_window_appearance(|_window, cx| cx.refresh_windows())
+                    .observe_window_appearance(|window, cx| ui::theme::sync_window(window, cx))
                     .detach();
                 cx.new(|_| fixture_startup_error(&fixture_state, error))
             },
@@ -4705,7 +4733,7 @@ pub fn run() {
             cx.set_reduce_motion(startup_settings.reduce_motion);
             let window_placement = main_window_placement(startup_settings.window.clone(), cx);
             let updater = crate::update::Controller::new(false);
-            let mut update_events = updater.subscribe();
+            let update_events = updater.subscribe();
             let remote_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let store_resident = Arc::new(std::sync::atomic::AtomicBool::new(false));
             cx.set_global(DesktopLifecycle {
@@ -4751,7 +4779,9 @@ pub fn run() {
                             false
                         });
                         window
-                            .observe_window_appearance(|_window, cx| cx.refresh_windows())
+                            .observe_window_appearance(|window, cx| {
+                                ui::theme::sync_window(window, cx)
+                            })
                             .detach();
                         view
                     },
@@ -4807,289 +4837,665 @@ pub fn run() {
                     (None, None)
                 }
             };
-            let root_enabled = remote_enabled.clone();
-            let root_resident = store_resident.clone();
-            let root_backend = backend.clone();
-            let root_settings = startup_settings.clone();
-            let root_updater = updater.clone();
-            let open_main = cx.open_window(
-                main_window_options(window_placement),
-                move |window, cx| {
-                    show_frame_stats(window);
-                    cx.new(move |cx| MapleApp {
-                        backend: root_backend,
-                        screen: Screen::Restoring,
-                        user_id: None,
-                        parked_chat: None,
-                        local_chat: None,
-                        selected_host: None,
-                        remote_computers: Default::default(),
-                        remote_inventory_loaded: false,
-                        next_connection_attempt: 0,
-                        requested_navigation: None,
-                        computers_sync_pending: false,
-                        remote_enabled: root_enabled,
-                        store_resident: root_resident,
-                        store_load_epoch: 0,
-                        store_state_event: 0,
-                        store_ready: false,
-                        store_id: None,
-                        store_notice: None,
-                        store_notice_is_error: false,
-                        seen_store_notice_operation: None,
-                        inline_password_completion: None,
-                        mode_change_notice: None,
-                        inline_mode_notice: None,
-                        password_settings_refresh_pending: false,
-                        password_settings_refreshing: false,
-                        persistence_status: maple_agent::store::PersistenceStatus::default(),
-                        persistence_retrying: false,
-                        #[cfg(feature = "proxy")]
-                        local_api_revision: 0,
-                        #[cfg(feature = "proxy")]
-                        local_api_host_epoch: 0,
-                        #[cfg(feature = "proxy")]
-                        local_api_refreshing: false,
-                        #[cfg(feature = "proxy")]
-                        local_api_refresh_again: false,
-                        pending_store_attention: Default::default(),
-                        store_attention_open: false,
-                        restore_window_geometry: true,
-                        #[cfg(any(target_os = "linux", target_os = "windows"))]
-                        tray,
-                        remote_bridges: std::cell::RefCell::new(Vec::new()),
-                        bulk_delete: None,
-                        next_bulk_delete_id: 0,
-                        settings: root_settings,
-                        updater: root_updater,
-                        restart_prompt_pending: false,
-                        shortcuts: shortcut_runtime,
-                        titlebar: cx.new(|_| TitleBar::new(ui::titlebar::WINDOW_TITLE)),
-                        plan_check: PlanCheck::default(),
-                        native_locale: None,
-                        native_messages: Default::default(),
-                    })
-                },
-            );
+            // Present the main window once the saved theme is known, so a
+            // returning user's first frame uses it. The wait is bounded and
+            // skipped for a locked or recovering store; see `startup_theme`.
+            let preflight = startup_theme(backend.clone());
+            let store = backend.clone();
+            let start = MainWindowStart {
+                backend,
+                startup_settings,
+                updater,
+                update_events,
+                remote_enabled,
+                store_resident,
+                window_placement,
+                shortcut_runtime,
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                tray,
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                tray_events,
+            };
             cx.spawn(async move |cx| {
-                let window = open_main
-                    .await
-                    .unwrap_or_else(|error| panic!("{}", main_window_failure(&error)));
-                log::debug!("startup: window open at {} ms", crate::startup_elapsed());
-                cx.update(|cx| {
-                    window
-                        .update(cx, |app: &mut MapleApp, _window, cx| {
-                            app.show_store_state(backend.store_state(), cx);
-                        })
-                        .ok();
-                    // Poll/checkpoint only after current-store settings bootstrap.
-                    let root_window = window;
-                    cx.spawn(async move |cx| {
-                        while update_events.changed().await.is_ok() {
-                            let snapshot = update_events.borrow_and_update().clone();
-                            if root_window
-                                .update(cx, |app: &mut MapleApp, _, cx| app.set_update(snapshot, cx))
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    })
-                    .detach();
-                    let root = window
-                        .update(cx, |app, window, cx| {
-                            // The only window: closing it from the window manager
-                            // ends the app the same way the title bar button does.
-                            #[cfg(target_os = "macos")]
-                            let can_background = {
-                                let _ = app;
-                                true
-                            };
-                            #[cfg(any(target_os = "linux", target_os = "windows"))]
-                            let can_background = app.tray.is_some();
-                            install_close_behavior(
-                                window,
-                                cx,
-                                remote_enabled.clone(),
-                                can_background,
-                            );
-                            // A system theme change must reach every view.
-                            window
-                                .observe_window_appearance(|_window, cx| cx.refresh_windows())
-                                .detach();
-                            cx.entity()
-                        })
-                        .expect("root entity");
-
-                    if let Some(kind) = native_dialog_fixture() {
-                        cx.spawn(async move |cx| {
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_millis(600))
-                                .await;
-                            cx.update(|cx| show_native_dialog_fixture(&kind, cx));
-                        })
-                        .detach();
-                    }
-
-                    // Local status is cheap and does not contact the enrollment
-                    // service. This also notices changes made through the CLI.
-                    let status_backend = backend.clone();
-                    let status_root = root.clone();
-                    let remote_updater = updater.clone();
-                    let update_bridge = remote_updates::Bridge::default();
-                    cx.spawn(async move |cx| {
-                        loop {
-                            let (account, epoch, owner) = status_root.update(cx, |app, _| {
-                                (
-                                    app.user_id.clone(),
-                                    app.store_load_epoch,
-                                    app.local_chat.as_ref().map(Entity::entity_id),
-                                )
-                            });
-                            let backend = status_backend.clone();
-                            let expected_account = account.clone();
-                            let bridge = update_bridge.clone();
-                            let check_updater = remote_updater.clone();
-                            let task = status_backend.spawn(async move {
-                                tokio::join!(
-                                    backend.remote_setting::<crate::remote::manager::Status>(
-                                        "remote_status",
-                                        ()
-                                    ),
-                                    backend.local_control::<DesktopStoreStatus>("store_status", ()),
-                                    bridge.poll(backend.clone(), expected_account, check_updater),
-                                )
-                            });
-                            if let Ok((remote, store, update_command)) = task.await {
-                                status_root.update(cx, |app, cx| {
-                                    if let Ok(store) = store {
-                                        app.apply_store_completion_notice(&store, cx);
-                                        app.set_store_resident(store.keeps_resident(), cx);
-                                        if store.state == maple_agent::store::StoreState::Open
-                                            && app.password_settings_refresh_pending
-                                            && !app.password_settings_refreshing
-                                        {
-                                            app.refresh_password_settings(cx);
-                                        }
-                                    }
-                                    if let Some(command) = update_command {
-                                        app.begin_remote_install(command, cx);
-                                    }
-                                    let Ok(status) = remote else { return };
-                                    if app.user_id == account
-                                        && account.is_some()
-                                        && app.store_load_epoch == epoch
-                                        && app.local_chat.as_ref().map(Entity::entity_id) == owner
-                                        && app.store_ready
-                                        && app.backend.store_state()
-                                            == maple_agent::store::StoreState::Open
-                                    {
-                                        if let Screen::Settings(settings) = &app.screen {
-                                            settings.update(cx, |settings, cx| {
-                                                settings.update_remote_status(status.clone(), cx)
-                                            });
-                                        }
-                                        app.update_computers(status, cx);
-                                    }
-                                });
-                            }
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_secs(5))
-                                .await;
-                        }
-                    })
-                    .detach();
-                    #[cfg(any(target_os = "linux", target_os = "windows"))]
-                    if let Some(mut events) = tray_events {
-                        let tray_root = root.clone();
-                        let enabled = remote_enabled.clone();
-                        cx.spawn(async move |cx| {
-                            while let Some(action) = events.recv().await {
-                                match action {
-                                    crate::tray::Action::Quit => {
-                                        cx.update(quit_app);
-                                    }
-                                    crate::tray::Action::CheckForUpdates => {
-                                        cx.update(|cx| {
-                                            dispatch_update_action(
-                                                crate::update::UpdateAction::Check,
-                                                cx,
-                                            )
-                                        });
-                                    }
-                                    crate::tray::Action::Open => {
-                                        let open = cx.update(|cx| {
-                                            if cx.windows().is_empty() {
-                                                let root = tray_root.clone();
-                                                let enabled = enabled.clone();
-                                                let placement = main_window_placement(
-                                                    crate::settings::load_settings().window,
-                                                    cx,
-                                                );
-                                                Some(cx.open_window(
-                                                    main_window_options(placement),
-                                                    move |window, cx| {
-                                                        install_close_behavior(
-                                                            window, cx, enabled, true,
-                                                        );
-                                                        root
-                                                    },
-                                                ))
-                                            } else {
-                                                for window in cx.windows() {
-                                                    let _ = window.update(cx, |_, window, _| {
-                                                        window.activate_window()
-                                                    });
-                                                }
-                                                None
-                                            }
-                                        });
-                                        if let Some(open) = open {
-                                            if let Err(error) = open.await {
-                                                log::error!(
-                                                    "Could not reopen main window from tray: {error}"
-                                                );
-                                            } else {
-                                                cx.update(|cx| cx.activate(true));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        })
-                        .detach();
-                    }
-
-                    // The event pump runs once for the whole process and routes events to
-                    // whichever screen is active. It exits when the root entity is gone.
-                    let (spawn_backend, take_backend) = (backend.clone(), backend.clone());
-                    let rx = spawn_backend.spawn(async move { take_backend.take_events().await });
-                    cx.spawn(async move |cx| {
-                        let Some(mut rx) = rx.await.ok().flatten() else {
-                            return;
-                        };
-                        while let Some(event) = rx.recv().await {
-                            // Drain whatever else is queued so a burst of streaming
-                            // chunks costs one update and one render, not one each.
-                            let mut batch = vec![event];
-                            while let Ok(next) = rx.try_recv() {
-                                batch.push(next);
-                                if batch.len() >= 256 {
-                                    break;
-                                }
-                            }
-                            // This gpui's entity update is infallible; the pump ends
-                            // with the channel instead.
-                            root.update(cx, |app, cx| app.handle_service_events(batch, cx));
-                        }
-                    })
-                    .detach();
-
-                    cx.activate(true);
-                });
+                let theme = preflight.await.ok().flatten();
+                finish_startup(
+                    theme,
+                    move || store.store_state() == maple_agent::store::StoreState::Open,
+                    move |cx| open_main_window(start, cx),
+                    cx,
+                )
+                .await;
             })
             .detach();
         });
+}
+
+/// What the main window opens with, gathered before the saved theme is read.
+struct MainWindowStart {
+    backend: Arc<AgentBackend>,
+    startup_settings: crate::settings::AppSettings,
+    updater: crate::update::Controller,
+    update_events: tokio::sync::watch::Receiver<crate::update::Snapshot>,
+    remote_enabled: Arc<std::sync::atomic::AtomicBool>,
+    store_resident: Arc<std::sync::atomic::AtomicBool>,
+    window_placement: (WindowBounds, Option<gpui::DisplayId>),
+    shortcut_runtime: crate::shortcuts::ShortcutRuntime,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    tray: Option<crate::tray::StatusIcon>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    tray_events: Option<tokio::sync::mpsc::Receiver<crate::tray::Action>>,
+}
+
+/// The look of a store that is locked, damaged or not yet open: the default
+/// settings' theme, Standard Maple.
+fn standard_look() -> ui::theme::Preference {
+    ui::theme::Preference::parse(&crate::settings::AppSettings::default().theme)
+}
+
+/// How often a startup held back by Quit checks whether the Quit ended.
+const STARTUP_QUIT_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The rest of startup once the saved theme is read. The theme is worn only
+/// if the store is still Open: the host can lock it after the read. Then the
+/// main window is presented, whether or not a theme was worn. Quit works from
+/// the menu bar before there is a window, so while one is in progress no
+/// window opens; one that is cancelled or fails still gets its window, since
+/// the app only ends on an explicit Quit. The store can lock while the Quit
+/// prompt is up, so it is checked again as the window opens.
+async fn finish_startup(
+    theme: Option<String>,
+    store_open: impl Fn() -> bool,
+    present: impl FnOnce(&mut App),
+    cx: &mut gpui::AsyncApp,
+) {
+    let worn = cx.update(|cx| {
+        let theme = theme.filter(|_| store_open());
+        log::debug!(
+            "startup: saved theme {} at {} ms",
+            if theme.is_some() {
+                "applied"
+            } else {
+                "not available"
+            },
+            crate::startup_elapsed()
+        );
+        if let Some(theme) = &theme {
+            ui::theme::apply_preference(ui::theme::Preference::parse(theme), cx);
+        }
+        theme.is_some()
+    });
+    while cx.update(|cx| {
+        cx.try_global::<DesktopLifecycle>()
+            .is_some_and(|state| state.closing.get())
+    }) {
+        cx.background_executor().timer(STARTUP_QUIT_POLL).await;
+    }
+    cx.update(|cx| {
+        if worn && !store_open() {
+            ui::theme::apply_preference(standard_look(), cx);
+        }
+        present(cx);
+    });
+}
+
+/// Opens the main window and starts what runs beside it for the life of the
+/// app: update events, the status loop, the tray and the event pump.
+fn open_main_window(start: MainWindowStart, cx: &mut App) {
+    let MainWindowStart {
+        backend,
+        startup_settings,
+        updater,
+        mut update_events,
+        remote_enabled,
+        store_resident,
+        window_placement,
+        shortcut_runtime,
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        tray,
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        tray_events,
+    } = start;
+    let root_enabled = remote_enabled.clone();
+    let root_resident = store_resident.clone();
+    let root_backend = backend.clone();
+    let root_settings = startup_settings.clone();
+    let root_updater = updater.clone();
+    let open_main = cx.open_window(main_window_options(window_placement), move |window, cx| {
+        show_frame_stats(window);
+        cx.new(move |cx| MapleApp {
+            backend: root_backend,
+            screen: Screen::Restoring,
+            user_id: None,
+            parked_chat: None,
+            local_chat: None,
+            selected_host: None,
+            remote_computers: Default::default(),
+            remote_inventory_loaded: false,
+            next_connection_attempt: 0,
+            requested_navigation: None,
+            computers_sync_pending: false,
+            remote_enabled: root_enabled,
+            store_resident: root_resident,
+            store_load_epoch: 0,
+            store_state_event: 0,
+            store_ready: false,
+            store_id: None,
+            store_notice: None,
+            store_notice_is_error: false,
+            seen_store_notice_operation: None,
+            inline_password_completion: None,
+            mode_change_notice: None,
+            inline_mode_notice: None,
+            password_settings_refresh_pending: false,
+            password_settings_refreshing: false,
+            persistence_status: maple_agent::store::PersistenceStatus::default(),
+            persistence_retrying: false,
+            #[cfg(feature = "proxy")]
+            local_api_revision: 0,
+            #[cfg(feature = "proxy")]
+            local_api_host_epoch: 0,
+            #[cfg(feature = "proxy")]
+            local_api_refreshing: false,
+            #[cfg(feature = "proxy")]
+            local_api_refresh_again: false,
+            pending_store_attention: Default::default(),
+            store_attention_open: false,
+            restore_window_geometry: true,
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            tray,
+            remote_bridges: std::cell::RefCell::new(Vec::new()),
+            bulk_delete: None,
+            next_bulk_delete_id: 0,
+            settings: root_settings,
+            updater: root_updater,
+            restart_prompt_pending: false,
+            shortcuts: shortcut_runtime,
+            titlebar: cx.new(|_| TitleBar::new(ui::titlebar::WINDOW_TITLE)),
+            plan_check: PlanCheck::default(),
+            native_locale: None,
+            native_messages: Default::default(),
+        })
+    });
+    cx.spawn(async move |cx| {
+        let window = open_main
+            .await
+            .unwrap_or_else(|error| panic!("{}", main_window_failure(&error)));
+        log::debug!("startup: window open at {} ms", crate::startup_elapsed());
+        cx.update(|cx| {
+            window
+                .update(cx, |app: &mut MapleApp, _window, cx| {
+                    app.show_store_state(backend.store_state(), cx);
+                })
+                .ok();
+            // Poll/checkpoint only after current-store settings bootstrap.
+            let root_window = window;
+            cx.spawn(async move |cx| {
+                while update_events.changed().await.is_ok() {
+                    let snapshot = update_events.borrow_and_update().clone();
+                    if root_window
+                        .update(cx, |app: &mut MapleApp, _, cx| app.set_update(snapshot, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            let root = window
+                .update(cx, |app, window, cx| {
+                    // The only window: closing it from the window manager
+                    // ends the app the same way the title bar button does.
+                    #[cfg(target_os = "macos")]
+                    let can_background = {
+                        let _ = app;
+                        true
+                    };
+                    #[cfg(any(target_os = "linux", target_os = "windows"))]
+                    let can_background = app.tray.is_some();
+                    install_main_window_behavior(
+                        window,
+                        cx,
+                        remote_enabled.clone(),
+                        can_background,
+                    );
+                    cx.entity()
+                })
+                .expect("root entity");
+
+            if let Some(kind) = native_dialog_fixture() {
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(600))
+                        .await;
+                    cx.update(|cx| show_native_dialog_fixture(&kind, cx));
+                })
+                .detach();
+            }
+
+            // Local status is cheap and does not contact the enrollment
+            // service. This also notices changes made through the CLI.
+            let status_backend = backend.clone();
+            let status_root = root.clone();
+            let remote_updater = updater.clone();
+            let update_bridge = remote_updates::Bridge::default();
+            cx.spawn(async move |cx| {
+                loop {
+                    let (account, epoch, owner) = status_root.update(cx, |app, _| {
+                        (
+                            app.user_id.clone(),
+                            app.store_load_epoch,
+                            app.local_chat.as_ref().map(Entity::entity_id),
+                        )
+                    });
+                    let backend = status_backend.clone();
+                    let expected_account = account.clone();
+                    let bridge = update_bridge.clone();
+                    let check_updater = remote_updater.clone();
+                    let task = status_backend.spawn(async move {
+                        tokio::join!(
+                            backend.remote_setting::<crate::remote::manager::Status>(
+                                "remote_status",
+                                ()
+                            ),
+                            backend.local_control::<DesktopStoreStatus>("store_status", ()),
+                            bridge.poll(backend.clone(), expected_account, check_updater),
+                        )
+                    });
+                    if let Ok((remote, store, update_command)) = task.await {
+                        status_root.update(cx, |app, cx| {
+                            if let Ok(store) = store {
+                                app.apply_store_completion_notice(&store, cx);
+                                app.set_store_resident(store.keeps_resident(), cx);
+                                if store.state == maple_agent::store::StoreState::Open
+                                    && app.password_settings_refresh_pending
+                                    && !app.password_settings_refreshing
+                                {
+                                    app.refresh_password_settings(cx);
+                                }
+                            }
+                            if let Some(command) = update_command {
+                                app.begin_remote_install(command, cx);
+                            }
+                            let Ok(status) = remote else { return };
+                            if app.user_id == account
+                                && account.is_some()
+                                && app.store_load_epoch == epoch
+                                && app.local_chat.as_ref().map(Entity::entity_id) == owner
+                                && app.store_ready
+                                && app.backend.store_state() == maple_agent::store::StoreState::Open
+                            {
+                                if let Screen::Settings(settings) = &app.screen {
+                                    settings.update(cx, |settings, cx| {
+                                        settings.update_remote_status(status.clone(), cx)
+                                    });
+                                }
+                                app.update_computers(status, cx);
+                            }
+                        });
+                    }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(5))
+                        .await;
+                }
+            })
+            .detach();
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            if let Some(mut events) = tray_events {
+                let tray_root = root.clone();
+                let enabled = remote_enabled.clone();
+                cx.spawn(async move |cx| {
+                    while let Some(action) = events.recv().await {
+                        match action {
+                            crate::tray::Action::Quit => {
+                                cx.update(quit_app);
+                            }
+                            crate::tray::Action::CheckForUpdates => {
+                                cx.update(|cx| {
+                                    dispatch_update_action(crate::update::UpdateAction::Check, cx)
+                                });
+                            }
+                            crate::tray::Action::Open => {
+                                let open = cx.update(|cx| {
+                                    if cx.windows().is_empty() {
+                                        let root = tray_root.clone();
+                                        let enabled = enabled.clone();
+                                        let placement = main_window_placement(
+                                            crate::settings::load_settings().window,
+                                            cx,
+                                        );
+                                        Some(cx.open_window(
+                                            main_window_options(placement),
+                                            move |window, cx| {
+                                                install_main_window_behavior(
+                                                    window, cx, enabled, true,
+                                                );
+                                                root
+                                            },
+                                        ))
+                                    } else {
+                                        for window in cx.windows() {
+                                            let _ = window.update(cx, |_, window, _| {
+                                                window.activate_window()
+                                            });
+                                        }
+                                        None
+                                    }
+                                });
+                                if let Some(open) = open {
+                                    if let Err(error) = open.await {
+                                        log::error!(
+                                            "Could not reopen main window from tray: {error}"
+                                        );
+                                    } else {
+                                        cx.update(|cx| cx.activate(true));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })
+                .detach();
+            }
+
+            // The event pump runs once for the whole process and routes events to
+            // whichever screen is active. It exits when the root entity is gone.
+            let (spawn_backend, take_backend) = (backend.clone(), backend.clone());
+            let rx = spawn_backend.spawn(async move { take_backend.take_events().await });
+            cx.spawn(async move |cx| {
+                let Some(mut rx) = rx.await.ok().flatten() else {
+                    return;
+                };
+                while let Some(event) = rx.recv().await {
+                    // Drain whatever else is queued so a burst of streaming
+                    // chunks costs one update and one render, not one each.
+                    let mut batch = vec![event];
+                    while let Ok(next) = rx.try_recv() {
+                        batch.push(next);
+                        if batch.len() >= 256 {
+                            break;
+                        }
+                    }
+                    // This gpui's entity update is infallible; the pump ends
+                    // with the channel instead.
+                    root.update(cx, |app, cx| app.handle_service_events(batch, cx));
+                }
+            })
+            .detach();
+
+            cx.activate(true);
+        });
+    })
+    .detach();
+}
+
+/// How long the main window waits for the saved theme before it opens
+/// with Standard Maple anyway. A warm or cold plain store answers well
+/// inside it; a slow host shows its usual restoring screen afterwards.
+const STARTUP_THEME_DEADLINE: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// The saved theme ID for the first frame, read through the same bounded
+/// host requests as the settings bootstrap: the store's status and, only
+/// when the store is Open, its UI settings snapshot. A locked or recovering
+/// store returns `None` without reading settings, so its gate shows at once
+/// in Standard Maple; an error or the deadline also returns `None`. Nothing
+/// is written or cached outside the store.
+fn startup_theme(backend: Arc<AgentBackend>) -> tokio::task::JoinHandle<Option<String>> {
+    let status_backend = backend.clone();
+    let settings_backend = backend.clone();
+    backend.spawn(async move {
+        saved_theme_within(
+            STARTUP_THEME_DEADLINE,
+            async move {
+                status_backend
+                    .local_control::<DesktopStoreStatus>("store_status", ())
+                    .await
+            },
+            || async move {
+                settings_backend
+                    .get_ui_settings()
+                    .await
+                    .map(|settings| settings.theme)
+            },
+        )
+        .await
+    })
+}
+
+async fn saved_theme_within<S, F, T>(
+    deadline: std::time::Duration,
+    status: S,
+    settings: F,
+) -> Option<String>
+where
+    S: std::future::Future<Output = Result<DesktopStoreStatus, String>>,
+    F: FnOnce() -> T,
+    T: std::future::Future<Output = Result<String, String>>,
+{
+    tokio::time::timeout(deadline, async {
+        let status = status.await.ok()?;
+        if status.state != maple_agent::store::StoreState::Open {
+            return None;
+        }
+        settings().await.ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[cfg(test)]
+mod startup_theme_tests {
+    use super::*;
+    use maple_agent::store::StoreState;
+    use std::time::Duration;
+
+    fn status(state: StoreState) -> Result<DesktopStoreStatus, String> {
+        let mut status: DesktopStoreStatus = serde_json::from_value(serde_json::json!({
+            "state": {"state": "open"},
+            "mode": "plain",
+            "setup_operation_id": null,
+            "store_id": "store",
+        }))
+        .expect("status fixture");
+        status.state = state;
+        Ok(status)
+    }
+
+    #[tokio::test]
+    async fn an_open_store_supplies_its_saved_theme() {
+        let theme = saved_theme_within(
+            STARTUP_THEME_DEADLINE,
+            async { status(StoreState::Open) },
+            || async { Ok("dark".to_string()) },
+        )
+        .await;
+        assert_eq!(theme.as_deref(), Some("dark"));
+    }
+
+    #[tokio::test]
+    async fn a_store_that_is_not_open_is_never_read() {
+        for state in [
+            StoreState::Locked,
+            StoreState::NeedsSetup,
+            StoreState::Maintenance,
+        ] {
+            let theme = saved_theme_within(
+                STARTUP_THEME_DEADLINE,
+                async { status(state.clone()) },
+                || async { panic!("settings read before unlock") },
+            )
+            .await;
+            assert_eq!(theme, None, "{state:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn host_errors_fall_back_to_standard_maple() {
+        let theme = saved_theme_within(
+            STARTUP_THEME_DEADLINE,
+            async { Err("host unavailable".to_string()) },
+            || async { Ok("dark".to_string()) },
+        )
+        .await;
+        assert_eq!(theme, None);
+        let theme = saved_theme_within(
+            STARTUP_THEME_DEADLINE,
+            async { status(StoreState::Open) },
+            || async { Err("Could not read UI settings".to_string()) },
+        )
+        .await;
+        assert_eq!(theme, None);
+    }
+
+    /// A slow host never holds the window: the deadline opens it with
+    /// Standard Maple, whichever request is slow.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_host_is_bounded_by_the_deadline() {
+        let slow_status = saved_theme_within(
+            STARTUP_THEME_DEADLINE,
+            async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                status(StoreState::Open)
+            },
+            || async { Ok("dark".to_string()) },
+        );
+        let started = tokio::time::Instant::now();
+        assert_eq!(slow_status.await, None);
+        assert_eq!(started.elapsed(), STARTUP_THEME_DEADLINE);
+
+        let slow_settings = saved_theme_within(
+            STARTUP_THEME_DEADLINE,
+            async { status(StoreState::Open) },
+            || async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok("dark".to_string())
+            },
+        );
+        let started = tokio::time::Instant::now();
+        assert_eq!(slow_settings.await, None);
+        assert_eq!(started.elapsed(), STARTUP_THEME_DEADLINE);
+    }
+
+    /// Finishes startup with `theme` read while the store was Open, and
+    /// counts how often the main window was presented.
+    fn finish(
+        theme: &str,
+        open_now: bool,
+        cx: &mut gpui::TestAppContext,
+    ) -> std::rc::Rc<std::cell::Cell<u32>> {
+        finish_with(theme, std::rc::Rc::new(std::cell::Cell::new(open_now)), cx)
+    }
+
+    /// [`finish`] with a store state the test can change mid-startup.
+    fn finish_with(
+        theme: &str,
+        open: std::rc::Rc<std::cell::Cell<bool>>,
+        cx: &mut gpui::TestAppContext,
+    ) -> std::rc::Rc<std::cell::Cell<u32>> {
+        let presented = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = presented.clone();
+        let theme = theme.to_string();
+        cx.spawn(|mut cx| async move {
+            finish_startup(
+                Some(theme),
+                move || open.get(),
+                move |_| count.set(count.get() + 1),
+                &mut cx,
+            )
+            .await
+        })
+        .detach();
+        presented
+    }
+
+    /// The host can lock the store between the read and the first frame:
+    /// the window still opens, without the locked store's theme.
+    #[gpui::test]
+    fn a_store_locked_after_the_read_opens_without_its_theme(cx: &mut gpui::TestAppContext) {
+        let _theme = ui::theme::TestThemeGuard::acquire();
+        let presented = finish("dark", false, cx);
+        cx.run_until_parked();
+        assert_eq!(ui::theme::preference(), ui::theme::Preference::System);
+        assert_eq!(presented.get(), 1, "the window opens all the same");
+
+        let presented = finish("dark", true, cx);
+        cx.run_until_parked();
+        assert_eq!(ui::theme::preference(), ui::theme::Preference::Dark);
+        assert_eq!(presented.get(), 1);
+    }
+
+    /// A Quit made before the window exists holds it back; once that Quit
+    /// is cancelled the window opens, once.
+    #[gpui::test]
+    fn a_quit_in_progress_holds_the_window_until_it_is_cancelled(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let _theme = ui::theme::TestThemeGuard::acquire();
+        let backend =
+            Arc::new(AgentBackend::for_test("http://127.0.0.1:9".into(), String::new()).unwrap());
+        let updater = crate::update::Controller::new(false);
+        let lifecycle = DesktopLifecycle {
+            backend,
+            updater,
+            remote_enabled: Default::default(),
+            store_resident: Default::default(),
+            can_background: false,
+            closing: Default::default(),
+            quit_completed: Default::default(),
+            quit_requested: Default::default(),
+            frontend_detached: Default::default(),
+            #[cfg(target_os = "windows")]
+            update_restart_pending: Default::default(),
+        };
+        lifecycle.closing.set(true);
+        lifecycle.quit_requested.set(true);
+        cx.update(|cx| cx.set_global(lifecycle));
+
+        let presented = finish("dark", true, cx);
+        cx.run_until_parked();
+        cx.executor().advance_clock(STARTUP_QUIT_POLL * 5);
+        cx.run_until_parked();
+        assert_eq!(presented.get(), 0, "no window opens while quitting");
+        assert_eq!(
+            ui::theme::preference(),
+            ui::theme::Preference::Dark,
+            "the quit prompt already wears the saved theme"
+        );
+
+        cx.update(cancel_quit);
+        cx.executor().advance_clock(STARTUP_QUIT_POLL);
+        cx.run_until_parked();
+        assert_eq!(
+            presented.get(),
+            1,
+            "a cancelled Quit leaves the app its window"
+        );
+        cx.executor().advance_clock(STARTUP_QUIT_POLL * 5);
+        cx.run_until_parked();
+        assert_eq!(presented.get(), 1);
+
+        // The store locks while the Quit prompt is up: once that Quit is
+        // cancelled, the window opens in Standard Maple, not the theme the
+        // prompt wore.
+        cx.update(|cx| {
+            let lifecycle = cx.global::<DesktopLifecycle>();
+            lifecycle.closing.set(true);
+            lifecycle.quit_requested.set(true);
+        });
+        let open = std::rc::Rc::new(std::cell::Cell::new(true));
+        let presented = finish_with("dark", open.clone(), cx);
+        cx.run_until_parked();
+        assert_eq!(ui::theme::preference(), ui::theme::Preference::Dark);
+        open.set(false);
+        cx.update(cancel_quit);
+        cx.executor().advance_clock(STARTUP_QUIT_POLL);
+        cx.run_until_parked();
+        assert_eq!(presented.get(), 1);
+        assert_eq!(
+            ui::theme::preference(),
+            standard_look(),
+            "a store locked during the prompt opens without its theme"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -6881,6 +7287,57 @@ mod tests {
             assert_eq!(app.store_load_epoch, epoch);
             app.show_store_state(maple_agent::store::StoreState::Open, cx);
             assert!(matches!(app.screen, Screen::Settings(_)));
+        });
+        cx.run_until_parked();
+    }
+
+    /// Maintenance keeps the chosen look on screen, and a lock goes back to
+    /// Standard Maple.
+    #[gpui::test]
+    fn maintenance_keeps_the_chosen_palette_and_a_lock_resets_it(cx: &mut gpui::TestAppContext) {
+        let settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = ui::theme::TestThemeGuard::acquire();
+        let app = project_shell_locked(cx, &settings);
+        let dark = ui::theme::Preference::Dark;
+        cx.update(|cx| ui::theme::apply_preference(dark, cx));
+        app.update(cx, |app, cx| {
+            app.settings.theme = dark.as_str().into();
+            let epoch = app.store_load_epoch;
+            app.show_store_state(maple_agent::store::StoreState::Maintenance, cx);
+            // Store handling is unchanged: the open store's UI is cleared.
+            assert!(app.store_load_epoch > epoch);
+            assert!(matches!(app.screen, Screen::StoreGate(_)));
+            assert!(app.user_id.is_none());
+            assert_eq!(ui::theme::preference(), dark);
+            // The host replays Maintenance; the settings are placeholders
+            // now, and the look stays.
+            app.show_store_state(maple_agent::store::StoreState::Maintenance, cx);
+            assert_eq!(
+                ui::theme::preference(),
+                dark,
+                "a second Maintenance keeps it"
+            );
+            app.show_store_state(maple_agent::store::StoreState::Locked, cx);
+            assert_eq!(ui::theme::preference(), ui::theme::Preference::System);
+        });
+        cx.run_until_parked();
+    }
+
+    /// A Maintenance before the store first opens keeps the startup theme,
+    /// which was worn from the early read while the settings are still
+    /// placeholders.
+    #[gpui::test]
+    fn maintenance_at_startup_keeps_the_startup_theme(cx: &mut gpui::TestAppContext) {
+        let settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = ui::theme::TestThemeGuard::acquire();
+        let app = project_shell_locked(cx, &settings);
+        let dark = ui::theme::Preference::Dark;
+        cx.update(|cx| ui::theme::apply_preference(dark, cx));
+        app.update(cx, |app, cx| {
+            app.store_ready = false;
+            app.settings = crate::settings::AppSettings::default();
+            app.show_store_state(maple_agent::store::StoreState::Maintenance, cx);
+            assert_eq!(ui::theme::preference(), dark);
         });
         cx.run_until_parked();
     }
