@@ -6,7 +6,7 @@ FROM docker.io/library/python:3.13.18-slim-bookworm@sha256:e7eb637a371cde6969075
 # (ca-certificates), CVE-2025-6020 (pam, DLA-4941-1), CVE-2026-124851 (libzstd,
 # DLA-4946-1), CVE-2026-85091 (zlib, DLA-4951-1), CVE-2026-136270 (glibc,
 # DLA-4975-1), CVE-2026-53613 (util-linux, DLA-4976-1), and CVE-2026-150246
-# (shadow, DLA-4990-1) fixes without requiring a runtime apt upgrade.
+# (shadow, DLA-4990-1) fixes without requiring a build-time apt upgrade.
 RUN test "$(dpkg-query -W -f='${Version}' libpcre2-8-0)" = '10.42-1+deb12u2' \
     && test "$(dpkg-query -W -f='${Version}' perl-base)" = '5.36.0-7+deb12u4' \
     && test "$(dpkg-query -W -f='${Version}' libssl3)" = '3.0.22-1~deb12u2' \

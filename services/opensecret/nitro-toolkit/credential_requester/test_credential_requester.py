@@ -14,6 +14,7 @@ import credential_requester as requester
 def _serve_once(payload):
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.settimeout(2.0)
     srv.bind(("127.0.0.1", 0))
     port = srv.getsockname()[1]
     srv.listen(1)
@@ -25,6 +26,8 @@ def _serve_once(payload):
                 conn.settimeout(2.0)
                 conn.recv(4096)
                 conn.sendall(payload)
+        except TimeoutError:
+            pass
         finally:
             srv.close()
 
@@ -67,6 +70,27 @@ class CredentialRequesterTests(unittest.TestCase):
         with self.subTest("conflicting numeric Content-Length rejected"):
             # Covers urllib3's numeric mismatch check over loopback; CPython's
             # full RFC 9112 parser fix (CVE-2026-147483) is tracked in #1822.
+            ok_payload = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Length: 5\r\n"
+                b"Connection: close\r\n"
+                b"\r\n"
+                b"hello"
+            )
+            ok_port, ok_thread = _serve_once(ok_payload)
+            try:
+                self.assertEqual(
+                    requester._imds_request(
+                        "GET",
+                        f"http://127.0.0.1:{ok_port}/latest/api/token",
+                        headers={},
+                    ),
+                    "hello",
+                )
+            finally:
+                ok_thread.join(timeout=2.0)
+                self.assertFalse(ok_thread.is_alive())
+
             payload = (
                 b"HTTP/1.1 200 OK\r\n"
                 b"Content-Length: 5\r\n"
@@ -85,6 +109,7 @@ class CredentialRequesterTests(unittest.TestCase):
                     )
             finally:
                 thread.join(timeout=2.0)
+                self.assertFalse(thread.is_alive())
 
         with self.subTest("token success"):
             response = mock.Mock(status=200, data=b"synthetic-token")
