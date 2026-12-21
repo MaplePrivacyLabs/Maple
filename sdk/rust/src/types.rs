@@ -1272,6 +1272,145 @@ pub struct WebExtractResponse {
     pub pages: Vec<WebExtractPage>,
 }
 
+/// Depth/speed tier for Web Search V2 (`POST /v2/web/search`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebSearchV2Type {
+    /// Fastest cached-index mode (default).
+    #[default]
+    Lite,
+    /// Balanced retrieval with live-crawl freshness support.
+    Auto,
+    /// Multi-step deep retrieval reserved for hard research queries.
+    Deep,
+}
+
+/// Optional vertical filter for Web Search V2 (`POST /v2/web/search`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebSearchV2Category {
+    News,
+    Publication,
+    Company,
+    People,
+    PersonalSite,
+    FinancialReport,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSearchV2Request {
+    pub query: String,
+    /// Search depth/speed tier. Defaults to [`WebSearchV2Type::Lite`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search_type: Option<WebSearchV2Type>,
+    /// Number of results to return, from 1 through 10. Defaults to 10.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub num_results: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<WebSearchV2Category>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_domains: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude_domains: Option<Vec<String>>,
+    /// Inclusive lower publication date bound in `YYYY-MM-DD` format.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_after: Option<String>,
+    /// Inclusive upper publication date bound in `YYYY-MM-DD` format.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_before: Option<String>,
+    /// Optional cache freshness in hours (`-1` cached, `0` live crawl, `1..=720`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub freshness_hours: Option<i32>,
+}
+
+impl WebSearchV2Request {
+    pub fn new(query: impl Into<String>) -> Self {
+        Self {
+            query: query.into(),
+            search_type: None,
+            num_results: None,
+            category: None,
+            include_domains: None,
+            exclude_domains: None,
+            published_after: None,
+            published_before: None,
+            freshness_hours: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSearchV2Result {
+    pub url: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub highlights: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSearchV2Response {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+    pub results: Vec<WebSearchV2Result>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebContentsV2Request {
+    /// Public HTTPS URLs to fetch, from 1 through 10 entries.
+    pub urls: Vec<String>,
+    /// Optional cache freshness in hours (`-1` cached, `0` live crawl, `1..=720`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub freshness_hours: Option<i32>,
+    /// Optional per-page text character limit (`500..=30000`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_characters: Option<usize>,
+}
+
+impl WebContentsV2Request {
+    pub fn new(urls: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            urls: urls.into_iter().map(Into::into).collect(),
+            freshness_hours: None,
+            max_characters: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebContentSource {
+    Cached,
+    Live,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebContentPage {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<WebContentSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<WebExtractPageError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebContentsV2Response {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+    pub pages: Vec<WebContentPage>,
+}
+
 // Agent API Types
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1728,6 +1867,76 @@ mod tests {
         assert_eq!(extract.trace_id, None);
         assert_eq!(extract.pages[0].markdown, None);
         assert_eq!(extract.pages[0].error, None);
+    }
+
+    #[test]
+    fn web_v2_requests_omit_unspecified_options_and_serialize_enums() {
+        let search = WebSearchV2Request::new("maple privacy");
+        assert_eq!(
+            serde_json::to_value(search).unwrap(),
+            json!({ "query": "maple privacy" })
+        );
+
+        let full_search = WebSearchV2Request {
+            query: "rust release notes".to_string(),
+            search_type: Some(WebSearchV2Type::Auto),
+            num_results: Some(5),
+            category: Some(WebSearchV2Category::Publication),
+            include_domains: Some(vec!["rust-lang.org".to_string()]),
+            exclude_domains: Some(vec!["spam.example".to_string()]),
+            published_after: Some("2026-01-01".to_string()),
+            published_before: Some("2026-12-31".to_string()),
+            freshness_hours: Some(24),
+        };
+        assert_eq!(
+            serde_json::to_value(full_search).unwrap(),
+            json!({
+                "query": "rust release notes",
+                "search_type": "auto",
+                "num_results": 5,
+                "category": "publication",
+                "include_domains": ["rust-lang.org"],
+                "exclude_domains": ["spam.example"],
+                "published_after": "2026-01-01",
+                "published_before": "2026-12-31",
+                "freshness_hours": 24
+            })
+        );
+
+        let contents =
+            WebContentsV2Request::new(["https://example.com/a", "https://example.com/b"]);
+        assert_eq!(
+            serde_json::to_value(contents).unwrap(),
+            json!({ "urls": ["https://example.com/a", "https://example.com/b"] })
+        );
+    }
+
+    #[test]
+    fn web_v2_responses_tolerate_absent_optional_fields() {
+        let search: WebSearchV2Response = serde_json::from_value(json!({
+            "results": [{
+                "url": "https://example.com",
+                "title": "Example"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(search.trace_id, None);
+        assert_eq!(search.results[0].published_at, None);
+        assert_eq!(search.results[0].author, None);
+        assert!(search.results[0].highlights.is_empty());
+
+        let contents: WebContentsV2Response = serde_json::from_value(json!({
+            "pages": [{
+                "url": "https://example.com",
+                "source": "cached",
+                "text": "Hello world"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(contents.trace_id, None);
+        assert_eq!(contents.pages[0].source, Some(WebContentSource::Cached));
+        assert_eq!(contents.pages[0].text.as_deref(), Some("Hello world"));
+        assert_eq!(contents.pages[0].error, None);
     }
 
     #[test]

@@ -1,6 +1,10 @@
 use std::sync::Mutex;
 
-use maple_sdk::{WebExtractPage, WebExtractResponse, WebSearchResponse};
+use maple_sdk::{
+    WebContentPage, WebContentSource, WebContentsV2Request, WebContentsV2Response, WebExtractPage,
+    WebExtractResponse, WebSearchResponse, WebSearchV2Category, WebSearchV2Request,
+    WebSearchV2Response, WebSearchV2Result, WebSearchV2Type,
+};
 use pi_agent_core::{ToolInvocation, ToolUpdates};
 
 use super::*;
@@ -8,8 +12,12 @@ use super::*;
 struct MockTransport {
     searches: Mutex<Vec<WebSearchRequest>>,
     extracts: Mutex<Vec<WebExtractRequest>>,
+    searches_v2: Mutex<Vec<WebSearchV2Request>>,
+    contents_v2: Mutex<Vec<WebContentsV2Request>>,
     search_response: WebSearchResponse,
     extract_response: WebExtractResponse,
+    search_v2_response: WebSearchV2Response,
+    contents_v2_response: WebContentsV2Response,
     wait_for_cancellation: bool,
 }
 
@@ -40,12 +48,40 @@ impl MapleWebTransport for MockTransport {
         }
         Ok(self.extract_response.clone())
     }
+
+    async fn web_search_v2(
+        self: Arc<Self>,
+        request: WebSearchV2Request,
+        cancel_token: CancellationToken,
+    ) -> maple_sdk::Result<WebSearchV2Response> {
+        self.searches_v2.lock().unwrap().push(request);
+        if self.wait_for_cancellation {
+            cancel_token.cancelled().await;
+            return Err(maple_sdk::Error::Other("cancelled".to_string()));
+        }
+        Ok(self.search_v2_response.clone())
+    }
+
+    async fn web_contents_v2(
+        self: Arc<Self>,
+        request: WebContentsV2Request,
+        cancel_token: CancellationToken,
+    ) -> maple_sdk::Result<WebContentsV2Response> {
+        self.contents_v2.lock().unwrap().push(request);
+        if self.wait_for_cancellation {
+            cancel_token.cancelled().await;
+            return Err(maple_sdk::Error::Other("cancelled".to_string()));
+        }
+        Ok(self.contents_v2_response.clone())
+    }
 }
 
 fn mock_transport() -> MockTransport {
     MockTransport {
         searches: Mutex::new(Vec::new()),
         extracts: Mutex::new(Vec::new()),
+        searches_v2: Mutex::new(Vec::new()),
+        contents_v2: Mutex::new(Vec::new()),
         search_response: WebSearchResponse {
             trace_id: None,
             results: vec![WebSearchResult {
@@ -63,6 +99,39 @@ fn mock_transport() -> MockTransport {
                 markdown: Some("Page text".to_string()),
                 error: None,
             }],
+        },
+        search_v2_response: WebSearchV2Response {
+            trace_id: Some("exa-trace-1".to_string()),
+            results: vec![WebSearchV2Result {
+                url: "https://example.com/v2-result".to_string(),
+                title: "V2 Example".to_string(),
+                published_at: Some("2026-12-10T00:00:00Z".to_string()),
+                author: Some("Maple".to_string()),
+                highlights: vec!["Relevant highlight".to_string()],
+            }],
+        },
+        contents_v2_response: WebContentsV2Response {
+            trace_id: Some("exa-trace-2".to_string()),
+            pages: vec![
+                WebContentPage {
+                    url: "https://example.com/a".to_string(),
+                    title: Some("Page A".to_string()),
+                    published_at: None,
+                    author: None,
+                    text: Some("Body of page A".to_string()),
+                    source: Some(WebContentSource::Cached),
+                    error: None,
+                },
+                WebContentPage {
+                    url: "https://example.com/b".to_string(),
+                    title: Some("Page B".to_string()),
+                    published_at: None,
+                    author: None,
+                    text: Some("Body of page B".to_string()),
+                    source: Some(WebContentSource::Live),
+                    error: None,
+                },
+            ],
         },
         wait_for_cancellation: false,
     }
@@ -299,4 +368,101 @@ async fn the_tools_answer_the_model_with_results_and_errors() {
     );
     // Registered on; the account's web switch decides in each task.
     assert!(tools.iter().all(|tool| tool.active));
+}
+
+#[tokio::test]
+async fn web_tools_v2_search_defaults_and_forwards_parameters() {
+    let concrete = Arc::new(mock_transport());
+    let tools = web_tools_v2(concrete.clone());
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[0].tool.name(), WEB_SEARCH_TOOL_NAME);
+    assert_eq!(tools[1].tool.name(), OPEN_URLS_TOOL_NAME);
+    assert!(tools.iter().all(|tool| tool.active));
+
+    let result = tools[0]
+        .tool
+        .execute(ToolInvocation {
+            call_id: "call-v2-search".to_string(),
+            args: json!({
+                "query": "maple encryption",
+                "search_type": "auto",
+                "num_results": 5,
+                "category": "news",
+                "include_domains": ["example.com"],
+                "freshness_hours": 24
+            }),
+            cancel: CancellationToken::new(),
+            updates: ToolUpdates::none(),
+        })
+        .await
+        .unwrap();
+    assert!(!result.is_error);
+    let text = pi_ai::content_text(&result.content);
+    assert!(text.contains("https://example.com/v2-result"));
+    assert!(text.contains("Relevant highlight"));
+
+    let requests = concrete.searches_v2.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].search_type, Some(WebSearchV2Type::Auto));
+    assert_eq!(requests[0].num_results, Some(5));
+    assert_eq!(requests[0].category, Some(WebSearchV2Category::News));
+    assert_eq!(requests[0].freshness_hours, Some(24));
+}
+
+#[tokio::test]
+async fn web_tools_v2_open_urls_batches_validates_and_requires_purpose() {
+    let concrete = Arc::new(mock_transport());
+    let tools = web_tools_v2(concrete.clone());
+
+    let missing_purpose = tools[1]
+        .tool
+        .execute(ToolInvocation {
+            call_id: "call-v2-bad-purpose".to_string(),
+            args: json!({
+                "urls": ["https://example.com/a"],
+                "purpose": "   "
+            }),
+            cancel: CancellationToken::new(),
+            updates: ToolUpdates::none(),
+        })
+        .await
+        .unwrap();
+    assert!(missing_purpose.is_error);
+
+    let ok = tools[1]
+        .tool
+        .execute(ToolInvocation {
+            call_id: "call-v2-open".to_string(),
+            args: json!({
+                "urls": [
+                    "https://Example.com:443/a#frag",
+                    "https://example.com/b"
+                ],
+                "purpose": "Compare both documentation pages",
+                "freshness_hours": 0
+            }),
+            cancel: CancellationToken::new(),
+            updates: ToolUpdates::none(),
+        })
+        .await
+        .unwrap();
+    assert!(!ok.is_error);
+    let text = pi_ai::content_text(&ok.content);
+    assert!(text.contains("Body of page A"));
+    assert!(text.contains("Body of page B"));
+    assert!(text.contains("Source: https://example.com/a"));
+    assert!(text.contains("Source: https://example.com/b"));
+    assert!(text.contains("Title: Page A"));
+    assert!(text.contains("Title: Page B"));
+
+    let requests = concrete.contents_v2.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].urls,
+        vec![
+            "https://example.com/a".to_string(),
+            "https://example.com/b".to_string()
+        ]
+    );
+    assert_eq!(requests[0].freshness_hours, Some(0));
 }

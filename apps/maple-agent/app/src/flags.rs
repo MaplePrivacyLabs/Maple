@@ -11,6 +11,24 @@ pub const CLOUD_COMPUTERS: &str = "cloud_computers";
 /// Referral invite link-out in Settings → Plan & Billing.
 pub const REFERRALS: &str = "referrals_enabled";
 
+/// Exa-backed Web Search V2 tools in Maple Work.
+#[allow(dead_code)]
+pub const WEB_SEARCH_V2_WORK: &str = maple_agent::agent::WEB_SEARCH_V2_WORK_FLAG_KEY;
+
+/// Host feature-flag bridge passed into `MapleAgentHostResources`.
+pub struct AppFeatureFlags;
+
+impl maple_agent::agent::AgentFeatureFlags for AppFeatureFlags {
+    fn is_enabled<'a>(
+        &'a self,
+        user_id: &'a str,
+        key: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>
+    {
+        Box::pin(is_enabled(user_id, key))
+    }
+}
+
 const PROD_FLAGS_URL: &str = "https://flags.opensecret.cloud";
 const DEV_FLAGS_URL: &str = "https://flags-dev.opensecret.cloud";
 

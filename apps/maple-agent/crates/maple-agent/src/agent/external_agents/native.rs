@@ -2136,7 +2136,7 @@ impl NativeView {
                     self.activity.record_other_tool("search");
                     return RowChange::Changed;
                 }
-                "web_search" | "open_url" => {
+                "web_search" | "open_url" | "open_urls" => {
                     self.activity.record_other_tool("fetch");
                     return RowChange::Changed;
                 }

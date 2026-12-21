@@ -97,7 +97,7 @@ pub(super) fn icon_for_tool(name: Option<&str>) -> &'static str {
             | "str_replace_editor"
             | "str_replace_based_edit_tool",
         ) => "pencil",
-        Some("web_search") => "globe",
+        Some("web_search" | "open_url" | "open_urls") => "globe",
         Some("load_skill") => "puzzle",
         Some(
             "agent_start"

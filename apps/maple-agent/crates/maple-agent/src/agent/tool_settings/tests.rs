@@ -3,6 +3,7 @@ use serde_json::json;
 
 use super::*;
 use crate::agent::tests::{Harness, eventually, finished};
+use crate::agent::tools::web::WEB_TOOL_NAMES;
 use crate::agent::{AgentRunTerminal, AgentServiceEvent};
 
 fn paths(root: &std::path::Path) -> AgentPathLayout {

@@ -39,6 +39,22 @@ impl MapleWebTransport for NoWeb {
     ) -> maple_sdk::Result<maple_sdk::WebExtractResponse> {
         Err(maple_sdk::Error::Other("no web in tests".to_string()))
     }
+
+    async fn web_search_v2(
+        self: Arc<Self>,
+        _request: maple_sdk::WebSearchV2Request,
+        _cancel_token: CancellationToken,
+    ) -> maple_sdk::Result<maple_sdk::WebSearchV2Response> {
+        Err(maple_sdk::Error::Other("no web in tests".to_string()))
+    }
+
+    async fn web_contents_v2(
+        self: Arc<Self>,
+        _request: maple_sdk::WebContentsV2Request,
+        _cancel_token: CancellationToken,
+    ) -> maple_sdk::Result<maple_sdk::WebContentsV2Response> {
+        Err(maple_sdk::Error::Other("no web in tests".to_string()))
+    }
 }
 
 /// A task of `kind`: no login PATH, a broker nobody answers, and the
@@ -57,6 +73,7 @@ fn task(kind: TaskKind) -> (tempfile::TempDir, TaskToolsFor) {
             login_path: None,
             questions: Some(broker()),
             web: Arc::new(NoWeb),
+            web_search_v2: false,
             read_image: ReadImageFor {
                 session_id: TASK_ID.to_string(),
                 cwd: PathBuf::from("/work"),
@@ -336,4 +353,29 @@ async fn an_unanswered_question_is_taken_back_when_the_run_stops() {
         "request_user_input cancelled"
     );
     assert_eq!(questions.pending_count().await, 0);
+}
+
+#[test]
+fn web_search_v2_registers_v2_tools_and_respects_web_switch() {
+    let (_dir, base) = task(TaskKind::Desktop);
+    let enabled = task_tools(TaskToolsFor {
+        web_search_v2: true,
+        ..base
+    });
+    let names = maple_tool_names(&enabled);
+    assert!(names.contains(&("web_search".to_string(), true)));
+    assert!(names.contains(&("open_urls".to_string(), true)));
+    assert!(!names.iter().any(|(name, _)| name == "open_url"));
+
+    let (_dir2, mut disabled_task) = task(TaskKind::Desktop);
+    disabled_task.web_search_v2 = true;
+    disabled_task.switches.set(ToolSwitch::Web, false);
+    let disabled = task_tools(disabled_task);
+    let disabled_names = maple_tool_names(&disabled);
+    for name in web::WEB_V2_TOOL_NAMES {
+        assert!(
+            disabled_names.contains(&(name.to_string(), false)),
+            "{name} should be inactive when web switch is off: {disabled_names:?}"
+        );
+    }
 }
