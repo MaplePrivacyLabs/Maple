@@ -1,0 +1,156 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="300" height="90" viewBox="0 0 300 90">
+  <defs>
+    <linearGradient id="leaf" x2="0" y2="1">
+      <stop stop-color="#76b4a2"/>
+      <stop offset=".32" stop-color="#397c67"/>
+      <stop offset="1" stop-color="#164a42"/>
+    </linearGradient>
+    <linearGradient id="gold" x2="1" y2=".32">
+      <stop stop-color="#8a502e"/>
+      <stop offset=".22" stop-color="#d49a4f"/>
+      <stop offset=".43" stop-color="#fff0b6"/>
+      <stop offset=".69" stop-color="#c38945"/>
+      <stop offset="1" stop-color="#e4be7c"/>
+    </linearGradient>
+    <radialGradient id="berry" cx=".27" cy=".19" r=".87">
+      <stop stop-color="#ffac85"/>
+      <stop offset=".3" stop-color="#e35a50"/>
+      <stop offset=".7" stop-color="#a9273e"/>
+      <stop offset="1" stop-color="#66172d"/>
+    </radialGradient>
+    <radialGradient id="glass" cx=".34" cy=".22" r=".81">
+      <stop stop-color="#fb986f"/>
+      <stop offset=".23" stop-color="#cf4241"/>
+      <stop offset=".55" stop-color="#981730"/>
+      <stop offset=".88" stop-color="#5e1728"/>
+      <stop offset="1" stop-color="#98293a"/>
+    </radialGradient>
+    <radialGradient id="pool">
+      <stop stop-color="#030e17" stop-opacity=".81"/>
+      <stop offset="1" stop-color="#051920" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="aureole">
+      <stop stop-color="#ffd585" stop-opacity=".67"/>
+      <stop offset="1" stop-color="#ffba5c" stop-opacity="0"/>
+    </radialGradient>
+    <!-- Needle fans point toward negative x. -->
+    <g id="spruce">
+      <path fill="#214a45" d="M0 3-19 16l6-9-16 8 5-8-16 6 5-7-14 4 5-6-14 1 5-4-7-4 15 1-9-8 17 6-6-9 16 8-6-10 16 10-5-10 16 12Z"/>
+      <path fill="#366c5f" d="m-4 1-11 16 5-13-14 13 8-13-17 10 11-11-18 10 10-10-17 7 11-7-18 5 11-6-16 2 8-5-10-4 12 1-7-5 14 5-8-9 15 9-5-12 12 12-4-14 12 14-4-16 10 15-3-13L-3-1Z"/>
+      <path fill="#477e70" d="M0 3Q-28-1-64-3-33-6-1-1Zm-2-2-6-16 9 14Zm-10-2-15-14 16 10Zm-6-3-12-15 7 13Zm-9 2-16-12 10 9Zm-7 0-13-8 6 7Zm16 5-15 14 8-12Zm-23 0-15 5 10-7ZM0 1l-6 14 1-11Z"/>
+      <path fill="none" stroke="#8cac91" stroke-width=".8" d="M-1 0Q-21-4-57-2"/>
+      <path fill="none" stroke="#76a49b" stroke-linecap="round" d="M-2-1-11-16M-5-2l-12-10M-14-3l-10-13M-19-4l-12-10M-27-3l-9-11M-32-4l-13-8M-42-3l-12-6M-55-2l-11-2M-49 0l-13 2M-42-1l-10 6M-31-2l-16 10M-25 0l-12 9M-14-1l-12 12M-6 0l-8 12"/>
+      <path fill="none" stroke="#9bbfb7" stroke-width=".8" d="m-24-4-7-6m-10 7-11-4m22 6-7 5m25-6-6-7m-1 12-5 6"/>
+    </g>
+    <g id="snow">
+      <path fill="#6899a1" d="M0-6q-4-8-13-7-8-3-13 1-7-3-17 3 7-1 15 4l4 1 2 2 6-5 6 2 5-3Z"/>
+      <path fill="#aecbd0" d="M0-7q-5-9-13-6-6-6-14 0-10-2-17 4 9-3 16 0l6 3 2-4 11 2Z"/>
+      <path fill="#e0eeef" d="M-9-13q-3-2-6 0-5-5-12 0l6-1 3 1Zm-19 2-5-2-6 2Z"/>
+    </g>
+    <g id="holly">
+      <path fill="url(#leaf)" d="M0 0q-9-5-11-15-6 9-16 1 2 9-18 11 14 3 14 11 8-6 14 5Q-15 5 0 0Z"/>
+      <path fill="#145046" d="M0 0q-14-4-45-3 15 4 14 11 10-5 14 5Q-14 4 0 0Z"/>
+      <path fill="none" stroke="#82b791" stroke-width=".85" d="M-43-3q32 0 45 4m-18-3-7-8m12 9-6 10m-6-11-6 7"/>
+      <path fill="#aad3b2" d="M-24-12q8 4 13-3-1 8 6 10-4 0-8-4Z"/>
+    </g>
+    <g id="fruit">
+      <circle r="4.7" fill="url(#berry)"/>
+      <ellipse cx="-1.7" cy="-2.3" rx="1.05" ry=".7" fill="#ffdda0"/>
+      <path fill="#451d25" d="m2 2 2-1-1 2-2 1Z"/>
+    </g>
+    <g id="berries">
+      <use xlink:href="#fruit" x="-1" y="-5"/>
+      <use xlink:href="#fruit" x="6" y="1"/>
+      <use xlink:href="#fruit" x="-4" y="4"/>
+    </g>
+    <g id="glint">
+      <circle r="11" fill="url(#aureole)" opacity=".58"/>
+      <path fill="#f8df9f" d="M0-8Q0 0 6 0 0 0 0 8 0 0-6 0 0 0 0-8Z"/>
+    </g>
+    <g id="spark">
+      <circle r="3" fill="url(#aureole)" opacity=".56"/>
+      <circle r="1" fill="#f0d695"/>
+    </g>
+    <path id="flake" fill="none" stroke="#ffdd93" stroke-width=".95" stroke-linecap="round" d="M0 0v-13m-3 2 3 3 3-3m-6 4 3 3 3-3"/>
+  </defs>
+
+  <!-- Taper from a few needles towards the heavier end of the branch. -->
+  <path fill="none" stroke="#4a4d39" stroke-width="2" d="M300 87Q219 66 38 84"/>
+  <g opacity=".52">
+    <use xlink:href="#spruce" transform="translate(78 87) rotate(9) scale(.93 .52)"/>
+    <use xlink:href="#spruce" transform="translate(118 90) rotate(24) scale(1 .67)"/>
+  </g>
+  <g opacity=".77">
+    <use xlink:href="#spruce" transform="translate(137 85) rotate(-5) scale(1.15 .72)"/>
+    <use xlink:href="#spruce" transform="translate(157 79) rotate(29) scale(1 .87)"/>
+    <use xlink:href="#spruce" transform="translate(201 79) rotate(40) scale(1.08 .9)"/>
+    <use xlink:href="#spruce" transform="translate(231 66) rotate(41) scale(.95)"/>
+    <use xlink:href="#spruce" transform="translate(247 88) rotate(74) scale(.85)"/>
+    <use xlink:href="#spruce" transform="translate(290 67) rotate(50) scale(.96)"/>
+    <use xlink:href="#spruce" transform="translate(307 75) rotate(76) scale(1.08)"/>
+  </g>
+  <use xlink:href="#spruce" transform="translate(270 62) rotate(33) scale(.64)"/>
+  <use xlink:href="#spruce" transform="translate(196 88) rotate(51) scale(.97)"/>
+  <use xlink:href="#spruce" transform="translate(317 76) rotate(21)"/>
+  <use xlink:href="#spruce" transform="translate(221 84) rotate(-4) scale(.9 1)"/>
+  <use xlink:href="#spruce" transform="translate(172 90) rotate(13) scale(1.14)"/>
+  <use xlink:href="#spruce" transform="translate(122 86) rotate(11) scale(.99 .73)"/>
+  <use xlink:href="#snow" transform="translate(124 78) rotate(7) scale(.78 .57)"/>
+  <use xlink:href="#snow" transform="translate(181 70) rotate(22) scale(.9 .63)"/>
+  <use xlink:href="#snow" transform="translate(285 58) rotate(44) scale(.84 .65)"/>
+  <ellipse cx="223" cy="72" rx="50" ry="32" fill="url(#pool)"/>
+
+  <!-- A glass bauble with a gilded snowflake. -->
+  <path fill="none" stroke="#d1a866" stroke-width=".78" d="M232 29q9-12 31 2 9 6 15 2M230 25q8 14 14 6t-11-5"/>
+  <g transform="translate(226 57) rotate(16)">
+    <path fill="none" stroke="#c8a66a" stroke-width="1.3" d="M-2-24a5 5 0 1 1 4 0"/>
+    <path fill="url(#gold)" d="M-5-26h10v7H-5Z"/>
+    <path fill="none" stroke="#824c2f" stroke-width=".7" d="M-3-25v4m2-4v4m3-4v4"/>
+    <circle r="21.65" fill="url(#glass)"/>
+    <path fill="#ffceb0" opacity=".65" d="M-13-13q6-7 14-5 2 2-2 2-8 0-12 5Z"/>
+    <path fill="#ffd288" opacity=".59" d="M-21 2q5 15 21 18-15 0-21-18Z"/>
+    <path fill="#c56861" opacity=".51" d="M17-9q9 12-5 24 7-11 5-24Z"/>
+    <g transform="rotate(-12)">
+      <use xlink:href="#flake"/>
+      <use xlink:href="#flake" transform="rotate(60)"/>
+      <use xlink:href="#flake" transform="rotate(120)"/>
+      <use xlink:href="#flake" transform="rotate(180)"/>
+      <use xlink:href="#flake" transform="rotate(240)"/>
+      <use xlink:href="#flake" transform="rotate(300)"/>
+      <g fill="#ffe7a0">
+        <circle cx="15" r="1"/>
+        <circle cx="-15" r="1"/>
+        <circle cx="-8" cy="13" r="1"/>
+        <circle cx="8" cy="-13" r="1"/>
+        <circle cx="8" cy="13" r="1"/>
+        <circle cx="-8" cy="-13" r="1"/>
+      </g>
+    </g>
+    <path fill="#e2eeeb" d="M-15-15q4-7 11-7 4-3 8-1 6 0 10 7l-9-3-4 1-6-2Z"/>
+  </g>
+
+  <use xlink:href="#holly" transform="translate(164 72) rotate(1)"/>
+  <use xlink:href="#holly" transform="translate(166 69) rotate(68) scale(.81)"/>
+  <use xlink:href="#holly" transform="translate(166 70) rotate(-19) scale(.88)"/>
+  <path fill="#d3e1df" d="M129 60q4-6 13-3l4-2-3 6-5-2Zm24-13 4-8 2 6-3-2Z"/>
+  <use xlink:href="#berries" x="165" y="70"/>
+  <use xlink:href="#holly" transform="translate(279 63) rotate(74) scale(.93)"/>
+  <use xlink:href="#holly" transform="translate(281 63) rotate(22) scale(.79)"/>
+  <path fill="#d3e1df" d="M262 34q1-5 7-4l5-4-1 8-3-2Z"/>
+  <use xlink:href="#berries" x="277" y="64"/>
+  <use xlink:href="#spruce" transform="translate(313 95) rotate(15) scale(1.15 .86)"/>
+  <use xlink:href="#spruce" transform="translate(279 97) rotate(11) scale(1.2 .87)"/>
+  <use xlink:href="#snow" transform="translate(287 88) rotate(12) scale(1.1 .78)"/>
+  <use xlink:href="#snow" transform="translate(218 95) rotate(7) scale(.97 .68)"/>
+
+  <use xlink:href="#glint" transform="translate(97 52) scale(.6)"/>
+  <use xlink:href="#glint" transform="translate(194 29) scale(.85)"/>
+  <use xlink:href="#glint" transform="translate(214 47) scale(.7)"/>
+  <use xlink:href="#glint" transform="translate(289 33) scale(.72)"/>
+  <use xlink:href="#spark" x="108" y="78"/>
+  <use xlink:href="#spark" x="139" y="38"/>
+  <use xlink:href="#spark" x="190" y="69"/>
+  <use xlink:href="#spark" x="254" y="21"/>
+  <use xlink:href="#spark" x="296" y="52"/>
+</svg>

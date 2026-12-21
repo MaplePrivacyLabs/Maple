@@ -364,6 +364,8 @@ impl TextSelection {
 /// Context for turning parsed markdown blocks into interactive elements.
 #[derive(Clone, Default)]
 pub struct RenderCtx {
+    /// Artwork shared by the transcript's messages and their code headers.
+    pub(crate) scene: Option<&'static theme::scene::Scene>,
     /// Selection shared by every paragraph of the transcript.
     pub selection: Option<Entity<TextSelection>>,
     /// First ordinal of the message being rendered; block indexes are added.
@@ -849,6 +851,10 @@ pub fn code_block(
                         .text_xs()
                         .text_color(gpui::rgb(theme::text_muted()))
                         .child(label),
+                )
+                .when_some(
+                    ctx.scene.and_then(|scene| scene.code_header),
+                    |header, style| style(header),
                 )
                 .child(widgets::copy_button(copy_id, copy_code, None, ctx.view)),
         )

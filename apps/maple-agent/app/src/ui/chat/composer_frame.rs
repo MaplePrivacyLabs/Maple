@@ -363,6 +363,12 @@ impl ChatScreen {
                     .border_color(gpui::rgb(theme::composer_frame_border()))
                     .shadow(composer_shadow()),
             )
+            .when_some(
+                theme::scene::active(cx)
+                    .filter(|_| self.selected_session.is_some() && !fills)
+                    .and_then(|scene| scene.composer),
+                |frame, trim| frame.child(trim()),
+            )
             .child(self.render_strip(selected, window, cx))
             .child(composer_box)
     }

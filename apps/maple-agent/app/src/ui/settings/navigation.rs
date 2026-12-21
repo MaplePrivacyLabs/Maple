@@ -936,7 +936,7 @@ fn stepped_index(current: Option<usize>, len: usize, direction: isize, count: us
 
 #[cfg(test)]
 mod tests {
-    use super::super::{SettingsClosed, option_id};
+    use super::super::{REDUCE_MOTION_INDEX, SettingsClosed, THEME_TOGGLE_INDEX, option_id};
     use super::*;
     use gpui::{AppContext, Context, Entity, IntoElement, Render, TestAppContext, Window, div, px};
 
@@ -2679,6 +2679,7 @@ mod tests {
     fn appearance_switch_with_grid_open_returns_focus_to_the_toggle(cx: &mut TestAppContext) {
         use crate::ui::theme::{Mode, Preference};
         let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
         crate::settings::install_test_settings(crate::settings::AppSettings::default());
         let (settings, cx) = dropdown_window(cx, true);
         cx.update(|_, app| app.set_reduce_motion(true));
@@ -2694,14 +2695,20 @@ mod tests {
                 this.application_vim.target = Some(SettingsTarget::Appearance(
                     AppearanceTarget::Theme(Preference::Christmas),
                 ));
-                window.focus(&this.theme_card_focus[8], cx);
+                let index = this
+                    .appearance
+                    .choices()
+                    .iter()
+                    .position(|p| *p == Preference::Christmas)
+                    .unwrap();
+                window.focus(&this.theme_focus[index + 1], cx);
                 this.choose_mode(Mode::Light, cx);
             })
         });
         cx.run_until_parked();
         cx.update(|window, app| {
             settings.read_with(app, |this, _| {
-                assert!(this.theme_toggle_focus.is_focused(window));
+                assert!(this.theme_focus[THEME_TOGGLE_INDEX].is_focused(window));
                 assert_eq!(
                     this.application_vim.target,
                     Some(SettingsTarget::Appearance(AppearanceTarget::ThemeToggle))
@@ -2765,6 +2772,7 @@ mod tests {
     #[gpui::test]
     fn appearance_theme_cards_are_keyboard_tab_stops(cx: &mut TestAppContext) {
         let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
         crate::settings::install_test_settings(crate::settings::AppSettings::default());
         let (settings, cx) = dropdown_window(cx, false);
         cx.update(|_, app| app.set_reduce_motion(true));
@@ -2777,7 +2785,7 @@ mod tests {
         // Focus the toggle and press+release Enter: opens ONCE and stays open.
         cx.update(|window, app| {
             settings.update(app, |this, cx| {
-                window.focus(&this.theme_toggle_focus, cx);
+                window.focus(&this.theme_focus[THEME_TOGGLE_INDEX], cx);
             });
         });
         cx.run_until_parked();
@@ -2818,15 +2826,16 @@ mod tests {
             assert!(!this.theme_picker_open);
         });
         let toggle_focused = cx.update(|window, app| {
-            settings.read_with(app, |this, _| this.theme_toggle_focus.is_focused(window))
+            settings.read_with(app, |this, _| {
+                this.theme_focus[THEME_TOGGLE_INDEX].is_focused(window)
+            })
         });
         assert!(
             toggle_focused,
             "Escape from a theme card returns focus to the toggle"
         );
 
-        // In a shorter supported viewport (900x480), Tabbing to the bottom row
-        // (Gilded) scrolls the pane so the focused card enters view.
+        // All cards and the motion switch must be reachable at 900x480.
         struct SizedHost {
             settings: Entity<SettingsScreen>,
             width: gpui::Pixels,
@@ -2846,54 +2855,144 @@ mod tests {
                     .child(self.settings.clone())
             }
         }
-        let short_settings = dropdown_screen(cx, false);
-        let (_short_host, short_cx) = cx.add_window_view(|_window, _cx| SizedHost {
-            settings: short_settings.clone(),
-            width: px(900.),
-            height: px(480.),
-        });
-        short_cx.simulate_resize(gpui::size(px(900.), px(480.)));
-        short_cx.update(|window, app| {
-            window.activate_window();
-            app.set_reduce_motion(true);
-        });
-        short_settings.update(short_cx, |this, cx| {
-            this.choose_mode(crate::ui::theme::Mode::Dark, cx);
-            this.select_section(Section::Appearance, cx);
-        });
-        short_cx.run_until_parked();
-        short_cx.update(|window, app| {
-            short_settings.update(app, |this, cx| {
-                window.focus(&this.theme_toggle_focus, cx);
+        use crate::ui::{
+            motion,
+            theme::{Appearance, Mode, Preference},
+        };
+        for (mode, appearance) in [
+            (Mode::Light, Appearance::Light),
+            (Mode::Dark, Appearance::Dark),
+        ] {
+            let short_settings = dropdown_screen(cx, false);
+            let (_short_host, short_cx) = cx.add_window_view(|_window, _cx| SizedHost {
+                settings: short_settings.clone(),
+                width: px(900.),
+                height: px(480.),
             });
-        });
-        short_cx.run_until_parked();
-        press_and_release("enter", short_cx);
-        for _ in 0..8 {
+            short_cx.simulate_resize(gpui::size(px(900.), px(480.)));
+            short_cx.update(|window, app| {
+                window.activate_window();
+                app.set_reduce_motion(true);
+            });
+            short_settings.update(short_cx, |this, cx| {
+                this.choose_mode(mode, cx);
+                this.select_section(Section::Appearance, cx);
+            });
+            short_cx.run_until_parked();
+            short_cx.update(|window, app| {
+                short_settings.update(app, |this, cx| {
+                    window.focus(&this.theme_focus[THEME_TOGGLE_INDEX], cx);
+                });
+            });
+            short_cx.run_until_parked();
+            press_and_release("enter", short_cx);
+            let assert_visible = |index: usize, cx: &mut gpui::VisualTestContext| {
+                cx.update(|window, app| {
+                    short_settings.read_with(app, |this, _| {
+                        let viewport = this.pane_scroll.bounds();
+                        let bounds = this.theme_bounds.borrow()[index].expect("control bounds");
+                        assert!(
+                            this.theme_focus[index].is_focused(window),
+                            "control {index} should hold focus"
+                        );
+                        assert!(
+                            bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom(),
+                            "control {index} ({bounds:?}) must be fully visible inside {viewport:?}"
+                        );
+                    })
+                });
+            };
+            for (i, &choice) in appearance.choices().iter().enumerate() {
+                short_cx.simulate_keystrokes("tab");
+                short_cx.run_until_parked();
+                assert_visible(i + 1, short_cx);
+                if choice == Preference::WinterVillage {
+                    press_and_release("enter", short_cx);
+                    short_settings.update(short_cx, |this, _| {
+                        assert_eq!(this.settings.dark_theme.as_deref(), Some("winter-village"));
+                    });
+                }
+            }
+            short_settings.update(short_cx, |this, _| {
+                assert!(
+                    this.pane_scroll.offset().y < px(0.),
+                    "Tab scrolls a short pane"
+                );
+            });
             short_cx.simulate_keystrokes("tab");
             short_cx.run_until_parked();
-        }
-        let (scrolled_y, viewport, gilded_bounds, gilded_focused) =
-            short_cx.update(|window, app| {
-                short_settings.read_with(app, |this, _| {
-                    (
-                        this.pane_scroll.offset().y,
-                        this.pane_scroll.bounds(),
-                        this.theme_card_bounds.borrow()[7],
-                        this.theme_card_focus[7].is_focused(window),
-                    )
-                })
+            assert_visible(REDUCE_MOTION_INDEX, short_cx);
+            press_and_release("space", short_cx);
+            short_settings.update(short_cx, |this, cx| {
+                assert!(this.settings.reduce_motion && cx.reduce_motion());
             });
-        assert!(gilded_focused, "Gilded should hold keyboard focus");
-        assert!(
-            scrolled_y < px(0.),
-            "Tabbing to Gilded at 900x480 scrolls the Settings pane (offset={scrolled_y:?}, viewport={viewport:?}, card={gilded_bounds:?})"
-        );
-        let gilded_bounds = gilded_bounds.expect("Gilded card bounds recorded");
-        assert!(
-            gilded_bounds.bottom() <= viewport.bottom(),
-            "Gilded ({gilded_bounds:?}) is revealed inside viewport ({viewport:?})"
-        );
+            press_and_release("enter", short_cx);
+            short_settings.update(short_cx, |this, cx| {
+                assert!(!this.settings.reduce_motion && !cx.reduce_motion());
+            });
+            // With motion on, Escape then Tab before the fold can advance must
+            // reach the switch, not an invisible card in the closing gallery.
+            let start = motion::now();
+            motion::set_test_now(Some(start));
+            short_cx.simulate_keystrokes("shift-tab");
+            assert_visible(appearance.choices().len(), short_cx);
+            short_cx.simulate_keystrokes("escape");
+            assert_visible(THEME_TOGGLE_INDEX, short_cx);
+            short_cx.simulate_keystrokes("tab");
+            assert_visible(REDUCE_MOTION_INDEX, short_cx);
+            motion::set_test_now(Some(start + motion::PANEL.settle));
+            short_cx.update(|window, cx| window.simulate_next_frame(cx));
+            short_cx.run_until_parked();
+            motion::set_test_now(None);
+            assert_visible(REDUCE_MOTION_INDEX, short_cx);
+            press_and_release("space", short_cx);
+            short_settings.update(short_cx, |this, cx| {
+                assert!(this.settings.reduce_motion && cx.reduce_motion());
+            });
+        }
+        crate::settings::discard_decrypted_cache();
+    }
+
+    #[gpui::test]
+    fn appearance_theme_pointer_fold_retires_the_controls_immediately(cx: &mut TestAppContext) {
+        use crate::ui::motion;
+
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, app| app.set_reduce_motion(true));
+        settings.update(cx, |this, cx| {
+            this.choose_mode(crate::ui::theme::Mode::Dark, cx);
+            this.select_section(Section::Appearance, cx);
+            this.toggle_theme_picker(cx);
+        });
+        cx.run_until_parked();
+        let toggle = cx.debug_bounds("setting-appearance-toggle").unwrap();
+        let card = cx.debug_bounds("setting-appearance-dracula").unwrap();
+        let switch = cx.debug_bounds("setting-reduce-motion").unwrap();
+        let start = motion::now();
+        motion::set_test_now(Some(start));
+        cx.update(|_, app| app.set_reduce_motion(false));
+        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("setting-reduce-motion").unwrap(), switch);
+        assert!(cx.debug_bounds("setting-appearance-dracula").is_none());
+        cx.simulate_click(card.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        settings.update(cx, |this, _| {
+            assert!(!this.theme_picker_open);
+            assert_eq!(
+                this.themes.selected(this.appearance),
+                crate::ui::theme::Preference::Dark
+            );
+        });
+        motion::set_test_now(Some(start + motion::PANEL.duration / 3));
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        motion::set_test_now(None);
+        let moving = cx.debug_bounds("setting-reduce-motion").unwrap();
+        assert!(moving.top() < switch.top() && moving.top() > card.top());
         crate::settings::discard_decrypted_cache();
     }
 

@@ -6,6 +6,8 @@
 //! - Looping effects (spinners, pulsing dots) run through [`ticker`]: a
 //!   shared phase clock plus one coalesced repaint per view per interval,
 //!   at a rate the eye still reads as continuous (`LOOP_FPS`).
+//! - Visible theme scenes follow the display through [`schedule_scene_frame`].
+//!   The scene clock measures elapsed time independently of the redraw rate.
 //! - One-shot entrances ([`fade_in`], [`rise_in`], [`slide_in`]) wrap
 //!   gpui's oneshot `with_animation`: they request frames until they end,
 //!   then the window goes idle again. A new element id replays them.
@@ -34,6 +36,10 @@ use gpui::{
 /// second still read as motion at a fraction of the display rate.
 pub const LOOP_FPS: u32 = 15;
 
+/// Long lateral moves need smaller steps than a spinner. Keep a lid on
+/// foreground scene work even on a high refresh rate display.
+const SCENE_FPS: u32 = 60;
+
 /// One breath of a running task's grey dot in the sidebar: calm, so a
 /// sidebar of running tasks does not flicker.
 pub const RUNNING_BREATH: Duration = Duration::from_millis(2400);
@@ -46,6 +52,13 @@ pub const LISTENING_BREATH: Duration = Duration::from_millis(1400);
 /// One pass of the wave beside the composer's mic while it listens, out of
 /// step with [`LISTENING_BREATH`] so the two never pulse together.
 pub const LISTENING_WAVE: Duration = Duration::from_millis(1130);
+
+/// An opted-in theme's companion waves once on arrival or pointer entry.
+pub const COMPANION_GREETING: Duration = Duration::from_millis(1600);
+/// Only a successful, visible turn gets this one-shot.
+pub const COMPANION_CELEBRATION: Duration = Duration::from_millis(2400);
+/// Ambient themes use a slow cycle for weather, light and parallax.
+pub const SCENE_DRIFT: Duration = Duration::from_secs(24);
 
 /// One kind of motion. Everything of that kind takes its timing from the
 /// token, so editing a token here retunes every animation that uses it.
@@ -430,6 +443,194 @@ const THROTTLED_FPS: u32 = 6;
 /// so this gate is what keeps a backgrounded Maple idle.
 pub fn loops_paused(window: &Window, cx: &App) -> bool {
     cx.reduce_motion() || !window.is_window_active() || !window.is_visible()
+}
+
+/// One clock per theme surface. A turned-off or occluded scene doesn't own
+/// any tasks.
+pub(crate) struct SceneClock {
+    previous: Option<Instant>,
+    elapsed: Duration,
+    greeting: Option<Instant>,
+    hovered: bool,
+    engagement: Tween,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SceneInput {
+    pub ambient: bool,
+    pub hovered: bool,
+    pub working: bool,
+    pub completed: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SceneTime {
+    pub seconds: f32,
+    pub moving: bool,
+    pub greeting: f32,
+    pub celebration: f32,
+    pub engagement: f32,
+}
+
+impl SceneClock {
+    pub fn new() -> Self {
+        Self {
+            previous: None,
+            elapsed: Duration::ZERO,
+            greeting: None,
+            hovered: false,
+            engagement: Tween::new(0.),
+        }
+    }
+
+    /// A display can stop presenting without drawing a final hidden frame.
+    /// Discard the gap without rewinding the current route.
+    pub(crate) fn suspend(&mut self) {
+        self.previous = None;
+        self.greeting = None;
+    }
+
+    /// The pose at the upcoming draw, also used to locate the hit target
+    /// before deciding whether to start a greeting.
+    pub(crate) fn seconds_at(&self, now: Instant, paused: bool) -> f32 {
+        let delta = self
+            .previous
+            .filter(|_| !paused)
+            .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        (self.elapsed + delta).as_secs_f32()
+    }
+
+    pub fn sample(&mut self, now: Instant, input: SceneInput, paused: bool) -> SceneTime {
+        // A window can be laid out before it becomes active. Begin the
+        // welcome wave on its first visible frame, never under a dialog.
+        let arriving = input.ambient && self.previous.is_none() && self.elapsed.is_zero();
+        if arriving || (input.hovered && !self.hovered) {
+            self.greeting = Some(now);
+        }
+        self.hovered = input.hovered;
+        let (engagement, settling) =
+            self.engagement
+                .step(f32::from(input.working), PANEL, now, paused);
+        if paused {
+            self.suspend();
+            return SceneTime {
+                seconds: self.elapsed.as_secs_f32(),
+                engagement,
+                ..Default::default()
+            };
+        }
+        let progress = |start: Instant, duration: Duration| {
+            let age = now.saturating_duration_since(start);
+            (age < duration).then(|| age.as_secs_f32() / duration.as_secs_f32())
+        };
+        let greeting = self.greeting.and_then(|t| progress(t, COMPANION_GREETING));
+        let celebration = input
+            .completed
+            .and_then(|t| progress(t, COMPANION_CELEBRATION));
+        let moving = input.ambient
+            || input.working
+            || settling
+            || greeting.is_some()
+            || celebration.is_some();
+        if moving {
+            if let Some(previous) = self.previous.replace(now) {
+                self.elapsed += now.saturating_duration_since(previous);
+            }
+        } else {
+            self.previous = None;
+            self.elapsed = Duration::ZERO;
+        }
+        SceneTime {
+            seconds: self.elapsed.as_secs_f32(),
+            moving,
+            greeting: greeting.unwrap_or_default(),
+            celebration: celebration.unwrap_or_default(),
+            engagement,
+        }
+    }
+}
+
+thread_local! {
+    /// All the surfaces in a view share one display callback. The same
+    /// view can appear in more than one window.
+    static SCENE_PENDING: RefCell<HashSet<(gpui::WindowId, EntityId)>> = RefCell::default();
+
+    /// The most recent display tick that requested a scene redraw. Views
+    /// in that window measure the interval from the tick, before layout.
+    static SCENE_TICK: std::cell::Cell<Option<(gpui::WindowId, Instant)>> = const { std::cell::Cell::new(None) };
+}
+
+struct SceneFrame {
+    key: (gpui::WindowId, EntityId),
+    earliest: Instant,
+}
+
+impl Drop for SceneFrame {
+    fn drop(&mut self) {
+        // A window can close with a callback still in its queue.
+        SCENE_PENDING.with(|pending| pending.borrow_mut().remove(&self.key));
+    }
+}
+
+impl SceneFrame {
+    fn request(self, window: &Window) {
+        window.on_next_frame(move |window, cx| {
+            if loops_paused(window, cx) || !window.is_visible() {
+                return;
+            }
+            let tick = now();
+            if tick < self.earliest {
+                self.request(window);
+            } else {
+                SCENE_TICK.set(Some((self.key.0, tick)));
+                cx.notify(self.key.1);
+            }
+        });
+    }
+}
+
+/// Wait for the display, without adding a timer interval to the time spent
+/// drawing. Only a new paint can request another redraw. Early callbacks
+/// on faster displays cost no layout or paint, and a stall never queues
+/// catch-up frames.
+pub(crate) fn schedule_scene_frame(window: &mut Window, cx: &mut App) {
+    if matches!(
+        cx.thermal_state(),
+        gpui::ThermalState::Serious | gpui::ThermalState::Critical
+    ) {
+        schedule_loop_frame(window, cx);
+        return;
+    }
+    let key = (window.window_handle().window_id(), window.current_view());
+    if !SCENE_PENDING.with(|pending| pending.borrow_mut().insert(key)) {
+        return;
+    }
+    let fps = if cx.power_mode() == gpui::PowerMode::LowPower {
+        SCENE_FPS / 2
+    } else {
+        SCENE_FPS
+    };
+    let interval = Duration::from_secs(1) / fps;
+    // Leave room for display-link jitter. At or below the target rate
+    // accept every refresh, even when the previous frame was expensive.
+    let paint = now();
+    let earliest = if window
+        .refresh_interval(cx)
+        .is_none_or(|period| period < interval - Duration::from_millis(1))
+    {
+        // A 120 Hz screen should still draw every other tick if layout
+        // took a few milliseconds. An unrelated paint starts a new period.
+        let start = SCENE_TICK
+            .get()
+            .filter(|(id, tick)| {
+                *id == key.0 && *tick <= paint && paint.duration_since(*tick) < interval
+            })
+            .map_or(paint, |(_, tick)| tick);
+        start + interval - Duration::from_millis(2)
+    } else {
+        paint
+    };
+    SceneFrame { key, earliest }.request(window);
 }
 
 /// Ask for one repaint of the view being rendered after a loop interval,
@@ -1489,6 +1690,261 @@ impl<E: IntoElement + Styled + 'static> Element for Swap<E> {
         cx: &mut App,
     ) {
         element.paint(window, cx);
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn only_visible_motion_keeps_the_scene_running(cx: &mut gpui::TestAppContext) {
+        use crate::ui::theme::{PaletteId, scene::Signal};
+        use gpui::{Context, Render, div};
+
+        enum Surface {
+            Welcome,
+            Covered,
+            FullComposer,
+            Stage,
+            Working,
+            Idle,
+        }
+        impl Render for Surface {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let host = div().size_full().relative();
+                let scene = PaletteId::WinterVillage.theme().scene.unwrap();
+                match self {
+                    Self::Welcome | Self::FullComposer | Self::Covered => {
+                        let full = matches!(self, Self::FullComposer);
+                        let signal = if matches!(self, Self::Covered) {
+                            Signal::Covered
+                        } else {
+                            Signal::Idle
+                        };
+                        host.child(scene.welcome(signal, move || {
+                            if full {
+                                Bounds::new(
+                                    gpui::point(px(0.), px(0.)),
+                                    gpui::size(px(800.), px(500.)),
+                                )
+                            } else {
+                                Bounds::new(
+                                    gpui::point(px(50.), px(150.)),
+                                    gpui::size(px(700.), px(200.)),
+                                )
+                            }
+                        }))
+                    }
+                    Self::Stage => host.child(scene.sidebar(false, Signal::Idle, |_| px(300.))),
+                    Self::Working => host.child(scene.sidebar(false, Signal::Working, |_| px(48.))),
+                    Self::Idle => host.child(scene.sidebar(false, Signal::Idle, |_| px(48.))),
+                }
+            }
+        }
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (host, cx) = cx.add_window_view(|_, _| Surface::Welcome);
+        cx.simulate_resize(gpui::size(px(800.), px(500.)));
+        let key = cx.update(|w, _| (w.window_handle().window_id(), host.entity_id()));
+        let pending = || SCENE_PENDING.with(|all| all.borrow().contains(&key));
+        let drain = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|w, cx| w.simulate_next_frame(cx));
+            cx.run_until_parked();
+        };
+        cx.update(|w, _| w.activate_window());
+        drain(cx);
+        assert!(pending());
+        cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+        drain(cx);
+        assert!(!pending());
+        cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+        drain(cx);
+        assert!(pending());
+        cx.deactivate_window();
+        drain(cx);
+        assert!(!pending(), "a previously armed frame must be the last one");
+        cx.update(|w, _| w.activate_window());
+        for (surface, active) in [
+            (Surface::Covered, false),
+            (Surface::FullComposer, false),
+            (Surface::Stage, true),
+            (Surface::Idle, false),
+            (Surface::Working, true),
+        ] {
+            host.update(cx, |this, cx| {
+                *this = surface;
+                cx.notify();
+            });
+            drain(cx);
+            assert_eq!(pending(), active);
+        }
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        drain(cx);
+        assert!(!pending());
+    }
+
+    #[gpui::test]
+    fn scene_surfaces_share_display_ticks_even_on_a_fast_screen(cx: &mut gpui::TestAppContext) {
+        use gpui::{Context, Render};
+        use std::{cell::Cell, rc::Rc};
+
+        struct Host(Rc<Cell<u32>>);
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let paints = self.0.clone();
+                gpui::canvas(
+                    |_, _, _| {},
+                    move |_, _, window, cx| {
+                        paints.set(paints.get() + 1);
+                        if !loops_paused(window, cx) {
+                            // Account for time spent laying out chat before paint.
+                            set_test_now(Some(now() + Duration::from_millis(4)));
+                            for _ in 0..4 {
+                                schedule_scene_frame(window, cx);
+                            }
+                        }
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let start = Instant::now();
+        set_test_now(Some(start));
+        let paints = Rc::new(Cell::new(0));
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (_, cx) = cx.add_window_view(|_, _| Host(paints.clone()));
+        let display = cx.update(|w, cx| {
+            w.activate_window();
+            w.display(cx).unwrap().id()
+        });
+        let screens = [
+            (60, true),
+            (120, true),
+            (120, false),
+            (60, false),
+            (60, true),
+        ];
+        for (second, (hz, reported)) in screens.into_iter().enumerate() {
+            let period = Duration::from_secs(1) / hz;
+            cx.simulate_display_refresh_interval_change(display, reported.then_some(period));
+            cx.update(|w, _| w.refresh());
+            cx.run_until_parked();
+            let before = paints.get();
+            for tick in 1..=hz {
+                set_test_now(Some(
+                    start + Duration::from_secs(second as u64) + period * tick,
+                ));
+                assert_eq!(cx.update(|w, cx| w.simulate_next_frame(cx)), 1);
+                cx.run_until_parked();
+            }
+            assert_eq!(
+                paints.get() - before,
+                SCENE_FPS,
+                "display at {hz} Hz, reported={reported}"
+            );
+        }
+        // A missed second needs one current pose, never a backlog of frames.
+        let before = paints.get();
+        set_test_now(Some(start + Duration::from_secs(screens.len() as u64 + 1)));
+        assert_eq!(cx.update(|w, cx| w.simulate_next_frame(cx)), 1);
+        cx.run_until_parked();
+        assert_eq!(paints.get() - before, 1);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        cx.update(|w, cx| w.simulate_next_frame(cx));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|w, cx| w.simulate_next_frame(cx)), 0);
+        set_test_now(None);
+    }
+
+    #[test]
+    fn occlusion_without_a_hidden_paint_does_not_advance_the_scene() {
+        let start = Instant::now();
+        let input = SceneInput {
+            ambient: true,
+            ..Default::default()
+        };
+        let mut clock = SceneClock::new();
+        clock.sample(start, input, false);
+        let at = clock.sample(start + Duration::from_secs(3), input, false);
+        clock.suspend();
+        let resumed = start + Duration::from_secs(60);
+        assert_eq!(clock.seconds_at(resumed, false), at.seconds);
+        assert_eq!(clock.sample(resumed, input, false).seconds, at.seconds);
+        assert_eq!(
+            clock.seconds_at(resumed + Duration::from_secs(1), false),
+            at.seconds + 1.
+        );
+    }
+
+    #[test]
+    fn a_companion_sleeps_until_pointer_entry_and_greets_only_once() {
+        let start = Instant::now();
+        let idle = SceneInput::default();
+        let hover = SceneInput {
+            hovered: true,
+            ..idle
+        };
+        let mut clock = SceneClock::new();
+        assert!(!clock.sample(start, idle, false).moving);
+        let enter = start + Duration::from_secs(70);
+        assert!(clock.sample(enter, hover, false).moving);
+        let middle = clock.sample(enter + COMPANION_GREETING / 2, hover, false);
+        assert_eq!(middle.greeting, 0.5);
+        assert!(middle.seconds < 1.);
+        let end = enter + COMPANION_GREETING;
+        assert!(!clock.sample(end, hover, false).moving);
+        assert!(!clock.sample(end + PANEL.duration, hover, false).moving);
+        assert!(!clock.sample(end + PANEL.duration, idle, false).moving);
+        assert!(clock.sample(end + PANEL.duration, hover, false).moving);
+    }
+
+    #[test]
+    fn backgrounding_freezes_the_weather_without_catching_up_or_replaying_a_wave() {
+        let start = Instant::now();
+        let input = SceneInput {
+            ambient: true,
+            ..Default::default()
+        };
+        let mut clock = SceneClock::new();
+        assert!(!clock.sample(start, input, true).moving);
+        assert!(clock.sample(start, input, false).moving);
+        let active = clock.sample(start + COMPANION_GREETING / 2, input, false);
+        assert_eq!(active.greeting, 0.5);
+        let paused = clock.sample(start + COMPANION_GREETING, input, true);
+        assert!(!paused.moving);
+        assert_eq!(paused.seconds, active.seconds);
+        let resumed = clock.sample(start + Duration::from_secs(600), input, false);
+        assert!(resumed.moving);
+        assert_eq!(resumed.greeting, 0.);
+        assert_eq!(resumed.seconds, active.seconds);
+    }
+
+    #[test]
+    fn completion_settles_and_reduced_motion_keeps_only_the_working_pose() {
+        let start = Instant::now();
+        let working = SceneInput {
+            working: true,
+            ..Default::default()
+        };
+        let mut clock = SceneClock::new();
+        let paused = clock.sample(start, working, true);
+        assert!(!paused.moving);
+        assert_eq!(paused.engagement, 1.);
+        assert!(clock.sample(start, working, false).moving);
+        let at = start + Duration::from_secs(4);
+        let done = SceneInput {
+            completed: Some(at),
+            ..Default::default()
+        };
+        assert!(clock.sample(at, done, false).moving);
+        let peak = clock.sample(at + COMPANION_CELEBRATION / 2, done, false);
+        assert_eq!(peak.celebration, 0.5);
+        assert_eq!(peak.engagement, 0.);
+        let rest = clock.sample(at + COMPANION_CELEBRATION, done, false);
+        assert!(!rest.moving);
+        assert_eq!(rest.celebration, 0.);
     }
 }
 

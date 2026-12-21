@@ -5550,6 +5550,43 @@ mod startup_theme_tests {
         opened
     }
 
+    #[gpui::test]
+    fn the_first_window_inherits_each_saved_palette_and_its_decoration(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use ui::theme::{self, Preference};
+        let _guard = theme::TestThemeGuard::acquire();
+        for choice in Preference::ALL {
+            let Some(id) = choice.fixed_palette() else {
+                continue;
+            };
+            let mut boot = dark_bootstrap();
+            theme::Selection::from(choice).write(&mut boot.settings);
+            let opened = Rc::new(Cell::new(false));
+            let done = opened.clone();
+            cx.spawn(|mut cx| async move {
+                finish_startup(
+                    Some(boot),
+                    || true,
+                    move |cx, _| {
+                        let theme = &cx.global::<theme::GlobalTheme>().active;
+                        assert_eq!(theme.id, choice.as_str());
+                        assert_eq!(
+                            theme::scene::active(cx).is_some(),
+                            id.theme().scene.is_some()
+                        );
+                        done.set(true);
+                    },
+                    &mut cx,
+                )
+                .await
+            })
+            .detach();
+            cx.run_until_parked();
+            assert!(opened.get());
+        }
+    }
+
     /// The host can lock the store between the read and the first frame.
     #[gpui::test]
     fn a_store_locked_after_the_read_opens_without_its_theme(cx: &mut gpui::TestAppContext) {
