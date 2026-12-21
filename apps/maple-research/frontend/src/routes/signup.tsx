@@ -9,7 +9,7 @@ import { AlertDestructive } from "@/components/AlertDestructive";
 import { Loader2, Github, Mail } from "lucide-react";
 import { Google } from "@/components/icons/Google";
 import { Apple } from "@/components/icons/Apple";
-import { AuthMain } from "@/components/AuthMain";
+import { AUTH_METHOD_BUTTON_CLASS, AuthMain } from "@/components/AuthMain";
 import { invoke } from "@tauri-apps/api/core";
 import { uuidv4 } from "@/utils/uuid";
 import type { AppleCredential } from "@/types/apple-sign-in";
@@ -408,7 +408,11 @@ function SignupPage() {
     return (
       <AuthMain title="Sign Up" description="Choose your preferred sign-up method">
         {error && <AlertDestructive title="Note" description={error} />}
-        <Button onClick={() => setSignUpMethod("email")} variant="primary" className="w-full">
+        <Button
+          onClick={() => setSignUpMethod("email")}
+          variant="outline"
+          className={AUTH_METHOD_BUTTON_CLASS}
+        >
           <Mail className="mr-2 h-4 w-4" />
           Sign up with Email
         </Button>
@@ -417,7 +421,7 @@ function SignupPage() {
           disabled={pendingProvider !== null}
           aria-busy={pendingProvider === "github"}
           variant="outline"
-          className="w-full bg-white/40 dark:bg-white/0"
+          className={AUTH_METHOD_BUTTON_CLASS}
         >
           {pendingProvider === "github" ? (
             <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
@@ -431,7 +435,7 @@ function SignupPage() {
           disabled={pendingProvider !== null}
           aria-busy={pendingProvider === "google"}
           variant="outline"
-          className="w-full bg-white/40 dark:bg-white/0"
+          className={AUTH_METHOD_BUTTON_CLASS}
         >
           {pendingProvider === "google" ? (
             <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
@@ -444,7 +448,7 @@ function SignupPage() {
           <Button
             onClick={handleAppleSignup}
             variant="outline"
-            className="w-full bg-white/40 dark:bg-white/0"
+            className={AUTH_METHOD_BUTTON_CLASS}
           >
             <Apple className="mr-2 h-4 w-4" />
             Sign up with Apple
@@ -465,13 +469,13 @@ function SignupPage() {
             inviteCode=""
             buttonLabel="Sign up with Apple"
             buttonVariant="outline"
-            className="w-full bg-white/40 dark:bg-white/0"
+            className={AUTH_METHOD_BUTTON_CLASS}
           />
         )}
         <Button
           onClick={() => setShowGuestWarning(true)}
           variant="outline"
-          className="w-full bg-white/40 dark:bg-white/0"
+          className={AUTH_METHOD_BUTTON_CLASS}
         >
           <UserCircle className="mr-2 h-4 w-4" />
           Sign up as Anonymous
