@@ -4249,25 +4249,7 @@ fn portable_keystroke_token(keystroke: &gpui::Keystroke) -> String {
 
 /// Title and description column shared by every settings row.
 pub(crate) fn setting_copy(title: impl AsRef<str>, description: impl AsRef<str>) -> Div {
-    let (title, description) = (title.as_ref(), description.as_ref());
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .min_w_0()
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(gpui::rgb(theme::text_primary()))
-                .child(title.to_string()),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(gpui::rgb(theme::text_muted()))
-                .child(description.to_string()),
-        )
+    widgets::title_and_description(title.as_ref().to_string(), description.as_ref().to_string())
 }
 
 /// One dropdown choice as data: the label shown in the menu and whether

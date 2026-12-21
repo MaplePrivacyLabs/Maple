@@ -410,6 +410,42 @@ pub fn status_badge(label: impl Into<SharedString>, color: u32) -> Div {
         .child(label)
 }
 
+/// Space between a title and the line of description under it.
+pub const TITLE_GAP: Pixels = px(2.);
+
+/// A title with a line of description under it, as Settings rows and cards
+/// set them: 14 px semibold over 12 px muted, each at a tighter leading
+/// than gpui's default so the pair reads as one label.
+pub fn title_and_description(title: impl IntoElement, description: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(TITLE_GAP)
+        .min_w_0()
+        .child(card_title(title))
+        .child(card_description(description))
+}
+
+/// The title of [`title_and_description`], for a card that stacks the two
+/// itself.
+pub fn card_title(title: impl IntoElement) -> Div {
+    div()
+        .text_sm()
+        .line_height(gpui::relative(1.3))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(gpui::rgb(theme::text_primary()))
+        .child(title)
+}
+
+/// The description of [`title_and_description`].
+pub fn card_description(description: impl IntoElement) -> Div {
+    div()
+        .text_xs()
+        .line_height(gpui::relative(1.35))
+        .text_color(gpui::rgb(theme::text_muted()))
+        .child(description)
+}
+
 /// Card chrome for a settings-style row: padded elevated surface with a
 /// subtle border.
 pub fn card_row() -> Div {
