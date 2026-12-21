@@ -45,6 +45,7 @@ pub(super) enum GeneralTarget {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum AppearanceTarget {
+    ThemeToggle,
     Theme(crate::ui::theme::Preference),
     ReduceMotion,
     ChatFont,
@@ -225,19 +226,27 @@ impl SettingsScreen {
                     .map(|_| SettingsTarget::General(GeneralTarget::CommandLine)),
             )
             .collect(),
-            Section::Appearance => [
-                AppearanceTarget::Theme(crate::ui::theme::Preference::System),
-                AppearanceTarget::Theme(crate::ui::theme::Preference::Dark),
-                AppearanceTarget::Theme(crate::ui::theme::Preference::Light),
-                AppearanceTarget::ReduceMotion,
-                AppearanceTarget::ChatFont,
-                AppearanceTarget::ChatSize,
-                AppearanceTarget::ToolDetails,
-                AppearanceTarget::ToolSummaries,
-            ]
-            .into_iter()
-            .map(SettingsTarget::Appearance)
-            .collect(),
+            Section::Appearance => {
+                let mut targets = vec![AppearanceTarget::ThemeToggle];
+                if self.theme_picker_open {
+                    targets.extend(
+                        crate::ui::theme::Preference::ALL
+                            .into_iter()
+                            .map(AppearanceTarget::Theme),
+                    );
+                }
+                targets.extend([
+                    AppearanceTarget::ReduceMotion,
+                    AppearanceTarget::ChatFont,
+                    AppearanceTarget::ChatSize,
+                    AppearanceTarget::ToolDetails,
+                    AppearanceTarget::ToolSummaries,
+                ]);
+                targets
+                    .into_iter()
+                    .map(SettingsTarget::Appearance)
+                    .collect()
+            }
             Section::Account => self.account_targets(),
             Section::Usage => self.usage_targets(),
             Section::Billing => self.billing_targets(),
@@ -590,6 +599,7 @@ impl SettingsScreen {
 
     fn activate_appearance_target(&mut self, target: AppearanceTarget, cx: &mut Context<Self>) {
         match target {
+            AppearanceTarget::ThemeToggle => self.toggle_theme_picker(cx),
             AppearanceTarget::Theme(preference) => self.choose_theme(preference, cx),
             AppearanceTarget::ReduceMotion => self.toggle_reduce_motion(cx),
             AppearanceTarget::ChatFont => self.toggle_setting_menu(SettingMenu::ChatFont, cx),
@@ -1778,7 +1788,7 @@ mod tests {
             this.select_section(Section::Appearance, cx);
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("setting-appearance-system").is_some());
+        assert!(cx.debug_bounds("setting-appearance-toggle").is_some());
         assert!(cx.debug_bounds("setting-value-text-size").is_some());
         settings.update(cx, |this, cx| {
             assert_eq!(this.menu_value(SettingMenu::ChatFont), "Sistema");
@@ -2529,10 +2539,13 @@ mod tests {
     }
 
     #[gpui::test]
-    fn appearance_segmented_theme_switches_on_pointer_and_vim_activation(cx: &mut TestAppContext) {
+    fn appearance_theme_gallery_collapses_by_default_and_switches_on_pointer_and_vim_activation(
+        cx: &mut TestAppContext,
+    ) {
         let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
         crate::settings::install_test_settings(crate::settings::AppSettings::default());
         let (settings, cx) = dropdown_window(cx, true);
+        cx.update(|_, app| app.set_reduce_motion(true));
         // The Settings header Sign out is removed; Sign out lives only in Account.
         assert!(cx.debug_bounds("settings-sign-out").is_none());
 
@@ -2541,14 +2554,28 @@ mod tests {
         });
         cx.run_until_parked();
 
-        let dark = cx
-            .debug_bounds("setting-appearance-dark")
-            .expect("Dark segmented pill renders");
-        cx.simulate_click(dark.center(), gpui::Modifiers::default());
+        // Collapsed by default: the compact toggle renders without expanding all 12 cards.
+        settings.update(cx, |this, _| {
+            assert!(!this.theme_picker_open);
+        });
+        assert!(cx.debug_bounds("setting-appearance-dracula").is_none());
+        let toggle = cx
+            .debug_bounds("setting-appearance-toggle")
+            .expect("Theme picker toggle renders");
+        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
         cx.run_until_parked();
         settings.update(cx, |this, _| {
-            assert_eq!(this.settings.theme, "dark");
-            assert_eq!(this.theme, crate::ui::theme::Preference::Dark);
+            assert!(this.theme_picker_open);
+        });
+
+        let dracula = cx
+            .debug_bounds("setting-appearance-dracula")
+            .expect("Dracula theme card renders when expanded");
+        cx.simulate_click(dracula.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        settings.update(cx, |this, _| {
+            assert_eq!(this.settings.theme, "dracula");
+            assert_eq!(this.theme, crate::ui::theme::Preference::Dracula);
         });
 
         cx.update(|window, app| {
@@ -2565,34 +2592,222 @@ mod tests {
         crate::settings::discard_decrypted_cache();
     }
 
-    /// Without Application Vim, the pills are ordinary tab stops: Tab walks
-    /// them and Space or Enter presses the focused one. (Under Application
-    /// Vim, Space is the leader prefix and Enter activates the Vim target.)
+    /// Press and release one key so GPUI's clickable release activation runs
+    /// just as it does for a real keyboard press (`simulate_keystrokes` sends
+    /// only key-down).
+    fn press_and_release(key: &'static str, cx: &mut gpui::VisualTestContext) {
+        let keystroke = gpui::Keystroke::parse(key).unwrap();
+        cx.simulate_keystrokes(key);
+        cx.update(|window, app| {
+            let _ = window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+                app,
+            );
+        });
+        cx.run_until_parked();
+    }
+
+    /// Without Application Vim, the theme toggle and expanded theme cards are
+    /// ordinary tab stops: full Enter/Space press+release activates them once,
+    /// Escape restores focus to the toggle, and Tab scrolls off-screen cards
+    /// into view.
     #[gpui::test]
-    fn appearance_theme_pills_are_keyboard_tab_stops(cx: &mut TestAppContext) {
+    fn appearance_theme_cards_are_keyboard_tab_stops(cx: &mut TestAppContext) {
         let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
         crate::settings::install_test_settings(crate::settings::AppSettings::default());
         let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, app| app.set_reduce_motion(true));
         settings.update(cx, |this, cx| {
             this.select_section(Section::Appearance, cx);
         });
         cx.run_until_parked();
 
-        // Clicking Dark focuses it; Tab then reaches Light.
-        let dark = cx
-            .debug_bounds("setting-appearance-dark")
-            .expect("Dark segmented pill renders");
-        cx.simulate_click(dark.center(), gpui::Modifiers::default());
-        cx.simulate_keystrokes("tab space");
-        cx.run_until_parked();
-        settings.update(cx, |this, _| {
-            assert_eq!(this.settings.theme, "light");
-            assert_eq!(this.theme, crate::ui::theme::Preference::Light);
+        // Focus the toggle and press+release Enter: opens ONCE and stays open.
+        cx.update(|window, app| {
+            settings.update(app, |this, cx| {
+                window.focus(&this.theme_toggle_focus, cx);
+            });
         });
-        cx.simulate_keystrokes("shift-tab enter");
         cx.run_until_parked();
+        press_and_release("enter", cx);
+        settings.update(cx, |this, _| {
+            assert!(
+                this.theme_picker_open,
+                "Enter press+release opens the gallery once without double-toggling"
+            );
+        });
+
+        // Clicking Cloud (`light`) focuses it; Tab then reaches Graphite (`dark`).
+        let light = cx
+            .debug_bounds("setting-appearance-light")
+            .expect("Cloud theme card renders");
+        cx.simulate_click(light.center(), gpui::Modifiers::default());
+        cx.simulate_keystrokes("tab");
+        press_and_release("space", cx);
         settings.update(cx, |this, _| {
             assert_eq!(this.settings.theme, "dark");
+            assert_eq!(this.theme, crate::ui::theme::Preference::Dark);
+        });
+        cx.simulate_keystrokes("shift-tab");
+        press_and_release("enter", cx);
+        settings.update(cx, |this, _| {
+            assert_eq!(this.settings.theme, "light");
+        });
+
+        // Escape on a focused card collapses the gallery and restores focus to the toggle.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        settings.update(cx, |this, _| {
+            assert!(!this.theme_picker_open);
+        });
+        let toggle_focused = cx.update(|window, app| {
+            settings.read_with(app, |this, _| this.theme_toggle_focus.is_focused(window))
+        });
+        assert!(
+            toggle_focused,
+            "Escape from a theme card returns focus to the toggle"
+        );
+
+        // In a shorter supported viewport (900x480), Tabbing to the bottom row
+        // (Gilded) scrolls the pane so the focused card enters view.
+        struct SizedHost {
+            settings: Entity<SettingsScreen>,
+            width: gpui::Pixels,
+            height: gpui::Pixels,
+        }
+        impl Render for SizedHost {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .w(self.width)
+                    .h(self.height)
+                    .flex()
+                    .flex_col()
+                    .child(self.settings.clone())
+            }
+        }
+        let short_settings = dropdown_screen(cx, false);
+        let (_short_host, short_cx) = cx.add_window_view(|_window, _cx| SizedHost {
+            settings: short_settings.clone(),
+            width: px(900.),
+            height: px(480.),
+        });
+        short_cx.simulate_resize(gpui::size(px(900.), px(480.)));
+        short_cx.update(|window, app| {
+            window.activate_window();
+            app.set_reduce_motion(true);
+        });
+        short_settings.update(short_cx, |this, cx| {
+            this.select_section(Section::Appearance, cx);
+        });
+        short_cx.run_until_parked();
+        short_cx.update(|window, app| {
+            short_settings.update(app, |this, cx| {
+                window.focus(&this.theme_toggle_focus, cx);
+            });
+        });
+        short_cx.run_until_parked();
+        press_and_release("enter", short_cx);
+        for _ in 0..12 {
+            short_cx.simulate_keystrokes("tab");
+            short_cx.run_until_parked();
+        }
+        let (scrolled_y, viewport, gilded_bounds, gilded_focused) =
+            short_cx.update(|window, app| {
+                short_settings.read_with(app, |this, _| {
+                    (
+                        this.pane_scroll.offset().y,
+                        this.pane_scroll.bounds(),
+                        this.theme_card_bounds.borrow()[11],
+                        this.theme_card_focus[11].is_focused(window),
+                    )
+                })
+            });
+        assert!(gilded_focused, "Gilded should hold keyboard focus");
+        assert!(
+            scrolled_y < px(0.),
+            "Tabbing to Gilded at 900x480 scrolls the Settings pane (offset={scrolled_y:?}, viewport={viewport:?}, card={gilded_bounds:?})"
+        );
+        let gilded_bounds = gilded_bounds.expect("Gilded card bounds recorded");
+        assert!(
+            gilded_bounds.bottom() <= viewport.bottom(),
+            "Gilded ({gilded_bounds:?}) is revealed inside viewport ({viewport:?})"
+        );
+        crate::settings::discard_decrypted_cache();
+    }
+
+    #[gpui::test]
+    fn appearance_theme_gallery_reconciles_vim_target_and_keeps_columns_in_bounds(
+        cx: &mut TestAppContext,
+    ) {
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        cx.update(crate::desktop::register_key_bindings);
+        let settings = dropdown_screen(cx, true);
+        struct NarrowHost {
+            settings: Entity<SettingsScreen>,
+        }
+        impl Render for NarrowHost {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .w(px(640.))
+                    .h(px(800.))
+                    .flex()
+                    .flex_col()
+                    .child(self.settings.clone())
+            }
+        }
+        let (_host, cx) = cx.add_window_view(|_window, _cx| NarrowHost {
+            settings: settings.clone(),
+        });
+        cx.simulate_resize(gpui::size(px(640.), px(800.)));
+        cx.update(|window, app| {
+            window.activate_window();
+            app.set_reduce_motion(true);
+        });
+        settings.update(cx, |this, cx| {
+            this.select_section(Section::Appearance, cx);
+            this.toggle_theme_picker(cx);
+        });
+        cx.run_until_parked();
+
+        // With Application Vim enabled at 640px wide, all 4 columns stay inside the viewport.
+        let window_right = px(640.);
+        let dracula = cx
+            .debug_bounds("setting-appearance-dracula")
+            .expect("Dracula card renders");
+        let gilded = cx
+            .debug_bounds("setting-appearance-gilded")
+            .expect("Gilded card renders");
+        assert!(
+            dracula.right() <= window_right,
+            "4th column Dracula ({:?}) stays within 640px viewport",
+            dracula.right()
+        );
+        assert!(
+            gilded.right() <= window_right,
+            "4th column Gilded ({:?}) stays within 640px viewport",
+            gilded.right()
+        );
+
+        // Collapsing while Vim targets a hidden card reconciles back to ThemeToggle.
+        settings.update(cx, |this, cx| {
+            this.application_vim.region = SettingsRegion::Pane;
+            this.application_vim.target = Some(SettingsTarget::Appearance(
+                AppearanceTarget::Theme(crate::ui::theme::Preference::System),
+            ));
+            this.toggle_theme_picker(cx);
+            assert_eq!(
+                this.application_vim.target,
+                Some(SettingsTarget::Appearance(AppearanceTarget::ThemeToggle))
+            );
         });
         crate::settings::discard_decrypted_cache();
     }

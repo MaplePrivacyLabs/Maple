@@ -182,12 +182,12 @@ pub fn ghost_button(id: impl Into<ElementId>) -> HoverBackground {
         .hover_bg(theme::overlay_hover())
 }
 
-/// Destructive pill (Remove, Deny): error fill with a light label.
+/// Destructive pill (Remove, Deny): error fill with a contrasting label.
 pub fn danger_button(id: impl Into<ElementId>) -> HoverBackground {
     let error: Hsla = gpui::rgb(theme::status_error()).into();
     pill(id)
         .bg(error)
-        .text_color(gpui::rgb(theme::on_accent()))
+        .text_color(gpui::rgb(theme::on_error()))
         .hover(|style| style.cursor_pointer())
         .active(|style| press_depth(style.opacity(0.85)))
         .hover_bg(gpui::hsla(error.h, error.s, error.l, 0.9))
@@ -202,8 +202,8 @@ pub fn danger_outline_button(id: impl Into<ElementId>) -> Stateful<Div> {
         .border_1()
         .border_color(gpui::rgb(error))
         .text_color(gpui::rgb(error))
-        .hover(move |style| style.bg(gpui::rgba((error << 8) | 0x1f)).cursor_pointer())
-        .active(move |style| press_depth(style.bg(gpui::rgba((error << 8) | 0x33))))
+        .hover(move |style| style.bg(tint(error, 0.12)).cursor_pointer())
+        .active(move |style| press_depth(style.bg(tint(error, 0.20))))
 }
 
 /// Square icon-only button with a hover plate, used in list rows and
@@ -360,7 +360,8 @@ const KNOB_TRAVEL: Pixels = px(34. - 2. * 3. - 14.);
 pub fn switch_track(on: bool) -> Div {
     let off_track: Hsla = gpui::rgb(theme::bg_sidebar_row_selected()).into();
     let on_track = accent();
-    let knob: Hsla = gpui::rgb(theme::on_accent()).into();
+    let knob_off: Hsla = gpui::rgb(theme::switch_knob_off()).into();
+    let knob_on: Hsla = gpui::rgb(theme::on_accent()).into();
     div()
         .flex_none()
         .w(px(34.))
@@ -384,7 +385,7 @@ pub fn switch_track(on: bool) -> Div {
                                 .debug_selector(|| "switch-knob".into())
                                 .size(px(14.))
                                 .rounded_full()
-                                .bg(knob)
+                                .bg(motion::mix(knob_off, knob_on, on))
                                 .shadow_2xs(),
                         )
                         .offset(gpui::point(KNOB_TRAVEL * on, px(0.))),
