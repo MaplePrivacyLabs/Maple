@@ -405,7 +405,7 @@ impl SettingsScreen {
             .when(selected, |row| {
                 row.rounded(crate::ui::theme::RADIUS_SM)
                     .border_l_2()
-                    .border_color(gpui::rgb(crate::ui::theme::accent()))
+                    .border_color(gpui::rgb(crate::ui::theme::accent_ink()))
                     // A dialog's controls are not in the page: revealing
                     // one would scroll the page behind the dialog.
                     .when(!self.dialog_open(), |row| {

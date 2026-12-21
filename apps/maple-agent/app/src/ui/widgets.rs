@@ -30,12 +30,14 @@ fn accent() -> Hsla {
     gpui::rgb(theme::accent()).into()
 }
 
-/// The keyboard focus ring: a 2 px coral halo drawn as a spread shadow,
-/// so it never changes the element's size. Applied through
-/// `focus_visible`, it shows only while navigating with the keyboard.
+/// The keyboard focus ring: a 2 px halo in the accent's ink, which holds
+/// 3:1 where Cloud's bare coral does not, drawn as a spread shadow, so it
+/// never changes the element's size. Applied through `focus_visible`, it
+/// shows only while navigating with the keyboard.
 pub fn focus_ring(style: StyleRefinement) -> StyleRefinement {
+    let ink: Hsla = gpui::rgb(theme::accent_ink()).into();
     style.shadow(vec![
-        BoxShadow::new(px(0.), px(0.), accent()).spread_radius(px(2.)),
+        BoxShadow::new(px(0.), px(0.), ink).spread_radius(px(2.)),
     ])
 }
 
@@ -183,14 +185,17 @@ pub fn ghost_button(id: impl Into<ElementId>) -> HoverBackground {
 }
 
 /// Destructive pill (Remove, Deny): error fill with a contrasting label.
+/// Hovered and pressed, the fill shades away from the label, which stays
+/// opaque.
 pub fn danger_button(id: impl Into<ElementId>) -> HoverBackground {
-    let error: Hsla = gpui::rgb(theme::status_error()).into();
+    let (error, label) = (theme::status_error(), theme::on_error());
+    let pressed = gpui::rgb(theme::shaded(error, label, true));
     pill(id)
-        .bg(error)
-        .text_color(gpui::rgb(theme::on_error()))
+        .bg(gpui::rgb(error))
+        .text_color(gpui::rgb(label))
         .hover(|style| style.cursor_pointer())
-        .active(|style| press_depth(style.opacity(0.85)))
-        .hover_bg(gpui::hsla(error.h, error.s, error.l, 0.9))
+        .active(move |style| press_depth(style.bg(pressed)))
+        .hover_bg(gpui::rgb(theme::shaded(error, label, false)))
 }
 
 /// A destructive action at rest: outlined in the error color, filled only

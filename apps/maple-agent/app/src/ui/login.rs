@@ -407,7 +407,7 @@ impl Render for LoginScreen {
             .border_color(gpui::rgb(theme::border()))
             .when(
                 busy && !matches!(self.oauth, OAuthFlow::Hosted { .. }),
-                |container| container.opacity(0.7),
+                |container| container.opacity(theme::BUSY_FORM_OPACITY),
             )
             .tab_group()
             .child(
@@ -549,7 +549,7 @@ impl Render for LoginScreen {
                         widgets::primary_button("oauth-confirm")
                             .debug_selector(|| "oauth-confirm".to_string())
                             .w_full()
-                            .when(busy, |el| el.bg(gpui::rgb(theme::bg_sidebar_pill())))
+                            .when(busy, busy_submit)
                             .when(!busy, |el| {
                                 el.on_click(cx.listener(|this, _event, _window, cx| {
                                     let redirected = this.callback_input.read(cx).text();
@@ -630,7 +630,7 @@ fn submit_button(busy: bool, cx: &mut Context<LoginScreen>) -> crate::ui::motion
     widgets::primary_button("login-submit")
         .w_full()
         .mt_1()
-        .when(busy, |el| el.bg(gpui::rgb(theme::bg_sidebar_pill())))
+        .when(busy, busy_submit)
         .when(!busy, |el| {
             el.on_click(cx.listener(LoginScreen::submit_clicked))
         })
@@ -639,6 +639,18 @@ fn submit_button(busy: bool, cx: &mut Context<LoginScreen>) -> crate::ui::motion
         } else {
             tr("flows-login-sign-in").to_string()
         }))
+}
+
+/// A sign-in form's submit while it runs: a neutral pill that keeps its
+/// fill under the pointer and pressed, with a label that reads inside the
+/// faded form. The accent's label was unreadable on it.
+fn busy_submit(button: crate::ui::motion::HoverBackground) -> crate::ui::motion::HoverBackground {
+    let fill = gpui::rgb(theme::bg_sidebar_pill());
+    button
+        .bg(fill)
+        .highlighted(false)
+        .active(move |style| style.bg(fill))
+        .text_color(gpui::rgb(theme::text_primary()))
 }
 
 fn deletion_status_text(status: crate::backend::AccountDeletionStatus) -> UiText {

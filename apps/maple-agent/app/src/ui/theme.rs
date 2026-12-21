@@ -514,8 +514,13 @@ color_tokens! {
     on_accent;
     /// Soft accent container.
     accent_container;
-    /// Accent for an icon or label on an accent container (>= 3:1).
+    /// Accent for an icon or label on an accent container (>= 3:1), text
+    /// on resting surfaces, focus rings and Vim markers.
     accent_ink;
+    /// `accent_ink` for text and marks that also sit on chrome fills (the
+    /// pill, a row's hover or selected fill): badges, slash commands, the
+    /// Full access chip, the top effort, a menu's check, a task's pin.
+    accent_ink_strong;
 
     status_running;
     status_success;
@@ -551,6 +556,9 @@ color_tokens! {
     sidebar_running;
     sidebar_running_shine;
     sidebar_finished;
+    /// A failed task's mark: `status_error`, lighter where that falls short
+    /// on a selected row.
+    sidebar_failed;
 
     /// Display headings (Array face).
     display_text;
@@ -571,6 +579,9 @@ color_tokens! {
     bg_default_button_hover;
     bg_default_button_active;
     text_on_default_button;
+
+    /// Switch knob in its resting (off) position over `bg_sidebar_row_selected`.
+    switch_knob_off;
 }
 
 /// Translucent selection highlight in text inputs, derived from the active
@@ -595,11 +606,6 @@ pub fn on_scrim() -> u32 {
     0xf7f7f9
 }
 
-/// Switch knob fill in its resting (off) position over `bg_sidebar_row_selected`.
-pub fn switch_knob_off() -> u32 {
-    if is_light() { 0xffffff } else { 0xf0f0f5 }
-}
-
 /// Effort slider thumb fill (a lifted bright knob across both light and dark themes).
 pub fn slider_thumb() -> u32 {
     if is_light() { 0xffffff } else { 0xf5f5f8 }
@@ -622,6 +628,60 @@ pub fn overlay_press() -> Hsla {
         gpui::hsla(0., 0., 1., 0.14)
     }
 }
+
+/// The black or white a filled control's hover (or, `pressed`, its press)
+/// lays over `fill`, and how much: away from its `label`'s lightness, so
+/// the label only gains contrast. Fading the control would fade its label.
+fn shading(fill: u32, label: u32, pressed: bool) -> (u32, f32) {
+    let toward = if luminance(label) > luminance(fill) {
+        0x000000
+    } else {
+        0xffffff
+    };
+    (toward, if pressed { 0.14 } else { 0.08 })
+}
+
+/// A filled control's hover or press as a tint, for a layer between a
+/// fill of more than one color (the send gradient) and its glyph.
+pub fn shade(fill: u32, label: u32, pressed: bool) -> Rgba {
+    let (toward, alpha) = shading(fill, label, pressed);
+    Rgba {
+        a: alpha,
+        ..gpui::rgb(toward)
+    }
+}
+
+/// `fill` hovered or pressed: its [`shade`] laid over it, opaque.
+pub fn shaded(fill: u32, label: u32, pressed: bool) -> u32 {
+    let (toward, alpha) = shading(fill, label, pressed);
+    over(toward, fill, alpha)
+}
+
+/// WCAG relative luminance of a 24-bit color.
+fn luminance(color: u32) -> f64 {
+    let channel = |shift: u32| {
+        let value = f64::from((color >> shift) & 0xff) / 255.;
+        if value <= 0.03928 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+/// `color` laid at `alpha` over `under`, per channel.
+fn over(color: u32, under: u32, alpha: f32) -> u32 {
+    let channel = |shift: u32| {
+        let top = f64::from((color >> shift) & 0xff);
+        let bottom = f64::from((under >> shift) & 0xff);
+        ((top * f64::from(alpha) + bottom * (1. - f64::from(alpha))).round() as u32) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
+/// Opacity of a sign-in form while its request runs.
+pub const BUSY_FORM_OPACITY: f32 = 0.7;
 
 /// Alternate-row tint in markdown tables.
 pub fn table_stripe() -> Hsla {
@@ -732,19 +792,6 @@ mod system_appearance_tests {
 mod contrast_tests {
     use super::*;
 
-    /// WCAG relative luminance of a 24-bit color.
-    fn luminance(color: u32) -> f64 {
-        let channel = |shift: u32| {
-            let value = f64::from((color >> shift) & 0xff) / 255.;
-            if value <= 0.03928 {
-                value / 12.92
-            } else {
-                ((value + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
-    }
-
     fn contrast(a: u32, b: u32) -> f64 {
         let (a, b) = (luminance(a), luminance(b));
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
@@ -823,6 +870,7 @@ mod contrast_tests {
             if !matches!(id, PaletteId::Dark | PaletteId::Light) {
                 for (label, bg) in [
                     ("accent", palette.accent),
+                    ("accent_hover", palette.accent_hover),
                     ("send_bottom", palette.send_bottom),
                 ] {
                     let ratio = contrast(palette.on_accent, bg);
@@ -857,5 +905,363 @@ mod contrast_tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Foreground and fill pairs as the app draws them, beyond the resting
+    /// surfaces above: 4.5:1 for text, 3:1 for status labels and for marks,
+    /// knobs and focus rings (WCAG non-text contrast).
+    ///
+    /// Cloud and Graphite predate these checks. Their known shortfalls in
+    /// controls they already had are listed in `STOCK_EXEMPT` rather than
+    /// changed; every other theme meets every floor.
+    #[test]
+    fn rendered_pairs_meet_their_floors() {
+        const TEXT: f64 = 4.5;
+        const LABEL: f64 = 3.;
+        const MARK: f64 = 3.;
+        const STOCK_EXEMPT: &[(PaletteId, &str)] = &[
+            (PaletteId::Dark, "completed plan check"),
+            (PaletteId::Dark, "recording stop square"),
+            (PaletteId::Dark, "send arrow (top)"),
+            (PaletteId::Light, "send arrow (top)"),
+            (PaletteId::Light, "switch knob (off)"),
+            // maple-900, the darkest brand coral, on the selected fill
+            (
+                PaletteId::Light,
+                "strong accent text on bg_sidebar_row_selected",
+            ),
+            (PaletteId::Light, "running label on bg_app"),
+            (PaletteId::Light, "running label on bg_elevated"),
+            (PaletteId::Light, "running label on bg_tool_card"),
+            (PaletteId::Light, "composer focus border on bg_input"),
+            (
+                PaletteId::Light,
+                "composer focus border on bg_composer_tray",
+            ),
+            (PaletteId::Light, "running dot on bg_sidebar_row_selected"),
+            (PaletteId::Light, "finished dot on bg_sidebar_row_selected"),
+            (PaletteId::Light, "failed mark on bg_sidebar_row_selected"),
+            (
+                PaletteId::Light,
+                "running dot on bg_sidebar_row_selected_hover",
+            ),
+            (
+                PaletteId::Light,
+                "finished dot on bg_sidebar_row_selected_hover",
+            ),
+            (
+                PaletteId::Light,
+                "failed mark on bg_sidebar_row_selected_hover",
+            ),
+            (
+                PaletteId::Light,
+                "needs-you mark on bg_sidebar_row_selected_hover",
+            ),
+            (PaletteId::Light, "menu note on bg_sidebar_row_hover"),
+            (PaletteId::Light, "model chip effort on bg_sidebar_pill"),
+        ];
+        let mut failures = Vec::new();
+        let mut exempt_used = Vec::new();
+        for id in PaletteId::ALL {
+            let theme = id.theme();
+            let p = &theme.colors;
+            // A sign-in form's busy submit is drawn inside the faded form:
+            // the card over the canvas, the pill over the card and the
+            // label over the pill, each at BUSY_FORM_OPACITY.
+            let card = over(p.bg_elevated, p.bg_app, BUSY_FORM_OPACITY);
+            let pill = over(p.bg_sidebar_pill, card, BUSY_FORM_OPACITY);
+            let mut pairs: Vec<(String, u32, u32, f64)> = vec![
+                (
+                    "busy sign-in label".into(),
+                    over(p.text_primary, pill, BUSY_FORM_OPACITY),
+                    pill,
+                    TEXT,
+                ),
+                // transcript::user_bubble, and the Appearance preview's name
+                // over your message
+                (
+                    "your message's text".into(),
+                    p.text_primary,
+                    p.bg_user_bubble,
+                    TEXT,
+                ),
+                (
+                    "your name on your message".into(),
+                    p.text_secondary,
+                    p.bg_user_bubble,
+                    TEXT,
+                ),
+                // transcript plan step, composer dictation and Send
+                (
+                    "completed plan check".into(),
+                    p.on_accent,
+                    p.status_success,
+                    MARK,
+                ),
+                (
+                    "recording stop square".into(),
+                    p.on_accent,
+                    p.status_error,
+                    MARK,
+                ),
+                ("send arrow (top)".into(), p.on_accent, p.send_top, MARK),
+                (
+                    "send arrow (bottom)".into(),
+                    p.on_accent,
+                    p.send_bottom,
+                    MARK,
+                ),
+                // widgets::switch_track
+                (
+                    "switch knob (off)".into(),
+                    p.switch_knob_off,
+                    p.bg_sidebar_row_selected,
+                    MARK,
+                ),
+                // A selected task's title while hovered or holding its menu
+                (
+                    "selected title (hover)".into(),
+                    p.text_sidebar,
+                    p.bg_sidebar_row_selected_hover,
+                    TEXT,
+                ),
+                // A menu row's note on the hovered row, and the model chip's
+                // effort word on the pill it takes hovered or open
+                (
+                    "menu note on bg_sidebar_row_hover".into(),
+                    p.text_muted,
+                    p.bg_sidebar_row_hover,
+                    TEXT,
+                ),
+                (
+                    "model chip effort on bg_sidebar_pill".into(),
+                    p.text_muted,
+                    p.bg_sidebar_pill,
+                    TEXT,
+                ),
+            ];
+            // Accent text on resting surfaces: a sandbox's busy line, a
+            // step that waits
+            for (surface, fill) in [("bg_app", p.bg_app), ("bg_elevated", p.bg_elevated)] {
+                pairs.push((
+                    format!("accent ink text on {surface}"),
+                    p.accent_ink,
+                    fill,
+                    TEXT,
+                ));
+            }
+            // Accent text and marks that also sit on chrome: badges (the
+            // pill), slash commands (selected and hovered rows), the Full
+            // access chip (the tray, the pill, the selected fill pressed)
+            // and its menu rows, the top effort, a menu's check
+            for (surface, fill) in [
+                ("bg_input", p.bg_input),
+                ("bg_composer_tray", p.bg_composer_tray),
+                ("bg_elevated", p.bg_elevated),
+                ("bg_sidebar_row_hover", p.bg_sidebar_row_hover),
+                ("bg_sidebar_pill", p.bg_sidebar_pill),
+                ("bg_sidebar_row_selected", p.bg_sidebar_row_selected),
+            ] {
+                pairs.push((
+                    format!("strong accent text on {surface}"),
+                    p.accent_ink_strong,
+                    fill,
+                    TEXT,
+                ));
+            }
+            // Secondary text on a selected or hovered row, and on every
+            // frame of either fill easing to the selected hover fill: a
+            // selected task's project line (a bulk selection's included),
+            // a selected slash command's description, a pressed menu row's
+            // note and a pressed chip's effort
+            for step in 0..=4 {
+                for (surface, rest) in [
+                    ("bg_sidebar_row_selected", p.bg_sidebar_row_selected),
+                    ("bg_sidebar_row_hover", p.bg_sidebar_row_hover),
+                ] {
+                    pairs.push((
+                        format!("secondary text on {surface}, {step}/4 to selected hover"),
+                        p.text_secondary,
+                        over(p.bg_sidebar_row_selected_hover, rest, step as f32 / 4.),
+                        TEXT,
+                    ));
+                }
+            }
+            for (surface, fill) in [
+                ("bg_app", p.bg_app),
+                ("bg_elevated", p.bg_elevated),
+                ("bg_tool_card", p.bg_tool_card),
+            ] {
+                // a running tool's status label
+                pairs.push((
+                    format!("running label on {surface}"),
+                    p.status_running,
+                    fill,
+                    LABEL,
+                ));
+            }
+            for (surface, fill) in [
+                ("bg_app", p.bg_app),
+                ("bg_elevated", p.bg_elevated),
+                ("bg_tool_card", p.bg_tool_card),
+                ("bg_user_bubble", p.bg_user_bubble),
+                ("bg_input", p.bg_input),
+                ("bg_composer_tray", p.bg_composer_tray),
+                ("bg_sidebar", p.bg_sidebar),
+            ] {
+                // widgets::focus_ring and Application Vim's marker
+                pairs.push((format!("focus ring on {surface}"), p.accent_ink, fill, MARK));
+            }
+            for (surface, fill) in [
+                ("bg_input", p.bg_input),
+                ("bg_composer_tray", p.bg_composer_tray),
+            ] {
+                // the composer's focus border
+                pairs.push((
+                    format!("composer focus border on {surface}"),
+                    p.composer_focus,
+                    fill,
+                    MARK,
+                ));
+            }
+            // sidebar::activity_indicator on a row, a selected one (a bulk
+            // selection's included) and a hovered selected one
+            for (surface, fill) in [
+                ("bg_sidebar", p.bg_sidebar),
+                ("bg_sidebar_row_selected", p.bg_sidebar_row_selected),
+                (
+                    "bg_sidebar_row_selected_hover",
+                    p.bg_sidebar_row_selected_hover,
+                ),
+            ] {
+                for (mark, color) in [
+                    ("running dot", p.sidebar_running),
+                    ("finished dot", p.sidebar_finished),
+                    ("failed mark", p.sidebar_failed),
+                    ("needs-you mark", p.status_warning),
+                ] {
+                    pairs.push((format!("{mark} on {surface}"), color, fill, MARK));
+                }
+            }
+            // A pinned task's pin on its row at rest and hovered, and under
+            // its own hover and press tints (overlay_hover, overlay_press)
+            // over the hovered row
+            let (tint, hover_alpha, press_alpha) = if theme.is_light() {
+                (0x000000, 0.06, 0.11)
+            } else {
+                (0xffffff, 0.08, 0.14)
+            };
+            for (surface, rest, hovered) in [
+                ("bg_sidebar", p.bg_sidebar, p.bg_sidebar_row_hover),
+                (
+                    "bg_sidebar_row_selected",
+                    p.bg_sidebar_row_selected,
+                    p.bg_sidebar_row_selected_hover,
+                ),
+            ] {
+                for (state, fill) in [
+                    ("", rest),
+                    (" (row hover)", hovered),
+                    (" (hover)", over(tint, hovered, hover_alpha)),
+                    (" (pressed)", over(tint, hovered, press_alpha)),
+                ] {
+                    pairs.push((
+                        format!("pin on {surface}{state}"),
+                        p.accent_ink_strong,
+                        fill,
+                        MARK,
+                    ));
+                }
+            }
+            // Hovered and pressed, a filled control shades its fill away
+            // from its label (`shading`) rather than fading the label: the
+            // destructive button, and the composer's round button as Send
+            // (both ends of its gradient, shaded by its top), Stop,
+            // Recording, Queue and the mic. Each reads at its floor, or no
+            // worse than at rest.
+            let neutral = p.bg_sidebar_pill;
+            for (label, fg, fill, (side_fill, side_label), floor) in [
+                (
+                    "destructive button label",
+                    p.on_error,
+                    p.status_error,
+                    (p.status_error, p.on_error),
+                    TEXT,
+                ),
+                (
+                    "send arrow (top)",
+                    p.on_accent,
+                    p.send_top,
+                    (p.send_top, p.on_accent),
+                    MARK,
+                ),
+                (
+                    "send arrow (bottom)",
+                    p.on_accent,
+                    p.send_bottom,
+                    (p.send_top, p.on_accent),
+                    MARK,
+                ),
+                (
+                    "stop square",
+                    p.text_on_default_button,
+                    p.bg_default_button,
+                    (p.bg_default_button, p.text_on_default_button),
+                    MARK,
+                ),
+                (
+                    "recording stop square",
+                    p.on_accent,
+                    p.status_error,
+                    (p.status_error, p.on_accent),
+                    MARK,
+                ),
+                (
+                    "queue label",
+                    p.text_primary,
+                    neutral,
+                    (neutral, p.text_primary),
+                    TEXT,
+                ),
+                (
+                    "mic",
+                    p.text_secondary,
+                    neutral,
+                    (neutral, p.text_primary),
+                    MARK,
+                ),
+            ] {
+                for (state, pressed) in [("hover", false), ("pressed", true)] {
+                    let (toward, alpha) = shading(side_fill, side_label, pressed);
+                    pairs.push((
+                        format!("{label} ({state})"),
+                        fg,
+                        over(toward, fill, alpha),
+                        floor.min(contrast(fg, fill)),
+                    ));
+                }
+            }
+            for (label, fg, bg, floor) in pairs {
+                let ratio = contrast(fg, bg);
+                if ratio >= floor {
+                    continue;
+                }
+                if STOCK_EXEMPT.contains(&(id, label.as_str())) {
+                    exempt_used.push((id, label));
+                } else {
+                    failures.push(format!("{id:?}: {label} is {ratio:.2}:1 (< {floor}:1)"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        // An exemption that no longer fails should be removed from the list.
+        for (id, label) in STOCK_EXEMPT {
+            assert!(
+                exempt_used
+                    .iter()
+                    .any(|(used, used_label)| used == id && used_label == label),
+                "{id:?}: {label} now passes; drop its exemption"
+            );
+        }
     }
 }
