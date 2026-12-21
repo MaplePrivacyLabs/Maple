@@ -1929,6 +1929,8 @@ impl SettingsScreen {
         if self.password_operation_busy(cx) {
             return;
         }
+        self.remote_screen
+            .update(cx, |remote, cx| remote.cancel_pending_tinfoil_oauth(cx));
         self.stop_shortcut_recording();
         cx.emit(SettingsClosed(self.settings.clone()));
     }

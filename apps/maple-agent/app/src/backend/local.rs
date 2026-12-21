@@ -243,6 +243,7 @@ pub struct LocalBackend {
     api_url: String,
     persisted_auth: Arc<PersistedAuthStore>,
     pending_oauth: Arc<PendingOAuthStore>,
+    sandbox_oauth_epoch: tokio::sync::watch::Sender<u64>,
     client_id: Uuid,
     event_rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<AgentServiceEvent>>>,
     billing: crate::billing::BillingClient,
@@ -1429,6 +1430,7 @@ impl LocalBackend {
             api_url,
             persisted_auth,
             pending_oauth: Arc::new(PendingOAuthStore::default()),
+            sandbox_oauth_epoch: tokio::sync::watch::channel(0u64).0,
             client_id: configured_client_id(),
             event_rx: tokio::sync::Mutex::new(Some(event_rx)),
             billing,
@@ -2279,8 +2281,26 @@ impl LocalBackend {
         Ok(auth_url)
     }
 
+    pub fn begin_sandbox_oauth_attempt(&self) -> (u64, tokio::sync::watch::Receiver<u64>) {
+        let mut epoch = 0u64;
+        self.sandbox_oauth_epoch.send_modify(|e| {
+            *e = e.wrapping_add(1);
+            epoch = *e;
+        });
+        let mut rx = self.sandbox_oauth_epoch.subscribe();
+        let _ = rx.borrow_and_update();
+        (epoch, rx)
+    }
+
+    pub fn cancel_sandbox_oauth(&self) {
+        self.sandbox_oauth_epoch.send_modify(|e| {
+            *e = e.wrapping_add(1);
+        });
+    }
+
     pub fn cancel_oauth(&self) {
         self.pending_oauth.cancel();
+        self.cancel_sandbox_oauth();
     }
 
     /// Exercise the real cancellation primitive without hosted credentials or

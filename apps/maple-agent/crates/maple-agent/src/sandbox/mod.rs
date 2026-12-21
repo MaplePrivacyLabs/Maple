@@ -69,8 +69,7 @@ pub struct SandboxProviderStatus {
     pub setup_public_key: Option<String>,
     /// Optional help/console URL for pasting the public key or generating a scoped token.
     pub setup_url: Option<String>,
-    /// True when browser 1-click OAuth sign-in is configured for this provider
-    /// (for Tinfoil: true once `MAPLE_TINFOIL_OAUTH_CLIENT_ID` is registered/set).
+    /// True when browser 1-click OAuth sign-in is configured for this provider.
     #[serde(default)]
     pub oauth_available: bool,
 }

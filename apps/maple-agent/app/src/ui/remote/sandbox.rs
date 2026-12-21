@@ -48,6 +48,7 @@ enum SandboxBusy {
     Refreshing,
     GeneratingKey,
     ConnectingProvider,
+    ConnectingTinfoilOAuth,
     VerifyingProvider,
     DisconnectingProvider,
     ExportingRecovery,
@@ -495,11 +496,40 @@ impl RemoteScreen {
         cx.notify();
     }
 
+    pub(in crate::ui) fn cancel_pending_tinfoil_oauth(&mut self, cx: &mut Context<Self>) {
+        if self.sandbox.busy == Some(SandboxBusy::ConnectingTinfoilOAuth) {
+            self.sandbox_cancel_tinfoil_oauth(cx);
+        }
+    }
+
+    fn sandbox_cancel_tinfoil_oauth(&mut self, cx: &mut Context<Self>) {
+        self.sandbox.tinfoil_setup = None;
+        self.sandbox.error = None;
+        self.sandbox
+            .tinfoil_key_input
+            .update(cx, |i, cx| i.clear(cx));
+        let backend = self.backend.clone();
+        let bridge = task::call(
+            &self.backend,
+            async move {
+                backend
+                    .sandbox_setting::<bool>("sandbox_tinfoil_oauth_cancel", ())
+                    .await
+            },
+            cx,
+            move |_screen, _result, cx| {
+                cx.notify();
+            },
+        );
+        task::retain(&self.bridges, bridge);
+        cx.notify();
+    }
+
     fn sandbox_start_tinfoil_oauth(&mut self, cx: &mut Context<Self>) {
         if self.sandbox.is_busy() {
             return;
         }
-        self.sandbox.busy = Some(SandboxBusy::ConnectingProvider);
+        self.sandbox.busy = Some(SandboxBusy::ConnectingTinfoilOAuth);
         self.sandbox.error = None;
         self.sandbox.notice = None;
         let backend = self.backend.clone();
@@ -522,7 +552,11 @@ impl RemoteScreen {
                             .set_notice(UiText::key("settings-sandbox-tinfoil-connected"));
                         screen.refresh_sandboxes(cx);
                     }
-                    Err(error) => screen.sandbox.error = Some(error),
+                    Err(error) => {
+                        if !error.contains("was cancelled") {
+                            screen.sandbox.error = Some(error);
+                        }
+                    }
                 }
                 cx.notify();
             },
@@ -1050,7 +1084,9 @@ impl RemoteScreen {
             self.sandbox.confirm_disconnect == Some(SandboxProviderKind::TinfoilBunker);
         let provider_busy_label = match &self.sandbox.busy {
             Some(SandboxBusy::Refreshing) => Some(tr("settings-sandbox-loading")),
-            Some(SandboxBusy::ConnectingProvider) => Some(tr("settings-sandbox-connecting")),
+            Some(SandboxBusy::ConnectingProvider | SandboxBusy::ConnectingTinfoilOAuth) => {
+                Some(tr("settings-sandbox-connecting"))
+            }
             Some(SandboxBusy::VerifyingProvider) => Some(tr("settings-sandbox-testing")),
             Some(SandboxBusy::DisconnectingProvider) => Some(tr("settings-sandbox-disconnecting")),
             Some(SandboxBusy::ExportingRecovery) => Some(tr("settings-sandbox-exporting-recovery")),
@@ -1096,14 +1132,29 @@ impl RemoteScreen {
                             provider_busy_label.unwrap_or_else(|| tr("settings-sandbox-connected")),
                         ),
                 )
-                .child(self.render_tinfoil_provider_menu(busy, window, cx))
+                .when(
+                    self.sandbox.busy == Some(SandboxBusy::ConnectingTinfoilOAuth),
+                    |row| {
+                        row.child(
+                            widgets::ghost_button("sandbox-cancel-tinfoil-reconnect")
+                                .aria_label(tr("settings-remote-cancel"))
+                                .child(tr("settings-remote-cancel"))
+                                .on_click(cx.listener(|screen, _, _, cx| {
+                                    screen.sandbox_cancel_tinfoil_oauth(cx);
+                                })),
+                        )
+                    },
+                )
+                .child(self.render_tinfoil_provider_menu(busy, oauth_available, window, cx))
         } else if self.sandbox.tinfoil_setup.is_some() {
             div().child(
                 widgets::ghost_button("sandbox-cancel-tinfoil-setup")
                     .aria_label(tr("settings-remote-cancel"))
                     .child(tr("settings-remote-cancel"))
                     .on_click(cx.listener(|screen, _, _, cx| {
-                        if !screen.sandbox.is_busy() {
+                        if screen.sandbox.busy == Some(SandboxBusy::ConnectingTinfoilOAuth) {
+                            screen.sandbox_cancel_tinfoil_oauth(cx);
+                        } else if !screen.sandbox.is_busy() {
                             screen.sandbox.tinfoil_setup = None;
                             screen.sandbox.error = None;
                             screen
@@ -1236,13 +1287,14 @@ impl RemoteScreen {
     fn render_tinfoil_provider_menu(
         &self,
         busy: bool,
+        oauth_available: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let menu_key = "sandbox-provider:tinfoil_bunker".to_owned();
         let open = self.popup.is_open(&menu_key);
         let menu = open.then(|| {
-            let menu = Menu::new("sandbox-provider-menu-tinfoil", px(230.))
+            let mut menu = Menu::new("sandbox-provider-menu-tinfoil", px(230.))
                 .label(tr("settings-sandbox-provider-options"))
                 .item(
                     MenuItem::new(
@@ -1263,7 +1315,23 @@ impl RemoteScreen {
                     )
                     .icon("shield-check")
                     .enabled(!busy),
-                )
+                );
+            if oauth_available {
+                menu = menu.item(
+                    MenuItem::new(
+                        "sandbox-tf-menu-oauth",
+                        tr("settings-sandbox-tinfoil-prefer-oauth"),
+                        move |screen: &mut Self, _, cx| {
+                            screen.sandbox.tinfoil_setup = None;
+                            screen.sandbox.tinfoil_recovery = None;
+                            screen.sandbox_start_tinfoil_oauth(cx);
+                        },
+                    )
+                    .icon("external-link")
+                    .enabled(!busy),
+                );
+            }
+            let menu = menu
                 .item(
                     MenuItem::new(
                         "sandbox-tf-menu-replace-key",
@@ -1367,6 +1435,14 @@ impl RemoteScreen {
                     .text_color(gpui::rgb(theme::text_secondary()))
                     .child(tr("settings-sandbox-tinfoil-oauth-help")),
             )
+            .when(busy, |flow| {
+                flow.child(
+                    div()
+                        .text_xs()
+                        .text_color(gpui::rgb(theme::accent()))
+                        .child(tr("settings-sandbox-connecting")),
+                )
+            })
             .when(!busy, |flow| {
                 flow.child(
                     div().flex().items_center().gap_2().child(

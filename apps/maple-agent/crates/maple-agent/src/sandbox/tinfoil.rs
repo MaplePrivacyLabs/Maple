@@ -2,8 +2,9 @@
 //!
 //! Zero external `tinfoil` CLI or `ssh` binary dependency:
 //! - Pure-HTTPS controlplane (`https://api.tinfoil.sh`) with dual auth:
-//!   `admin_...` Admin API key (ready immediately) and Clerk OAuth PKCE (`S256`)
-//!   tokens (enabled automatically when `MAPLE_TINFOIL_OAUTH_CLIENT_ID` is set).
+//!   first-party Tinfoil OAuth PKCE (`S256`, `scope=bunkers:manage`) via Maple
+//!   Work's registered public OAuth App (1-click sign-in for personal or org
+//!   accounts) and `admin_...` Admin API key fallback.
 //! - Offline hardware + Sigstore attestation verification via `tinfoil-verifier`
 //!   v0.3.1 against `Pin::repo("tinfoilsh/confidential-agent-sandbox")` plus
 //!   optional private config registry ID (`GET /api/config-registry/v2/account`).
@@ -15,7 +16,8 @@
 //!   forwarding is refused.
 
 use super::oauth::{
-    ProviderOAuthConfig, configured_tinfoil_oauth_client_id, now_unix_ms, refresh_oauth_token,
+    ProviderOAuthConfig, TinfoilAuthContext, configured_tinfoil_oauth_client_id, now_unix_ms,
+    refresh_oauth_token,
 };
 use super::{
     GuestExecOutput, PrivacyTier, ProviderCapabilities, ProviderPowerState,
@@ -90,9 +92,36 @@ pub const fn tinfoil_capabilities() -> ProviderCapabilities {
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum TinfoilAuth {
-    /// Organization/user `admin_...` API key (works immediately without Clerk client registration).
+    /// Organization/user `admin_...` API key fallback.
     AdminApiKey { key: String },
-    /// Clerk OAuth PKCE (`S256`) token set for personal or org accounts.
+    /// First-party Tinfoil OAuth App (`scope=bunkers:manage`) token (`bkr_...`)
+    /// for personal or organization accounts.
+    BunkerOAuth {
+        access_token: String,
+        #[zeroize(skip)]
+        #[serde(default)]
+        expires_at_ms: i64,
+        #[zeroize(skip)]
+        #[serde(default)]
+        client_id: String,
+        #[zeroize(skip)]
+        #[serde(default)]
+        user_id: Option<String>,
+        #[zeroize(skip)]
+        #[serde(default)]
+        email: Option<String>,
+        #[zeroize(skip)]
+        #[serde(default)]
+        context_type: Option<String>,
+        #[zeroize(skip)]
+        #[serde(default)]
+        organization_id: Option<String>,
+        #[zeroize(skip)]
+        #[serde(default)]
+        organization_name: Option<String>,
+    },
+    /// Legacy Clerk OAuth PKCE (`S256`) token set retained for backward
+    /// compatibility with credentials saved by earlier development builds.
     ClerkOAuth {
         access_token: String,
         #[serde(default)]
@@ -121,6 +150,26 @@ impl std::fmt::Debug for TinfoilAuth {
             Self::AdminApiKey { .. } => f
                 .debug_struct("AdminApiKey")
                 .field("key", &"[REDACTED]")
+                .finish(),
+            Self::BunkerOAuth {
+                expires_at_ms,
+                client_id,
+                user_id,
+                email,
+                context_type,
+                organization_id,
+                organization_name,
+                ..
+            } => f
+                .debug_struct("BunkerOAuth")
+                .field("access_token", &"[REDACTED]")
+                .field("expires_at_ms", expires_at_ms)
+                .field("client_id", client_id)
+                .field("user_id", user_id)
+                .field("email", email)
+                .field("context_type", context_type)
+                .field("organization_id", organization_id)
+                .field("organization_name", organization_name)
                 .finish(),
             Self::ClerkOAuth {
                 expires_at_ms,
@@ -217,6 +266,48 @@ impl TinfoilCredential {
         })
     }
 
+    pub fn new_bunker_oauth(
+        access_token: String,
+        expires_at_ms: i64,
+        client_id: String,
+        context: Option<&TinfoilAuthContext>,
+        existing_seed: Option<[u8; 32]>,
+        existing_registry_id: Option<String>,
+    ) -> Result<Self, String> {
+        let trimmed = access_token.trim().to_owned();
+        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("Received an invalid Tinfoil Bunker access token.".into());
+        }
+        let seed = match existing_seed {
+            Some(s) => s,
+            None => Self::generate_owner_seed()?,
+        };
+        let owner_public_key = Self::public_key_from_seed(&seed)?;
+        let account_label = context.and_then(TinfoilAuthContext::display_label);
+        Ok(Self {
+            auth: Some(TinfoilAuth::BunkerOAuth {
+                access_token: trimmed,
+                expires_at_ms,
+                client_id,
+                user_id: context.and_then(|c| c.user_id.clone()),
+                email: context.and_then(|c| c.email.clone()),
+                context_type: context.and_then(|c| c.context_type.clone()),
+                organization_id: context
+                    .and_then(|c| c.organization.as_ref())
+                    .map(|o| o.id.clone())
+                    .filter(|s| !s.is_empty()),
+                organization_name: context
+                    .and_then(|c| c.organization.as_ref())
+                    .map(|o| o.name.clone())
+                    .filter(|s| !s.is_empty()),
+            }),
+            owner_ed25519_seed: seed,
+            owner_public_key,
+            registry_id: existing_registry_id,
+            account_label,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new_clerk_oauth(
         access_token: String,
@@ -268,7 +359,7 @@ impl TinfoilCredential {
     pub fn auth_mode_label(&self) -> Option<&'static str> {
         match self.auth.as_ref()? {
             TinfoilAuth::AdminApiKey { .. } => Some("admin_api_key"),
-            TinfoilAuth::ClerkOAuth { .. } => Some("oauth"),
+            TinfoilAuth::BunkerOAuth { .. } | TinfoilAuth::ClerkOAuth { .. } => Some("oauth"),
         }
     }
 
@@ -591,6 +682,19 @@ impl TinfoilProvider {
         };
         match auth {
             TinfoilAuth::AdminApiKey { key } => Ok(key.clone()),
+            TinfoilAuth::BunkerOAuth {
+                access_token,
+                expires_at_ms,
+                ..
+            } => {
+                if *expires_at_ms > 0 && now_unix_ms() >= *expires_at_ms {
+                    return Err(
+                        "Tinfoil access expired. Reconnect Tinfoil in Settings → Remote computers."
+                            .into(),
+                    );
+                }
+                Ok(access_token.clone())
+            }
             TinfoilAuth::ClerkOAuth {
                 access_token,
                 refresh_token,
@@ -615,10 +719,7 @@ impl TinfoilProvider {
                 } else {
                     client_id.clone()
                 };
-                let mut config = ProviderOAuthConfig::tinfoil(cid);
-                if !issuer.is_empty() {
-                    config.issuer = issuer.clone();
-                }
+                let config = ProviderOAuthConfig::tinfoil_clerk_legacy(issuer.clone(), cid);
                 let refreshed = refresh_oauth_token(&self.http, &config, rt).await?;
                 let new_access = refreshed.access_token.clone();
                 let new_refresh = refreshed
@@ -702,6 +803,11 @@ impl TinfoilProvider {
             return Err(format_controlplane_error(status.as_u16(), &text));
         }
         Ok(())
+    }
+
+    pub async fn fetch_auth_context(&self) -> Result<TinfoilAuthContext, String> {
+        self.api_request(reqwest::Method::GET, "/api/auth/context", None)
+            .await
     }
 
     pub async fn fetch_account_registry(&self) -> Result<AccountRegistryResponse, String> {
@@ -1136,6 +1242,15 @@ impl SandboxProvider for TinfoilProvider {
     }
 
     async fn verify_credentials(&self) -> Result<String, String> {
+        let is_bunker_oauth = matches!(
+            self.credential.read().await.auth,
+            Some(TinfoilAuth::BunkerOAuth { .. })
+        );
+        let auth_context = if is_bunker_oauth {
+            Some(self.fetch_auth_context().await?)
+        } else {
+            None
+        };
         let account = self.fetch_account_registry().await?;
         // Also verify container listing works with this token.
         let _ = self.list_bunker_containers().await?;
@@ -1152,27 +1267,84 @@ impl SandboxProvider for TinfoilProvider {
                     && existing != scope
                 {
                     return Err(format!(
-                        "Tinfoil API key belongs to a different config registry ({scope}) than this account's pinned registry ({existing})."
+                        "Tinfoil credentials belong to a different config registry ({scope}) than this account's pinned registry ({existing})."
                     ));
                 }
                 guard.registry_id = Some(scope.to_owned());
             }
-            let derived = match guard.auth.as_ref() {
-                Some(TinfoilAuth::ClerkOAuth { email: Some(e), .. }) if !e.is_empty() => e.clone(),
-                _ => account
-                    .namespaces
-                    .first()
-                    .cloned()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| {
-                        if !account.owner_id.is_empty() {
-                            let short_id: String = account.owner_id.chars().take(8).collect();
-                            format!("{} ({short_id})", account.owner_kind)
-                        } else {
-                            "Tinfoil account".to_owned()
+            if let (
+                Some(ctx),
+                Some(TinfoilAuth::BunkerOAuth {
+                    user_id,
+                    email,
+                    context_type,
+                    organization_id,
+                    organization_name,
+                    ..
+                }),
+            ) = (auth_context.as_ref(), guard.auth.as_mut())
+            {
+                if ctx.user_id.is_some() {
+                    *user_id = ctx.user_id.clone();
+                }
+                if ctx.email.is_some() {
+                    *email = ctx.email.clone();
+                }
+                if ctx.context_type.is_some() {
+                    *context_type = ctx.context_type.clone();
+                }
+                *organization_id = ctx
+                    .organization
+                    .as_ref()
+                    .map(|o| o.id.clone())
+                    .filter(|s| !s.is_empty());
+                *organization_name = ctx
+                    .organization
+                    .as_ref()
+                    .map(|o| o.name.clone())
+                    .filter(|s| !s.is_empty());
+            }
+            let derived = auth_context
+                .as_ref()
+                .and_then(TinfoilAuthContext::display_label)
+                .or_else(|| match guard.auth.as_ref() {
+                    Some(TinfoilAuth::BunkerOAuth {
+                        email,
+                        organization_name,
+                        ..
+                    }) => {
+                        let e = email.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                        let org = organization_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        match (e, org) {
+                            (Some(e), Some(o)) => Some(format!("{e} ({o})")),
+                            (Some(e), None) => Some(e.to_owned()),
+                            (None, Some(o)) => Some(o.to_owned()),
+                            (None, None) => None,
                         }
-                    }),
-            };
+                    }
+                    Some(TinfoilAuth::ClerkOAuth { email: Some(e), .. }) if !e.is_empty() => {
+                        Some(e.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    account
+                        .namespaces
+                        .first()
+                        .cloned()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            if !account.owner_id.is_empty() {
+                                let short_id: String = account.owner_id.chars().take(8).collect();
+                                format!("{} ({short_id})", account.owner_kind)
+                            } else {
+                                "Tinfoil account".to_owned()
+                            }
+                        })
+                });
             guard.account_label = Some(derived.clone());
             let updated = guard.clone();
             drop(guard);
@@ -1921,6 +2093,9 @@ fn format_controlplane_error(status: u16, body: &str) -> String {
     {
         let trimmed = msg.trim();
         if !trimmed.is_empty() {
+            if status == 401 && trimmed.to_ascii_lowercase().contains("bunker token") {
+                return "Tinfoil access expired or was disconnected (HTTP 401). Reconnect Tinfoil in Settings → Remote computers.".to_owned();
+            }
             return format!("HTTP {status}: {trimmed}");
         }
     }
@@ -2317,6 +2492,377 @@ mod tests {
         assert_eq!(
             cred.registry_id.as_deref(),
             Some("https://registry.tinfoil.sh/scopes/orig")
+        );
+    }
+
+    #[tokio::test]
+    async fn bunker_oauth_verify_fetches_auth_context_and_rejects_expired() {
+        let cred = TinfoilCredential::new_bunker_oauth(
+            "bkr_secret_token_xyz".to_owned(),
+            0,
+            "oauthc_test".to_owned(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(cred.auth_mode_label(), Some("oauth"));
+        let debug_str = format!("{cred:?}");
+        assert!(!debug_str.contains("bkr_secret_token_xyz"));
+        assert!(debug_str.contains("[REDACTED]"));
+
+        let app = Router::new()
+            .route(
+                "/api/auth/context",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "context_type": "personal",
+                        "organization": null,
+                        "user_id": "user_abc",
+                        "email": "tony@opensecret.cloud"
+                    }))
+                }),
+            )
+            .route(
+                "/api/config-registry/v2/account",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "owner_id": "de096d7b-a4da-4705-84c3-57c5e7cd5790",
+                        "owner_kind": "user",
+                        "namespaces": ["/user-de096d7b"],
+                        "scope": "https://registry.tinfoil.sh/scopes/personal123"
+                    }))
+                }),
+            )
+            .route(
+                "/api/containers",
+                get(|| async { Json(serde_json::json!([])) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let provider =
+            TinfoilProvider::with_base_url(cred, format!("http://{addr}"), None).unwrap();
+        let label = provider.verify_credentials().await.unwrap();
+        assert_eq!(label, "tony@opensecret.cloud");
+        let snap = provider.credential_snapshot().await;
+        assert_eq!(
+            snap.registry_id.as_deref(),
+            Some("https://registry.tinfoil.sh/scopes/personal123")
+        );
+
+        let expired = TinfoilCredential::new_bunker_oauth(
+            "bkr_expired_token".to_owned(),
+            1,
+            "oauthc_test".to_owned(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let expired_provider =
+            TinfoilProvider::with_base_url(expired, format!("http://{addr}"), None).unwrap();
+        let err = expired_provider.verify_credentials().await.unwrap_err();
+        assert!(err.contains("expired"), "unexpected error: {err}");
+
+        let err_401 = format_controlplane_error(
+            401,
+            r#"{"code":"UNAUTHORIZED","error":"invalid or expired Bunker token"}"#,
+        );
+        assert!(
+            err_401.contains("Reconnect Tinfoil"),
+            "unexpected 401 msg: {err_401}"
+        );
+    }
+
+    /// Live qualification of Tinfoil's first-party `bunkers:manage` OAuth flow
+    /// against a **Personal** Tinfoil account: browser PKCE sign-in, hard guard
+    /// refusing organization accounts, standalone Bunker create -> native Rust
+    /// `tinfoil-verifier` attestation + pinned `russh` unlock -> guest exec ->
+    /// stop -> start -> re-attest/unlock -> unconditional delete & revoke.
+    #[tokio::test]
+    #[ignore = "live Personal Tinfoil OAuth Bunker lifecycle qualification (opens browser)"]
+    async fn live_tinfoil_bunker_oauth_personal_lifecycle() {
+        use super::super::oauth::{
+            CallbackOutcome, DEFAULT_TINFOIL_OAUTH_CLIENT_ID, LoopbackOAuthListener, PkcePair,
+            ProviderOAuthConfig, exchange_authorization_code, fetch_auth_context,
+            revoke_oauth_token,
+        };
+
+        let config = ProviderOAuthConfig::tinfoil(DEFAULT_TINFOIL_OAUTH_CLIENT_ID);
+        let state_file = std::env::var("TINFOIL_OAUTH_STATE_FILE").ok();
+        let callback_override = std::env::var("TINFOIL_OAUTH_CALLBACK_URL").ok();
+        let prep_only = std::env::var("TINFOIL_OAUTH_PREP_ONLY").ok().as_deref() == Some("1");
+
+        let (code, redirect_uri, verifier, responder) = if let Some(cb_url) = callback_override {
+            let sf = state_file
+                .as_deref()
+                .expect("TINFOIL_OAUTH_STATE_FILE required with TINFOIL_OAUTH_CALLBACK_URL");
+            let raw = std::fs::read_to_string(sf).expect("read oauth state file");
+            let _ = std::fs::remove_file(sf);
+            let saved: serde_json::Value = serde_json::from_str(&raw).expect("parse oauth state");
+            let expected_state = saved["state"].as_str().expect("saved state").to_owned();
+            let redirect_uri = saved["redirect_uri"]
+                .as_str()
+                .expect("saved redirect_uri")
+                .to_owned();
+            let verifier = saved["verifier"]
+                .as_str()
+                .expect("saved verifier")
+                .to_owned();
+            let parsed = reqwest::Url::parse(&cb_url).expect("parse callback url");
+            let mut got_code: Option<String> = None;
+            let mut got_state: Option<String> = None;
+            let mut got_err: Option<String> = None;
+            for (k, v) in parsed.query_pairs() {
+                match k.as_ref() {
+                    "code" => got_code = Some(v.into_owned()),
+                    "state" => got_state = Some(v.into_owned()),
+                    "error" => got_err = Some(v.into_owned()),
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                got_state.as_deref(),
+                Some(expected_state.as_str()),
+                "OAuth state mismatch"
+            );
+            if let Some(err) = got_err {
+                panic!("OAuth callback returned error: {err}");
+            }
+            (
+                got_code.expect("missing code in callback url"),
+                redirect_uri,
+                verifier,
+                None,
+            )
+        } else {
+            let pkce = PkcePair::generate().expect("pkce");
+            let listener = LoopbackOAuthListener::bind(&config.callback_path, config.fixed_port)
+                .expect("loopback listener");
+            let redirect_uri = listener.redirect_uri();
+            let auth_url = listener
+                .build_authorize_url(&config, &pkce)
+                .expect("authorize url");
+            if let Some(sf) = state_file.as_deref() {
+                let parsed = reqwest::Url::parse(&auth_url).expect("parse auth url");
+                let state = parsed
+                    .query_pairs()
+                    .find(|(k, _)| k == "state")
+                    .map(|(_, v)| v.into_owned())
+                    .expect("state param");
+                let payload = serde_json::json!({
+                    "state": state,
+                    "redirect_uri": redirect_uri,
+                    "verifier": pkce.verifier(),
+                });
+                #[cfg(unix)]
+                {
+                    use std::io::Write as _;
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    let mut f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(sf)
+                        .expect("write oauth state file");
+                    f.write_all(payload.to_string().as_bytes())
+                        .expect("write oauth state bytes");
+                }
+                #[cfg(not(unix))]
+                {
+                    std::fs::write(sf, payload.to_string()).expect("write oauth state file");
+                }
+            }
+            eprintln!("[tf-oauth-qual] LISTENING: {redirect_uri}");
+            eprintln!("[tf-oauth-qual] AUTH_URL: {auth_url}");
+            if prep_only {
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = std::process::Command::new("open").arg(&auth_url).spawn();
+            }
+
+            let outcome = listener.wait_for_callback().await.expect("oauth callback");
+            let (code, responder) = match outcome {
+                CallbackOutcome::Code { code, responder } => (code, responder),
+                CallbackOutcome::Error { error, responder } => {
+                    responder
+                        .finish_error("Sign-in cancelled", "Return to your terminal.")
+                        .await;
+                    panic!("OAuth callback returned error: {error}");
+                }
+            };
+            (
+                code,
+                redirect_uri,
+                pkce.verifier().to_owned(),
+                Some(responder),
+            )
+        };
+
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .user_agent("maple-work/sandbox")
+            .build()
+            .expect("oauth http client");
+        let tokens = exchange_authorization_code(&http, &config, &code, &redirect_uri, &verifier)
+            .await
+            .expect("token exchange");
+        assert_eq!(tokens.scope.as_deref(), Some("bunkers:manage"));
+        let access_token = tokens.access_token.clone();
+
+        let ctx = fetch_auth_context(&http, &config, &access_token)
+            .await
+            .expect("auth context");
+        if ctx.context_type.as_deref() != Some("personal") || ctx.organization.is_some() {
+            let _ = revoke_oauth_token(&http, &config, &access_token).await;
+            if let Some(r) = responder {
+                r.finish_error(
+                    "Personal account required",
+                    "Selected an organization account; token revoked without creating resources.",
+                )
+                .await;
+            }
+            panic!(
+                "Refusing to run on non-personal account (context_type={:?}, org={:?}); token revoked.",
+                ctx.context_type, ctx.organization
+            );
+        }
+        if let Some(r) = responder {
+            r.finish_ok(
+                "Tinfoil Personal connected",
+                "Running live Bunker lifecycle test now — you can close this tab.",
+            )
+            .await;
+        }
+        eprintln!(
+            "[tf-oauth-qual 1/6] Authenticated personal account (context_type={:?}, label={:?})",
+            ctx.context_type,
+            ctx.display_label()
+        );
+
+        let expires_at_ms = tokens
+            .expires_in
+            .map(|secs| now_unix_ms() + (secs as i64) * 1000)
+            .unwrap_or(0);
+        let cred = TinfoilCredential::new_bunker_oauth(
+            access_token.clone(),
+            expires_at_ms,
+            config.client_id.clone(),
+            Some(&ctx),
+            None,
+            None,
+        )
+        .expect("bunker oauth cred");
+        let provider = TinfoilProvider::new(cred).expect("tinfoil provider");
+
+        let bunker_name = format!("maple-oauth-{}", &Uuid::new_v4().simple().to_string()[..6]);
+        let mut storage_key = [0u8; 32];
+        rand::rngs::OsRng
+            .try_fill_bytes(&mut storage_key)
+            .expect("storage key entropy");
+
+        let lifecycle: Result<(), String> = async {
+            let label = provider.verify_credentials().await?;
+            let snap = provider.credential_snapshot().await;
+            eprintln!(
+                "[tf-oauth-qual 2/6] Verified credentials (label={label}, registry_id={:?})",
+                snap.registry_id
+            );
+
+            let created = provider.create_bunker(Some(&bunker_name)).await?;
+            let container_id = created.metadata.container_id.clone();
+            let instance_id = created.metadata.instance_id.clone();
+            eprintln!(
+                "[tf-oauth-qual 3/6] Created & booted Bunker {container_id} (host={:?}, tag={:?})",
+                created.metadata.host_name, created.metadata.tag
+            );
+
+            let run_result: Result<(), String> = async {
+                let attested = provider
+                    .attest_and_unlock_workspace(&container_id, &storage_key, &instance_id)
+                    .await?;
+                eprintln!(
+                    "[tf-oauth-qual 4/6] Attested & unlocked workspace (host_key_alg={:?})",
+                    attested.host_key.algorithm()
+                );
+
+                let out = provider
+                    .exec_guest_pinned(
+                        &container_id,
+                        &instance_id,
+                        "uname -srm && test -d /workspace && echo WORKSPACE_OK",
+                        Duration::from_secs(30),
+                    )
+                    .await?;
+                if out.exit_code != 0 || !out.stdout.contains("WORKSPACE_OK") {
+                    return Err(format!(
+                        "Guest exec failed (exit={}): stdout={} stderr={}",
+                        out.exit_code, out.stdout, out.stderr
+                    ));
+                }
+                eprintln!("[tf-oauth-qual 5/6] Guest exec ok: {}", out.stdout.trim());
+
+                provider.stop_resource(&container_id).await?;
+                provider.start_resource(&container_id).await?;
+                provider
+                    .attest_and_unlock_workspace(&container_id, &storage_key, &instance_id)
+                    .await?;
+                eprintln!("[tf-oauth-qual 6/6] Stop -> Start -> Re-attest & Re-unlock passed!");
+                Ok(())
+            }
+            .await;
+
+            // Unconditional Bunker cleanup.
+            let del_res = provider.delete_resource(&container_id).await;
+            let remaining = provider.list_resources().await.unwrap_or_default();
+            eprintln!(
+                "[tf-oauth-qual cleanup] delete={del_res:?}, remaining_bunkers={}",
+                remaining.len()
+            );
+            run_result?;
+            del_res?;
+            if !remaining.is_empty() {
+                return Err(format!(
+                    "Expected 0 remaining Bunkers after delete, found {}",
+                    remaining.len()
+                ));
+            }
+            Ok(())
+        }
+        .await;
+
+        storage_key.zeroize();
+        // Clean up any partial Bunker if create failed mid-way.
+        if lifecycle.is_err()
+            && let Ok(rows) = provider.list_bunker_containers().await
+        {
+            for row in rows {
+                if row.name == bunker_name {
+                    let _ = provider.delete_resource(&row.id).await;
+                }
+            }
+        }
+        // Unconditional OAuth token revocation + post-revoke 401 check.
+        let revoke_res = revoke_oauth_token(&http, &config, &access_token).await;
+        let post_revoke = fetch_auth_context(&http, &config, &access_token).await;
+        eprintln!(
+            "[tf-oauth-qual revoke] revoke={revoke_res:?}, post_revoke_context_err={}",
+            post_revoke.is_err()
+        );
+
+        lifecycle.expect("live Tinfoil Personal Bunker OAuth lifecycle failed");
+        revoke_res.expect("revoke_oauth_token failed");
+        assert!(
+            post_revoke.is_err(),
+            "token should be rejected after /oauth/revoke"
         );
     }
 }
