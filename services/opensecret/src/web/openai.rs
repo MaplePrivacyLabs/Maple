@@ -108,6 +108,7 @@ const MAX_MODELS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_EMBEDDINGS_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_EMBEDDING_INPUT_ITEMS: usize = 2_048;
 const MAX_EMBEDDING_TOTAL_INPUT_BYTES: usize = 1024 * 1024;
+const MAX_EMBEDDING_TOTAL_TOKENS: usize = 262_144;
 const MAX_EMBEDDING_DIMENSIONS: i32 = 8_192;
 const MAX_BOUNDED_PROVIDER_RESPONSE_BYTES: usize = 256 * 1024;
 /// Byte budget up to which fallback prompt token estimation uses exact BPE
@@ -658,23 +659,54 @@ fn validate_embedding_request(request: &EmbeddingRequest) -> Result<(), ApiError
                 error!("Input is empty or invalid");
                 return Err(ApiError::BadRequest);
             }
-            if arr.len() > MAX_EMBEDDING_INPUT_ITEMS {
-                return Err(ApiError::PayloadTooLarge);
-            }
-            let mut total_bytes = 0usize;
-            for item in arr {
-                let Some(s) = item.as_str() else {
-                    error!("Embeddings input array contains non-string element");
-                    return Err(ApiError::BadRequest);
-                };
-                if s.trim().is_empty() {
-                    error!("Embeddings input array contains empty element");
-                    return Err(ApiError::BadRequest);
-                }
-                total_bytes = total_bytes.saturating_add(s.len());
-                if total_bytes > MAX_EMBEDDING_TOTAL_INPUT_BYTES {
+            // Preserve the full OpenAI Embeddings input contract (string[],
+            // number[] token IDs, and number[][] batches of token IDs) while
+            // bounding item count and total input size against enclave OOM.
+            if arr[0].is_string() {
+                if arr.len() > MAX_EMBEDDING_INPUT_ITEMS {
                     return Err(ApiError::PayloadTooLarge);
                 }
+                let mut total_bytes = 0usize;
+                for item in arr {
+                    let Some(s) = item.as_str() else {
+                        error!("Embeddings input array mixes incompatible element types");
+                        return Err(ApiError::BadRequest);
+                    };
+                    total_bytes = total_bytes.saturating_add(s.len());
+                    if total_bytes > MAX_EMBEDDING_TOTAL_INPUT_BYTES {
+                        return Err(ApiError::PayloadTooLarge);
+                    }
+                }
+            } else if arr[0].is_u64() {
+                if arr.len() > MAX_EMBEDDING_TOTAL_TOKENS {
+                    return Err(ApiError::PayloadTooLarge);
+                }
+                if !arr.iter().all(Value::is_u64) {
+                    error!("Embeddings token array contains invalid element");
+                    return Err(ApiError::BadRequest);
+                }
+            } else if arr[0].is_array() {
+                if arr.len() > MAX_EMBEDDING_INPUT_ITEMS {
+                    return Err(ApiError::PayloadTooLarge);
+                }
+                let mut total_tokens = 0usize;
+                for item in arr {
+                    let Some(tokens) = item.as_array() else {
+                        error!("Embeddings nested token array contains non-array element");
+                        return Err(ApiError::BadRequest);
+                    };
+                    if tokens.is_empty() || !tokens.iter().all(Value::is_u64) {
+                        error!("Embeddings nested token array contains invalid element");
+                        return Err(ApiError::BadRequest);
+                    }
+                    total_tokens = total_tokens.saturating_add(tokens.len());
+                    if total_tokens > MAX_EMBEDDING_TOTAL_TOKENS {
+                        return Err(ApiError::PayloadTooLarge);
+                    }
+                }
+            } else {
+                error!("Embeddings input array contains unsupported element type");
+                return Err(ApiError::BadRequest);
             }
         }
         _ => {
@@ -7922,8 +7954,10 @@ mod tests {
             json!({"input": "hello", "model": ""}),
             json!({"input": "  "}),
             json!({"input": []}),
-            json!({"input": ["ok", "   "]}),
             json!({"input": ["ok", 42]}),
+            json!({"input": [1, "bad"]}),
+            json!({"input": [1, -2]}),
+            json!({"input": [[1, 2], []]}),
             json!({"input": 7}),
             json!({"input": "hello", "dimensions": 0}),
             json!({"input": "hello", "dimensions": -1}),
@@ -7934,6 +7968,16 @@ mod tests {
                 validate_embedding_request(&request(body)),
                 Err(ApiError::BadRequest)
             ));
+        }
+
+        // Preserve OpenAI embeddings array contracts (whitespace strings in
+        // batches, flat token-ID arrays, nested token-ID batches).
+        for body in [
+            json!({"input": ["ok", "   "]}),
+            json!({"input": [101, 202, 303]}),
+            json!({"input": [[101, 202], [303]]}),
+        ] {
+            assert!(validate_embedding_request(&request(body)).is_ok());
         }
 
         // Valid dimensions and encoding formats
@@ -7959,6 +8003,12 @@ mod tests {
         assert!(matches!(
             validate_embedding_request(&request(json!({
                 "input": vec!["x"; MAX_EMBEDDING_INPUT_ITEMS + 1]
+            }))),
+            Err(ApiError::PayloadTooLarge)
+        ));
+        assert!(matches!(
+            validate_embedding_request(&request(json!({
+                "input": vec![1u64; MAX_EMBEDDING_TOTAL_TOKENS + 1]
             }))),
             Err(ApiError::PayloadTooLarge)
         ));

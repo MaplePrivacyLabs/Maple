@@ -208,34 +208,24 @@ async fn list_conversation_projects(
         params.limit.min(MAX_PAGINATION_LIMIT)
     };
 
-    let projects = state
+    let page = state
         .db
-        .list_conversation_projects(user.uuid, limit + 1, params.after, &params.order)
+        .list_conversation_projects(
+            user.uuid,
+            limit,
+            params.after,
+            &params.order,
+            MAX_LIST_RESPONSE_BYTES,
+        )
         .map_err(error_mapping::map_generic_db_error)?;
-
-    let has_more = projects.len() > limit as usize;
-    let projects_to_return = if has_more {
-        &projects[..limit as usize]
-    } else {
-        &projects[..]
-    };
 
     let user_key = state
         .get_user_key(&user, &auth_context, None, None)
         .await
         .map_err(|_| error_mapping::map_key_retrieval_error())?;
 
-    let mut data = Vec::with_capacity(projects_to_return.len());
-    let mut accumulated_bytes = 0usize;
-    let mut truncated_by_budget = false;
-    for (idx, project) in projects_to_return.iter().enumerate() {
-        let row_bytes = project.name_enc.len();
-        if idx > 0 && accumulated_bytes.saturating_add(row_bytes) > MAX_LIST_RESPONSE_BYTES {
-            truncated_by_budget = true;
-            break;
-        }
-        accumulated_bytes = accumulated_bytes.saturating_add(row_bytes);
-
+    let mut data = Vec::with_capacity(page.items.len());
+    for project in &page.items {
         let name = decrypt_string(&user_key, Some(&project.name_enc))
             .map_err(|_| error_mapping::map_decryption_error("conversation project name"))?
             .ok_or(ApiError::InternalServerError)?;
@@ -249,13 +239,11 @@ async fn list_conversation_projects(
         });
     }
 
-    let has_more = has_more || truncated_by_budget;
-    let returned_slice = &projects_to_return[..data.len()];
-    let (first_id, last_id) = Paginator::get_cursor_ids(returned_slice, |project| project.uuid);
+    let (first_id, last_id) = Paginator::get_cursor_ids(&page.items, |project| project.uuid);
     let response = ConversationProjectListResponse {
         object: OBJECT_TYPE_LIST,
         data,
-        has_more,
+        has_more: page.has_more,
         first_id,
         last_id,
     };

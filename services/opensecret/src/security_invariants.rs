@@ -2835,12 +2835,24 @@ fn storage_and_upstream_oom_bounds_invariants() {
     let system_one_source = fs::read_to_string(manifest_dir.join("src/web/system_one.rs"))
         .expect("system_one.rs should be readable");
 
-    // H-15: storage routers apply storage_crud rate limiting, cap list page
-    // bytes, and offload count_tokens to spawn_blocking.
-    for (name, src) in [
-        ("conversations.rs", &conversations_source),
-        ("instructions.rs", &instructions_source),
-        ("conversation_projects.rs", &projects_source),
+    // H-15: storage routers apply storage_crud rate limiting, pass SQL-level
+    // byte budgets, and offload count_tokens to spawn_blocking.
+    for (name, src, budget_const) in [
+        (
+            "conversations.rs",
+            &conversations_source,
+            "MAX_LIST_RESPONSE_BYTES",
+        ),
+        (
+            "instructions.rs",
+            &instructions_source,
+            "MAX_INSTRUCTIONS_LIST_BYTES",
+        ),
+        (
+            "conversation_projects.rs",
+            &projects_source,
+            "MAX_LIST_RESPONSE_BYTES",
+        ),
     ] {
         let router_body = extract_function_body(src, "pub fn router(");
         assert!(
@@ -2848,8 +2860,8 @@ fn storage_and_upstream_oom_bounds_invariants() {
             "{name} router must mount the storage_crud rate limiter"
         );
         assert!(
-            src.contains("MAX_LIST_RESPONSE_BYTES"),
-            "{name} must bound materialized list page bytes"
+            src.contains(budget_const),
+            "{name} must pass {budget_const} to bound list page bytes in SQL"
         );
     }
     assert!(instructions_source.contains("spawn_blocking(move || count_tokens("));

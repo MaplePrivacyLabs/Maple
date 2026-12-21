@@ -42,10 +42,10 @@ use crate::models::response_compaction::{
     CompactionSnapshot, ContextItemKey, NewCompactionCheckpoint,
 };
 use crate::models::responses::{
-    validate_conversation_project_limit, validate_user_instruction_limit, AssistantMessage,
-    Conversation, ConversationProject, ConversationProjectFilter, NewAssistantMessage,
-    NewConversation, NewConversationProject, NewReasoningItem, NewResponse, NewToolCall,
-    NewToolOutput, NewUserInstruction, NewUserMessage, PersistedResponseWithToolItems,
+    select_bounded_page_ids, validate_conversation_project_limit, validate_user_instruction_limit,
+    AssistantMessage, BoundedPage, Conversation, ConversationProject, ConversationProjectFilter,
+    NewAssistantMessage, NewConversation, NewConversationProject, NewReasoningItem, NewResponse,
+    NewToolCall, NewToolOutput, NewUserInstruction, NewUserMessage, PersistedResponseWithToolItems,
     ProjectInstructionUpdate, RawThreadMessage, ReasoningItem, Response, ResponseStatus,
     ResponsesError, ToolCall, ToolOutput, UserInstruction, UserMessage,
 };
@@ -779,14 +779,16 @@ pub trait DBConnection {
         order: &str,
         project_filter: ConversationProjectFilter,
         pinned: Option<bool>,
-    ) -> Result<Vec<Conversation>, DBError>;
+        max_bytes: usize,
+    ) -> Result<BoundedPage<Conversation>, DBError>;
     fn list_conversation_projects(
         &self,
         user_id: Uuid,
         limit: i64,
         after: Option<Uuid>,
         order: &str,
-    ) -> Result<Vec<ConversationProject>, DBError>;
+        max_bytes: usize,
+    ) -> Result<BoundedPage<ConversationProject>, DBError>;
     fn update_conversation_project(
         &self,
         project_id: i64,
@@ -877,7 +879,8 @@ pub trait DBConnection {
         limit: i64,
         after: Option<Uuid>,
         order: &str,
-    ) -> Result<Vec<UserInstruction>, DBError>;
+        max_bytes: usize,
+    ) -> Result<BoundedPage<UserInstruction>, DBError>;
     fn set_default_user_instruction(
         &self,
         id: i64,
@@ -966,7 +969,8 @@ pub trait DBConnection {
         limit: i64,
         after: Option<Uuid>,
         order: &str,
-    ) -> Result<Vec<RawThreadMessage>, DBError>;
+        max_bytes: usize,
+    ) -> Result<BoundedPage<RawThreadMessage>, DBError>;
     fn get_conversation_item(
         &self,
         conversation_id: i64,
@@ -3094,10 +3098,20 @@ impl DBConnection for PostgresConnection {
         order: &str,
         project_filter: ConversationProjectFilter,
         pinned: Option<bool>,
-    ) -> Result<Vec<Conversation>, DBError> {
+        max_bytes: usize,
+    ) -> Result<BoundedPage<Conversation>, DBError> {
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
-        Conversation::list_for_user(conn, user_id, limit, after, order, project_filter, pinned)
-            .map_err(DBError::from)
+        Conversation::list_for_user(
+            conn,
+            user_id,
+            limit,
+            after,
+            order,
+            project_filter,
+            pinned,
+            max_bytes,
+        )
+        .map_err(DBError::from)
     }
 
     fn list_conversation_projects(
@@ -3106,9 +3120,10 @@ impl DBConnection for PostgresConnection {
         limit: i64,
         after: Option<Uuid>,
         order: &str,
-    ) -> Result<Vec<ConversationProject>, DBError> {
+        max_bytes: usize,
+    ) -> Result<BoundedPage<ConversationProject>, DBError> {
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
-        ConversationProject::list_for_user(conn, user_id, limit, after, order)
+        ConversationProject::list_for_user(conn, user_id, limit, after, order, max_bytes)
             .map_err(DBError::from)
     }
 
@@ -3528,11 +3543,21 @@ impl DBConnection for PostgresConnection {
         limit: i64,
         after: Option<Uuid>,
         order: &str,
-    ) -> Result<Vec<UserInstruction>, DBError> {
+        max_bytes: usize,
+    ) -> Result<BoundedPage<UserInstruction>, DBError> {
+        if limit <= 0 {
+            return Ok(BoundedPage {
+                items: Vec::new(),
+                has_more: false,
+            });
+        }
+
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
 
         use crate::models::schema::user_instructions;
+        use diesel::dsl::sql;
         use diesel::prelude::*;
+        use diesel::sql_types::BigInt;
 
         let mut query = user_instructions::table
             .filter(user_instructions::user_id.eq(user_id))
@@ -3581,10 +3606,43 @@ impl DBConnection for PostgresConnection {
             ));
         }
 
-        query
-            .limit(limit)
+        let candidates: Vec<(i64, usize)> = query
+            .select((
+                user_instructions::id,
+                sql::<BigInt>(
+                    "(COALESCE(octet_length(name_enc), 0)::bigint + COALESCE(octet_length(prompt_enc), 0)::bigint)",
+                ),
+            ))
+            .limit(limit.saturating_add(1))
+            .load::<(i64, i64)>(conn)
+            .map_err(|e| DBError::ResponsesError(ResponsesError::DatabaseError(e)))?
+            .into_iter()
+            .map(|(id, len)| (id, usize::try_from(len.max(0)).unwrap_or(usize::MAX)))
+            .collect();
+
+        let (admitted_ids, has_more) =
+            select_bounded_page_ids(&candidates, limit as usize, max_bytes);
+        if admitted_ids.is_empty() {
+            return Ok(BoundedPage {
+                items: Vec::new(),
+                has_more: false,
+            });
+        }
+
+        let rows = user_instructions::table
+            .filter(user_instructions::user_id.eq(user_id))
+            .filter(user_instructions::project_id.is_null())
+            .filter(user_instructions::id.eq_any(&admitted_ids))
             .load::<UserInstruction>(conn)
-            .map_err(|e| DBError::ResponsesError(ResponsesError::DatabaseError(e)))
+            .map_err(|e| DBError::ResponsesError(ResponsesError::DatabaseError(e)))?;
+        let mut by_id: std::collections::HashMap<i64, UserInstruction> =
+            rows.into_iter().map(|row| (row.id, row)).collect();
+        let items = admitted_ids
+            .into_iter()
+            .filter_map(|id| by_id.remove(&id))
+            .collect();
+
+        Ok(BoundedPage { items, has_more })
     }
 
     fn set_default_user_instruction(
@@ -3758,10 +3816,18 @@ impl DBConnection for PostgresConnection {
         limit: i64,
         after: Option<Uuid>,
         order: &str,
-    ) -> Result<Vec<RawThreadMessage>, DBError> {
+        max_bytes: usize,
+    ) -> Result<BoundedPage<RawThreadMessage>, DBError> {
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
-        RawThreadMessage::get_conversation_context(conn, conversation_id, limit, after, order)
-            .map_err(DBError::from)
+        RawThreadMessage::get_conversation_context(
+            conn,
+            conversation_id,
+            limit,
+            after,
+            order,
+            max_bytes,
+        )
+        .map_err(DBError::from)
     }
 
     fn get_conversation_item(

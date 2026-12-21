@@ -11,8 +11,8 @@ use crate::{
         encryption_middleware::{decrypt_request, encrypt_response, Decrypted, TransportSession},
         responses::{
             constants::{
-                DEFAULT_PAGINATION_LIMIT, DEFAULT_PAGINATION_ORDER, MAX_INSTRUCTION_NAME_BYTES,
-                MAX_INSTRUCTION_PROMPT_BYTES, MAX_LIST_RESPONSE_BYTES, MAX_PAGINATION_LIMIT,
+                DEFAULT_PAGINATION_LIMIT, DEFAULT_PAGINATION_ORDER, MAX_INSTRUCTIONS_LIST_BYTES,
+                MAX_INSTRUCTION_NAME_BYTES, MAX_INSTRUCTION_PROMPT_BYTES, MAX_PAGINATION_LIMIT,
                 OBJECT_TYPE_LIST,
             },
             error_mapping, DeletedObjectResponse, Paginator,
@@ -469,18 +469,17 @@ async fn list_instructions(
         params.limit.min(MAX_PAGINATION_LIMIT)
     };
 
-    // Get instructions
-    let instructions = state
+    // Get instructions bounded in SQL before loading ciphertext payloads.
+    let page = state
         .db
-        .list_user_instructions(user.uuid, limit + 1, params.after, &params.order)
+        .list_user_instructions(
+            user.uuid,
+            limit,
+            params.after,
+            &params.order,
+            MAX_INSTRUCTIONS_LIST_BYTES,
+        )
         .map_err(error_mapping::map_generic_db_error)?;
-
-    let has_more = instructions.len() > limit as usize;
-    let instructions_to_return = if has_more {
-        &instructions[..limit as usize]
-    } else {
-        &instructions[..]
-    };
 
     // Get user's encryption key for decrypting content
     let user_key = state
@@ -488,23 +487,8 @@ async fn list_instructions(
         .await
         .map_err(|_| error_mapping::map_key_retrieval_error())?;
 
-    // Convert to response format, bounding total encrypted bytes materialized
-    // per page (always returning at least row 0 so cursor pagination advances).
-    let mut data = Vec::with_capacity(instructions_to_return.len());
-    let mut accumulated_bytes = 0usize;
-    let mut truncated_by_budget = false;
-    for (idx, inst) in instructions_to_return.iter().enumerate() {
-        let row_bytes = inst
-            .name_enc
-            .as_ref()
-            .map_or(0, Vec::len)
-            .saturating_add(inst.prompt_enc.len());
-        if idx > 0 && accumulated_bytes.saturating_add(row_bytes) > MAX_LIST_RESPONSE_BYTES {
-            truncated_by_budget = true;
-            break;
-        }
-        accumulated_bytes = accumulated_bytes.saturating_add(row_bytes);
-
+    let mut data = Vec::with_capacity(page.items.len());
+    for inst in &page.items {
         let name = decrypt_string(&user_key, inst.name_enc.as_ref())
             .map_err(|_| error_mapping::map_decryption_error("instruction name"))?
             .ok_or_else(|| {
@@ -527,16 +511,13 @@ async fn list_instructions(
         );
     }
 
-    let has_more = has_more || truncated_by_budget;
-    let returned_slice = &instructions_to_return[..data.len()];
-
     // Extract cursor IDs using centralized utility
-    let (first_id, last_id) = Paginator::get_cursor_ids(returned_slice, |inst| inst.uuid);
+    let (first_id, last_id) = Paginator::get_cursor_ids(&page.items, |inst| inst.uuid);
 
     let response = InstructionListResponse {
         object: OBJECT_TYPE_LIST,
         data,
-        has_more,
+        has_more: page.has_more,
         first_id,
         last_id,
     };

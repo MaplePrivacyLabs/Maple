@@ -713,9 +713,15 @@ fn append_streamed_tool_calls(tool_calls: &mut Vec<StreamedToolCall>, tool_call_
 }
 
 fn has_streamed_tool_call_entries(tool_call_delta: &Value) -> bool {
-    tool_call_delta
-        .as_array()
-        .is_some_and(|entries| !entries.is_empty())
+    tool_call_delta.as_array().is_some_and(|entries| {
+        entries.iter().any(|entry| {
+            entry
+                .get("index")
+                .and_then(|index| index.as_u64())
+                .unwrap_or(0)
+                == 0
+        })
+    })
 }
 
 fn finalize_first_model_tool_call(tool_calls: &[StreamedToolCall]) -> Option<ModelToolCall> {
@@ -3844,6 +3850,13 @@ mod tests {
     fn test_empty_tool_calls_delta_is_not_treated_as_tool_call() {
         assert!(!has_streamed_tool_call_entries(&json!([])));
         assert!(!has_streamed_tool_call_entries(&json!(null)));
+        assert!(!has_streamed_tool_call_entries(&json!([{
+            "index": 1,
+            "function": {
+                "name": "ignored_second_call",
+                "arguments": "{}"
+            }
+        }])));
         assert!(has_streamed_tool_call_entries(&json!([{
             "index": 0,
             "function": {
@@ -9682,13 +9695,17 @@ async fn cancel_response(
     let observed = state
         .db
         .get_response_by_uuid_and_user(id, user.uuid)
-        .map_err(|e| {
-            error!(
-                "Failed to observe cancellation acknowledgement for response {}: {}",
-                id,
-                compaction::telemetry::db_error_category(&e)
-            );
-            ApiError::InternalServerError
+        .map_err(|e| match e {
+            DBError::ResponsesError(ResponsesError::ResponseNotFound) => ApiError::NotFound,
+            DBError::ResponsesError(ResponsesError::Unauthorized) => ApiError::Unauthorized,
+            _ => {
+                error!(
+                    "Failed to observe cancellation acknowledgement for response {}: {}",
+                    id,
+                    compaction::telemetry::db_error_category(&e)
+                );
+                ApiError::InternalServerError
+            }
         })?;
 
     let response = match response_cancellation_ack_decision(observed.status) {

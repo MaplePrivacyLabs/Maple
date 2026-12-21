@@ -499,12 +499,13 @@ async fn create_conversation(
     // Create the conversation
     let conversation_uuid = Uuid::new_v4();
 
-    // Create metadata with title
+    // Create metadata with default title, then validate the final stored
+    // object so a valid create response never exceeds the update cap.
     let mut metadata = body.metadata.clone().unwrap_or_else(|| json!({}));
-    validate_metadata(&metadata)?;
-    if metadata.get("title").is_none() {
+    if metadata.is_object() && metadata.get("title").is_none() {
         metadata["title"] = json!("New Conversation");
     }
+    validate_metadata(&metadata)?;
 
     // Encrypt the entire metadata object
     let metadata_json = serde_json::to_string(&metadata).map_err(|e| {
@@ -673,37 +674,28 @@ async fn list_conversation_items(
         params.limit.min(MAX_PAGINATION_LIMIT)
     };
 
-    // Fetch messages with database-level pagination
-    // We fetch limit + 1 to check if there are more results
-    let raw_messages = state
+    // Fetch messages with SQL-level pagination and cumulative byte budget so
+    // oversized ciphertexts are never materialized before truncation.
+    let page = state
         .db
         .get_conversation_context_messages(
             ctx.conversation.id,
-            limit + 1,
+            limit,
             params.after,
             &params.order,
+            MAX_CONVERSATION_ITEMS_LIST_BYTES,
         )
         .map_err(error_mapping::map_message_error)?;
 
-    // Check if there are more results
-    let has_more = raw_messages.len() > limit as usize;
-
-    // Take only the requested limit
-    let messages_to_return = if has_more {
-        &raw_messages[..limit as usize]
-    } else {
-        &raw_messages[..]
-    };
-
-    // Convert messages to items, capping materialized encrypted bytes per page
-    // while always returning at least row 0 so cursor pagination advances.
+    // Convert admitted messages to items, retaining the bounded helper as a
+    // defensive secondary guard.
     let (items, truncated_by_budget) = ConversationItemConverter::messages_to_items_bounded(
-        messages_to_return,
+        &page.items,
         &ctx.user_key,
         MAX_CONVERSATION_ITEMS_LIST_BYTES,
     )?;
 
-    let has_more = has_more || truncated_by_budget;
+    let has_more = page.has_more || truncated_by_budget;
 
     // Extract cursor IDs
     let (first_id, last_id) = Paginator::get_cursor_ids(&items, |item| match item {
@@ -793,29 +785,20 @@ async fn list_conversations(
 
     let project_filter = resolve_conversation_project_filter(&state, user.uuid, &params)?;
 
-    // Fetch conversations with database-level pagination
-    // We fetch limit + 1 to check if there are more results
-    let conversations = state
+    // Fetch conversations with SQL-level pagination and cumulative ciphertext
+    // byte budgeting so PostgreSQL only sends admitted rows.
+    let page = state
         .db
         .list_conversations(
             user.uuid,
-            limit + 1,
+            limit,
             params.after,
             &params.order,
             project_filter,
             params.pinned,
+            MAX_LIST_RESPONSE_BYTES,
         )
         .map_err(error_mapping::map_generic_db_error)?;
-
-    // Check if there are more results
-    let has_more = conversations.len() > limit as usize;
-
-    // Take only the requested limit
-    let conversations_to_return = if has_more {
-        &conversations[..limit as usize]
-    } else {
-        &conversations[..]
-    };
 
     // Get user's encryption key for decrypting metadata
     let user_key = state
@@ -825,18 +808,8 @@ async fn list_conversations(
 
     let mut project_cache = HashMap::new();
 
-    // Convert to response format, capping materialized encrypted bytes per page
-    // while always returning at least row 0 so cursor pagination advances.
-    let mut data = Vec::with_capacity(conversations_to_return.len());
-    let mut accumulated_bytes = 0usize;
-    let mut truncated_by_budget = false;
-    for (idx, conv) in conversations_to_return.iter().enumerate() {
-        let row_bytes = conv.metadata_enc.as_ref().map_or(0, Vec::len);
-        if idx > 0 && accumulated_bytes.saturating_add(row_bytes) > MAX_LIST_RESPONSE_BYTES {
-            truncated_by_budget = true;
-            break;
-        }
-        accumulated_bytes = accumulated_bytes.saturating_add(row_bytes);
+    let mut data = Vec::with_capacity(page.items.len());
+    for conv in &page.items {
         data.push(build_conversation_response(
             &state,
             user.uuid,
@@ -847,16 +820,13 @@ async fn list_conversations(
         )?);
     }
 
-    let has_more = has_more || truncated_by_budget;
-    let returned_slice = &conversations_to_return[..data.len()];
-
     // Extract cursor IDs
-    let (first_id, last_id) = Paginator::get_cursor_ids(returned_slice, |c| c.uuid);
+    let (first_id, last_id) = Paginator::get_cursor_ids(&page.items, |c| c.uuid);
 
     let response = ConversationListResponse {
         object: OBJECT_TYPE_LIST,
         data,
-        has_more,
+        has_more: page.has_more,
         first_id,
         last_id,
     };

@@ -1787,8 +1787,15 @@ async fn db_conversation_item_lookup_matches_list_and_stays_in_its_conversation(
     // The list endpoint's projection is the reference for every item type.
     let listed = app_state
         .db
-        .get_conversation_context_messages(conversation, 100, None, "asc")
-        .expect("conversation items should list");
+        .get_conversation_context_messages(
+            conversation,
+            100,
+            None,
+            "asc",
+            crate::web::responses::constants::MAX_CONVERSATION_ITEMS_LIST_BYTES,
+        )
+        .expect("conversation items should list")
+        .items;
     assert_eq!(listed.len(), items.len());
     for (fixture, listed_item) in items.iter().zip(&listed) {
         assert_eq!(listed_item.uuid, fixture.uuid);

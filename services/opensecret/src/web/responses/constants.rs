@@ -100,9 +100,14 @@ pub const MAX_INSTRUCTION_PROMPT_BYTES: usize = 128 * 1024;
 pub const MAX_RESPONSES_TOOLS_COUNT: usize = 32;
 pub const MAX_RESPONSES_TOOLS_BYTES: usize = 256 * 1024;
 pub const MAX_RESPONSES_INPUT_MESSAGES: usize = 64;
-/// Maximum encrypted bytes materialized in one list page (row 0 is always
-/// returned so cursor pagination never stalls on an oversized legacy row).
+/// Maximum encrypted bytes materialized in one list page, enforced in SQL
+/// before loading full ciphertext payloads (row 0 is always returned so cursor
+/// pagination never stalls on an oversized legacy row).
 pub const MAX_LIST_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// Instructions allow up to 100 personal rows of 128 KiB each (~13 MiB with
+/// encryption overhead); keeping this budget at 16 MiB ensures compliant users
+/// fetching a single `limit=100` page never receive a truncated page.
+pub const MAX_INSTRUCTIONS_LIST_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CONVERSATION_ITEMS_LIST_BYTES: usize = 16 * 1024 * 1024;
 
 /// Tool call defaults
