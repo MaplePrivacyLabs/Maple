@@ -28,7 +28,8 @@ use crate::{
         ExaClient, ExaContentResult, ExaContentStatus, ExaContentsOptions, ExaContentsResponse,
         ExaError, ExaSearchCategory, ExaSearchOptions, ExaSearchType, DEFAULT_CONTENTS_MAX_CHARS,
         MAX_CONTENTS_MAX_CHARS, MAX_CONTENTS_URLS, MAX_DOMAIN_FILTER_ITEMS, MAX_DOMAIN_VALUE_CHARS,
-        MAX_FRESHNESS_HOURS, MAX_SEARCH_RESULTS, MIN_CONTENTS_MAX_CHARS, MIN_FRESHNESS_HOURS,
+        MAX_FRESHNESS_HOURS, MAX_OBJECTIVE_CHARS, MAX_SEARCH_RESULTS, MIN_CONTENTS_MAX_CHARS,
+        MIN_FRESHNESS_HOURS,
     },
     kagi::{
         sanitize_trace_id, ExtractPage, ExtractResponse, KagiClient, KagiError, SearchFilters,
@@ -258,6 +259,8 @@ impl From<WebSearchV2Category> for ExaSearchCategory {
 #[serde(deny_unknown_fields)]
 pub struct WebSearchV2Request {
     pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_type: Option<WebSearchV2Type>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1080,6 +1083,14 @@ fn validate_search_v2_request(
         return Err(WebRouteError::InvalidRequest);
     }
 
+    let objective = match request.objective {
+        Some(raw) => {
+            validate_bounded_text(&raw, MAX_OBJECTIVE_CHARS)?;
+            Some(raw.trim().to_owned())
+        }
+        None => None,
+    };
+
     let num_results = request.num_results.unwrap_or(MAX_SEARCH_RESULTS);
     if !(1..=MAX_SEARCH_RESULTS).contains(&num_results) {
         return Err(WebRouteError::InvalidRequest);
@@ -1115,6 +1126,7 @@ fn validate_search_v2_request(
 
     Ok(ExaSearchOptions {
         query: query.to_owned(),
+        objective,
         search_type: request.search_type.unwrap_or_default().into(),
         num_results,
         category,
@@ -1712,6 +1724,7 @@ mod tests {
 
         let options = validate_search_v2_request(WebSearchV2Request {
             query: "tokio async runtime".to_owned(),
+            objective: Some("Prefer official Rust documentation".to_owned()),
             search_type: None,
             num_results: None,
             category: None,
@@ -1722,6 +1735,10 @@ mod tests {
             freshness_hours: None,
         })
         .unwrap();
+        assert_eq!(
+            options.objective.as_deref(),
+            Some("Prefer official Rust documentation")
+        );
 
         let response = execute_search_v2(&client, options).await.unwrap();
         assert_eq!(response.trace_id.as_deref(), Some("exa-trace-1"));
@@ -1795,6 +1812,7 @@ mod tests {
     fn validate_search_v2_rejects_invalid_combinations() {
         assert!(validate_search_v2_request(WebSearchV2Request {
             query: "maple".to_owned(),
+            objective: None,
             search_type: None,
             num_results: Some(11),
             category: None,
@@ -1808,12 +1826,27 @@ mod tests {
 
         assert!(validate_search_v2_request(WebSearchV2Request {
             query: "maple".to_owned(),
+            objective: None,
             search_type: None,
             num_results: None,
             category: Some(WebSearchV2Category::Company),
             include_domains: None,
             exclude_domains: None,
             published_after: Some("2026-01-01".to_owned()),
+            published_before: None,
+            freshness_hours: None,
+        })
+        .is_err());
+
+        assert!(validate_search_v2_request(WebSearchV2Request {
+            query: "maple".to_owned(),
+            objective: Some("   ".to_owned()),
+            search_type: None,
+            num_results: None,
+            category: None,
+            include_domains: None,
+            exclude_domains: None,
+            published_after: None,
             published_before: None,
             freshness_hours: None,
         })

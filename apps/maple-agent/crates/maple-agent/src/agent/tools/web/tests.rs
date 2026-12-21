@@ -385,6 +385,7 @@ async fn web_tools_v2_search_defaults_and_forwards_parameters() {
             call_id: "call-v2-search".to_string(),
             args: json!({
                 "query": "maple encryption",
+                "objective": "Prefer recent architecture docs",
                 "search_type": "auto",
                 "num_results": 5,
                 "category": "news",
@@ -401,8 +402,27 @@ async fn web_tools_v2_search_defaults_and_forwards_parameters() {
     assert!(text.contains("https://example.com/v2-result"));
     assert!(text.contains("Relevant highlight"));
 
+    let bad_objective = tools[0]
+        .tool
+        .execute(ToolInvocation {
+            call_id: "call-v2-bad-obj".to_string(),
+            args: json!({
+                "query": "maple encryption",
+                "objective": "   "
+            }),
+            cancel: CancellationToken::new(),
+            updates: ToolUpdates::none(),
+        })
+        .await
+        .unwrap();
+    assert!(bad_objective.is_error);
+
     let requests = concrete.searches_v2.lock().unwrap();
     assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].objective.as_deref(),
+        Some("Prefer recent architecture docs")
+    );
     assert_eq!(requests[0].search_type, Some(WebSearchV2Type::Auto));
     assert_eq!(requests[0].num_results, Some(5));
     assert_eq!(requests[0].category, Some(WebSearchV2Category::News));

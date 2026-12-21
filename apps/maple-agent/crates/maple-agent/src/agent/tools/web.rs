@@ -39,6 +39,7 @@ pub(crate) const ALL_WEB_TOOL_NAMES: [&str; 3] = [
 ];
 const MAX_PUBLIC_URL_CHARS: usize = 2_048;
 const MAX_QUERY_CHARS: usize = 512;
+const MAX_OBJECTIVE_CHARS: usize = 1_000;
 const MAX_PURPOSE_CHARS: usize = 500;
 const MAX_TRACE_ID_CHARS: usize = 256;
 const MAX_V2_RESULTS: u8 = 10;
@@ -77,6 +78,8 @@ struct OpenUrlParams {
 #[serde(deny_unknown_fields)]
 struct WebSearchV2Params {
     query: String,
+    #[serde(default)]
+    objective: Option<String>,
     #[serde(default)]
     search_type: Option<WebSearchV2Type>,
     #[serde(default)]
@@ -171,9 +174,10 @@ pub(super) fn web_tools_v2(transport: Arc<dyn MapleWebTransport>) -> Vec<Registe
             Arc::new(search),
             "Search the public web for ranked links, titles, dates and query-relevant highlights",
             vec![
-                "web_search defaults to search_type 'lite' (fastest, cached index — ideal for docs, definitions, established facts and routine lookups).".to_string(),
-                "Choose search_type 'auto' for nuanced/ambiguous research, breaking news, or live freshness (pair with freshness_hours 0 or 24 when needed).".to_string(),
-                "Reserve search_type 'deep' strictly for very deep, multi-angle, or hard-to-find research tasks; never use 'deep' for routine lookups. If 'lite' returns weak or stale results, retry with 'auto'.".to_string(),
+                "web_search defaults to search_type 'lite' (fastest, ~110ms) — stay on 'lite' by default for almost all searches, including docs, facts, current events, and live-data queries (weather, flights, transit, stocks, sports).".to_string(),
+                "To bias for recent content without leaving 'lite', include dates/timeframes in query and pass a concise objective describing the task goal and recency preference. freshness_hours only controls page-content cache recrawl age (not date filtering) and promotes 'lite' to 'auto'.".to_string(),
+                "Escalate to search_type 'auto' (~450ms) only when a 'lite' search returns weak or stale results, for complex multi-constraint queries, or when you explicitly need freshly recrawled page content via freshness_hours. Reserve 'deep' strictly for very deep, multi-angle research; never use 'deep' for routine lookups.".to_string(),
+                "For general and live-data queries (weather, flights, transit, stocks, sports), omit category and published_after/published_before — live exa.ai/library pages surface automatically even on 'lite' without livecrawl/freshness_hours, and should be preferred for fresh info.".to_string(),
                 "If search highlights cleanly and authoritatively answer the question, synthesize and cite the URLs directly without unnecessary open_urls calls.".to_string(),
             ],
         ),
@@ -477,13 +481,19 @@ fn web_search_v2_declaration() -> Tool {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": MAX_QUERY_CHARS,
-                    "description": "Natural-language or keyword search query."
+                    "description": "Natural-language or keyword search query. Include dates or timeframes directly in the query when searching for recent events."
+                },
+                "objective": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_OBJECTIVE_CHARS,
+                    "description": "Optional concise description of the broader task goal or recency preference (e.g., what to prioritize or prefer most recent info). Works with 'lite', 'auto', and 'deep'; prefer passing objective + dates in query over freshness_hours for recency."
                 },
                 "search_type": {
                     "type": "string",
                     "enum": ["lite", "auto", "deep"],
                     "default": "lite",
-                    "description": "Search depth/speed tier. Defaults to 'lite' (fastest, ~130ms, cached index — best for straightforward facts, docs, and routine lookups). Use 'auto' (~850ms, deeper ranking + live crawl) for complex/ambiguous queries, breaking news, or live freshness. Reserve 'deep' (4-15s multi-step retrieval) strictly for very deep, hard-to-find research tasks where lite/auto are insufficient."
+                    "description": "Search depth/speed tier. Defaults to 'lite' (fastest, ~110ms — use for almost all searches, including facts, docs, routine lookups, current events, and live-data queries like weather, flights, transit, stocks, and sports). Escalate to 'auto' (~450ms) only when a 'lite' search returns weak or stale results, for complex multi-constraint queries, or when you explicitly need a live page recrawl via freshness_hours. Reserve 'deep' (4-15s multi-step retrieval) strictly for very deep, multi-angle research tasks where lite/auto are insufficient."
                 },
                 "num_results": {
                     "type": "integer",
@@ -495,7 +505,7 @@ fn web_search_v2_declaration() -> Tool {
                 "category": {
                     "type": "string",
                     "enum": ["news", "publication", "company", "people", "personal_site", "financial_report"],
-                    "description": "Optional vertical filter. Omit for general web search. Do not combine company/people with date filters, or people with exclude_domains."
+                    "description": "Optional vertical filter. Omit for general web search and live-data queries (weather, flights, transit, stocks, sports) — Exa auto-categorizes them and surfaces live exa.ai/library pages even on 'lite' without livecrawl. Do not combine company/people with date filters, or people with exclude_domains."
                 },
                 "include_domains": {
                     "type": "array",
@@ -511,17 +521,17 @@ fn web_search_v2_declaration() -> Tool {
                 },
                 "published_after": {
                     "type": "string",
-                    "description": "Optional inclusive lower publication date bound (YYYY-MM-DD)."
+                    "description": "Optional inclusive lower publication date bound (YYYY-MM-DD). Omit for live-data queries (weather, flights, transit, stocks, sports) so live exa.ai/library pages surface; prefer putting dates in query + objective for recency."
                 },
                 "published_before": {
                     "type": "string",
-                    "description": "Optional inclusive upper publication date bound (YYYY-MM-DD)."
+                    "description": "Optional inclusive upper publication date bound (YYYY-MM-DD). Omit for live-data queries."
                 },
                 "freshness_hours": {
                     "type": "integer",
                     "minimum": MIN_V2_FRESHNESS_HOURS,
                     "maximum": MAX_V2_FRESHNESS_HOURS,
-                    "description": "Optional cache freshness in hours. Use 0 for breaking/real-time info (live crawl), -1 for cache-only, or a positive hour count (e.g. 24). Setting freshness_hours automatically uses 'auto' mode."
+                    "description": "Optional page-content cache recrawl threshold in hours (controls how old a cached page may be before recrawling — it does NOT filter results by publication date). For recency, prefer putting dates in query + objective on 'lite' (live exa.ai/library pages for weather, flights, transit, stocks, and sports are already live without livecrawl). Only set freshness_hours (e.g. 0) when you specifically need freshly recrawled page content; setting it automatically promotes 'lite' to 'auto'."
                 }
             },
             "required": ["query"]
@@ -607,6 +617,21 @@ async fn execute_web_search_v2(
     if query.chars().any(char::is_control) {
         return Err("query must not contain control characters".to_string());
     }
+    let objective = match params.objective {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > MAX_OBJECTIVE_CHARS {
+                return Err(format!(
+                    "objective must contain between 1 and {MAX_OBJECTIVE_CHARS} characters"
+                ));
+            }
+            if trimmed.chars().any(char::is_control) {
+                return Err("objective must not contain control characters".to_string());
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
     if let Some(num_results) = params.num_results
         && !(1..=MAX_V2_RESULTS).contains(&num_results)
     {
@@ -641,6 +666,7 @@ async fn execute_web_search_v2(
 
     let request = WebSearchV2Request {
         query: query.to_string(),
+        objective,
         search_type: Some(params.search_type.unwrap_or(WebSearchV2Type::Lite)),
         num_results: params.num_results,
         category: params.category,

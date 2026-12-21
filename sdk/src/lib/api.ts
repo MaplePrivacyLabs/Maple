@@ -3013,6 +3013,8 @@ export type WebSearchV2Category =
 
 export type WebSearchV2Request = {
   query: string;
+  /** Optional broader task goal or recency preference to guide ranking. */
+  objective?: string;
   /** Defaults to `lite`. */
   search_type?: WebSearchV2Type;
   /** Number of results to return, from 1 through 10. Defaults to 10. */
@@ -3024,7 +3026,7 @@ export type WebSearchV2Request = {
   published_after?: string;
   /** Inclusive upper publication date bound in `YYYY-MM-DD` format. */
   published_before?: string;
-  /** Optional cache freshness in hours (`-1` cached, `0` live crawl, `1..=720`). */
+  /** Optional page-content cache recrawl threshold in hours (`-1` cached, `0` live crawl, `1..=720`). */
   freshness_hours?: number;
 };
 
