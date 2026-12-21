@@ -222,11 +222,67 @@ SF Mono, Menlo, Consolas.
 
 ## 12. Standard looks and Maple Finishes
 
-Settings → Appearance offers twelve looks, four to a row: the standard looks
+Settings → Appearance shows the current theme, a small swatch of its material
+and its name, with Change beside it. Change unfolds every look as one Theme
+grid under it and becomes Done, which folds the grid away again, as Escape
+does once any details are put away; leaving the page puts it away at once,
+without a fold. The grid has four tiles to a row: the looks everyone has
 (Auto, which follows the OS, Cloud and Graphite) beside Mecha; Carbon,
-Titanium, Dracula and Patina; and Steel, Olive, Enamel and Gilded. Titanium
-and Mecha are light; the other finishes are dark. `theme::Preference::ALL`
-holds that order.
+Titanium, Dracula and Patina, also on every plan; and Steel and Olive, with
+Max and higher, beside Enamel and Gilded, earned by use. Titanium and Mecha
+are light; the other finishes are dark. `theme::Preference::ALL` holds that
+order. Each tile is a miniature window in the look's own colors floating on
+its material (`app/assets/themes/`), with the name under it. The materials
+are one family, generated together by the design artifacts'
+`make_theme_images.py`: layered plates of each look's material under one
+sweeping curve and one soft light from the upper left, so they read as a set
+and every one stays legible at the Theme row's swatch size. A tile the
+account does not hold shows a lock and what it takes (Max, or the credits to
+use, as in 10M credits) on one line with its name; when they do not fit, the
+name truncates first, down to 32 pt, then the requirement. An earned one
+shows a bar under its window with the credits used toward it. The grid is one
+radio group with one Tab stop. Arrow keys choose through it: Left and Right
+in reading order, Up and Down within the column, all wrapping, Home and End
+to the first and last tile. A tile, or Upgrade, that keyboard focus lands on
+scrolls into view, as Application Vim's selection does. The selected ring and
+the keyboard focus ring use `accent_ink`, which holds 3:1 on the card.
+
+The earned finishes unlock once the account has used $10,000 and $21,000 of
+credits. Settings never shows the dollar goal; it converts it with billing's
+`credits_per_usd` from `GET /v1/maple/usage/prices` (10,000,000 and
+21,000,000 credits at today's rate) and compares it with the credits used,
+the sum of every month `GET /v1/maple/usage` returns across Maple apps, API
+keys and both pools, as the Usage page adds its months up. Both are fetched
+once on arriving at Appearance (the rate only if the Usage page has not
+already read it); nothing is fixed in the app but the dollar goals. Settings
+reads the plan from Billing and never grants a finish itself; plan answers,
+the app's and Settings' alike, are ordered by when their request started, so
+an older or failed answer never undoes a newer one, and a plan read for one
+account is never worn for another. A saved Max finish on an account known not
+to hold Max is worn as Auto and stays saved, so it comes back with the plan;
+an unknown plan keeps it. An earned finish that is worn stays unlocked. Locks
+stay hidden until the answer for that finish arrives; a finish chosen before
+then waits for it, and if the read failed, asks again for only what is
+missing (the plan alone, or the rate or credits used). Failing again lets the
+choice go and says so under the grid until a reading succeeds. Choosing a
+locked finish unfolds how to get it under the grid. The details stay open
+when the same tile is chosen again, and fold away after a click off the grid
+and the details, Escape (which puts them away before it folds the grid),
+Done, or a reading that shows the account holds the finish; keyboard focus
+on Upgrade then goes back to the finish's tile. Choosing a locked Max finish
+also previews it: it is worn without saving while its details are open, with
+Upgrade (to Billing) the only control. Folding them, another choice or
+leaving Settings puts the saved theme back. Earned finishes are never
+previewed; their details show the credits used toward them instead (the
+meter's fill in `accent_ink`, 3:1 on its track). Moving between two earned
+finishes keeps that meter in place: the bar eases to the new share as the
+goal counts to the new one, and the figures hold the width of the longest
+goal, so nothing beside them shifts. Debug builds read
+`MAPLE_DEBUG_FINISHES` (for example `plan=free,credits=720000`) to show
+locked and earned states on any account, `MAPLE_DEBUG_OPEN_SETTINGS=appearance`
+to open Settings on that page at launch (`themes` opens its grid too), and
+`MAPLE_DEBUG_THEME` (a saved ID such as `gilded`) to wear a look once the
+chat is up without saving it; release builds and tests ignore all three.
 
 Settings has no accent choice; each finish comes with its own. Carbon and
 Steel draw Maple orange bright with an ink label (`#F67D57`), and Titanium's
@@ -257,8 +313,7 @@ pin the pairs the app draws, and every finish meets them without exemptions:
 knobs and focus rings. The legacy accent button fills with `accent_fill`
 (`accent_fill_hover` hovered), which equals the accent except where the
 accent suits marks better than a label (Titanium, Enamel, Gilded). The
-slider thumb has its own role, `slider_thumb`. A finish's gallery bezel
-(`FinishMeta`) is drawn from its own surfaces, and its chart keeps the
+slider thumb has its own role, `slider_thumb`. A finish's chart keeps the
 validated light or dark series with gridlines of its own.
 
 A choice made in Settings goes through `theme::transition_to`: the new palette

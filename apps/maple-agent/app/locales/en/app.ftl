@@ -17,8 +17,8 @@ settings-chat-appearance = Chat appearance
 settings-editing = Editing
 settings-voice = Voice
 settings-appearance = Theme
-settings-appearance-description = Follow the system theme, or choose a built-in look.
-settings-appearance-change-theme = Change theme
+settings-theme-change = Change
+settings-done = Done
 settings-chat-font = Chat font
 settings-text-size = Text size
 settings-text-size-description = Size of conversation and composer text. Sidebar and buttons stay Manrope.
@@ -118,6 +118,18 @@ settings-theme-label-steel = Steel
 settings-theme-label-olive = Olive
 settings-theme-label-enamel = Enamel
 settings-theme-label-gilded = Gilded
+settings-finish-locked = Locked
+settings-finish-credits-check-failed = Couldn't check your credits. Try again.
+settings-theme-needs-max = Max
+# $goal is a number of credits, such as 10,000,000, already formatted.
+settings-finish-access-credits = Unlocks after { $goal } credits used.
+# $used is the credits used so far, such as 312,480, and $goal the credits it takes, such as 10,000,000; both already formatted.
+settings-finish-progress = { $used } of { $goal } credits used
+settings-finish-upgrade-max = Upgrade to Max
+# $finish is a finish name such as Steel, already translated.
+settings-finish-previewing = Previewing { $finish }
+# $current is the saved look or finish, such as Graphite or Titanium, already translated.
+settings-finish-previewing-description = Click away or press Escape to go back to { $current }.
 settings-font-label-system = System
 settings-font-label-manrope = Manrope
 settings-font-label-geist = Geist
@@ -332,7 +344,6 @@ settings-api-keys-loading-keys = Loading keys…
 settings-api-keys-api-credits = API credits
 settings-api-keys-buy-more = Buy more
 settings-api-keys-copy-the-key-now-for-your-privacy-it-is-not-stored-anywhere-you-c = Copy the key now. For your privacy it is not stored anywhere you can read it back.
-settings-api-keys-done = Done
 settings-api-keys-deleting = Deleting…
 settings-api-keys-confirm-delete = Confirm delete
 settings-api-keys-limits = Limits

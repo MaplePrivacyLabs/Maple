@@ -1131,7 +1131,7 @@ impl SettingsScreen {
                                     }))
                                     .on_key_down(Self::on_press_key(Self::dismiss_created_key, cx))
                                 })
-                                .child(tr("settings-api-keys-done")),
+                                .child(tr("settings-done")),
                         ),
                     ),
             )

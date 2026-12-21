@@ -121,6 +121,62 @@ impl PlanAccess {
     }
 }
 
+/// Plan requests in the order they started, the app's and Settings' alike.
+static PLAN_REQUESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A plan answer as the themes see it: the tier billing named, if any, and
+/// when its request started. The app and Settings each ask, so answers can
+/// land out of order; ordering them by request keeps an older answer, or a
+/// failed one, from undoing a newer reading.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlanReading {
+    pub(crate) tier: Option<PlanTier>,
+    pub(crate) asked: u64,
+}
+
+impl PlanReading {
+    /// The stamp for a plan request starting now.
+    pub(crate) fn ask() -> u64 {
+        PLAN_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
+    /// An answer that just arrived to a request made now.
+    #[cfg(test)]
+    pub(crate) fn now(tier: Option<PlanTier>) -> Self {
+        Self {
+            tier,
+            asked: Self::ask(),
+        }
+    }
+
+    /// Whether this answer replaces `held`: it names a plan, and nothing is
+    /// held or its request started after the one `held` answered.
+    pub(crate) fn replaces(self, held: Self) -> bool {
+        self.tier.is_some() && (held.tier.is_none() || self.asked > held.asked)
+    }
+}
+
+/// The tier a product name spells out as a whole word ("Max Plan", "Pro
+/// (annual)"), for a status billing did not describe. Unlike
+/// [`PlanTier::from_product_name`], a name that only contains one
+/// ("Prototype", "Maximum") or names no plan this build knows is no
+/// reading, so it can neither grant a theme nor take one away.
+fn named_tier(name: &str) -> Option<PlanTier> {
+    let words: Vec<String> = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    [
+        ("team", PlanTier::Team),
+        ("max", PlanTier::Max),
+        ("pro", PlanTier::Pro),
+        ("free", PlanTier::Free),
+    ]
+    .into_iter()
+    .find(|(word, _)| words.iter().any(|named| named == word))
+    .map(|(_, tier)| tier)
+}
+
 /// The billing service always names the Free plan "Free". Unlike
 /// [`PlanTier::from_product_name`], a missing or unknown name is not Free
 /// here: the gate needs a confirmed Free plan.
@@ -219,6 +275,7 @@ pub fn parse_custom_dollars(text: &str) -> Option<Result<u64, CreditAmountError>
 /// the status type lives in the `maple-billing` crate.
 pub trait BillingStatusExt {
     fn tier(&self) -> PlanTier;
+    fn known_tier(&self) -> Option<PlanTier>;
     fn has_portal(&self) -> bool;
 }
 
@@ -229,6 +286,17 @@ impl BillingStatusExt for BillingStatus {
             self.plan_rank,
             self.product_name.as_deref(),
         )
+    }
+
+    /// The tier only when billing names it: a plan group, the Free plan,
+    /// or a product name this build recognizes. A missing or unknown name
+    /// is `None` rather than Free, so a plan this build cannot read never
+    /// takes a theme away.
+    fn known_tier(&self) -> Option<PlanTier> {
+        match self.plan_group.as_deref().map(str::trim) {
+            Some(group) if !group.is_empty() => Some(self.tier()),
+            _ => self.product_name.as_deref().and_then(named_tier),
+        }
     }
 
     /// Whether the Stripe customer portal can manage this subscription:
@@ -591,6 +659,49 @@ mod tests {
         assert_eq!(PlanTier::from_product_name(Some("Team")), PlanTier::Team);
         assert!(PlanTier::Pro.has_api_access());
         assert!(!PlanTier::Free.has_api_access());
+    }
+
+    /// Only a plan billing names is known: an unknown or missing product
+    /// name is no reading at all, never the Free plan.
+    #[test]
+    fn a_tier_is_known_only_when_billing_names_the_plan() {
+        let named = |group: Option<&str>, name: Option<&str>| BillingStatus {
+            plan_group: group.map(Into::into),
+            plan_rank: Some(2.0),
+            product_name: name.map(Into::into),
+            ..BillingStatus::default()
+        };
+        assert_eq!(
+            named(None, Some("Max Plan")).known_tier(),
+            Some(PlanTier::Max)
+        );
+        assert_eq!(named(None, Some("Free")).known_tier(), Some(PlanTier::Free));
+        assert_eq!(
+            named(Some("free"), Some("Starter")).known_tier(),
+            Some(PlanTier::Free)
+        );
+        assert_eq!(
+            named(Some("individual"), Some("Studio")).known_tier(),
+            Some(PlanTier::Max),
+            "a described plan needs no recognized name"
+        );
+        assert_eq!(
+            named(None, Some("Studio")).known_tier(),
+            None,
+            "an unknown name is not Free"
+        );
+        assert_eq!(named(None, None).known_tier(), None, "no name is not Free");
+        assert_eq!(
+            named(None, Some("Pro (annual)")).known_tier(),
+            Some(PlanTier::Pro)
+        );
+        for unnamed in ["Prototype", "Maximum", "Teamwork", "Freebie"] {
+            assert_eq!(
+                named(None, Some(unnamed)).known_tier(),
+                None,
+                "{unnamed} only contains a plan's name"
+            );
+        }
     }
 
     #[test]

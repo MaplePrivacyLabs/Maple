@@ -22,9 +22,11 @@ use gpui::{Context, Div, SharedString, Window, div, prelude::*, px};
 
 use self::chart::Tip;
 use self::labels::*;
+/// Short counts (1.2K, 100M), shared with the Theme grid's credit goals.
+pub(super) use self::model::fmt_compact;
 use self::model::{
     DailyChart, Metric, MonthBucket, Origin, PeriodProgress, PlanKind, PlanWindow, RangeSummary,
-    SeriesKey, Split, TokenKind, UsageRange, fmt_compact, fmt_count, fmt_price, percent,
+    SeriesKey, Split, TokenKind, UsageRange, fmt_count, fmt_price, percent,
 };
 use self::ui::*;
 use super::api_keys::{build_api_key_label_map, format_usd_from_credits, resolve_api_key_label};
@@ -70,8 +72,8 @@ struct RequestsState {
 }
 
 pub(super) struct UsageState {
-    /// IANA zone the history is bucketed in.
-    tz: String,
+    /// IANA zone the history is bucketed in, found once with Settings.
+    pub(super) tz: String,
     pub(super) range: UsageRange,
     pub(super) metric: Metric,
     pub(super) split: Split,
@@ -87,7 +89,7 @@ pub(super) struct UsageState {
     requests: RequestsState,
     prices: Option<UsagePrices>,
     prices_failed: bool,
-    prices_loading: bool,
+    pub(super) prices_loading: bool,
     /// Everything the page draws from the loaded history, worked out when
     /// it, the status or the chart's controls change.
     data: Option<Rc<UsageData>>,
@@ -224,9 +226,23 @@ impl SettingsScreen {
         self.load_usage_requests(true, cx);
     }
 
-    /// Today's model prices; fetched once, or again after a failure.
+    /// Billing's credits per dollar, once the prices have loaded.
+    pub(super) fn usage_credits_per_usd(&self) -> Option<f64> {
+        self.usage
+            .prices
+            .as_ref()
+            .map(|prices| prices.credits_per_usd)
+    }
+
+    /// Today's model prices: fetched once, or again after a failure or an
+    /// answer whose rate the earned themes can't use. A usable reading is
+    /// never asked for again, so it is never replaced.
     pub(super) fn load_usage_prices(&mut self, cx: &mut Context<Self>) {
-        if self.usage.prices.is_some() || self.usage.prices_loading {
+        let usable = self
+            .usage_credits_per_usd()
+            .and_then(super::finishes::usable_rate)
+            .is_some();
+        if usable || self.usage.prices_loading {
             return;
         }
         self.usage.prices_loading = true;
@@ -241,10 +257,19 @@ impl SettingsScreen {
             |this, result, cx| {
                 this.usage.prices_loading = false;
                 this.usage.prices_failed = result.is_err();
-                if let Ok(prices) = result {
-                    this.usage.prices = Some(prices);
-                    this.rebuild_usage_data();
+                match result {
+                    Ok(prices) => {
+                        // The price table still shows; the earned themes ask
+                        // again on the next visit to Appearance.
+                        if super::finishes::usable_rate(prices.credits_per_usd).is_none() {
+                            log::warn!("model prices arrived without a usable credit rate");
+                        }
+                        this.usage.prices = Some(prices);
+                        this.rebuild_usage_data();
+                    }
+                    Err(_) => log::warn!("model prices are unavailable"),
                 }
+                this.reconcile_finishes(cx);
                 cx.notify();
             },
         );
