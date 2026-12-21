@@ -97,6 +97,14 @@ pub const PANEL: Token = Token {
     easing: ease_out_cubic,
     settle: Duration::from_millis(320),
 };
+/// The whole palette changing: a look chosen in Settings. Every color eases
+/// from the one on screen, so the new palette arrives in one motion. Its
+/// `settle` is unused: a fade restarts from the colors on screen.
+pub const RECOLOR: Token = Token {
+    duration: Duration::from_millis(240),
+    easing: ease_out_cubic,
+    settle: Duration::from_millis(320),
+};
 
 /// How every spring is damped. At 1 a spring is the fastest that does not
 /// overshoot from rest; below 1 it overshoots and comes back, above 1 it

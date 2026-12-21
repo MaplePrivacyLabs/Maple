@@ -2780,16 +2780,16 @@ mod tests {
 
         // With Application Vim enabled at 640px wide, all 4 columns stay inside the viewport.
         let window_right = px(640.);
-        let dracula = cx
-            .debug_bounds("setting-appearance-dracula")
-            .expect("Dracula card renders");
+        let mecha = cx
+            .debug_bounds("setting-appearance-mecha")
+            .expect("Mecha card renders");
         let gilded = cx
             .debug_bounds("setting-appearance-gilded")
             .expect("Gilded card renders");
         assert!(
-            dracula.right() <= window_right,
-            "4th column Dracula ({:?}) stays within 640px viewport",
-            dracula.right()
+            mecha.right() <= window_right,
+            "4th column Mecha ({:?}) stays within 640px viewport",
+            mecha.right()
         );
         assert!(
             gilded.right() <= window_right,

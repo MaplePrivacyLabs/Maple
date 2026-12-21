@@ -1493,9 +1493,9 @@ impl SettingsScreen {
             move |settings| settings.theme = preference.as_str().to_string(),
             cx,
         );
-        // The root view resolves the palette on its next render and
-        // refreshes every view when it changed.
-        crate::ui::theme::apply_preference(preference, cx);
+        // Every color eases from the one on screen; the root view's render
+        // draws each frame of the fade.
+        crate::ui::theme::transition_to(preference, cx);
     }
 
     fn choose_chat_font(
