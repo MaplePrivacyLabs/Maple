@@ -14,6 +14,22 @@ macro_rules! assets {
 }
 
 assets!(
+    // Each look's material: behind its miniature window in the Theme grid,
+    // beside its name in the Theme row, and in a locked finish's details;
+    // 240x150 pt at 2x, square (Settings rounds them). One family, generated
+    // by the design artifacts' make_theme_images.py; Auto shows Cloud's and
+    // Graphite's halves.
+    "themes/carbon.png",
+    "themes/cloud.png",
+    "themes/dracula.png",
+    "themes/enamel.png",
+    "themes/gilded.png",
+    "themes/graphite.png",
+    "themes/mecha.png",
+    "themes/olive.png",
+    "themes/patina.png",
+    "themes/steel.png",
+    "themes/titanium.png",
     // Each catalog app's own logo; icons/apps/SOURCES.md says where each came from.
     "icons/apps/airtable.png",
     "icons/apps/atlassian.png",

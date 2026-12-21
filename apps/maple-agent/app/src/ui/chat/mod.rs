@@ -80,6 +80,8 @@ use self::navigation::ApplicationVimState;
 #[cfg(test)]
 use self::sidebar::SessionActivity;
 use self::sidebar::{Sidebar, SidebarEvent, TaskActivity, session_summary_eq};
+// The Appearance preview wears the transcript's bubble.
+pub(crate) use self::transcript::user_bubble;
 use self::transcript::{
     ActiveSubagent, PlanEntry, PlanStatus, plan_entries, plan_finished, render_question_card,
 };

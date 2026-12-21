@@ -1369,15 +1369,10 @@ impl ChatScreen {
             // bubble, the answer is plain text on the left.
             body = body.child(
                 div().flex().flex_col().items_end().mt_1().child(
-                    div()
+                    super::transcript::user_bubble(div())
                         .max_w(gpui::relative(0.75))
                         .px_3()
                         .py_1p5()
-                        .rounded(theme::RADIUS_MD)
-                        .bg(gpui::rgb(theme::bg_user_bubble()))
-                        .border_1()
-                        .border_color(gpui::rgb(theme::user_bubble_border()))
-                        .text_color(gpui::rgb(theme::text_primary()))
                         .child(turn.question.clone()),
                 ),
             );

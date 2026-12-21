@@ -45,7 +45,14 @@ pub(super) enum GeneralTarget {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum AppearanceTarget {
+    /// Change (or Done) beside the current theme: opens or folds the grid.
+    ThemeGrid,
+    /// A standard look in the Theme grid: Auto, Cloud or Graphite.
     Theme(crate::ui::theme::Preference),
+    /// A finish in the Theme grid.
+    Finish(crate::ui::theme::Finish),
+    /// Upgrade for a plan finish whose details are open.
+    FinishUpgrade,
     ReduceMotion,
     ChatFont,
     ChatSize,
@@ -225,19 +232,7 @@ impl SettingsScreen {
                     .map(|_| SettingsTarget::General(GeneralTarget::CommandLine)),
             )
             .collect(),
-            Section::Appearance => [
-                AppearanceTarget::Theme(crate::ui::theme::Preference::System),
-                AppearanceTarget::Theme(crate::ui::theme::Preference::Dark),
-                AppearanceTarget::Theme(crate::ui::theme::Preference::Light),
-                AppearanceTarget::ReduceMotion,
-                AppearanceTarget::ChatFont,
-                AppearanceTarget::ChatSize,
-                AppearanceTarget::ToolDetails,
-                AppearanceTarget::ToolSummaries,
-            ]
-            .into_iter()
-            .map(SettingsTarget::Appearance)
-            .collect(),
+            Section::Appearance => self.appearance_targets(),
             Section::Account => self.account_targets(),
             Section::Usage => self.usage_targets(),
             Section::Billing => self.billing_targets(),
@@ -588,9 +583,36 @@ impl SettingsScreen {
         }
     }
 
+    /// The Appearance page in display order: Change, the Theme grid in
+    /// reading order while it is open, then the rest. Upgrade joins only
+    /// while it is on screen.
+    fn appearance_targets(&self) -> Vec<SettingsTarget> {
+        let mut targets = vec![AppearanceTarget::ThemeGrid];
+        if self.theme_grid_open {
+            targets.extend(super::finishes::TILES.iter().map(|tile| tile.target()));
+            if self.finish_upgrade_shown() {
+                targets.push(AppearanceTarget::FinishUpgrade);
+            }
+        }
+        targets.extend([
+            AppearanceTarget::ReduceMotion,
+            AppearanceTarget::ChatFont,
+            AppearanceTarget::ChatSize,
+            AppearanceTarget::ToolDetails,
+            AppearanceTarget::ToolSummaries,
+        ]);
+        targets
+            .into_iter()
+            .map(SettingsTarget::Appearance)
+            .collect()
+    }
+
     fn activate_appearance_target(&mut self, target: AppearanceTarget, cx: &mut Context<Self>) {
         match target {
+            AppearanceTarget::ThemeGrid => self.toggle_theme_grid(cx),
             AppearanceTarget::Theme(preference) => self.choose_theme(preference, cx),
+            AppearanceTarget::Finish(finish) => self.choose_finish(finish, cx),
+            AppearanceTarget::FinishUpgrade => self.upgrade_for_finish(cx),
             AppearanceTarget::ReduceMotion => self.toggle_reduce_motion(cx),
             AppearanceTarget::ChatFont => self.toggle_setting_menu(SettingMenu::ChatFont, cx),
             AppearanceTarget::ChatSize => self.toggle_setting_menu(SettingMenu::ChatSize, cx),
@@ -652,7 +674,24 @@ impl SettingsScreen {
             cx.notify();
             return;
         }
+        if self.put_away_theme_grid(window, cx) {
+            return;
+        }
         self.go_back(cx);
+    }
+
+    /// Escape without Application Vim: a dropdown, a dialog, a text field
+    /// or a shortcut being recorded keeps it; otherwise it puts away the
+    /// Theme row's details, then its grid. Whether it was used.
+    pub(super) fn plain_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.popup.open_key().is_some()
+            || self.dialog_open()
+            || self.shortcut_recorder.is_some()
+            || self.application_text_input_focused(window, cx)
+        {
+            return false;
+        }
+        self.put_away_theme_grid(window, cx)
     }
 
     fn application_text_input_focused(&self, window: &Window, cx: &gpui::App) -> bool {
@@ -1770,11 +1809,13 @@ mod tests {
     fn spanish_general_preserves_controls_and_saved_values(cx: &mut TestAppContext) {
         let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
         let _localization = crate::ui::i18n::TestLocalizationGuard::enable();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
         crate::ui::i18n::initialize_saved_preference(Some("es"));
         let (settings, cx) = dropdown_window(cx, true);
         cx.run_until_parked();
         assert!(cx.debug_bounds("setting-value-language").is_some());
         settings.update(cx, |this, cx| {
+            this.theme_grid_open = true;
             this.select_section(Section::Appearance, cx);
         });
         cx.run_until_parked();
@@ -2529,27 +2570,85 @@ mod tests {
     }
 
     #[gpui::test]
-    fn appearance_segmented_theme_switches_on_pointer_and_vim_activation(cx: &mut TestAppContext) {
+    fn theme_tiles_switch_on_pointer_and_vim_activation(cx: &mut TestAppContext) {
         let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
         crate::settings::install_test_settings(crate::settings::AppSettings::default());
         let (settings, cx) = dropdown_window(cx, true);
         // The Settings header Sign out is removed; Sign out lives only in Account.
         assert!(cx.debug_bounds("settings-sign-out").is_none());
 
         settings.update(cx, |this, cx| {
+            this.theme_grid_open = true;
             this.select_section(Section::Appearance, cx);
         });
         cx.run_until_parked();
 
         let dark = cx
             .debug_bounds("setting-appearance-dark")
-            .expect("Dark segmented pill renders");
+            .expect("Dark theme choice renders");
         cx.simulate_click(dark.center(), gpui::Modifiers::default());
         cx.run_until_parked();
         settings.update(cx, |this, _| {
             assert_eq!(this.settings.theme, "dark");
             assert_eq!(this.theme, crate::ui::theme::Preference::Dark);
         });
+        // Every held finish is a choice, and wearing one saves its ID.
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        settings.update(cx, |this, cx| {
+            this.finish_override = crate::ui::settings::finishes::Holdings {
+                tier: Some(crate::billing::PlanTier::Max),
+                credits_used: Some(100_000_000.),
+                credits_per_usd: Some(1_000.),
+            };
+            cx.notify();
+        });
+        cx.run_until_parked();
+        {
+            use crate::ui::theme::{Finish, Preference};
+            for (selector, finish) in [
+                ("setting-finish-mecha", Finish::Mecha),
+                ("setting-finish-dracula", Finish::Dracula),
+                ("setting-finish-carbon", Finish::Carbon),
+                ("setting-finish-titanium", Finish::Titanium),
+                ("setting-finish-steel", Finish::Steel),
+                ("setting-finish-olive", Finish::Olive),
+                ("setting-finish-patina", Finish::Patina),
+                ("setting-finish-enamel", Finish::Enamel),
+                ("setting-finish-gilded", Finish::Gilded),
+            ] {
+                let chip = cx.debug_bounds(selector).expect("finish tile renders");
+                cx.simulate_click(chip.center(), gpui::Modifiers::default());
+                cx.run_until_parked();
+                let preference = Preference::Finish(finish);
+                settings.update(cx, |this, _| {
+                    assert_eq!(this.settings.theme, finish.as_str());
+                    assert_eq!(this.theme, preference);
+                    assert_eq!(crate::ui::theme::preference(), preference);
+                });
+            }
+            // A standard look in the same grid takes the finish off.
+            let graphite = cx
+                .debug_bounds("setting-appearance-dark")
+                .expect("Graphite tile renders");
+            cx.simulate_click(graphite.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            settings.update(cx, |this, _| {
+                assert_eq!(this.settings.theme, "dark");
+                assert_eq!(this.theme, Preference::Dark);
+            });
+            // A finish through Vim.
+            cx.update(|window, app| {
+                settings.update(app, |this, cx| {
+                    this.application_vim.region = SettingsRegion::Pane;
+                    this.application_vim.target = Some(SettingsTarget::Appearance(
+                        AppearanceTarget::Finish(Finish::Titanium),
+                    ));
+                    this.execute_application_vim(SettingsApplicationCommand::Activate, window, cx);
+                    assert_eq!(this.settings.theme, "titanium");
+                });
+            });
+        }
 
         cx.update(|window, app| {
             settings.update(app, |this, cx| {
@@ -2565,35 +2664,1961 @@ mod tests {
         crate::settings::discard_decrypted_cache();
     }
 
-    /// Without Application Vim, the pills are ordinary tab stops: Tab walks
-    /// them and Space or Enter presses the focused one. (Under Application
-    /// Vim, Space is the leader prefix and Enter activates the Vim target.)
+    /// Arrow keys move through the Theme grid as in a radio group: Left and
+    /// Right step in reading order, Up and Down keep the column, everything
+    /// wraps, focus moves with the selection, and Home and End jump to the
+    /// first and last tile.
     #[gpui::test]
-    fn appearance_theme_pills_are_keyboard_tab_stops(cx: &mut TestAppContext) {
+    fn appearance_theme_choices_follow_radio_arrow_keys(cx: &mut TestAppContext) {
         let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
         crate::settings::install_test_settings(crate::settings::AppSettings::default());
         let (settings, cx) = dropdown_window(cx, false);
         settings.update(cx, |this, cx| {
+            this.finish_override = crate::ui::settings::finishes::Holdings {
+                tier: Some(crate::billing::PlanTier::Max),
+                credits_used: Some(100_000_000.),
+                credits_per_usd: Some(1_000.),
+            };
+            this.theme_grid_open = true;
             this.select_section(Section::Appearance, cx);
         });
         cx.run_until_parked();
-
-        // Clicking Dark focuses it; Tab then reaches Light.
         let dark = cx
             .debug_bounds("setting-appearance-dark")
-            .expect("Dark segmented pill renders");
+            .expect("Dark theme choice renders");
         cx.simulate_click(dark.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        let position = |id: &str| {
+            crate::ui::settings::finishes::TILES
+                .iter()
+                .position(|tile| {
+                    matches!(tile.target(), AppearanceTarget::Theme(look) if look.as_str() == id)
+                        || matches!(tile.target(), AppearanceTarget::Finish(finish) if finish.as_str() == id)
+                })
+                .expect("a tile in the grid")
+        };
+        // Auto, Cloud, Graphite, Mecha / Carbon, Titanium, Dracula, Patina /
+        // Steel, Olive, Enamel, Gilded.
+        for (keys, expected) in [
+            ("right", "mecha"),
+            ("down", "patina"),
+            ("down", "gilded"),
+            ("down", "mecha"),
+            ("left", "dark"),
+            ("up", "enamel"),
+            ("home", "system"),
+            ("end", "gilded"),
+            ("right", "system"),
+            ("left", "gilded"),
+            ("up up", "mecha"),
+        ] {
+            cx.simulate_keystrokes(keys);
+            cx.run_until_parked();
+            settings.update(cx, |this, _| {
+                assert_eq!(this.settings.theme, expected, "after {keys}");
+            });
+            cx.update(|window, app| {
+                let focused = settings.read(app).theme_focus[position(expected)].is_focused(window);
+                assert!(focused, "focus follows the selection after {keys}");
+            });
+        }
+        // Modified arrows are left to other bindings.
+        cx.simulate_keystrokes("shift-right");
+        cx.run_until_parked();
+        settings.update(cx, |this, _| assert_eq!(this.settings.theme, "mecha"));
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// Settings drawn at a width the test can change, unlike the fixed
+    /// [`DropdownHost`].
+    struct ResizableHost {
+        settings: Entity<SettingsScreen>,
+        width: gpui::Pixels,
+    }
+    impl Render for ResizableHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(self.width)
+                .h(px(800.))
+                .flex()
+                .flex_col()
+                .child(self.settings.clone())
+        }
+    }
+
+    /// The Theme grid fills its row four across: the first thumbnail starts
+    /// on the row's left edge, the last of each row ends on its right edge,
+    /// every thumbnail is 8:5 and the same width, and a narrower pane keeps
+    /// four across with smaller tiles.
+    #[gpui::test]
+    fn theme_grid_fills_the_row_four_across(cx: &mut TestAppContext) {
+        theme_grid_four_across(cx, false);
+    }
+
+    /// Application Vim wraps every tile in a target of its own; the grid
+    /// still fills its row four across.
+    #[gpui::test]
+    fn theme_grid_fills_the_row_four_across_under_application_vim(cx: &mut TestAppContext) {
+        theme_grid_four_across(cx, true);
+    }
+
+    fn theme_grid_four_across(cx: &mut TestAppContext, application_vim: bool) {
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        cx.update(crate::desktop::register_key_bindings);
+        let settings = dropdown_screen(cx, application_vim);
+        let (host, cx) = cx.add_window_view(|_window, _cx| ResizableHost {
+            settings: settings.clone(),
+            width: px(1200.),
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        settings.update(cx, |this, cx| {
+            this.theme_grid_open = true;
+            this.select_section(Section::Appearance, cx);
+        });
+        cx.run_until_parked();
+        let check = |cx: &mut gpui::VisualTestContext| {
+            let row = cx.debug_bounds("setting-theme-row").expect("Theme row");
+            let thumb = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+                cx.debug_bounds(selector).expect(selector)
+            };
+            let rows = [
+                [
+                    "setting-theme-thumb-system",
+                    "setting-theme-thumb-light",
+                    "setting-theme-thumb-dark",
+                    "setting-theme-thumb-mecha",
+                ],
+                [
+                    "setting-theme-thumb-carbon",
+                    "setting-theme-thumb-titanium",
+                    "setting-theme-thumb-dracula",
+                    "setting-theme-thumb-patina",
+                ],
+                [
+                    "setting-theme-thumb-steel",
+                    "setting-theme-thumb-olive",
+                    "setting-theme-thumb-enamel",
+                    "setting-theme-thumb-gilded",
+                ],
+            ];
+            let first = thumb(cx, "setting-theme-thumb-system");
+            let width = f32::from(first.size.width);
+            for row_slugs in rows {
+                let left = thumb(cx, row_slugs[0]);
+                let right = thumb(cx, row_slugs[3]);
+                assert!(
+                    (f32::from(left.left()) - f32::from(row.left())).abs() < 0.5,
+                    "{row_slugs:?} starts at {:?}, the row at {:?}",
+                    left.left(),
+                    row.left()
+                );
+                assert!(
+                    (f32::from(right.right()) - f32::from(row.right())).abs() < 0.5,
+                    "{row_slugs:?} ends at {:?}, the row at {:?}",
+                    right.right(),
+                    row.right()
+                );
+                for slug in row_slugs {
+                    let bounds = thumb(cx, slug);
+                    assert!((f32::from(bounds.size.width) - width).abs() < 0.5, "{slug}");
+                    assert!(
+                        (f32::from(bounds.size.width) / f32::from(bounds.size.height) - 1.6).abs()
+                            < 0.02,
+                        "{slug} is 8:5"
+                    );
+                    assert!(
+                        (f32::from(bounds.top()) - f32::from(left.top())).abs() < 0.5,
+                        "{slug} on its row"
+                    );
+                }
+            }
+            assert!(
+                (f32::from(first.top()) - f32::from(row.top())).abs() < 0.5,
+                "the grid starts at the row's top"
+            );
+            width
+        };
+        let wide = check(cx);
+
+        host.update(cx, |host, cx| {
+            host.width = px(980.);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let narrow = check(cx);
+        assert!(narrow < wide, "tiles shrink: {narrow} < {wide}");
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// A locked plan finish is previewed as soon as it is chosen: worn
+    /// without saving, its details open with a link to Billing and no other
+    /// control. A click off the grid ends the preview and folds them away.
+    /// Earned finishes are never tried on; their details show the credits
+    /// used toward them. A second click keeps the details open. Dracula is
+    /// on every plan, so even Free wears and saves it at once.
+    #[gpui::test]
+    fn locked_finishes_preview_without_saving(cx: &mut TestAppContext) {
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        let (settings, cx) = dropdown_window(cx, false);
+        // Settled layout: what a choice reveals unfolds at once.
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        settings.update(cx, |this, cx| {
+            this.finish_override = crate::ui::settings::finishes::Holdings {
+                tier: Some(crate::billing::PlanTier::Free),
+                credits_used: Some(720_000.),
+                credits_per_usd: Some(1_000.),
+            };
+            this.theme_grid_open = true;
+            this.select_section(Section::Appearance, cx);
+        });
+        cx.run_until_parked();
+        use crate::ui::theme::{Finish, Preference};
+        let saved = settings.read_with(cx, |this, _| this.settings.theme.clone());
+        let saved_preference = Preference::parse(&saved);
+        let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let bounds = cx.debug_bounds(selector).expect(selector);
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+        };
+        let worn =
+            |cx: &mut gpui::VisualTestContext| cx.update(|_, _| crate::ui::theme::preference());
+        // Above the grid, on the card it sits in: nothing there to press.
+        let click_off = |cx: &mut gpui::VisualTestContext| {
+            let row = cx.debug_bounds("setting-theme-row").expect("theme row");
+            cx.simulate_click(
+                gpui::point(row.left() + px(40.), row.top() - px(12.)),
+                gpui::Modifiers::default(),
+            );
+            cx.run_until_parked();
+        };
+
+        click(cx, "setting-finish-steel");
+        settings.update(cx, |this, _| {
+            assert_eq!(this.settings.theme, saved, "a locked finish is not saved");
+            assert_eq!(this.finish_disclosed, Some(Finish::Steel));
+            assert_eq!(this.finish_preview(), Some(Finish::Steel));
+            assert!(this.finish_upgrade_shown());
+        });
+        assert_eq!(
+            worn(cx),
+            Preference::Finish(Finish::Steel),
+            "choosing it tries it on"
+        );
+        assert!(cx.debug_bounds("setting-finish-upgrade").is_some());
+
+        // Another locked plan finish is previewed in its place, and a second
+        // click on the one being previewed changes nothing.
+        click(cx, "setting-finish-olive");
+        assert_eq!(worn(cx), Preference::Finish(Finish::Olive));
+        click(cx, "setting-finish-steel");
+        click(cx, "setting-finish-steel");
+        assert_eq!(worn(cx), Preference::Finish(Finish::Steel));
+        settings.update(cx, |this, _| assert_eq!(this.settings.theme, saved));
+
+        // A click off the grid is the way out: the saved look comes back
+        // and the details fold away. Choosing the tile again tries it on
+        // again.
+        click_off(cx);
+        assert_eq!(worn(cx), saved_preference);
+        settings.update(cx, |this, _| {
+            assert_eq!(this.finish_preview(), None);
+            assert_eq!(this.finish_disclosed, None);
+            assert_eq!(this.settings.theme, saved);
+            assert!(!this.finish_upgrade_shown());
+        });
+        assert!(cx.debug_bounds("setting-finish-details-copy").is_none());
+        click(cx, "setting-finish-steel");
+        assert_eq!(worn(cx), Preference::Finish(Finish::Steel));
+
+        // Enamel is earned, never tried on: choosing it during a preview
+        // ends the preview, and its details show the credits used toward
+        // it, level with its name.
+        click(cx, "setting-finish-enamel");
+        assert_eq!(worn(cx), saved_preference);
+        settings.update(cx, |this, _| {
+            assert_eq!(this.finish_disclosed, Some(Finish::Enamel));
+            assert_eq!(this.finish_preview(), None);
+            assert!(!this.finish_upgrade_shown());
+            assert_eq!(
+                this.finish_holdings().goal(Finish::Enamel),
+                Some(10_000_000.)
+            );
+        });
+        assert!(cx.debug_bounds("setting-finish-upgrade").is_none());
+        let copy = cx
+            .debug_bounds("setting-finish-details-copy")
+            .expect("details copy renders");
+        let progress = cx
+            .debug_bounds("setting-finish-progress")
+            .expect("Enamel shows its progress");
+        assert!(
+            progress.left() >= copy.right(),
+            "{progress:?} beside {copy:?}"
+        );
+        assert!(
+            progress.center().y > copy.top() && progress.center().y < copy.bottom(),
+            "{progress:?} level with {copy:?}"
+        );
+        // The name and the line under it sit close together, as in every
+        // Settings row: one line each at a tight leading, 2 px apart (gpui's
+        // default leading put them 46 px tall).
+        assert!(
+            copy.size.height < px(40.),
+            "{copy:?} keeps its title and description together"
+        );
+        settings.update(cx, |this, cx| this.preview_finish(Finish::Enamel, cx));
+        assert_eq!(worn(cx), saved_preference, "nothing previews Enamel");
+
+        // A second click on the open finish keeps its details open; a click
+        // off the grid puts them away and changes nothing else.
+        click(cx, "setting-finish-enamel");
+        settings.update(cx, |this, _| {
+            assert_eq!(this.finish_disclosed, Some(Finish::Enamel))
+        });
+        assert!(cx.debug_bounds("setting-finish-details-copy").is_some());
+        click_off(cx);
+        settings.update(cx, |this, _| {
+            assert_eq!(this.finish_disclosed, None);
+            assert_eq!(this.settings.theme, saved);
+            assert_eq!(this.section, Section::Appearance);
+        });
+        assert_eq!(worn(cx), saved_preference);
+        assert!(cx.debug_bounds("setting-finish-details-copy").is_none());
+
+        // Choosing a held finish during a preview wears and saves it.
+        click(cx, "setting-finish-steel");
+        assert_eq!(worn(cx), Preference::Finish(Finish::Steel));
+        click(cx, "setting-finish-dracula");
+        assert_eq!(worn(cx), Preference::Finish(Finish::Dracula));
+        settings.update(cx, |this, _| {
+            assert_eq!(this.settings.theme, "dracula", "Free holds Dracula");
+            assert_eq!(this.finish_preview(), None);
+            assert_eq!(this.finish_disclosed, None);
+        });
+
+        // Upgrade leaves the page for Billing, and the preview with it.
+        click(cx, "setting-finish-steel");
+        click(cx, "setting-finish-upgrade");
+        settings.update(cx, |this, _| {
+            assert_eq!(this.section, Section::Billing);
+            assert_eq!(this.finish_preview(), None);
+        });
+        assert_eq!(worn(cx), Preference::Finish(Finish::Dracula));
+        assert!(!cx.update(|_, _| crate::ui::theme::previewing()));
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// Upgrade is the Tab stop after the grid's one, pressed by Space as by
+    /// Enter.
+    #[gpui::test]
+    fn upgrade_is_reached_and_pressed_from_the_keyboard(cx: &mut TestAppContext) {
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        settings.update(cx, |this, cx| {
+            this.finish_override = crate::ui::settings::finishes::Holdings {
+                tier: Some(crate::billing::PlanTier::Pro),
+                ..Default::default()
+            };
+            this.theme_grid_open = true;
+            this.select_section(Section::Appearance, cx);
+        });
+        cx.run_until_parked();
+        let steel = cx
+            .debug_bounds("setting-finish-steel")
+            .expect("Steel renders");
+        cx.simulate_click(steel.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        // The tiles after Steel are not Tab stops: Upgrade is next.
         cx.simulate_keystrokes("tab space");
         cx.run_until_parked();
         settings.update(cx, |this, _| {
-            assert_eq!(this.settings.theme, "light");
-            assert_eq!(this.theme, crate::ui::theme::Preference::Light);
+            assert_eq!(this.section, Section::Billing, "Space on Upgrade");
+            assert_eq!(this.finish_preview(), None);
         });
-        cx.simulate_keystrokes("shift-tab enter");
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// A finish chosen before billing answers waits for the answer: an
+    /// owned one is then worn and saved, never offered as an upgrade.
+    #[gpui::test]
+    fn a_choice_waits_for_the_plan(cx: &mut TestAppContext) {
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        use crate::ui::theme::{Finish, Preference};
+        settings.update(cx, |this, cx| {
+            this.finish_override = Default::default();
+            this.billing.status = None;
+            this.billing.status_pending = 1;
+            this.theme_grid_open = true;
+            this.select_section(Section::Appearance, cx);
+            this.choose_finish(Finish::Steel, cx);
+            assert_eq!(this.finish_pending, Some(Finish::Steel));
+            assert_eq!(this.finish_preview(), None, "no preview of an owned finish");
+            assert_eq!(this.finish_disclosed, None, "no upgrade offered");
+
+            // Billing answers Max.
+            this.billing.status_pending = 0;
+            this.finish_override.tier = Some(crate::billing::PlanTier::Max);
+            this.reconcile_finishes(cx);
+            assert_eq!(this.finish_pending, None);
+            assert_eq!(this.settings.theme, "steel", "chosen once known");
+        });
+        assert_eq!(
+            cx.update(|_, _| crate::ui::theme::preference()),
+            Preference::Finish(Finish::Steel)
+        );
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// A saved plan finish the account no longer holds gives way to Auto,
+    /// shown as the current theme, and stays saved for when the plan does.
+    #[gpui::test]
+    fn a_downgrade_wears_auto_and_keeps_the_choice(cx: &mut TestAppContext) {
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings {
+            theme: "steel".into(),
+            ..Default::default()
+        });
+        let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        use crate::ui::theme::{Finish, Preference};
+        settings.update(cx, |this, cx| {
+            crate::ui::theme::apply_preference(Preference::Finish(Finish::Steel), cx);
+            // The screen starts from default settings; save Steel as the
+            // app would have.
+            this.settings.theme = "steel".into();
+            this.theme = Preference::Finish(Finish::Steel);
+            this.select_section(Section::Appearance, cx);
+            assert_eq!(
+                this.shown_theme(),
+                Preference::Finish(Finish::Steel),
+                "an unknown plan keeps it"
+            );
+            this.take_plan_reading(Some(crate::billing::PlanTier::Pro), cx);
+            assert_eq!(this.shown_theme(), Preference::System);
+            assert_eq!(this.settings.theme, "steel", "the choice stays saved");
+        });
+        assert_eq!(
+            cx.update(|_, _| crate::ui::theme::preference()),
+            Preference::System
+        );
+        settings.update(cx, |this, cx| {
+            this.take_plan_reading(Some(crate::billing::PlanTier::Max), cx);
+        });
+        assert_eq!(
+            cx.update(|_, _| crate::ui::theme::preference()),
+            Preference::Finish(Finish::Steel),
+            "it comes back with the plan"
+        );
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// A finish chosen while the plan loads waits only until something
+    /// newer happens: another look, Done or a click away lets it go, so a
+    /// late answer, whatever it says, neither saves it over the newer
+    /// choice nor starts a preview behind it.
+    #[gpui::test]
+    fn a_newer_choice_outranks_a_finish_waiting_for_the_plan(cx: &mut TestAppContext) {
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        use crate::billing::PlanTier;
+        use crate::ui::theme::{Finish, Preference};
+        #[derive(Clone, Copy, Debug)]
+        enum Newer {
+            Look,
+            Done,
+            ClickAway,
+        }
+        for newer in [Newer::Look, Newer::Done, Newer::ClickAway] {
+            for answer in [Some(PlanTier::Max), Some(PlanTier::Pro), None] {
+                let case = format!("{newer:?}, then billing answers {answer:?}");
+                settings.update(cx, |this, cx| {
+                    // Graphite is saved, the plan is still loading, and the
+                    // grid is open.
+                    this.choose_theme(Preference::Dark, cx);
+                    this.plan_tier = None;
+                    this.theme_grid_open = true;
+                    this.select_section(Section::Appearance, cx);
+                    this.billing.status_pending = 1;
+                    this.choose_finish(Finish::Steel, cx);
+                    assert_eq!(this.finish_pending, Some(Finish::Steel), "{case}");
+                    match newer {
+                        Newer::Look => this.choose_theme(Preference::Light, cx),
+                        Newer::Done => this.toggle_theme_grid(cx),
+                        Newer::ClickAway => this.dismiss_finish_details(cx),
+                    }
+                    this.billing.status_pending = 0;
+                    this.take_plan_reading(answer, cx);
+                    let kept = match newer {
+                        Newer::Look => "light",
+                        Newer::Done | Newer::ClickAway => "dark",
+                    };
+                    assert_eq!(this.settings.theme, kept, "{case}: the newer choice stays");
+                    assert_eq!(this.finish_preview(), None, "{case}: nothing is previewed");
+                    assert!(!this.finish_upgrade_shown(), "{case}: no upgrade offered");
+                });
+                let worn = cx.update(|_, _| crate::ui::theme::preference());
+                assert_eq!(
+                    worn.as_str(),
+                    settings.read_with(cx, |this, _| this.settings.theme.clone()),
+                    "{case}: the saved look is worn"
+                );
+                assert!(
+                    !cx.update(|_, _| crate::ui::theme::previewing()),
+                    "{case}: no hidden preview"
+                );
+            }
+        }
+
+        // Waiting for one answer puts away a preview already on screen: a
+        // pending tile never leaves another finish worn.
+        settings.update(cx, |this, cx| {
+            this.take_plan_reading(Some(PlanTier::Pro), cx);
+            this.theme_grid_open = true;
+            this.choose_finish(Finish::Steel, cx);
+            assert_eq!(this.finish_preview(), Some(Finish::Steel));
+            this.finish_credits = None;
+            this.finish_credits_loading = true;
+            this.choose_finish(Finish::Enamel, cx);
+            assert_eq!(this.finish_pending, Some(Finish::Enamel));
+            assert_eq!(this.finish_preview(), None, "the Steel preview ends");
+            assert!(!this.finish_upgrade_shown(), "and its Upgrade goes with it");
+        });
+        assert!(!cx.update(|_, _| crate::ui::theme::previewing()));
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// With two status loads out, the newest failing first: the older
+    /// load's plan still shows on the page, clears the newest's error, and
+    /// settles a click waiting on the plan. An older answer landing after a
+    /// newer one changes neither.
+    #[gpui::test]
+    fn an_older_status_answer_counts_when_the_newest_fails(cx: &mut TestAppContext) {
+        use crate::billing::{BillingStatus, PlanReading, PlanTier};
+        use crate::ui::theme::{Finish, Preference};
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        cx.run_until_parked();
+        let plan = |name: &str, rank: f64| BillingStatus {
+            plan_group: Some("individual".into()),
+            plan_rank: Some(rank),
+            product_name: Some(name.into()),
+            ..BillingStatus::default()
+        };
+        settings.update(cx, |this, cx| {
+            this.finish_override = Default::default();
+            this.theme_grid_open = true;
+            this.select_section(Section::Appearance, cx);
+            this.plan_tier = None;
+            this.billing.status = None;
+            // Two loads out, the older asked first.
+            let older = (this.billing.loads + 1, PlanReading::ask());
+            let newer = (this.billing.loads + 2, PlanReading::ask());
+            this.billing.loads += 2;
+            this.billing.status_pending = 2;
+            this.choose_finish(Finish::Steel, cx);
+            assert_eq!(this.finish_pending, Some(Finish::Steel));
+
+            this.take_billing_status(newer.0, newer.1, Err("offline".into()), cx);
+            assert!(this.billing.status_error.is_some());
+            assert_eq!(
+                this.finish_pending,
+                Some(Finish::Steel),
+                "the older load is still out"
+            );
+            this.take_billing_status(older.0, older.1, Ok(plan("Max", 2.)), cx);
+            assert!(
+                this.billing.status.is_some() && this.billing.status_error.is_none(),
+                "the plan that came back shows"
+            );
+            assert_eq!(this.plan_tier(), Some(PlanTier::Max));
+            assert_eq!(this.finish_pending, None, "the click settles");
+            assert_eq!(this.settings.theme, "steel", "and is chosen");
+
+            // A newer load names Pro; the older Max landing after it again
+            // changes neither the page nor the plan.
+            let newest = (this.billing.loads + 1, PlanReading::ask());
+            this.billing.loads += 1;
+            this.billing.status_pending = 1;
+            this.take_billing_status(newest.0, newest.1, Ok(plan("Pro", 1.)), cx);
+            this.take_billing_status(older.0, older.1, Ok(plan("Max", 2.)), cx);
+            assert_eq!(
+                this.billing
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.product_name.as_deref()),
+                Some("Pro")
+            );
+            assert_eq!(this.plan_tier(), Some(PlanTier::Pro));
+        });
+        assert_eq!(
+            cx.update(|_, _| crate::ui::theme::preference()),
+            Preference::System,
+            "Pro wears Auto for the saved Steel"
+        );
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// A billing read that failed leaves the plan unknown: choosing a Max
+    /// finish asks again and waits, and offers neither a preview nor an
+    /// upgrade, however often the read fails. Once the choice is let go,
+    /// the grid says the plan couldn't be checked, until a reading names
+    /// the plan.
+    #[gpui::test]
+    fn a_failed_plan_read_offers_no_preview_or_upgrade_and_says_so(cx: &mut TestAppContext) {
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        let loads = settings.update(cx, |this, cx| {
+            this.finish_override = Default::default();
+            this.theme_grid_open = true;
+            this.select_section(Section::Appearance, cx);
+            // Billing failed: no tier, and nothing on its way.
+            this.plan_tier = None;
+            this.billing.status = None;
+            this.billing.status_pending = 0;
+            this.billing.loads
+        });
+        cx.run_until_parked();
+        let saved = settings.read_with(cx, |this, _| this.settings.theme.clone());
+        let steel = cx
+            .debug_bounds("setting-finish-steel")
+            .expect("Steel renders");
+        cx.simulate_click(steel.center(), gpui::Modifiers::default());
+        settings.update(cx, |this, _| {
+            assert!(this.billing.loads > loads, "the click asks billing again");
+            assert_eq!(
+                this.finish_preview(),
+                None,
+                "no preview of a finish it may hold"
+            );
+            assert!(!this.finish_upgrade_shown(), "no upgrade offered");
+        });
+        cx.run_until_parked();
+        settings.update(cx, |this, cx| {
+            // The second read fails too, whenever it answers.
+            this.billing.status_pending = 0;
+            this.take_plan_reading(None, cx);
+            assert_eq!(this.finish_pending, None, "a failed answer lets it go");
+            assert_eq!(this.finish_preview(), None, "still no preview");
+            assert!(!this.finish_upgrade_shown(), "still no upgrade");
+            assert_eq!(this.settings.theme, saved, "and nothing is saved");
+            assert_eq!(
+                this.finish_unchecked,
+                Some(crate::ui::theme::Finish::Steel),
+                "the click that was let go is answered"
+            );
+        });
+        cx.run_until_parked();
+        assert!(!cx.update(|_, _| crate::ui::theme::previewing()));
+        assert!(cx.debug_bounds("setting-finish-upgrade").is_none());
+        assert!(
+            cx.debug_bounds("setting-finish-unchecked").is_some(),
+            "the grid says the plan couldn't be checked"
+        );
+        settings.update(cx, |this, cx| {
+            this.take_plan_reading(Some(crate::billing::PlanTier::Pro), cx);
+            assert_eq!(this.finish_unchecked, None, "a reading takes it away");
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("setting-finish-unchecked").is_none());
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// Billing confirming a previewed finish, or an earned one whose
+    /// details are open, folds the details away and saves nothing: only a
+    /// choice made while waiting for the answer is ever chosen again.
+    #[gpui::test]
+    fn an_answer_never_saves_a_preview_or_open_details(cx: &mut TestAppContext) {
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        use crate::billing::PlanTier;
+        use crate::ui::theme::{Finish, Preference};
+        settings.update(cx, |this, cx| {
+            this.choose_theme(Preference::Finish(Finish::Dracula), cx);
+            this.finish_override = crate::ui::settings::finishes::Holdings {
+                credits_used: Some(720_000.),
+                credits_per_usd: Some(1_000.),
+                ..Default::default()
+            };
+            this.take_plan_reading(Some(PlanTier::Pro), cx);
+            this.theme_grid_open = true;
+            this.select_section(Section::Appearance, cx);
+            this.choose_finish(Finish::Steel, cx);
+            assert_eq!(this.finish_preview(), Some(Finish::Steel));
+
+            // The account turns out to hold Max.
+            this.take_plan_reading(Some(PlanTier::Max), cx);
+            assert_eq!(this.settings.theme, "dracula", "the preview is not saved");
+            assert_eq!(this.finish_preview(), None, "it ends");
+            assert_eq!(this.finish_disclosed, None, "and its details fold away");
+
+            // Credits arrive past Enamel's goal while its details are open.
+            this.choose_finish(Finish::Enamel, cx);
+            assert_eq!(this.finish_disclosed, Some(Finish::Enamel));
+            this.finish_override.credits_used = Some(10_000_000.);
+            this.reconcile_finishes(cx);
+            assert_eq!(this.settings.theme, "dracula", "Enamel is not saved");
+            assert_eq!(this.finish_disclosed, None, "its details fold away");
+        });
+        assert_eq!(
+            cx.update(|_, _| crate::ui::theme::preference()),
+            Preference::Finish(Finish::Dracula),
+            "the saved look is worn"
+        );
+        assert!(!cx.update(|_, _| crate::ui::theme::previewing()));
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// The saved earned finish stays unlocked while it is worn, even once
+    /// the credits billing sums over its months fall below its goal: no
+    /// lock, no progress, and choosing it keeps it.
+    #[gpui::test]
+    fn a_worn_earned_finish_is_never_drawn_locked(cx: &mut TestAppContext) {
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        use crate::ui::theme::{Finish, Preference};
+        settings.update(cx, |this, cx| {
+            this.choose_theme(Preference::Finish(Finish::Gilded), cx);
+            // Below both goals now that older months have dropped away.
+            this.finish_override = crate::ui::settings::finishes::Holdings {
+                tier: Some(crate::billing::PlanTier::Pro),
+                credits_used: Some(1_000_000.),
+                credits_per_usd: Some(1_000.),
+            };
+            this.theme_grid_open = true;
+            this.select_section(Section::Appearance, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("setting-theme-needs-enamel").is_some(),
+            "Enamel, not worn, shows what it takes"
+        );
+        assert!(
+            cx.debug_bounds("setting-theme-needs-gilded").is_none(),
+            "worn Gilded shows no lock"
+        );
+        let gilded = cx
+            .debug_bounds("setting-finish-gilded")
+            .expect("Gilded renders");
+        cx.simulate_click(gilded.center(), gpui::Modifiers::default());
         cx.run_until_parked();
         settings.update(cx, |this, _| {
-            assert_eq!(this.settings.theme, "dark");
+            assert_eq!(this.finish_disclosed, None, "no progress to show");
+            assert_eq!(this.settings.theme, "gilded", "it stays saved");
         });
+        assert_eq!(
+            cx.update(|_, _| crate::ui::theme::preference()),
+            Preference::Finish(Finish::Gilded)
+        );
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// Credits toward the earned finishes are read on arriving at
+    /// Appearance, not whenever Settings opens nor again on a click of the
+    /// page it is on. A choice whose read failed asks again only for what
+    /// is missing and not already on its way, and a plan finish's asks for
+    /// the plan alone, not Billing's balance and plans.
+    #[gpui::test]
+    fn credits_are_read_on_arrival_and_retried_only_where_missing(cx: &mut TestAppContext) {
+        use crate::ui::theme::Finish;
+        let settings = dropdown_screen(cx, false);
+        cx.run_until_parked();
+        // The backend calls a step makes: every call is a bridged task, and
+        // the ones before it have answered and been dropped.
+        let requests = |this: &SettingsScreen| this.bridged_tasks.borrow().len();
+        let settle = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            settings.update(cx, |this, _| this.bridged_tasks.borrow_mut().clear());
+        };
+        settle(cx);
+        settings.update(cx, |this, cx| {
+            assert!(!this.finish_credits_loading, "General asks for none");
+            this.select_section(Section::Appearance, cx);
+            assert!(this.finish_credits_loading, "Appearance asks");
+            assert_eq!(requests(this), 2, "the credits used and the rate");
+        });
+        settle(cx);
+        settings.update(cx, |this, cx| {
+            this.select_section(Section::Appearance, cx);
+            assert_eq!(
+                requests(this),
+                0,
+                "a click on the page it is on asks for none"
+            );
+        });
+
+        // The credits used read in; the rate failed. Choosing Enamel asks
+        // for the rate alone. (Each step sets the reads' outcome itself: the
+        // test backend's requests need not have answered yet.)
+        settle(cx);
+        settings.update(cx, |this, cx| {
+            this.theme_grid_open = true;
+            this.finish_credits = Some(720_000.);
+            this.finish_credits_loading = false;
+            this.usage.prices_loading = false;
+            this.choose_finish(Finish::Enamel, cx);
+            assert_eq!(requests(this), 1, "the rate alone");
+            assert!(this.usage.prices_loading && !this.finish_credits_loading);
+        });
+
+        // Out of order: the credits used failed while the rate is still on
+        // its way. The credits used are asked for again, the rate is not.
+        settle(cx);
+        settings.update(cx, |this, cx| {
+            this.finish_credits = None;
+            this.finish_credits_loading = false;
+            this.usage.prices_loading = true;
+            this.choose_finish(Finish::Enamel, cx);
+            assert_eq!(requests(this), 1, "the credits used alone");
+            assert!(this.finish_credits_loading);
+            assert_eq!(this.finish_pending, Some(Finish::Enamel));
+            this.usage.prices_loading = false;
+        });
+
+        // And the other way round: the rate failed while the credits used
+        // are on their way.
+        settle(cx);
+        settings.update(cx, |this, cx| {
+            this.finish_pending = None;
+            this.finish_credits_loading = true;
+            this.usage.prices_loading = false;
+            this.choose_finish(Finish::Enamel, cx);
+            assert_eq!(requests(this), 1, "the rate alone");
+            assert!(this.usage.prices_loading);
+            this.finish_credits_loading = false;
+        });
+
+        // The plan failed: Steel asks for the plan alone.
+        settle(cx);
+        settings.update(cx, |this, cx| {
+            this.plan_tier = None;
+            this.billing.status_pending = 0;
+            let loads = this.billing.loads;
+            this.choose_finish(Finish::Steel, cx);
+            assert_eq!(this.billing.loads, loads + 1, "the plan is asked for");
+            assert_eq!(requests(this), 1, "and nothing else Billing shows");
+        });
+
+        // Leaving and coming back is a new visit.
+        settle(cx);
+        settings.update(cx, |this, cx| {
+            this.select_section(Section::General, cx);
+            this.select_section(Section::Appearance, cx);
+            assert!(this.finish_credits_loading, "a new visit asks again");
+        });
+        cx.run_until_parked();
+    }
+
+    /// With motion on, a locked finish's details unfold under the grid as
+    /// the custom credit amount does: the row grows through the heights in
+    /// between instead of jumping. A second click, even on the tile's ring
+    /// past the row's edge, leaves them be; a click off the grid folds them
+    /// back the same way.
+    #[gpui::test]
+    fn finish_details_unfold_and_fold_away(cx: &mut TestAppContext) {
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        use crate::ui::motion;
+        let start = std::time::Instant::now();
+        motion::set_test_now(Some(start));
+        let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        settings.update(cx, |this, cx| {
+            this.finish_override = crate::ui::settings::finishes::Holdings {
+                tier: Some(crate::billing::PlanTier::Pro),
+                credits_used: Some(720_000.),
+                credits_per_usd: Some(1_000.),
+            };
+            this.theme_grid_open = true;
+            this.select_section(Section::Appearance, cx);
+        });
+        cx.run_until_parked();
+        let frame_at = |at: std::time::Instant, cx: &mut gpui::VisualTestContext| {
+            motion::set_test_now(Some(at));
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+            });
+            cx.run_until_parked();
+        };
+        let bottom = |cx: &mut gpui::VisualTestContext| {
+            f32::from(
+                cx.debug_bounds("setting-theme-row")
+                    .expect("finish row")
+                    .bottom(),
+            )
+        };
+        let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let bounds = cx.debug_bounds(selector).expect(selector);
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+        };
+        let step = std::time::Duration::from_millis(16);
+        let closed = bottom(cx);
+
+        click(cx, "setting-finish-gilded");
+        frame_at(start + step, cx);
+        frame_at(start + step * 5, cx);
+        let opening = bottom(cx);
+        frame_at(start + motion::PANEL.settle * 3, cx);
+        let open = bottom(cx);
+        assert!(
+            open > closed + 40.,
+            "the details add their height: {closed} to {open}"
+        );
+        assert!(
+            opening > closed && opening < open,
+            "part way open at {opening}, between {closed} and {open}"
+        );
+
+        let again = start + motion::PANEL.settle * 4;
+        motion::set_test_now(Some(again));
+        click(cx, "setting-finish-gilded");
+        let gilded = cx
+            .debug_bounds("setting-finish-gilded")
+            .expect("Gilded's tile");
+        let row = cx.debug_bounds("setting-theme-row").expect("theme row");
+        assert!(gilded.right() > row.right(), "the ring hangs past the row");
+        cx.simulate_click(
+            gpui::point(gilded.right() - px(1.), gilded.center().y),
+            gpui::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        frame_at(again + step, cx);
+        frame_at(again + step * 5, cx);
+        assert_eq!(bottom(cx), open, "a second click leaves the details be");
+
+        let fold = again + step * 6;
+        motion::set_test_now(Some(fold));
+        cx.simulate_click(
+            gpui::point(row.left() + px(40.), row.top() - px(12.)),
+            gpui::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        frame_at(fold + step, cx);
+        frame_at(fold + step * 5, cx);
+        let folding = bottom(cx);
+        assert!(
+            folding > closed && folding < open,
+            "part way folded at {folding}, between {closed} and {open}"
+        );
+        frame_at(fold + motion::PANEL.settle * 3, cx);
+        assert_eq!(bottom(cx), closed);
+        assert!(cx.debug_bounds("setting-finish-details-copy").is_none());
+        motion::set_test_now(None);
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// Under Application Vim, Escape on Appearance puts a locked finish's
+    /// details away, ending any preview with them, then folds the grid,
+    /// before it leaves the page.
+    #[gpui::test]
+    fn escape_puts_finish_details_and_the_grid_away_before_leaving(cx: &mut TestAppContext) {
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        let (settings, cx) = dropdown_window(cx, true);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        settings.update(cx, |this, cx| {
+            this.finish_override = crate::ui::settings::finishes::Holdings {
+                tier: Some(crate::billing::PlanTier::Pro),
+                credits_used: Some(1_197_762.),
+                credits_per_usd: Some(1_000.),
+            };
+            this.theme_grid_open = true;
+            this.select_section(Section::Appearance, cx);
+        });
+        cx.run_until_parked();
+        use crate::ui::theme::{Finish, Preference};
+        let worn =
+            |cx: &mut gpui::VisualTestContext| cx.update(|_, _| crate::ui::theme::preference());
+        let saved = worn(cx);
+        let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let bounds = cx.debug_bounds(selector).expect(selector);
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+        };
+
+        click(cx, "setting-finish-steel");
+        assert_eq!(worn(cx), Preference::Finish(Finish::Steel));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        settings.update(cx, |this, _| {
+            assert_eq!(this.finish_disclosed, None);
+            assert_eq!(this.finish_preview(), None);
+            assert_eq!(this.section, Section::Appearance, "the page stays");
+        });
+        assert_eq!(worn(cx), saved, "the preview ends with them");
+        assert!(cx.debug_bounds("setting-finish-details-copy").is_none());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        settings.update(cx, |this, _| {
+            assert!(!this.theme_grid_open, "the next Escape folds the grid");
+            assert_eq!(this.section, Section::Appearance, "and the page stays");
+        });
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// Appearance shows only the current theme until Change opens the
+    /// grid. Done folds it again and ends a preview with it, and leaving
+    /// the page folds it too.
+    #[gpui::test]
+    fn theme_row_opens_the_grid_only_on_change(cx: &mut TestAppContext) {
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        settings.update(cx, |this, cx| {
+            this.finish_override = crate::ui::settings::finishes::Holdings {
+                tier: Some(crate::billing::PlanTier::Pro),
+                ..Default::default()
+            };
+            this.select_section(Section::Appearance, cx);
+        });
+        cx.run_until_parked();
+        use crate::ui::theme::{Finish, Preference};
+        let worn =
+            |cx: &mut gpui::VisualTestContext| cx.update(|_, _| crate::ui::theme::preference());
+        let saved = worn(cx);
+        let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let bounds = cx.debug_bounds(selector).expect(selector);
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+        };
+
+        assert!(
+            cx.debug_bounds("setting-theme-summary").is_some(),
+            "the current theme shows on arrival"
+        );
+        assert!(
+            cx.debug_bounds("setting-finish-steel").is_none(),
+            "the grid is folded on arrival"
+        );
+
+        click(cx, "setting-theme-change");
+        assert!(
+            cx.debug_bounds("setting-finish-steel").is_some(),
+            "Change opens the grid"
+        );
+        click(cx, "setting-finish-steel");
+        assert_eq!(
+            worn(cx),
+            Preference::Finish(Finish::Steel),
+            "a Max finish previews"
+        );
+
+        click(cx, "setting-theme-change");
+        settings.update(cx, |this, _| {
+            assert!(!this.theme_grid_open, "Done folds the grid");
+            assert_eq!(this.finish_preview(), None, "and ends the preview");
+        });
+        assert_eq!(worn(cx), saved, "the saved theme comes back");
+        assert!(cx.debug_bounds("setting-finish-steel").is_none());
+
+        click(cx, "setting-theme-change");
+        settings.update(cx, |this, cx| {
+            this.select_section(Section::General, cx);
+            this.select_section(Section::Appearance, cx);
+        });
+        cx.run_until_parked();
+        settings.update(cx, |this, _| {
+            assert!(!this.theme_grid_open, "leaving the page folds the grid");
+        });
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// Moving between two earned finishes keeps their meter where it is:
+    /// the bar eases from one share to the other instead of emptying and
+    /// filling again, and the figures keep one width as the goal counts,
+    /// so nothing beside them shifts.
+    #[gpui::test]
+    fn earned_meter_eases_between_goals_in_place(cx: &mut TestAppContext) {
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        use crate::ui::motion;
+        let start = std::time::Instant::now();
+        motion::set_test_now(Some(start));
+        let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        settings.update(cx, |this, cx| {
+            this.finish_override = crate::ui::settings::finishes::Holdings {
+                tier: Some(crate::billing::PlanTier::Pro),
+                credits_used: Some(1_197_762.),
+                credits_per_usd: Some(1_000.),
+            };
+            this.theme_grid_open = true;
+            this.select_section(Section::Appearance, cx);
+        });
+        cx.run_until_parked();
+        let frame_at = |at: std::time::Instant, cx: &mut gpui::VisualTestContext| {
+            motion::set_test_now(Some(at));
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+            });
+            cx.run_until_parked();
+        };
+        let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let bounds = cx.debug_bounds(selector).expect(selector);
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+        };
+        let fill = |cx: &mut gpui::VisualTestContext| {
+            f32::from(
+                cx.debug_bounds("setting-finish-progress-fill")
+                    .expect("the bar fills")
+                    .size
+                    .width,
+            )
+        };
+        let meter = |cx: &mut gpui::VisualTestContext| {
+            cx.debug_bounds("setting-finish-progress")
+                .expect("the meter renders")
+        };
+        let step = std::time::Duration::from_millis(16);
+        // 1,197,762 credits used of Enamel's 10,000,000 and Gilded's
+        // 21,000,000, on a 140 px bar.
+        let enamel = 140. * 1_197_762. / 10_000_000.;
+        let gilded = 140. * 1_197_762. / 21_000_000.;
+
+        click(cx, "setting-finish-enamel");
+        frame_at(start + step * 2, cx);
+        assert!(fill(cx) < enamel - 1., "fills as it appears: {}", fill(cx));
+        let shown = start + motion::PANEL.settle * 4;
+        frame_at(shown, cx);
+        assert!(
+            (fill(cx) - enamel).abs() < 0.5,
+            "Enamel's share: {}",
+            fill(cx)
+        );
+        let place = meter(cx);
+
+        motion::set_test_now(Some(shown));
+        click(cx, "setting-finish-gilded");
+        frame_at(shown + step, cx);
+        frame_at(shown + step * 5, cx);
+        let easing = fill(cx);
+        assert!(
+            easing < enamel - 1. && easing > gilded + 1.,
+            "eases down from Enamel's share without emptying: {easing}"
+        );
+        assert_eq!(meter(cx), place, "the meter holds still as the goal counts");
+        let settled = shown + motion::PANEL.settle * 4;
+        frame_at(settled, cx);
+        assert!(
+            (fill(cx) - gilded).abs() < 0.5,
+            "Gilded's share: {}",
+            fill(cx)
+        );
+        assert_eq!(meter(cx), place);
+
+        motion::set_test_now(Some(settled));
+        click(cx, "setting-finish-enamel");
+        frame_at(settled + step * 5, cx);
+        let returning = fill(cx);
+        assert!(
+            returning > gilded + 1. && returning < enamel - 1.,
+            "and back up the same way: {returning}"
+        );
+        frame_at(settled + motion::PANEL.settle * 4, cx);
+        assert!(
+            (fill(cx) - enamel).abs() < 0.5,
+            "Enamel's share again: {}",
+            fill(cx)
+        );
+        assert_eq!(meter(cx), place);
+        motion::set_test_now(None);
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// Without Application Vim the Theme grid is one Tab stop, as a radio
+    /// group is: Tab from Change lands on the chosen tile and the next Tab
+    /// leaves the grid. Arrows walk all twelve tiles and come round again,
+    /// Space and Enter press the focused one, and Space on Change folds the
+    /// grid. (Under Application Vim, Space is the leader prefix and Enter
+    /// activates the Vim target.)
+    #[gpui::test]
+    fn theme_tiles_are_keyboard_tab_stops(cx: &mut TestAppContext) {
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        settings.update(cx, |this, cx| {
+            this.finish_override = crate::ui::settings::finishes::Holdings {
+                tier: Some(crate::billing::PlanTier::Max),
+                credits_used: Some(100_000_000.),
+                credits_per_usd: Some(1_000.),
+            };
+            this.theme_grid_open = true;
+            this.select_section(Section::Appearance, cx);
+        });
+        cx.run_until_parked();
+        let tiles = crate::ui::settings::finishes::TILES.len();
+        let change = tiles;
+        // The tile, or Change, that has focus.
+        let focused = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, app| {
+                settings.read(app).theme_focus[..=change]
+                    .iter()
+                    .position(|handle| handle.is_focused(window))
+            })
+        };
+        let light = cx
+            .debug_bounds("setting-appearance-light")
+            .expect("Cloud renders");
+        cx.simulate_click(light.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(focused(cx), Some(1), "a click focuses Cloud");
+
+        cx.simulate_keystrokes("shift-tab");
+        assert_eq!(
+            focused(cx),
+            Some(change),
+            "Change is the stop before the grid"
+        );
+        cx.simulate_keystrokes("tab");
+        assert_eq!(focused(cx), Some(1), "the grid's stop is the chosen tile");
+        cx.simulate_keystrokes("tab");
+        assert_eq!(focused(cx), None, "the next Tab leaves the grid");
+        cx.simulate_keystrokes("shift-tab");
+        assert_eq!(focused(cx), Some(1));
+
+        // Right walks every tile once in reading order, choosing each,
+        // and comes back round to Cloud.
+        let mut visited = Vec::new();
+        for _ in 0..tiles {
+            cx.simulate_keystrokes("right");
+            cx.run_until_parked();
+            visited.push(focused(cx).expect("focus stays in the grid"));
+        }
+        let expected: Vec<usize> = (2..tiles).chain([0, 1]).collect();
+        assert_eq!(visited, expected);
+        settings.update(cx, |this, _| assert_eq!(this.settings.theme, "light"));
+
+        // Down to Titanium; the grid's stop follows the choice.
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        settings.update(cx, |this, _| assert_eq!(this.settings.theme, "titanium"));
+        cx.simulate_keystrokes("tab shift-tab");
+        assert_eq!(focused(cx), Some(5), "Tab back returns to the new choice");
+        cx.simulate_keystrokes("left space");
+        cx.run_until_parked();
+        settings.update(cx, |this, _| assert_eq!(this.settings.theme, "carbon"));
+
+        cx.simulate_keystrokes("shift-tab space");
+        cx.run_until_parked();
+        settings.update(cx, |this, _| {
+            assert!(!this.theme_grid_open, "Space on Done folds the grid");
+        });
+        assert_eq!(focused(cx), Some(change), "Change keeps focus");
+        cx.simulate_keystrokes("space");
+        cx.run_until_parked();
+        settings.update(cx, |this, _| {
+            assert!(this.theme_grid_open, "Space on Change opens it");
+        });
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// Without Application Vim, Escape puts away a locked finish's details,
+    /// ending the preview, then folds the grid, and never leaves the page.
+    /// Focus inside what folds goes back to what stays: from Upgrade to its
+    /// tile, from a tile to Change.
+    #[gpui::test]
+    fn escape_puts_the_theme_row_away_without_application_vim(cx: &mut TestAppContext) {
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        settings.update(cx, |this, cx| {
+            this.finish_override = crate::ui::settings::finishes::Holdings {
+                tier: Some(crate::billing::PlanTier::Pro),
+                ..Default::default()
+            };
+            this.theme_grid_open = true;
+            this.select_section(Section::Appearance, cx);
+        });
+        cx.run_until_parked();
+        use crate::ui::theme::{Finish, Preference};
+        let worn =
+            |cx: &mut gpui::VisualTestContext| cx.update(|_, _| crate::ui::theme::preference());
+        let saved = worn(cx);
+        let tiles = crate::ui::settings::finishes::TILES.len();
+        let steel = crate::ui::settings::finishes::TILES
+            .iter()
+            .position(|tile| tile.target() == AppearanceTarget::Finish(Finish::Steel))
+            .expect("Steel is a tile");
+        let focused = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, app| {
+                settings
+                    .read(app)
+                    .theme_focus
+                    .iter()
+                    .position(|handle| handle.is_focused(window))
+            })
+        };
+        let bounds = cx
+            .debug_bounds("setting-finish-steel")
+            .expect("Steel renders");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(worn(cx), Preference::Finish(Finish::Steel));
+        cx.simulate_keystrokes("tab");
+        assert_eq!(focused(cx), Some(tiles + 1), "Tab reaches Upgrade");
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        settings.update(cx, |this, _| {
+            assert_eq!(this.finish_preview(), None);
+            assert_eq!(this.finish_disclosed, None);
+            assert!(this.theme_grid_open, "the grid stays");
+        });
+        assert_eq!(worn(cx), saved, "the preview ends with the details");
+        assert!(cx.debug_bounds("setting-finish-upgrade").is_none());
+        assert_eq!(focused(cx), Some(steel), "focus goes back to Steel");
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        settings.update(cx, |this, _| {
+            assert!(!this.theme_grid_open, "then the grid folds")
+        });
+        assert_eq!(focused(cx), Some(tiles), "focus goes back to Change");
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        settings.update(cx, |this, _| {
+            assert_eq!(
+                this.section,
+                Section::Appearance,
+                "Escape never leaves the page"
+            );
+        });
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// A reading that shows the account holds a previewed finish puts its
+    /// details and Upgrade away; focus on Upgrade goes back to the finish's
+    /// tile, where arrows and Tab carry on as ever. Focus anywhere else
+    /// stays where it is.
+    #[gpui::test]
+    fn a_reading_that_puts_upgrade_away_hands_focus_to_its_tile(cx: &mut TestAppContext) {
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        use crate::billing::PlanTier;
+        use crate::ui::theme::Finish;
+        settings.update(cx, |this, cx| {
+            this.finish_override = Default::default();
+            this.theme_grid_open = true;
+            this.select_section(Section::Appearance, cx);
+            this.take_plan_reading(Some(PlanTier::Pro), cx);
+        });
+        cx.run_until_parked();
+        let tiles = crate::ui::settings::finishes::TILES.len();
+        let position = |finish: Finish| {
+            crate::ui::settings::finishes::TILES
+                .iter()
+                .position(|tile| tile.target() == AppearanceTarget::Finish(finish))
+                .expect("a tile in the grid")
+        };
+        let focused = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, app| {
+                settings
+                    .read(app)
+                    .theme_focus
+                    .iter()
+                    .position(|handle| handle.is_focused(window))
+            })
+        };
+        let steel = cx
+            .debug_bounds("setting-finish-steel")
+            .expect("Steel renders");
+        cx.simulate_click(steel.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        assert_eq!(focused(cx), Some(tiles + 1), "Tab reaches Upgrade");
+
+        settings.update(cx, |this, cx| {
+            this.take_plan_reading(Some(PlanTier::Max), cx)
+        });
+        cx.run_until_parked();
+        settings.update(cx, |this, _| {
+            assert_eq!(this.finish_disclosed, None, "the details fold away");
+        });
+        assert!(cx.debug_bounds("setting-finish-upgrade").is_none());
+        assert_eq!(
+            focused(cx),
+            Some(position(Finish::Steel)),
+            "focus goes back to Steel"
+        );
+
+        // Arrows carry on from Steel: Olive, now held, is worn and saved.
+        cx.simulate_keystrokes("right");
+        cx.run_until_parked();
+        settings.update(cx, |this, _| assert_eq!(this.settings.theme, "olive"));
+        assert_eq!(focused(cx), Some(position(Finish::Olive)));
+        // Tab leaves the grid, and back returns to the choice.
+        cx.simulate_keystrokes("tab");
+        assert_eq!(focused(cx), None, "the next Tab leaves the grid");
+        cx.simulate_keystrokes("shift-tab");
+        assert_eq!(focused(cx), Some(position(Finish::Olive)));
+
+        // With focus elsewhere, a reading that folds the details leaves it.
+        settings.update(cx, |this, cx| {
+            this.take_plan_reading(Some(PlanTier::Pro), cx);
+            this.choose_finish(Finish::Steel, cx);
+            assert_eq!(this.finish_preview(), Some(Finish::Steel));
+        });
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            let change = settings.read(app).theme_focus[tiles].clone();
+            window.focus(&change, app);
+        });
+        settings.update(cx, |this, cx| {
+            this.take_plan_reading(Some(PlanTier::Max), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(focused(cx), Some(tiles), "Change keeps focus");
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// A tile is a radio named by the words under it: its name and, while
+    /// locked, its lock and what it takes. A preview is said beside them,
+    /// so Max is still heard. While the grid folds away nothing in it is a
+    /// control: no radios and no Upgrade.
+    #[gpui::test]
+    fn theme_tiles_speak_what_they_show_and_go_quiet_as_they_fold(cx: &mut TestAppContext) {
+        use gpui::Element as _;
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        settings.update(cx, |this, cx| {
+            this.finish_override = crate::ui::settings::finishes::Holdings {
+                tier: Some(crate::billing::PlanTier::Pro),
+                ..Default::default()
+            };
+            this.theme_grid_open = true;
+            this.select_section(Section::Appearance, cx);
+        });
+        cx.run_until_parked();
+        let steel = cx
+            .debug_bounds("setting-finish-steel")
+            .expect("Steel renders");
+        cx.simulate_click(steel.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        settings.update(cx, |this, cx| {
+            use crate::ui::settings::finishes::TILES;
+            use crate::ui::theme::Finish;
+            let steel = TILES
+                .iter()
+                .position(|tile| tile.target() == AppearanceTarget::Finish(Finish::Steel))
+                .expect("Steel is a tile");
+            let open = this.grid_state(true, cx);
+            let tile = this.tile_element(steel, TILES[steel], &open, cx);
+            assert_eq!(tile.a11y_role(), Some(gpui::Role::RadioButton));
+            let mut node = gpui::accesskit::Node::new(gpui::Role::RadioButton);
+            tile.write_a11y_info(&mut node);
+            assert_eq!(
+                node.label(),
+                None,
+                "named by its footer's words, not a label of its own"
+            );
+            let previewing = crate::ui::i18n::tr_args(
+                "settings-finish-previewing",
+                [("finish", "Steel".into())],
+            );
+            assert_eq!(node.description(), Some(previewing.as_ref()));
+            assert_eq!(
+                this.upgrade_button(true, cx).a11y_role(),
+                Some(gpui::Role::Button)
+            );
+
+            let folding = this.grid_state(false, cx);
+            assert_eq!(
+                this.tile_element(steel, TILES[steel], &folding, cx)
+                    .a11y_role(),
+                None,
+                "a folding tile is no radio"
+            );
+            assert_eq!(
+                this.upgrade_button(false, cx).a11y_role(),
+                None,
+                "a folding Upgrade is no button"
+            );
+        });
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// The bar on an earned finish's tile shows no use as nothing, any use
+    /// at all as at least a dot, and goes once the finish is held.
+    #[gpui::test]
+    fn a_tile_shows_no_progress_for_no_use(cx: &mut TestAppContext) {
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        let used = |credits: f64, cx: &mut gpui::VisualTestContext| {
+            settings.update(cx, |this, cx| {
+                this.finish_override = crate::ui::settings::finishes::Holdings {
+                    tier: Some(crate::billing::PlanTier::Free),
+                    credits_used: Some(credits),
+                    credits_per_usd: Some(1_000.),
+                };
+                this.theme_grid_open = true;
+                this.select_section(Section::Appearance, cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let fill = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            cx.debug_bounds(selector)
+                .map(|bounds| f32::from(bounds.size.width))
+        };
+
+        used(0., cx);
+        assert!(
+            cx.debug_bounds("setting-theme-progress-enamel").is_some(),
+            "Enamel, locked, has its bar"
+        );
+        let none = fill(cx, "setting-theme-progress-fill-enamel");
+        assert!(
+            none.is_none_or(|width| width < 0.5),
+            "no use fills nothing: {none:?}"
+        );
+
+        used(1., cx);
+        let dot = fill(cx, "setting-theme-progress-fill-enamel").expect("a fill");
+        assert!((dot - 3.).abs() < 0.5, "any use shows a dot: {dot}");
+
+        // Enamel's goal met: held, so no lock and no bar. Gilded's is not.
+        used(10_000_000., cx);
+        assert!(cx.debug_bounds("setting-theme-progress-enamel").is_none());
+        let gilded = fill(cx, "setting-theme-progress-fill-gilded").expect("Gilded's fill");
+        assert!(gilded > 3.5, "Gilded fills its share: {gilded}");
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// Details that folded away with the grid, or were left behind with
+    /// the page, are forgotten: Change builds none of them again.
+    #[gpui::test]
+    fn the_theme_row_forgets_details_that_folded_with_it(cx: &mut TestAppContext) {
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        use crate::ui::theme::Finish;
+        settings.update(cx, |this, cx| {
+            this.finish_override = crate::ui::settings::finishes::Holdings {
+                tier: Some(crate::billing::PlanTier::Pro),
+                credits_used: Some(720_000.),
+                credits_per_usd: Some(1_000.),
+            };
+            this.theme_grid_open = true;
+            this.select_section(Section::Appearance, cx);
+        });
+        cx.run_until_parked();
+        let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let bounds = cx.debug_bounds(selector).expect(selector);
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+        };
+        click(cx, "setting-finish-enamel");
+        settings.update(cx, |this, _| {
+            assert_eq!(this.finish_details_last.get(), Some(Finish::Enamel));
+            assert!(this.theme_folds.details.shown(false));
+        });
+        // Done folds the grid with the details open in it; Change opens it.
+        click(cx, "setting-theme-change");
+        click(cx, "setting-theme-change");
+        settings.update(cx, |this, _| {
+            assert!(this.theme_grid_open);
+            assert_eq!(
+                this.finish_details_last.get(),
+                None,
+                "Enamel's details are not built again"
+            );
+            assert!(!this.theme_folds.details.shown(false));
+        });
+        assert!(cx.debug_bounds("setting-finish-details-copy").is_none());
+
+        // Leaving the page with the details open forgets them at once.
+        click(cx, "setting-finish-enamel");
+        settings.update(cx, |this, cx| {
+            this.select_section(Section::General, cx);
+            assert_eq!(this.finish_details_last.get(), None);
+            assert!(!this.theme_folds.details.shown(false));
+            assert!(!this.theme_folds.grid.shown(false));
+        });
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// The earned finishes' figures are worked out once per reading:
+    /// frames with the same credits used and rate reuse them, the plan
+    /// moves none of them, and new credits used work them out again.
+    #[gpui::test]
+    fn earned_figures_are_reused_until_the_reading_moves(cx: &mut TestAppContext) {
+        let settings = dropdown_screen(cx, false);
+        settings.update(cx, |this, cx| {
+            let holdings = crate::ui::settings::finishes::Holdings {
+                tier: Some(crate::billing::PlanTier::Pro),
+                credits_used: Some(1_197_762.),
+                credits_per_usd: Some(1_000.),
+            };
+            let first = this.earned_figures(&holdings, cx);
+            assert!(std::rc::Rc::ptr_eq(
+                &first,
+                &this.earned_figures(&holdings, cx)
+            ));
+            let max = crate::ui::settings::finishes::Holdings {
+                tier: Some(crate::billing::PlanTier::Max),
+                ..holdings
+            };
+            assert!(
+                std::rc::Rc::ptr_eq(&first, &this.earned_figures(&max, cx)),
+                "the plan moves no figure"
+            );
+            let more = crate::ui::settings::finishes::Holdings {
+                credits_used: Some(2_000_000.),
+                ..holdings
+            };
+            assert!(
+                !std::rc::Rc::ptr_eq(&first, &this.earned_figures(&more, cx)),
+                "new credits used, new figures"
+            );
+        });
+        cx.run_until_parked();
+    }
+
+    /// The chat sample's caption is formatted once per face and size, not
+    /// on every frame, and anew when either changes.
+    #[gpui::test]
+    fn the_sample_caption_is_formatted_once_per_face_and_size(cx: &mut TestAppContext) {
+        use crate::ui::typography::ChatFontFamily;
+        let settings = dropdown_screen(cx, false);
+        settings.update(cx, |this, _| {
+            this.settings.chat_font_family = ChatFontFamily::System.as_str().to_string();
+            let first = this.chat_font_summary();
+            assert!(first.contains(&*super::super::general::font_label(ChatFontFamily::System)));
+            // A later frame reads the cache rather than formatting again: a
+            // marker left under the same face and size comes back.
+            if let Some((_, _, summary)) = this.chat_font_summary.borrow_mut().as_mut() {
+                *summary = "cached".into();
+            }
+            assert_eq!(
+                this.chat_font_summary(),
+                "cached",
+                "a later frame reuses it"
+            );
+            this.settings.chat_font_family = ChatFontFamily::Serif.as_str().to_string();
+            let serif = this.chat_font_summary();
+            assert!(
+                serif.contains(&*super::super::general::font_label(ChatFontFamily::Serif)),
+                "a new face is formatted anew: {serif}"
+            );
+        });
+        cx.run_until_parked();
+    }
+
+    /// Under Application Vim, what folds takes its selection with it:
+    /// Upgrade's moves when the details fold, by a click away or a reading,
+    /// and a tile's when Done folds the grid.
+    #[gpui::test]
+    fn folding_the_theme_row_moves_the_vim_selection_off_what_folds(cx: &mut TestAppContext) {
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        let (settings, cx) = dropdown_window(cx, true);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        use crate::billing::PlanTier;
+        use crate::ui::theme::Finish;
+        let upgrade = SettingsTarget::Appearance(AppearanceTarget::FinishUpgrade);
+        let steel = SettingsTarget::Appearance(AppearanceTarget::Finish(Finish::Steel));
+        let selection_is_on_screen = |this: &SettingsScreen| {
+            let targets = this.visible_application_targets();
+            this.application_vim
+                .target
+                .as_ref()
+                .is_some_and(|target| targets.contains(target))
+        };
+        settings.update(cx, |this, cx| {
+            this.finish_override = Default::default();
+            this.theme_grid_open = true;
+            this.select_section(Section::Appearance, cx);
+            this.take_plan_reading(Some(PlanTier::Pro), cx);
+            this.application_vim.region = SettingsRegion::Pane;
+
+            this.choose_finish(Finish::Steel, cx);
+            this.application_vim.target = Some(upgrade.clone());
+            this.dismiss_finish_details(cx);
+            assert_ne!(this.application_vim.target.as_ref(), Some(&upgrade));
+            assert!(selection_is_on_screen(this), "a click away");
+
+            this.choose_finish(Finish::Steel, cx);
+            this.application_vim.target = Some(upgrade.clone());
+            this.take_plan_reading(Some(PlanTier::Max), cx);
+            assert!(!this.finish_upgrade_shown());
+            assert_ne!(this.application_vim.target.as_ref(), Some(&upgrade));
+            assert!(selection_is_on_screen(this), "a reading");
+
+            this.application_vim.target = Some(steel.clone());
+            this.toggle_theme_grid(cx);
+            assert!(!this.theme_grid_open);
+            assert_ne!(this.application_vim.target.as_ref(), Some(&steel));
+            assert!(selection_is_on_screen(this), "Done");
+        });
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// While the grid folds away after Done it is still drawn, but a click
+    /// on a tile in it does nothing: Graphite, on the first row and still
+    /// in sight, is not chosen.
+    #[gpui::test]
+    fn a_folding_grid_takes_no_clicks(cx: &mut TestAppContext) {
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        use crate::ui::motion;
+        let start = std::time::Instant::now();
+        motion::set_test_now(Some(start));
+        let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        settings.update(cx, |this, cx| {
+            this.finish_override = crate::ui::settings::finishes::Holdings {
+                tier: Some(crate::billing::PlanTier::Pro),
+                ..Default::default()
+            };
+            this.theme_grid_open = true;
+            this.select_section(Section::Appearance, cx);
+        });
+        cx.run_until_parked();
+        let saved = settings.read_with(cx, |this, _| this.settings.theme.clone());
+        let change = cx
+            .debug_bounds("setting-theme-change")
+            .expect("Done renders");
+        cx.simulate_click(change.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        let step = std::time::Duration::from_millis(16);
+        motion::set_test_now(Some(start + step * 4));
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        let graphite = cx
+            .debug_bounds("setting-appearance-dark")
+            .expect("Graphite is still drawn as the grid folds");
+        assert_ne!(saved, "dark");
+        cx.simulate_click(graphite.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        settings.update(cx, |this, _| {
+            assert_eq!(this.settings.theme, saved, "a folding grid chooses nothing");
+            assert!(!this.theme_grid_open);
+        });
+        motion::set_test_now(Some(start + motion::PANEL.settle * 3));
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("setting-appearance-dark").is_none(),
+            "folded"
+        );
+        motion::set_test_now(None);
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// Under Application Vim, Upgrade is a target after the grid's, and
+    /// activating it opens Billing.
+    #[gpui::test]
+    fn upgrade_is_an_application_vim_target(cx: &mut TestAppContext) {
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        let (settings, cx) = dropdown_window(cx, true);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        settings.update(cx, |this, cx| {
+            this.finish_override = crate::ui::settings::finishes::Holdings {
+                tier: Some(crate::billing::PlanTier::Pro),
+                ..Default::default()
+            };
+            this.theme_grid_open = true;
+            this.select_section(Section::Appearance, cx);
+        });
+        cx.run_until_parked();
+        let steel = cx
+            .debug_bounds("setting-finish-steel")
+            .expect("Steel renders");
+        cx.simulate_click(steel.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            settings.update(app, |this, cx| {
+                let upgrade = SettingsTarget::Appearance(AppearanceTarget::FinishUpgrade);
+                assert!(
+                    this.visible_application_targets().contains(&upgrade),
+                    "Upgrade is a target while it shows"
+                );
+                this.application_vim.region = SettingsRegion::Pane;
+                this.application_vim.target = Some(upgrade);
+                this.execute_application_vim(SettingsApplicationCommand::Activate, window, cx);
+                assert_eq!(this.section, Section::Billing);
+                assert_eq!(this.finish_preview(), None);
+            });
+        });
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// At the narrowest window, in German, a locked tile keeps its name and
+    /// requirement on one line, the name giving way first but never below a
+    /// few letters, and every miniature keeps its composer's send key inside
+    /// its window: with Application Vim off.
+    #[gpui::test]
+    fn narrow_german_tiles_keep_name_requirement_and_send_key(cx: &mut TestAppContext) {
+        narrow_german_tiles(cx, false);
+    }
+
+    /// The same with Application Vim's targets around each tile.
+    #[gpui::test]
+    fn narrow_german_tiles_keep_name_requirement_and_send_key_under_application_vim(
+        cx: &mut TestAppContext,
+    ) {
+        narrow_german_tiles(cx, true);
+    }
+
+    fn narrow_german_tiles(cx: &mut TestAppContext, application_vim: bool) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _localization = crate::ui::i18n::TestLocalizationGuard::enable();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::ui::i18n::initialize_saved_preference(Some("de"));
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        cx.update(crate::desktop::register_key_bindings);
+        let settings = dropdown_screen(cx, application_vim);
+        let (host, cx) = cx.add_window_view(|_window, _cx| ResizableHost {
+            settings: settings.clone(),
+            width: px(1200.),
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        settings.update(cx, |this, cx| {
+            this.finish_override = crate::ui::settings::finishes::Holdings {
+                tier: Some(crate::billing::PlanTier::Free),
+                credits_used: Some(720_000.),
+                credits_per_usd: Some(1_000.),
+            };
+            this.theme_grid_open = true;
+            this.select_section(Section::Appearance, cx);
+        });
+        cx.run_until_parked();
+        let slugs = crate::ui::settings::finishes::TILES.map(|tile| match tile.target() {
+            AppearanceTarget::Theme(look) => ("appearance", look.as_str()),
+            AppearanceTarget::Finish(finish) => ("finish", finish.as_str()),
+            _ => unreachable!("a tile is a look or a finish"),
+        });
+        // Selectors are looked up by static name; these few live for the test.
+        let find =
+            |cx: &mut gpui::VisualTestContext, selector: String| cx.debug_bounds(selector.leak());
+        let bounds = |cx: &mut gpui::VisualTestContext, selector: String| {
+            find(cx, selector.clone()).unwrap_or_else(|| panic!("{selector} renders"))
+        };
+        let names = |cx: &mut gpui::VisualTestContext| {
+            slugs.map(|(_, slug)| bounds(cx, format!("setting-theme-name-{slug}")).size.width)
+        };
+        let wide = names(cx);
+
+        host.update(cx, |host, cx| {
+            host.width = px(980.);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let inside = |inner: gpui::Bounds<gpui::Pixels>, outer: gpui::Bounds<gpui::Pixels>| {
+            inner.left() >= outer.left() - px(0.5)
+                && inner.right() <= outer.right() + px(0.5)
+                && inner.top() >= outer.top() - px(0.5)
+                && inner.bottom() <= outer.bottom() + px(0.5)
+        };
+        for (index, (kind, slug)) in slugs.into_iter().enumerate() {
+            let tile = bounds(cx, format!("setting-{kind}-{slug}"));
+            let name = bounds(cx, format!("setting-theme-name-{slug}"));
+            assert!(
+                inside(name, tile),
+                "{slug}'s name {name:?} in its tile {tile:?}"
+            );
+            let floor = wide[index].min(crate::ui::settings::finishes::NAME_MIN);
+            assert!(
+                name.size.width >= floor - px(0.5),
+                "{slug}'s name keeps at least {floor:?}: {:?}",
+                name.size.width
+            );
+            // Free with 720,000 credits used holds neither Max finish nor
+            // either earned one: those four, and only those, say what they
+            // take.
+            let locked = matches!(slug, "steel" | "olive" | "enamel" | "gilded");
+            let needs = find(cx, format!("setting-theme-needs-{slug}"));
+            assert_eq!(
+                needs.is_some(),
+                locked,
+                "{slug} shows what it takes exactly while locked"
+            );
+            if let Some(needs) = needs {
+                assert!(
+                    inside(needs, tile),
+                    "{slug}'s requirement {needs:?} in {tile:?}"
+                );
+                assert!(
+                    needs.left() >= name.right() - px(0.5) && needs.top() < name.bottom(),
+                    "{slug}'s requirement {needs:?} beside its name {name:?} on one line"
+                );
+            }
+            let window = bounds(cx, format!("setting-theme-window-{slug}"));
+            let send = bounds(cx, format!("setting-theme-send-{slug}"));
+            assert!(
+                inside(send, window),
+                "{slug}'s send key {send:?} in {window:?}"
+            );
+        }
+        // „Vergoldet“ gives way to „21M Guthabenpunkte“ but never vanishes.
+        let gilded = slugs
+            .iter()
+            .position(|(_, slug)| *slug == "gilded")
+            .expect("Gilded is a tile");
+        let name = bounds(cx, "setting-theme-name-gilded".into());
+        assert!(
+            name.size.width < wide[gilded]
+                && name.size.width >= crate::ui::settings::finishes::NAME_MIN - px(0.5),
+            "„Vergoldet“ truncates to no less than its floor: {:?} of {:?}",
+            name.size.width,
+            wide[gilded]
+        );
         crate::settings::discard_decrypted_cache();
     }
 

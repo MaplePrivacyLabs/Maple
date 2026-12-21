@@ -41,6 +41,8 @@ mod api_keys;
 mod billing;
 mod command_line;
 mod diagnostics;
+mod finishes;
+pub(crate) use finishes::{debug_look, wearable};
 mod general;
 use general::{font_label, voice_label};
 mod catalog;
@@ -294,6 +296,58 @@ pub struct SettingsScreen {
     update: crate::update::Snapshot,
     /// `settings.theme` parsed once; render only reads the label.
     theme: theme::Preference,
+    /// One focus handle per tile in the Theme grid, so arrow keys can move
+    /// focus through it, then Change's and Upgrade's.
+    theme_focus: Vec<gpui::FocusHandle>,
+    /// A finish the account does not hold, opened to show how to get it. A
+    /// plan finish's is also worn without saving, as a preview; leaving
+    /// Settings puts back the saved choice.
+    finish_disclosed: Option<theme::Finish>,
+    /// Credits the account has used, toward the earned finishes; `None`
+    /// until billing answers.
+    finish_credits: Option<f64>,
+    finish_credits_loading: bool,
+    /// The finish the details panel last showed, drawn as it was while it
+    /// folds away.
+    finish_details_last: std::cell::Cell<Option<theme::Finish>>,
+    /// Whether the Theme grid and the details are still on screen.
+    theme_folds: finishes::Folds,
+    /// The earned finishes' copy and meter, worked out once per reading of
+    /// the credits used and the rate; a new language drops it.
+    earned_figures: std::cell::RefCell<Option<std::rc::Rc<finishes::EarnedFigures>>>,
+    /// A finish chosen before the account's answer for it arrived: chosen
+    /// again once it does, so an owned finish never offers an upgrade. Any
+    /// newer choice, a click away, Done or leaving the page drops it.
+    finish_pending: Option<theme::Finish>,
+    /// A finish let go because its answer failed again, said under the grid
+    /// until a reading for it succeeds or something newer happens.
+    finish_unchecked: Option<theme::Finish>,
+    /// The tile to hand focus to if Upgrade had it when a reading put the
+    /// details away; render does it, as it has the window.
+    theme_focus_return: Option<usize>,
+    /// The chat sample's face and size as its caption reads them, for the
+    /// face and size it was formatted for; a new language drops it.
+    chat_font_summary: std::cell::RefCell<
+        Option<(
+            crate::ui::typography::ChatFontFamily,
+            u8,
+            gpui::SharedString,
+        )>,
+    >,
+    /// The plan's tier as last read, by the app before Settings opened or
+    /// by Settings since; `None` until a reading names a plan. The app
+    /// takes it back when Settings goes.
+    plan_tier: Option<crate::billing::PlanTier>,
+    /// When the request behind `plan_tier` started, to order its answers
+    /// with the app's ([`crate::billing::PlanReading`]).
+    plan_asked: u64,
+    /// The Appearance tile under the pointer, for its ring.
+    appearance_hover: Option<finishes::Tile>,
+    /// Whether the Theme grid is open. Appearance shows only the current
+    /// theme until Change opens it, and folds it again on leaving.
+    theme_grid_open: bool,
+    /// Debug and test override of what the account holds.
+    finish_override: finishes::Holdings,
     section: Section,
     #[cfg(feature = "acp")]
     developer_tab: DeveloperTab,
@@ -667,6 +721,7 @@ impl SettingsScreen {
         let application_focus_pending = true;
         let advanced_state =
             advanced::AdvancedState::new(application_vim_enabled, application_focus.clone(), cx);
+        let saved_theme = theme::Preference::parse(&settings.theme);
         let mut this = Self {
             locale: super::i18n::current_locale(),
             messages: Default::default(),
@@ -675,7 +730,23 @@ impl SettingsScreen {
             integrations_backend,
             remote_screen,
             user_id,
-            theme: theme::Preference::parse(&settings.theme),
+            theme: saved_theme,
+            theme_focus: finishes::focus_handles(cx),
+            finish_disclosed: None,
+            finish_credits: None,
+            finish_credits_loading: false,
+            finish_details_last: std::cell::Cell::new(None),
+            theme_folds: Default::default(),
+            earned_figures: Default::default(),
+            finish_pending: None,
+            finish_unchecked: None,
+            theme_focus_return: None,
+            chat_font_summary: Default::default(),
+            plan_tier: None,
+            plan_asked: 0,
+            appearance_hover: None,
+            theme_grid_open: finishes::debug_grid_open(),
+            finish_override: finishes::debug_override(),
             settings,
             update: crate::update::Snapshot::initial(),
             section,
@@ -747,6 +818,9 @@ impl SettingsScreen {
         this.load_referrals_flag(cx);
         this.load_api_keys(cx);
         this.load_plan(cx);
+        if section == Section::Appearance {
+            this.load_finish_credits(cx);
+        }
         this.refresh_catalog();
         this.load_mcp_servers(cx);
         this.load_integrations(cx);
@@ -1419,15 +1493,21 @@ impl SettingsScreen {
         self.close_setting_menu(cx);
     }
 
-    fn choose_theme(&mut self, preference: theme::Preference, cx: &mut Context<Self>) {
+    /// Wear and save a look. It is the newest choice: a finish waiting for
+    /// the plan, a preview and a locked finish's details all give way.
+    pub(crate) fn choose_theme(&mut self, preference: theme::Preference, cx: &mut Context<Self>) {
         self.theme = preference;
+        self.finish_pending = None;
+        self.finish_unchecked = None;
+        self.finish_disclosed = None;
+        self.reconcile_application_vim_target();
         self.edit_setting(
             move |settings| settings.theme = preference.as_str().to_string(),
             cx,
         );
-        // The root view resolves the palette on its next render and
-        // refreshes every view when it changed.
-        crate::ui::theme::apply_preference(preference, cx);
+        // Every color eases from the screen to the new palette; the root
+        // view's render drives the frames.
+        crate::ui::theme::transition_to(preference, cx);
     }
 
     fn choose_chat_font(
@@ -1820,10 +1900,25 @@ impl SettingsScreen {
         }
         // A dropdown belongs to the pane that opened it.
         self.close_setting_menu(cx);
+        let arriving = self.section != section;
         self.section = section;
         #[cfg(feature = "proxy")]
         if section == Section::Api {
             self.refresh_local_api_status(cx);
+        }
+        // Credits are used in every app; the earned finishes' progress is
+        // fetched again on each visit, once, as the page is arrived at.
+        if section == Section::Appearance {
+            if arriving {
+                self.load_finish_credits(cx);
+            }
+        } else {
+            // Leaving the page, Upgrade's way to Billing included, puts a
+            // preview, a choice waiting for the plan and the grid away,
+            // and nothing of them is left on screen to fold.
+            self.dismiss_finish_details(cx);
+            self.theme_grid_open = false;
+            self.forget_theme_folds();
         }
         // Billing changes in a browser tab or on another device; refetch on
         // every visit rather than only when Settings opened.
@@ -1916,6 +2011,8 @@ impl Render for SettingsScreen {
             self.refresh_credit_placeholder(cx);
             self.refresh_catalog();
             self.sessions.rebuild_rows(&self.messages);
+            self.earned_figures.take();
+            self.chat_font_summary.take();
         }
         // First, so focus requested below wins over a dropdown handing it
         // back.
@@ -1924,6 +2021,7 @@ impl Render for SettingsScreen {
             self.application_focus_pending = false;
             window.focus(&self.application_focus, cx);
         }
+        self.return_theme_focus(window, cx);
         if self.application_reveal_pending {
             self.application_reveal_pending = false;
             if self.application_vim.target.is_some() && !self.dialog_open() {
@@ -1968,7 +2066,8 @@ impl Render for SettingsScreen {
             // Text fields move focus themselves and stop propagation; this
             // covers Tab from the pills, tabs, and buttons that are tab stops.
             // An open dropdown keeps the keyboard, so Tab never pulls focus
-            // out from under it.
+            // out from under it. Escape without Application Vim puts away
+            // what Appearance's Theme row has open, as Vim's Escape does.
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 let plain = !event.keystroke.modifiers.control
                     && !event.keystroke.modifiers.alt
@@ -1979,6 +2078,11 @@ impl Render for SettingsScreen {
                     } else {
                         window.focus_next(cx);
                     }
+                    cx.stop_propagation();
+                } else if !event.keystroke.modifiers.modified()
+                    && event.keystroke.key == "escape"
+                    && this.plain_escape(window, cx)
+                {
                     cx.stop_propagation();
                 }
             }))

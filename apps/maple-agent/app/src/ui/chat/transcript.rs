@@ -1208,6 +1208,18 @@ fn timestamp_label(item: &AgentTimelineItem, group: &SharedString, messages: &Me
 // let an image's intrinsic dimensions escape the transcript's measured row.
 pub(super) const ATTACHMENT_THUMBNAIL_SIZE: Pixels = px(72.);
 
+/// `bubble` worn as your message's bubble: its fill, line and text color.
+/// The transcript, a side question and the Appearance preview all wear this
+/// one, so none drifts from the others.
+pub(crate) fn user_bubble(bubble: Div) -> Div {
+    bubble
+        .rounded(theme::RADIUS_MD)
+        .bg(gpui::rgb(theme::bg_user_bubble()))
+        .border_1()
+        .border_color(gpui::rgb(theme::user_bubble_border()))
+        .text_color(gpui::rgb(theme::text_primary()))
+}
+
 /// The row of a user message's attachments, above its text. The message
 /// being sent draws the same row with the same pieces, so the real row
 /// changes nothing on screen when it takes over.
@@ -1466,7 +1478,7 @@ fn render_message(item: &AgentTimelineItem, revision: u64, transcript: &Transcri
             })
             .when(!text.trim().is_empty(), |message| {
                 message.child(
-                    typography::chat_reading(div())
+                    user_bubble(typography::chat_reading(div()))
                         .debug_selector({
                             let id = item.id.clone();
                             move || format!("message-bubble-{id}")
@@ -1474,11 +1486,6 @@ fn render_message(item: &AgentTimelineItem, revision: u64, transcript: &Transcri
                         .max_w(gpui::relative(0.75))
                         .px_4()
                         .py_2()
-                        .rounded(theme::RADIUS_MD)
-                        .bg(gpui::rgb(theme::bg_user_bubble()))
-                        .border_1()
-                        .border_color(gpui::rgb(theme::user_bubble_border()))
-                        .text_color(gpui::rgb(theme::text_primary()))
                         .child(rich_text::plain_paragraph(
                             display.clone(),
                             ordinal,

@@ -40,9 +40,11 @@ pub(super) struct BillingState {
     /// When a portal or checkout tab was opened. While recent, every return
     /// to the window refetches, since payment and webhooks take their time.
     pub(super) awaiting_browser: Option<std::time::Instant>,
-    /// How many status loads have been issued; lets tests observe a fetch
-    /// without depending on when the backend answers.
+    /// How many status loads have been issued, in order; tests observe a
+    /// fetch by it without depending on when the backend answers.
     pub(super) loads: u32,
+    /// The load whose status the page shows.
+    pub(super) status_from: u32,
     /// Status loads still waiting for an answer.
     pub(super) status_pending: u32,
     pub(super) credits: super::api_credits::CreditsState,
@@ -62,6 +64,7 @@ impl BillingState {
             notice: None,
             awaiting_browser: None,
             loads: 0,
+            status_from: 0,
             status_pending: 0,
             credits: super::api_credits::CreditsState::new(
                 application_vim_enabled,
@@ -115,32 +118,74 @@ pub(super) fn product_action(status: &BillingStatus, product: &Product) -> Produ
 }
 
 impl SettingsScreen {
+    /// The plan, the credit balance and the plans on sale.
     pub(super) fn load_billing(&mut self, cx: &mut Context<Self>) {
-        self.billing.loads = self.billing.loads.wrapping_add(1);
-        self.billing.status_pending += 1;
+        self.load_billing_status(cx);
         self.load_credit_balance(cx);
+        self.load_billing_products(cx);
+    }
+
+    /// The plan alone, for what only needs to know it (the Max finishes);
+    /// its answer reaches the themes and the Usage page as a full load's.
+    pub(super) fn load_billing_status(&mut self, cx: &mut Context<Self>) {
+        self.billing.loads = self.billing.loads.wrapping_add(1);
+        let load = self.billing.loads;
+        let asked = crate::billing::PlanReading::ask();
+        self.billing.status_pending += 1;
         let backend = self.backend.clone();
         let user_id = self.user_id.clone();
         self.call_presented(
-            async move { backend.call_presented("billing_status", (&user_id,)).await },
+            async move {
+                backend
+                    .call_presented::<BillingStatus>("billing_status", (&user_id,))
+                    .await
+            },
             cx,
-            |this, result, cx| {
-                this.billing.status_pending = this.billing.status_pending.saturating_sub(1);
-                let loaded = result.is_ok();
-                match result {
-                    Ok(status) => {
-                        this.billing.status = Some(status);
-                        this.billing.status_error = None;
-                    }
-                    Err(message) => this.billing.status_error = Some(message.into()),
-                }
-                this.usage_status_loaded(loaded, cx);
-                if this.settings.application_vim_enabled {
-                    this.reconcile_application_vim_target();
-                }
-                cx.notify();
+            move |this, result, cx| {
+                this.take_billing_status(load, asked, result.map_err(Into::into), cx);
             },
         );
+    }
+
+    /// A status load's answer. The page shows the newest status that came
+    /// back: a newer load's failure never hides the plan an older one read,
+    /// and an older answer never replaces a newer one's; only the newest
+    /// load's failure is shown. Every answer reaches the themes, which order
+    /// plans by request, so a click waiting on the plan always settles.
+    pub(super) fn take_billing_status(
+        &mut self,
+        load: u32,
+        asked: u64,
+        result: Result<BillingStatus, UiText>,
+        cx: &mut Context<Self>,
+    ) {
+        self.billing.status_pending = self.billing.status_pending.saturating_sub(1);
+        let loaded = result.is_ok();
+        let tier = result.as_ref().ok().and_then(|status| status.known_tier());
+        let shown = match result {
+            Ok(status) if load > self.billing.status_from => {
+                self.billing.status = Some(status);
+                self.billing.status_error = None;
+                self.billing.status_from = load;
+                true
+            }
+            Err(message) if load == self.billing.loads => {
+                self.billing.status_error = Some(message);
+                true
+            }
+            _ => false,
+        };
+        if shown {
+            self.usage_status_loaded(loaded, cx);
+        }
+        self.take_plan_answer(crate::billing::PlanReading { tier, asked }, cx);
+        if self.settings.application_vim_enabled {
+            self.reconcile_application_vim_target();
+        }
+        cx.notify();
+    }
+
+    fn load_billing_products(&self, cx: &mut Context<Self>) {
         let backend = self.backend.clone();
         self.call_presented(
             async move {

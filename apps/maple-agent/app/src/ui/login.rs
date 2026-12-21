@@ -830,7 +830,7 @@ mod tests {
     /// While a sign-in runs, the password, guest and OAuth-paste forms draw
     /// their submit as the shared neutral busy pill with a body-text label,
     /// at rest, under the pointer and while pressed. With the accent's
-    /// foreground it was unreadable.
+    /// foreground (dark in Dracula) it was unreadable.
     #[gpui::test]
     fn busy_submit_is_a_readable_neutral_pill_in_every_form(cx: &mut TestAppContext) {
         use gpui::{Modifiers, MouseButton};
@@ -850,7 +850,12 @@ mod tests {
             screen: screen.clone(),
         });
         cx.simulate_resize(size(px(900.), px(700.)));
-        for preference in [theme::Preference::Light, theme::Preference::Dark] {
+        for preference in [
+            theme::Preference::Finish(theme::Finish::Titanium),
+            theme::Preference::Finish(theme::Finish::Carbon),
+            theme::Preference::Finish(theme::Finish::Dracula),
+            theme::Preference::Finish(theme::Finish::Enamel),
+        ] {
             cx.update(|_window, app| theme::apply_preference(preference, app));
             for (form, selector) in [
                 ("password", "login-submit"),

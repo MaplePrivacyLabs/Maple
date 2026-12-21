@@ -97,6 +97,14 @@ pub const PANEL: Token = Token {
     easing: ease_out_cubic,
     settle: Duration::from_millis(320),
 };
+/// The whole palette changing: a look or finish chosen in Settings. Every
+/// color eases from the one on screen, so the new palette arrives in one
+/// motion. Its `settle` is unused: a fade restarts from the colors on screen.
+pub const RECOLOR: Token = Token {
+    duration: Duration::from_millis(240),
+    easing: ease_out_cubic,
+    settle: Duration::from_millis(320),
+};
 
 /// How every spring is damped. At 1 a spring is the fastest that does not
 /// overshoot from rest; below 1 it overshoots and comes back, above 1 it
@@ -743,8 +751,8 @@ impl Element for GlideFrom {
 /// An element rebuilt each frame from a value that eases toward `target`
 /// and retargets from wherever it is. The value lives in element state
 /// under `id`, so render code needs no view state. It starts at `target`,
-/// so nothing animates on mount. `build` runs at layout time; keep it
-/// cheap.
+/// so nothing animates on mount, unless [`Animated::entering_from`] says
+/// otherwise. `build` runs at layout time; keep it cheap.
 pub fn animated(
     id: impl Into<ElementId>,
     target: f32,
@@ -755,6 +763,8 @@ pub fn animated(
         id: id.into(),
         target,
         token,
+        entering_from: None,
+        tolerance: TOLERANCE,
         build: Box::new(build),
     }
 }
@@ -763,7 +773,27 @@ pub struct Animated {
     id: ElementId,
     target: f32,
     token: Token,
+    entering_from: Option<f32>,
+    tolerance: f32,
     build: Box<dyn Fn(f32) -> AnyElement>,
+}
+
+impl Animated {
+    /// Arrive from `value` when first laid out instead of starting at the
+    /// target, as a meter that fills as it appears.
+    pub fn entering_from(mut self, value: f32) -> Self {
+        self.entering_from = Some(value);
+        self
+    }
+
+    /// How near the target counts as there, for a value outside `[0, 1]`:
+    /// a count settles within the step its figures show, where the default
+    /// would wait out a thousandth of one. The latest one applies, so a
+    /// retarget can bring a tolerance of its own.
+    pub fn tolerance(mut self, tolerance: f32) -> Self {
+        self.tolerance = tolerance;
+        self
+    }
 }
 
 // Keyed apart from other element state that may share the id.
@@ -793,7 +823,10 @@ impl Element for Animated {
         let (value, moving) = window.with_element_state(
             id.expect("animated elements have an id"),
             |state: Option<AnimatedValue>, _| {
-                let mut state = state.unwrap_or_else(|| AnimatedValue(Tween::new(self.target)));
+                let mut state = state.unwrap_or_else(|| {
+                    AnimatedValue(Tween::new(self.entering_from.unwrap_or(self.target)))
+                });
+                state.0.tolerance = self.tolerance;
                 let frame = state.0.step(self.target, self.token, now, reduced);
                 (frame, state)
             },
@@ -896,12 +929,14 @@ pub fn chevron(id: impl Into<ElementId>, open: bool, size: Pixels, color: u32) -
 /// glides instead of jumping. It folds away the same way, turns back from
 /// the height on screen, and settles at once under reduced motion. Nothing
 /// animates on mount. Keep passing the content while it folds; once folded
-/// it draws nothing. `id` must be stable across frames.
+/// it draws nothing. `id` must be stable across frames. Content that costs
+/// something to build takes a [`Presence`], so it is built only while seen.
 pub fn unfold(id: impl Into<ElementId>, open: bool, content: impl IntoElement) -> Unfold {
     Unfold {
         id: id.into(),
         open,
         content: Some(content.into_any_element()),
+        presence: None,
     }
 }
 
@@ -909,6 +944,37 @@ pub struct Unfold {
     id: ElementId,
     open: bool,
     content: Option<AnyElement>,
+    presence: Option<Presence>,
+}
+
+impl Unfold {
+    /// Report to `presence` whether the content is still on screen, so the
+    /// view can stop building it once it has folded away.
+    pub fn presence(mut self, presence: &Presence) -> Self {
+        self.presence = Some(presence.clone());
+        self
+    }
+}
+
+/// Whether an [`unfold`]'s content is on screen: open, or still folding
+/// away. A view keeps one beside the fold and builds the content only while
+/// [`Presence::shown`], so folded content costs nothing to render.
+#[derive(Clone, Default)]
+pub struct Presence(std::rc::Rc<std::cell::Cell<bool>>);
+
+impl Presence {
+    /// Whether the content of a fold that is `open` now needs building: it
+    /// is open, or it was on screen at the last layout and is folding away.
+    pub fn shown(&self, open: bool) -> bool {
+        open || self.0.get()
+    }
+
+    /// Forget the content was on screen, for a view that dropped it
+    /// without laying its fold out again (its parent folded first, or the
+    /// page went), so it is not built again until it opens.
+    pub fn clear(&self) {
+        self.0.set(false);
+    }
 }
 
 // How far open the content is, and its height when last laid out.
@@ -952,6 +1018,9 @@ impl Element for Unfold {
         );
         if moving {
             window.request_animation_frame();
+        }
+        if let Some(presence) = &self.presence {
+            presence.0.set(shown > 0. || moving);
         }
         let content = self
             .content
@@ -1140,6 +1209,7 @@ fn hover_background(
         highlighted: None,
         revealed: None,
         instant: false,
+        drawn_only: false,
         #[cfg(test)]
         observed: None,
         #[cfg(test)]
@@ -1156,6 +1226,8 @@ pub struct HoverBackground {
     highlighted: Option<bool>,
     revealed: Option<bool>,
     instant: bool,
+    /// Kept out of the accessibility tree: see [`HoverBackground::drawn_only`].
+    drawn_only: bool,
     #[cfg(test)]
     observed: Option<std::rc::Rc<RefCell<gpui::Fill>>>,
     #[cfg(test)]
@@ -1190,6 +1262,15 @@ impl HoverBackground {
     /// moved: arrow keys inside a menu must not trail behind.
     pub fn instant(mut self, instant: bool) -> Self {
         self.instant = instant;
+        self
+    }
+
+    /// Draw the control without its role, for one folding away: still on
+    /// screen, but no longer a control a screen reader can land on, and its
+    /// hover no longer tracked.
+    pub fn drawn_only(mut self) -> Self {
+        self.drawn_only = true;
+        self.highlighted = Some(false);
         self
     }
 
@@ -1233,6 +1314,9 @@ impl Element for HoverBackground {
         self.element.source_location()
     }
     fn a11y_role(&self) -> Option<gpui::accesskit::Role> {
+        if self.drawn_only {
+            return None;
+        }
         self.element.a11y_role()
     }
     fn write_a11y_info(&self, node: &mut gpui::accesskit::Node) {
@@ -1998,6 +2082,81 @@ mod primitive_tests {
         (host, cx, seen)
     }
 
+    struct Count {
+        target: f32,
+        seen: Rc<Cell<f32>>,
+    }
+
+    impl gpui::Render for Count {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            let seen = self.seen.clone();
+            animated("count", self.target, PANEL, move |value| {
+                seen.set(value);
+                div().size(px(10.)).into_any_element()
+            })
+            .entering_from(0.)
+            .tolerance(0.25)
+        }
+    }
+
+    /// A value can arrive from somewhere other than its target, as a meter
+    /// filling as it appears, and a count of whole units settles by a
+    /// tolerance of its own instead of a thousandth of one.
+    #[gpui::test]
+    fn animated_values_can_enter_from_elsewhere_and_count_whole_units(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let start = Instant::now();
+        set_test_now(Some(start));
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let seen = Rc::new(Cell::new(-1.));
+        let (count, cx) = cx.add_window_view(|_, _| Count {
+            target: 10_000.,
+            seen: seen.clone(),
+        });
+        cx.run_until_parked();
+        assert_eq!(seen.get(), 0., "it enters from where it was told to");
+
+        let draw = |at: Instant, target: f32, cx: &mut VisualTestContext| {
+            set_test_now(Some(at));
+            count.update(cx, |count, cx| {
+                count.target = target;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        draw(start + PANEL.settle / 2, 10_000., cx);
+        let entering = seen.get();
+        assert!(
+            entering > 5_000. && entering < 10_000.,
+            "on its way in: {entering}"
+        );
+        draw(start + PANEL.settle * 3, 10_000., cx);
+        assert_eq!(seen.get(), 10_000.);
+
+        let later = start + PANEL.settle * 3;
+        draw(later, 100_000., cx);
+        draw(later + PANEL.settle / 2, 100_000., cx);
+        let counting = seen.get();
+        assert!(
+            counting > 10_000. && counting < 100_000.,
+            "counts up from the value on screen: {counting}"
+        );
+        draw(later + PANEL.settle * 3, 100_000., cx);
+        assert_eq!(seen.get(), 100_000.);
+        // The frame requested while it moved still runs once.
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|window, cx| window.simulate_next_frame(cx)),
+            0,
+            "a settled count asks for no frames"
+        );
+        set_test_now(None);
+    }
+
     #[gpui::test]
     fn animated_values_start_at_rest_reverse_from_the_screen_and_settle(
         cx: &mut gpui::TestAppContext,
@@ -2140,6 +2299,55 @@ mod primitive_tests {
         cx.update(|_, cx| cx.set_reduce_motion(true));
         draw(start + PANEL.settle * 2, true, cx);
         assert_eq!(top(cx) - rest, px(60.), "reduced motion opens at once");
+        set_test_now(None);
+    }
+
+    struct PresenceHost {
+        open: bool,
+        presence: Presence,
+    }
+
+    impl gpui::Render for PresenceHost {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(unfold("unfold", self.open, div().h(px(60.))).presence(&self.presence))
+        }
+    }
+
+    /// A fold's content is on screen while open and while it folds away,
+    /// and gone once the fold settles, so a view stops building it then;
+    /// a view that drops the fold itself clears it at once.
+    #[gpui::test]
+    fn presence_lasts_until_the_fold_settles(cx: &mut gpui::TestAppContext) {
+        let start = Instant::now();
+        set_test_now(Some(start));
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let presence = Presence::default();
+        let (host, cx) = cx.add_window_view(|_, _| PresenceHost {
+            open: true,
+            presence: presence.clone(),
+        });
+        cx.run_until_parked();
+        assert!(presence.shown(false), "open, it is on screen");
+        let draw = |at: Instant, open: bool, cx: &mut VisualTestContext| {
+            set_test_now(Some(at));
+            host.update(cx, |host, cx| {
+                host.open = open;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        draw(start + PANEL.settle / 4, false, cx);
+        assert!(presence.shown(false), "folding, it is still on screen");
+        draw(start + PANEL.settle * 3, false, cx);
+        assert!(!presence.shown(false), "folded, it is gone");
+        assert!(presence.shown(true), "opening builds it again");
+
+        draw(start + PANEL.settle * 3, true, cx);
+        assert!(presence.shown(false));
+        presence.clear();
+        assert!(!presence.shown(false), "cleared, it is gone at once");
         set_test_now(None);
     }
 }

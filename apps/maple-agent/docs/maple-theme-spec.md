@@ -220,14 +220,98 @@ SF Mono, Menlo, Consolas.
 - The coral `#FF9771` is the same in both themes. Only the "on primary" text
   changes (`#0A0A0A` dark, `#FFFFFF` light).
 
-## 12. Themes
+## 12. Standard looks and Maple Finishes
+
+Settings → Appearance shows the current theme, a small swatch of its material
+and its name, with Change beside it. Change unfolds every look as one Theme
+grid under it and becomes Done, which folds the grid away again; so does
+leaving the page, and Escape once any details are put away. The grid has
+four tiles to a row: the looks everyone has (Auto, which follows the OS,
+Cloud and Graphite) beside Mecha; Carbon, Titanium, Dracula and Patina, also
+on every plan; and Steel and Olive, with Max and higher, beside Enamel and
+Gilded, earned by use. Titanium and Mecha are light;
+the other finishes are dark. Each tile is a miniature window in the
+look's own colors floating on its material (`app/assets/themes/`), with the
+name under it. The materials are one family, generated together by the design
+artifacts' `make_theme_images.py`: layered
+plates of each look's material under one sweeping curve and one soft light
+from the upper left, so they read as a set and every one stays legible at
+the Theme row's swatch size. A tile the account does not hold shows a lock and what it
+takes (Max, or the credits to use, as in 10M credits), and an earned one
+a bar under its window with the credits used toward it. Arrow keys move
+through the grid: Left and Right in reading order, Up and Down within the
+column, all wrapping.
+
+The earned finishes unlock once the account has used $10,000 and $21,000 of
+credits. Settings never shows the dollar goal; it converts it with billing's
+`credits_per_usd` from `GET /v1/maple/usage/prices` (10,000,000 and
+21,000,000 credits at today's rate) and compares it
+with the credits used, the sum of every month `GET /v1/maple/usage` returns
+across Maple apps, API keys and both pools, as the Usage page adds its months
+up. Both are fetched once on arriving at Appearance (the rate only if the
+Usage page has not already read it);
+nothing is fixed in the app but the dollar goals. Settings reads the plan from
+Billing and never grants a finish itself. Locks stay hidden until the answer
+for that finish arrives; a finish chosen before then waits for it, and if the
+read failed, asks again for only what is missing (the plan alone, or the rate
+or credits used). Failing again lets the choice go and says so under the grid
+until a reading succeeds. Choosing a locked finish unfolds how to get it under
+the grid. The details stay open when the same tile is chosen again, and fold
+away after a click off the grid and the details, Escape (which puts them away
+before it folds the grid), Done, or a reading that shows the account holds the
+finish; keyboard focus on Upgrade then goes back to the finish's tile. Choosing a locked plan finish
+also previews it: it is worn without saving while its details are open, with
+Upgrade the only control. Folding them, another choice or leaving Settings
+puts the saved theme back. Earned finishes are never previewed; their details
+show the credits used toward them instead. Moving between two earned finishes
+keeps that meter in place: the bar eases to the new share as the goal counts
+to the new one, and the figures hold the width of the longest goal, so nothing
+beside them shifts. Debug builds read `MAPLE_DEBUG_FINISHES` (for example
+`plan=free,credits=720000`) to show locked and earned states on any account,
+`MAPLE_DEBUG_OPEN_SETTINGS=appearance` to open Settings on that page at
+launch (`themes` opens its grid too), and `MAPLE_DEBUG_THEME` (a saved ID such as `gilded`) to wear a look
+once the chat is up without saving it.
+
+Settings has no accent choice; each finish comes with its own. Carbon and
+Steel draw Maple orange bright with an ink label (`#F67D57`), and Titanium's
+light metal a deeper step of it with a white label (`#D2522A`). The rest keep
+accents of their own: cobalt (`#2346D1`, beside Mecha's red send plate),
+Dracula purple (`#BD93F9`), bone (`#E2D9BC`), verdigris (`#56C2A2`), lapis
+blue (`#78B4EF` with an ink label) and antique gold (`#D8BC78` with an ink mark, filled `#C4A15A`
+with an ink label). Gilded is black and gold: brushed black metal behind the
+sidebars, lit from above, warm blacks (`#0D0B08`) with ivory reading text
+(`#F1E6CC`) and gold type, brushed antique gold set into your messages and
+the selected task under ink, gold keys edged in dark bronze, a composer
+framed in a gold hairline, and a struck gold coin to send. Its tile shows
+the black miniature window on the same brushed gold. Titanium is satin
+titanium: cool silver surfaces (`#EBEDEF`) with graphite type, brushed
+titanium behind the sidebars, the selected task a darker machined strip set
+into it, a recessed composer and code blocks, and Maple orange controls.
+Enamel is lapis enamel: deep blue surfaces (`#111A34`) with porcelain type,
+glazed blue enamel behind the sidebars with a narrow reflection along its
+left edge, the composer's chips raised as enamel caps with a pale rim, a pale
+blue send key and status marks lit as small lamps.
+Each tile's miniature window shows the look's own send button. Dracula is the editor theme from
+draculatheme.com, as #1653 first drew it. The saved `theme` setting is the
+choice's stable ID: `system`, `light` and `dark` for the standard looks, which
+are the values earlier versions saved, and a finish's ID (`mecha`, `dracula`,
+`carbon`, `titanium`, `steel`, `olive`, `patina`, `enamel`, `gilded`). An
+unknown ID, such as a finish from a newer version, draws as Standard Maple and
+stays saved until the user picks another look.
+
+A choice made in Settings goes through `theme::transition_to`: the new palette
+is active at once, but every color on screen eases to it over the `RECOLOR`
+motion token (240 ms), mixed in Oklab, once per frame. A second choice mid-way
+starts from the colors on screen; the same choice again, as Back re-applying
+the theme just chosen, lets the fade finish. Reduced motion switches at once,
+and turned on mid-fade lands the fade on the next frame.
 
 `app/src/ui/theme.rs` resolves the choice to one complete palette by identity.
 Every top-level window (main window, quit prompt, native dialogs, startup
 error) calls `theme::sync_window` first in render and on OS appearance changes,
-and the Linux portal update calls `theme::sync`, so a theme switch, or an OS
-change while only a dialog is open, repaints every window.
-`text_roles_read_on_every_surface` and
+and the Linux portal update calls `theme::sync`, so a switch between two dark
+finishes, or an OS change while only a dialog is open, repaints every window.
+Each finish palette lists every role. `text_roles_read_on_every_surface` and
 `rendered_pairs_meet_their_floors` pin the pairs the app actually draws: 4.5:1
 for body text and labels; 3:1 for the status and link colors, which carry
 short labels, and for marks, knobs and focus rings. Error and success fills take
@@ -245,8 +329,11 @@ is maple-900. The pairs cover those states too: a pressed chip or menu row
 draws its quieter text (the effort word, a note) in secondary text on the
 selected fill, where muted text falls short; a selected row's project line
 takes the title's ink while hovered; a failed task's mark takes
-`sidebar_failed`. The stock palettes predate these checks; their known
-shortfalls are listed in the test rather than changed. Fixed themes set the native window appearance to their
+`sidebar_failed`, which only Dracula lightens for its selected row. The Theme
+grid's selected ring and the earned meter's fill use `accent_ink`, which holds
+3:1 on the card and the track. The stock palettes predate these checks; their
+known shortfalls, all in controls that predate the finishes, are listed in the
+test rather than changed. Fixed themes set the native window appearance to their
 lightness. Translucent overlays, shadows and monochrome marks still choose
 black or white from `theme::is_light()`; the usage chart's series colors keep
 their validated light and dark sets, while its gridlines follow the palette.

@@ -129,7 +129,9 @@ impl SettingsScreen {
 
     pub(super) fn render_appearance(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let theme_rows = vec![
-            self.theme_selector_row(cx).into_any_element(),
+            // Every look and finish in one grid; the details of a locked
+            // finish unfold inside it.
+            self.theme_row(cx).into_any_element(),
             self.application_target(
                 || SettingsTarget::Appearance(AppearanceTarget::ReduceMotion),
                 localized_toggle_row(
@@ -212,140 +214,33 @@ impl SettingsScreen {
             .child(widgets::card_stack(transcript_rows))
     }
 
-    fn theme_selector_row(&self, cx: &mut Context<Self>) -> Div {
-        // Tab stops after the sidebar filter (0); one slot per pill so Tab
-        // walks System → Dark → Light in order.
-        const THEME_TAB_INDEX: isize = 1;
-        let options = [
-            (theme::Preference::System, "system"),
-            (theme::Preference::Dark, "dark"),
-            (theme::Preference::Light, "light"),
-        ];
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_4()
-            .child(setting_copy(
-                tr("settings-appearance"),
-                tr("settings-appearance-description"),
-            ))
-            .child(
-                div()
-                    .id("setting-value-appearance")
-                    .role(gpui::Role::TabList)
-                    .aria_label(tr("settings-appearance"))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_1()
-                    .p_1()
-                    .rounded_full()
-                    .bg(gpui::rgb(theme::bg_input()))
-                    .border_1()
-                    .border_color(gpui::rgb(theme::border_subtle()))
-                    .children(options.into_iter().zip(THEME_TAB_INDEX..).map(
-                        |((preference, slug), tab_index)| {
-                            let active = self.theme == preference;
-                            let swatch = match preference {
-                                theme::Preference::System => div()
-                                    .size(px(12.))
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(gpui::rgb(theme::border()))
-                                    .overflow_hidden()
-                                    .flex()
-                                    .child(div().w_1_2().h_full().bg(gpui::rgb(0x18181c)))
-                                    .child(div().w_1_2().h_full().bg(gpui::rgb(0xffffff))),
-                                theme::Preference::Dark => div()
-                                    .size(px(12.))
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(gpui::rgb(theme::border()))
-                                    .bg(gpui::rgb(0x18181c)),
-                                theme::Preference::Light => div()
-                                    .size(px(12.))
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(gpui::rgb(theme::border()))
-                                    .bg(gpui::rgb(0xffffff)),
-                            };
-                            let pill = div()
-                                .id(gpui::SharedString::from(format!(
-                                    "setting-appearance-{slug}"
-                                )))
-                                .debug_selector(move || format!("setting-appearance-{slug}"))
-                                .role(gpui::Role::Tab)
-                                .aria_label(theme_label(preference))
-                                .aria_selected(active)
-                                .tab_index(tab_index)
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .px_3()
-                                .py_1()
-                                .rounded_full()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .bg(gpui::rgb(if active {
-                                    theme::bg_default_button()
-                                } else {
-                                    theme::bg_input()
-                                }))
-                                .text_color(gpui::rgb(if active {
-                                    theme::text_on_default_button()
-                                } else {
-                                    theme::text_secondary()
-                                }))
-                                .when(!active, |el| {
-                                    el.hover(|style| {
-                                        style
-                                            .text_color(gpui::rgb(theme::text_primary()))
-                                            .cursor_pointer()
-                                    })
-                                })
-                                .when(active, |el| el.hover(|style| style.cursor_pointer()))
-                                // The selected pill keeps its fill under the
-                                // pointer.
-                                .hover_bg(gpui::rgb(if active {
-                                    theme::bg_default_button()
-                                } else {
-                                    theme::bg_sidebar_row_hover()
-                                }))
-                                .focus_visible(widgets::focus_ring)
-                                .on_click(cx.listener(move |this, _event, _window, cx| {
-                                    this.choose_theme(preference, cx);
-                                }))
-                                .on_key_down(cx.listener(
-                                    move |this, event: &gpui::KeyDownEvent, _, cx| {
-                                        if activates(event) {
-                                            cx.stop_propagation();
-                                            this.choose_theme(preference, cx);
-                                        }
-                                    },
-                                ))
-                                .child(swatch)
-                                .child(theme_label(preference));
-                            self.application_target(
-                                || SettingsTarget::Appearance(AppearanceTarget::Theme(preference)),
-                                pill,
-                            )
-                        },
-                    )),
-            )
+    /// " · System · 15 px" beside the sample's caption, formatted when the
+    /// face, the size or the language changes rather than every frame.
+    pub(super) fn chat_font_summary(&self) -> gpui::SharedString {
+        let family = crate::ui::typography::ChatFontFamily::parse(&self.settings.chat_font_family);
+        let size = crate::ui::typography::clamp_chat_font_size(self.settings.chat_font_size);
+        if let Some((_, _, summary)) = self
+            .chat_font_summary
+            .borrow()
+            .as_ref()
+            .filter(|(face, points, _)| *face == family && *points == size)
+        {
+            return summary.clone();
+        }
+        let summary = gpui::SharedString::from(format!(" · {} · {size} px", font_label(family)));
+        *self.chat_font_summary.borrow_mut() = Some((family, size, summary.clone()));
+        summary
     }
 
     fn chat_appearance_preview(&self) -> Div {
-        let family = crate::ui::typography::ChatFontFamily::parse(&self.settings.chat_font_family);
-        let size = crate::ui::typography::clamp_chat_font_size(self.settings.chat_font_size);
-        let speaker = |name: gpui::SharedString, color: u32| {
+        // The sample is read as it shows: who speaks, and what they say.
+        let speaker = |id: &'static str, name: gpui::SharedString, color: u32| {
             div()
                 .text_xs()
                 .font_family(crate::assets::FONT_BODY)
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(gpui::rgb(color))
-                .child(name)
+                .child(gpui::text!(id = id, name))
         };
         // Muted text falls short on the bubble's fill, so your name is
         // secondary.
@@ -365,8 +260,8 @@ impl SettingsScreen {
                     .text_color(gpui::rgb(theme::text_muted()))
                     .flex()
                     .flex_wrap()
-                    .child(tr("settings-preview"))
-                    .child(format!(" · {} · {size} px", font_label(family))),
+                    .child(gpui::text!(tr("settings-preview")))
+                    .child(gpui::text!(self.chat_font_summary())),
             )
             .child(
                 div()
@@ -392,31 +287,33 @@ impl SettingsScreen {
                             .gap_1()
                             .text_color(gpui::rgb(theme::text_primary()))
                             .child(speaker(
+                                "settings-preview-assistant",
                                 tr("settings-preview-assistant"),
                                 theme::text_muted(),
                             ))
-                            .child(tr("settings-preview-text"))
+                            .child(gpui::text!(tr("settings-preview-text")))
                             .child(
                                 div()
                                     .font_weight(crate::ui::typography::emphasis_weight())
-                                    .child(tr("settings-preview-bold")),
+                                    .child(gpui::text!(tr("settings-preview-bold"))),
                             ),
                     )
                     .child(
                         div().w_full().flex().justify_end().child(
-                            crate::ui::typography::chat_reading(div())
-                                .px_3()
-                                .py_2()
-                                .rounded(theme::RADIUS_MD)
-                                .bg(gpui::rgb(theme::bg_user_bubble()))
-                                .border_1()
-                                .border_color(gpui::rgb(theme::user_bubble_border()))
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .text_color(gpui::rgb(theme::text_primary()))
-                                .child(speaker(tr("settings-preview-you"), your_name))
-                                .child(tr("settings-preview-reply")),
+                            crate::ui::chat::user_bubble(
+                                crate::ui::typography::chat_reading(div()),
+                            )
+                            .px_3()
+                            .py_2()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(speaker(
+                                "settings-preview-you",
+                                tr("settings-preview-you"),
+                                your_name,
+                            ))
+                            .child(gpui::text!(tr("settings-preview-reply"))),
                         ),
                     ),
             )
@@ -447,10 +344,12 @@ fn localized_toggle_row(
 pub(super) fn theme_label(value: theme::Preference) -> gpui::SharedString {
     match value {
         theme::Preference::System => tr("settings-theme-label-system"),
-        theme::Preference::Dark => tr("settings-theme-label-dark"),
         theme::Preference::Light => tr("settings-theme-label-light"),
+        theme::Preference::Dark => tr("settings-theme-label-dark"),
+        theme::Preference::Finish(finish) => super::finishes::finish_label(finish),
     }
 }
+
 pub(super) fn font_label(value: crate::ui::typography::ChatFontFamily) -> gpui::SharedString {
     match value {
         crate::ui::typography::ChatFontFamily::System => tr("settings-font-label-system"),
