@@ -3631,9 +3631,13 @@ mod tests {
             );
         };
 
-        // Open active dedicated 1214 replica (i02): Free and Paid both fall back to 1017.
+        // Open both active dedicated 1214 HA replicas (i02 + i04): Free and Paid both fall back to 1017.
         open_route(
             ProviderId::Maple(MapleInstanceId::I02),
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+        );
+        open_route(
+            ProviderId::Maple(MapleInstanceId::I04),
             DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
         );
         for plan in [ModelPlan::Free, ModelPlan::Paid] {

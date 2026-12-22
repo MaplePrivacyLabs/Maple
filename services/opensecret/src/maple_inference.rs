@@ -90,8 +90,8 @@ const I02_ENDPOINT: MapleEndpoint = MapleEndpoint {
     staged_releases: &[],
 };
 // i03 (`titanium-5`) serves hardened Gen-2 single-use `deepseek-v4-1-flash-1214-uncensored`
-// (`v0.1.1`) while i04 (`titanium-5`, `v0.1.0`) drains for Stage D zero-downtime
-// cross-host HA cutover (`i02` + `i04` on Stock 1214 `v0.3.0`).
+// (`v0.1.1`) and i04 (`titanium-5`) serves hardened Gen-2 single-use Stock
+// `deepseek-v4-1-flash-1214` (`v0.3.0`) in 50/50 cross-host HA with i02 (`titanium-7`).
 const I03_ENDPOINT: MapleEndpoint = MapleEndpoint {
     instance: MapleInstanceId::I03,
     host: "i03.tfinf.maple.ai",
@@ -557,16 +557,16 @@ const I03_CURRENT_RELEASE: ReleasePin = ReleasePin::EmbeddedConfigV3 {
     snp_launch: "12d98a61423b818fe31df99ebc4b952a235e087e0c0d8bf3febb7a0aaa9b37b722589f7ac060b9d140236963553680a4",
 };
 
-// Draining `v0.1.0` 4x B300 DEP4 release on i04 (`titanium-5`). Retained during
-// Stage C2 while `deepseek-v4-1-flash-1214-uncensored` shifts to patched i03
-// (`v0.1.1`); i04 will move to Stock 1214 `v0.3.0` in Stage D for 50/50
-// cross-host HA (`i02` + `i04`).
+// Hardened Gen-2 single-use 4x B300 DEP4 (`TP1+DP4+EP4`) release on i04
+// (`titanium-5`), matching i02 (`titanium-7`) for 50/50 cross-host HA serving
+// `deepseek-ai/DeepSeek-V4.1-Flash-1214` as `deepseek-v4-1-flash-1214`
+// (`MaplePrivacyLabs/inference-deepseek@v0.3.0`, `cvm-version: 0.15.9+gpu`).
 const I04_CURRENT_RELEASE: ReleasePin = ReleasePin::EmbeddedConfigV3 {
-    name: "/mapleprivacylabs/inference-deepseek-1214-uncensored/v0.1.0",
+    name: "/mapleprivacylabs/inference-deepseek/v0.3.0",
     canonical_config: include_bytes!(
-        "maple_inference_configs/inference-deepseek-1214-uncensored-v0.1.0.canonical.json"
+        "maple_inference_configs/inference-deepseek-v0.3.0.canonical.json"
     ),
-    config_digest: "2c0e5be7128f29c4d3a815e9f934e74a80e6e231c6f03a9af5da114862848255",
+    config_digest: "238c671f3ec59191e58d90254b0aaff073fe8a0fe0631ee642eade74718482e2",
     runtime_repo: "tinfoilsh/cvmimage",
     runtime_tag: "v0.15.9",
     runtime_digest: "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
@@ -1367,12 +1367,14 @@ mod tests {
         assert!(!approves(&i01_policy, &I03_CURRENT_RELEASE));
         assert!(!approves(&i01_policy, &I04_CURRENT_RELEASE));
 
+        // i02 (titanium-7) and i04 (titanium-5) are cross-host HA replicas
+        // running the identical signed inference-deepseek@v0.3.0 artifact.
         let i02_policy = policy_for(endpoint(MapleInstanceId::I02));
         assert_eq!(i02_policy.approved.len(), 1);
         assert!(approves(&i02_policy, &I02_CURRENT_RELEASE));
+        assert!(approves(&i02_policy, &I04_CURRENT_RELEASE));
         assert!(!approves(&i02_policy, &I01_CURRENT_RELEASE));
         assert!(!approves(&i02_policy, &I03_CURRENT_RELEASE));
-        assert!(!approves(&i02_policy, &I04_CURRENT_RELEASE));
 
         let i03_policy = policy_for(endpoint(MapleInstanceId::I03));
         assert_eq!(i03_policy.approved.len(), 1);
@@ -1384,9 +1386,9 @@ mod tests {
         let i04_policy = policy_for(endpoint(MapleInstanceId::I04));
         assert_eq!(i04_policy.approved.len(), 1);
         assert!(approves(&i04_policy, &I04_CURRENT_RELEASE));
+        assert!(approves(&i04_policy, &I02_CURRENT_RELEASE));
         assert!(!approves(&i04_policy, &I03_CURRENT_RELEASE));
         assert!(!approves(&i04_policy, &I01_CURRENT_RELEASE));
-        assert!(!approves(&i04_policy, &I02_CURRENT_RELEASE));
 
         const RETIRED_ERGO_RELEASE: ReleasePin = ReleasePin::LegacyV2 {
             repo: "MaplePrivacyLabs/inference-ergo",
@@ -2133,7 +2135,10 @@ mod tests {
         assert!(policy.repos().is_empty());
         assert!(!approves(&policy, &I01_CURRENT_RELEASE));
         assert!(!approves(&policy, &I03_CURRENT_RELEASE));
-        assert!(!approves(&policy, &I04_CURRENT_RELEASE));
+        assert!(approves(&policy, &I04_CURRENT_RELEASE));
+        let i04_ep = endpoint(MapleInstanceId::I04);
+        assert_eq!(i04_ep.dp_ranks, Some(4));
+        assert_eq!(policy_for(i04_ep), policy);
     }
 
     #[test]
@@ -2225,6 +2230,7 @@ mod tests {
                     "6a8e906bc31caaccf5b6bbe84dec99c7213ec1d77aa360df464d531744590ac2",
                     "125582e8bae4fb92151672292d0450e7c408051e5544d7bede54e958935a9959",
                     "64f6dac80d8f27e5b04876dcd3efb4176de5eb38761ae6230cc030e12d004b02",
+                    "2c0e5be7128f29c4d3a815e9f934e74a80e6e231c6f03a9af5da114862848255",
                 ] {
                     assert_ne!(digest, retired_digest);
                 }
