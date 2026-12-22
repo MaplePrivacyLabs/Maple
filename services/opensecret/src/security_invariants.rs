@@ -2890,3 +2890,39 @@ fn storage_and_upstream_oom_bounds_invariants() {
     assert!(system_one_source.contains("bytes_limited(MAX_SYSTEM_ONE_RESPONSE_BYTES)"));
     assert!(system_one_source.contains("bytes_limited(MAX_SYSTEM_ONE_CALIBRATION_RESPONSE_BYTES)"));
 }
+
+#[test]
+fn enclave_entropy_hardening_invariants() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let encrypt_source = fs::read_to_string(manifest_dir.join("src/encrypt.rs"))
+        .expect("encrypt.rs should be readable");
+    let jwt_source =
+        fs::read_to_string(manifest_dir.join("src/jwt.rs")).expect("jwt.rs should be readable");
+    let main_source =
+        fs::read_to_string(manifest_dir.join("src/main.rs")).expect("main.rs should be readable");
+
+    // H-12: request-path entropy generation never panics via `.expect(` and
+    // never spawns per-request `kmstool_enclave_cli` subprocesses.
+    let gen_random_body =
+        extract_function_body(&encrypt_source, "pub async fn generate_random_enclave<");
+    assert!(!gen_random_body.contains(".expect("));
+    assert!(!gen_random_body.contains("kmstool_enclave_cli"));
+    assert!(!gen_random_body.contains("generate_random_bytes_from_enclave"));
+
+    let gen_jwt_body = extract_function_body(&jwt_source, "pub async fn generate_jwt_secret(");
+    assert!(!gen_jwt_body.contains(".expect("));
+    assert!(!gen_jwt_body.contains("generate_random_bytes_from_enclave"));
+
+    // Boot-time KMS helper enforces concurrency, timeout, and kill_on_drop.
+    let kmstool_genrandom_body = extract_function_body(
+        &encrypt_source,
+        "pub async fn generate_random_bytes_from_enclave(",
+    );
+    assert!(kmstool_genrandom_body.contains("KMSTOOL_GENRANDOM_SEMAPHORE"));
+    assert!(kmstool_genrandom_body.contains("tokio::time::timeout_at("));
+    assert!(kmstool_genrandom_body.contains(".kill_on_drop(true)"));
+
+    // Non-local boot performs mandatory NSM seeding and one-shot KMS mixing.
+    assert!(main_source.contains("init_enclave_rng_from_nsm()"));
+    assert!(main_source.contains("seed_enclave_rng_from_kms("));
+}
