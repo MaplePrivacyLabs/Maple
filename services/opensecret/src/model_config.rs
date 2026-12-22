@@ -1202,7 +1202,8 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
         GEMMA4_RESPONSES_MODEL_CONFIG,
     )
     .with_reasoning(GEMMA4_REASONING)
-    .in_group(ModelGroup::Fast),
+    .in_group(ModelGroup::Fast)
+    .unavailable_in_agent(),
     ModelConfigEntry::new(
         GLM_5_3_FLASH_MODEL_ID,
         "GLM-5.3 Flash",
@@ -2116,7 +2117,8 @@ mod tests {
 
     #[test]
     fn test_catalog_says_which_models_maple_work_offers() {
-        let not_in_agent = ["gpt-oss-120b", "llama3-3-70b"];
+        let not_in_agent = ["gpt-oss-120b", GEMMA4_31B_MODEL_ID, "llama3-3-70b"];
+        let paid_catalog_only = ["gpt-oss-120b", "llama3-3-70b"];
         for plan in [ModelPlan::Free, ModelPlan::Paid] {
             let catalog = model_catalog_response(plan);
             for model in catalog["data"].as_array().expect("catalog data") {
@@ -2127,10 +2129,12 @@ mod tests {
                     "{id}"
                 );
             }
-            // Paid Research keeps both; Free no longer offers them.
-            for id in not_in_agent {
+            // Paid Research keeps the paid-only models; Free no longer offers them.
+            for id in paid_catalog_only {
                 assert_eq!(has_model(&catalog, id), plan.is_paid(), "{id}");
             }
+            // Gemma 4 stays listed in Research on every plan while hidden from Maple Work.
+            assert!(has_model(&catalog, GEMMA4_31B_MODEL_ID));
         }
         let models = openai_models_response();
         for id in not_in_agent {
