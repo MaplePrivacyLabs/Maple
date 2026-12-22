@@ -96,8 +96,9 @@ use super::navigation::SidebarTarget;
 use super::{ChatScreen, section_label};
 use crate::backend::AgentBackend;
 use crate::settings::{SidebarGroup, SidebarItemKey, SidebarOrder, SidebarSort, SidebarView};
+use crate::ui::christmas::wordmark;
 use crate::ui::i18n::{MessageCache, UiText, tr, tr_args};
-use crate::ui::icons::{icon, wordmark};
+use crate::ui::icons::icon;
 use crate::ui::morph_text::morph_text;
 use crate::ui::motion;
 use crate::ui::popup::{Menu, MenuItem, Placement, Popup};
@@ -3307,19 +3308,6 @@ impl Sidebar {
                     })
                     .child(icon(name, px(16.), color))
                     .child(label)
-                    .when(!search, |row| {
-                        row.when_some(theme::christmas_trim(), |row, amount| {
-                            row.bg(gpui::Hsla::from(gpui::rgb(theme::CHRISTMAS_RIBBON))
-                                .opacity(amount))
-                                .child(div().flex_1())
-                                .child(
-                                    gpui::img("materials/christmas-letter.png")
-                                        .w(px(34.))
-                                        .h(px(24.))
-                                        .opacity(amount),
-                                )
-                        })
-                    })
                     .hover_bg(gpui::rgb(theme::bg_sidebar_row_hover()))
                     .into_any_element()
             }
@@ -4612,24 +4600,12 @@ impl Render for Sidebar {
             .when(!theme::sheet_worn(), |root| {
                 root.bg(gpui::rgb(theme::bg_sidebar()))
             })
+            .when(crate::ui::christmas::active(), |root| {
+                root.child(crate::ui::christmas::sidebar_snow())
+            })
             .child(titlebar::drag_region(
                 div()
                     .id("sidebar-top-row")
-                    .relative()
-                    .when_some(theme::christmas_trim(), |row, amount| {
-                        // The short title bar on Windows and Linux has no
-                        // traffic-light row. Keep the same aspect ratio.
-                        let height = titlebar::sidebar_row_top() + titlebar::SIDEBAR_ROW_HEIGHT;
-                        row.child(
-                            gpui::img("materials/christmas-bells.png")
-                                .absolute()
-                                .top_0()
-                                .right_0()
-                                .w(height * (136. / 64.))
-                                .h(height)
-                                .opacity(amount),
-                        )
-                    })
                     .flex()
                     .items_center()
                     .justify_between()

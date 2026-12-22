@@ -7,7 +7,7 @@
 //! palettes; the ten Maple finishes (`Mecha`, `Carbon`, `Titanium`,
 //! `Dracula`, `Patina`, `Steel`, `Olive`, `Enamel`, `Gilded`, `Christmas`) follow the same
 //! 60/30/10 hierarchy and automated WCAG contrast floors. Mecha, Titanium,
-//! Enamel, Christmas and Gilded also have materials (`materials.rs`). A choice
+//! Enamel and Gilded also have materials (`materials.rs`). A choice
 //! made on screen goes through [`transition_to`], which eases every color,
 //! and the material, from the one on screen.
 
@@ -23,7 +23,6 @@ use crate::ui::motion;
 mod materials;
 mod palettes;
 
-pub(crate) use materials::{CHRISTMAS_RIBBON, christmas_trim};
 pub use materials::{
     Face, Inlaid, Part, SendShape, WornInlay, WornKeys, bubble_inlay, bubble_text, chip_keys,
     chip_tint, chips_raised, coin, groove, inlay, lamp, pill_keys, plate, plate_pill, plated,
@@ -52,7 +51,7 @@ impl Appearance {
     }
 }
 
-/// Concrete resolved palette identity (12 distinct palettes).
+/// Concrete resolved palette identity (13 distinct palettes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PaletteId {
@@ -68,11 +67,12 @@ pub enum PaletteId {
     Enamel = 9,
     Gilded = 10,
     Christmas = 11,
+    ChristmasLight = 12,
 }
 
 impl PaletteId {
     #[cfg(test)]
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Dark,
         Self::Light,
         Self::Mecha,
@@ -85,6 +85,7 @@ impl PaletteId {
         Self::Enamel,
         Self::Gilded,
         Self::Christmas,
+        Self::ChristmasLight,
     ];
 
     fn from_u8(value: u8) -> Self {
@@ -100,6 +101,7 @@ impl PaletteId {
             9 => Self::Enamel,
             10 => Self::Gilded,
             11 => Self::Christmas,
+            12 => Self::ChristmasLight,
             _ => Self::Dark,
         }
     }
@@ -130,12 +132,13 @@ pub enum Preference {
     Enamel = 10,
     Gilded = 11,
     Christmas = 12,
+    ChristmasLight = 13,
 }
 
 impl Preference {
     /// All legacy identifiers.
     #[cfg(test)]
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::System,
         Self::Light,
         Self::Dark,
@@ -149,6 +152,7 @@ impl Preference {
         Self::Enamel,
         Self::Gilded,
         Self::Christmas,
+        Self::ChristmasLight,
     ];
 
     /// `copper` and `brass`, from an earlier lineup, wear the closest look
@@ -167,6 +171,7 @@ impl Preference {
             "enamel" => Self::Enamel,
             "gilded" | "brass" => Self::Gilded,
             "christmas" => Self::Christmas,
+            "christmas-light" => Self::ChristmasLight,
             _ => Self::System,
         }
     }
@@ -186,6 +191,7 @@ impl Preference {
             Self::Enamel => "enamel",
             Self::Gilded => "gilded",
             Self::Christmas => "christmas",
+            Self::ChristmasLight => "christmas-light",
         }
     }
 
@@ -204,6 +210,7 @@ impl Preference {
             Self::Enamel => "settings-theme-label-enamel",
             Self::Gilded => "settings-theme-label-gilded",
             Self::Christmas => "settings-theme-label-christmas",
+            Self::ChristmasLight => "settings-theme-label-christmas-light",
         }
     }
 
@@ -223,10 +230,11 @@ impl Preference {
             Self::Enamel => Some(PaletteId::Enamel),
             Self::Gilded => Some(PaletteId::Gilded),
             Self::Christmas => Some(PaletteId::Christmas),
+            Self::ChristmasLight => Some(PaletteId::ChristmasLight),
         }
     }
 
-    /// Whether this is one of the ten Maple finishes rather than a
+    /// Whether this is a Maple finish rather than a
     /// standard option (System, Cloud, Graphite).
     #[cfg(test)]
     pub const fn is_finish(self) -> bool {
@@ -248,6 +256,7 @@ impl Preference {
             10 => Self::Enamel,
             11 => Self::Gilded,
             12 => Self::Christmas,
+            13 => Self::ChristmasLight,
             _ => Self::System,
         }
     }
@@ -299,7 +308,7 @@ impl Appearance {
     pub const fn choices(self) -> &'static [Preference] {
         use Preference::*;
         match self {
-            Self::Light => &[Light, Mecha, Titanium],
+            Self::Light => &[Light, Mecha, Titanium, ChristmasLight],
             Self::Dark => &[
                 Dark, Carbon, Dracula, Patina, Steel, Olive, Enamel, Gilded, Christmas,
             ],
@@ -1136,7 +1145,7 @@ mod system_appearance_tests {
 
     #[test]
     fn preference_roundtrips_every_saved_theme() {
-        assert_eq!(Preference::ALL.len(), 13);
+        assert_eq!(Preference::ALL.len(), 14);
         for (index, pref) in Preference::ALL.into_iter().enumerate() {
             assert_eq!(Preference::parse(pref.as_str()), pref);
             assert_eq!(pref as usize, index, "{pref:?} has a stable ID");
@@ -1175,6 +1184,20 @@ mod system_appearance_tests {
             }
         }
         assert_eq!(choices.len(), PaletteId::ALL.len());
+    }
+
+    #[test]
+    fn christmas_follows_system_without_replacing_the_other_choice() {
+        let mut selection = Selection::DEFAULT;
+        selection.choose(Appearance::Light, Preference::ChristmasLight);
+        assert_eq!(selection.palette(Dark, None), PaletteId::Dark);
+        selection.choose(Appearance::Dark, Preference::Christmas);
+        let mut settings = crate::settings::AppSettings::default();
+        selection.write(&mut settings);
+        let saved = Selection::read(&settings);
+        assert_eq!(saved.mode, Mode::System);
+        assert_eq!(saved.palette(Light, None), PaletteId::ChristmasLight);
+        assert_eq!(saved.palette(Dark, None), PaletteId::Christmas);
     }
 
     #[test]
@@ -1268,11 +1291,13 @@ mod system_appearance_tests {
                 .into_iter()
                 .filter(|p| p.is_finish())
                 .count(),
-            10
+            11
         );
-        // Titanium and Mecha are light; the other finishes are dark.
         for preference in Preference::ALL.into_iter().filter(|p| p.is_finish()) {
-            let light = matches!(preference, Preference::Titanium | Preference::Mecha);
+            let light = matches!(
+                preference,
+                Preference::Titanium | Preference::Mecha | Preference::ChristmasLight
+            );
             let theme = preference.fixed_palette().expect("a finish").theme();
             assert_eq!(theme.is_light(), light, "{preference:?}");
             assert_eq!(theme.id, preference.as_str());
@@ -1696,14 +1721,6 @@ mod contrast_tests {
                     TEXT,
                 ),
             ];
-            if id == PaletteId::Christmas {
-                pairs.push((
-                    "New Task on ribbon".into(),
-                    p.text_primary,
-                    CHRISTMAS_RIBBON,
-                    TEXT,
-                ));
-            }
             // Accent text on resting surfaces: a sandbox's busy line, a
             // step that waits
             for (surface, fill) in [("bg_app", p.bg_app), ("bg_elevated", p.bg_elevated)] {

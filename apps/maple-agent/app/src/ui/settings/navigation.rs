@@ -2764,6 +2764,11 @@ mod tests {
         let light = cx
             .debug_bounds("setting-appearance-light")
             .expect("Cloud theme card renders");
+        let christmas = cx
+            .debug_bounds("setting-appearance-christmas-light")
+            .expect("Christmas occupies one column on the final row");
+        assert_eq!(christmas.size.width, light.size.width);
+        assert_eq!(christmas.left(), light.left());
         cx.simulate_click(light.center(), gpui::Modifiers::default());
         cx.simulate_keystrokes("tab");
         press_and_release("space", cx);

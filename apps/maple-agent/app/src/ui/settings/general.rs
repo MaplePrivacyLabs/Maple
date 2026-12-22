@@ -387,7 +387,7 @@ impl SettingsScreen {
             .gap_3()
             .children(self.appearance.choices().chunks(COLUMNS).enumerate().map(
                 |(row_idx, row)| {
-                    div().flex().gap_3().children(row.iter().enumerate().map(
+                    let line = div().flex().gap_3().children(row.iter().enumerate().map(
                         |(col_idx, &preference)| {
                             let card_index = row_idx * COLUMNS + col_idx;
                             let active = selected == preference;
@@ -487,7 +487,9 @@ impl SettingsScreen {
                                     card,
                                 ))
                         },
-                    ))
+                    ));
+                    // Keep the last row aligned without creating extra radio buttons.
+                    line.children((row.len()..COLUMNS).map(|_| div().flex_1().min_w_0()))
                 },
             ));
 
@@ -634,6 +636,7 @@ fn wall(preference: Preference) -> &'static str {
         Preference::Mecha => "themes/mecha.png",
         Preference::Carbon => "themes/carbon.png",
         Preference::Titanium => "themes/titanium.png",
+        Preference::ChristmasLight => "themes/christmas-light.png",
         Preference::Christmas => "themes/christmas.png",
         Preference::Dracula => "themes/dracula.png",
         Preference::Patina => "themes/patina.png",

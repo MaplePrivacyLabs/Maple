@@ -226,12 +226,13 @@ Settings → Appearance has three modes. System follows the device while
 Light and Dark keep a fixed appearance. The gallery uses the current
 appearance, including when the device changes while Settings is open.
 
-- Light offers Cloud (default), Mecha and Titanium.
+- Light offers Cloud (default), Mecha, Titanium and Christmas.
 - Dark offers Graphite (default), Carbon, Dracula, Patina, Steel, Olive,
   Enamel, Gilded and Christmas.
 
-All themes are available year-round on every plan. Christmas adds bells
-to the sidebar and a sealed letter to New Task.
+All themes are available year-round on every plan. A Maple Christmas turns
+Maple’s square dots into snow, a tree on New Task and a bell in conversations.
+Its day and night palettes can be selected independently.
 
 Settings has no accent choice; each finish comes with its own. Carbon and
 Steel draw Maple orange bright with an ink label (`#F67D57`), and Titanium's

@@ -8777,6 +8777,12 @@ impl Render for ChatScreen {
         let sidebar_expansion = self.sidebar_expansion(window, cx);
         let rise = gpui::point(px(0.), motion::RISE);
         let composer_resize = self.composer_resize_frame(window, cx);
+        let winter = if empty {
+            crate::ui::christmas::scene(false, window, cx)
+        } else {
+            None
+        };
+        let (sky, snow_control) = winter.map(|scene| (scene.backdrop, scene.control)).unzip();
         let main = if empty {
             // No slot under a transcript here; rows opening from it start at
             // 0, and the next slot to appear comes with a send.
@@ -8948,6 +8954,7 @@ impl Render for ChatScreen {
                             .h_full()
                             .min_w_0()
                             .bg(gpui::rgb(theme::bg_app()))
+                            .children(sky)
                             .child(
                                 // The header is the window's title bar; a wheel
                                 // over it scrolls nothing.
@@ -8961,9 +8968,9 @@ impl Render for ChatScreen {
                                     .flex_col()
                                     .flex_1()
                                     .min_h_0()
-                                    .bg(gpui::rgb(theme::bg_app()))
                                     .child(main),
-                            ),
+                            )
+                            .children(snow_control.flatten()),
                     ),
             )
             .when_some(self.lightbox.clone(), |root, image| {
@@ -9310,7 +9317,11 @@ impl ChatScreen {
             .when(open && !inline, |button| {
                 button.bg(gpui::rgb(theme::bg_sidebar_row_hover()))
             })
-            .child(icon("settings", px(16.), theme::text_secondary()))
+            .child(if expanded && crate::ui::christmas::active() {
+                icon("bauble", px(18.), theme::status_error())
+            } else {
+                icon("settings", px(16.), theme::text_secondary())
+            })
             .when(expanded, |button| {
                 button
                     .justify_start()
@@ -9865,6 +9876,7 @@ impl ChatScreen {
                     .flex()
                     .flex_col()
                     .items_center()
+                    .children(crate::ui::christmas::tree(window))
                     .child(empty_title(tr("chat-empty-title"))),
                 measured.title,
                 true,

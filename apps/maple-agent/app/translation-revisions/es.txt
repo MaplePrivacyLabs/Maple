@@ -528,6 +528,8 @@ chat-wait-upload 813b8d574ce74756
 chat-waiting-response 28aad7e819dbe273
 chat-waiting-response-progress fb45dda5b74cdca3
 chat-you 4fbc5041ab48743d
+christmas-pause f973717d668e7d39
+christmas-resume e4ff645c7c00de65
 common-copied 2debccd90271eaae
 common-copy d94e835beea03810
 file-dialog-open-files 4e6d8edf490ceaab
@@ -2190,6 +2192,7 @@ settings-text-size aa4d8e4805ea9511
 settings-text-size-description 5cd2782d7f3991c4
 settings-theme-label-carbon 1b98f4bc37cafc2d
 settings-theme-label-christmas d5acb0e7936763b1
+settings-theme-label-christmas-light 4730a323333dc483
 settings-theme-label-dark 2e9c6392acfae743
 settings-theme-label-dracula a1d683e6bec14bd1
 settings-theme-label-enamel d03ccb6a7f5d5927

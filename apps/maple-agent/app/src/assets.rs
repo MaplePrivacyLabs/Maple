@@ -14,11 +14,17 @@ macro_rules! assets {
 }
 
 assets!(
+    // A Maple Christmas, exported from the square-dot prototype.
+    "materials/christmas-hills.png",
+    "materials/christmas-light-hills.png",
+    "materials/christmas-light-sky.png",
+    "materials/christmas-light-tree.png",
+    "materials/christmas-sky.png",
+    "materials/christmas-tree.png",
+    "materials/snowcap.png",
     // A material's metal: the sheet behind the sidebars, 300x1100 pt at
     // its scale (2x brushed, 1x Enamel's glaze); the plate set into bubbles
     // and the selected row; the send key's coin, three times its size.
-    "materials/christmas-bells.png",
-    "materials/christmas-letter.png",
     "materials/enamel-sheet.png",
     "materials/gilded-coin.png",
     "materials/gilded-plate.png",
@@ -28,6 +34,7 @@ assets!(
     // Theme thumbnails and swatches, 240x150 pt at 2x.
     "themes/carbon.png",
     "themes/christmas.png",
+    "themes/christmas-light.png",
     "themes/cloud.png",
     "themes/dracula.png",
     "themes/enamel.png",
@@ -134,6 +141,9 @@ assets!(
     "icons/settings.svg",
     "icons/shield-check.svg",
     "icons/shield-user.svg",
+    "icons/bauble.svg",
+    "icons/snow.svg",
+    "icons/snow-paused.svg",
     "icons/square-pen.svg",
     "icons/square.svg",
     "icons/terminal.svg",

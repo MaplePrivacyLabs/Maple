@@ -1,4 +1,4 @@
-//! Materials: what the finishes are made of beyond
+//! Materials: what Mecha, Titanium, Enamel and Gilded are made of beyond
 //! their colors. A [`Material`] rides on its look's [`Theme`] as data, and
 //! the chat UI asks the accessors here how to draw the material on screen,
 //! which fades with the palette during a theme change.
@@ -761,34 +761,6 @@ pub fn groove() -> Option<(gpui::Rgba, gpui::Rgba)> {
         color
     };
     Some((fade(shadow), fade(light)))
-}
-
-/// The ornaments fade with the sidebar. No decoration behind task text
-/// or around the composer.
-pub(super) static CHRISTMAS_MATERIAL: Material = Material {
-    sheet: None,
-    row: &[],
-    chips: None,
-    pills: None,
-    send: SendShape::Round,
-    send_rest: &[],
-    send_pressed: &[],
-    composer: &[],
-    code: &[],
-    card: &[],
-    bubbles: None,
-    selection: None,
-    coin: None,
-    lamps: None,
-    groove: None,
-    plates: false,
-};
-
-pub(crate) const CHRISTMAS_RIBBON: u32 = 0x742d3d;
-
-pub(crate) fn christmas_trim() -> Option<f32> {
-    let worn = material()?;
-    std::ptr::eq(worn.material, &CHRISTMAS_MATERIAL).then_some(worn.amount)
 }
 
 /// Satin titanium, a denser grade of the sheet, set into the selected row:

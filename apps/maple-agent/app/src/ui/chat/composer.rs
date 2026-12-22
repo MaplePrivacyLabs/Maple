@@ -223,8 +223,7 @@ impl ChatScreen {
                 .h(titlebar::TITLE_BAR_HEIGHT)
                 .flex_none()
                 .pl(inset)
-                .pr_3()
-                .bg(gpui::rgb(theme::bg_app())),
+                .pr_3(),
         )
         .child(
             div()
