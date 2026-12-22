@@ -1220,7 +1220,7 @@ settings-api-keys-unlock-api-access a90cb417d8f6464c
 settings-api-learn-more 06c6f22d1aac7c3e
 settings-appearance 208167c796f410db
 settings-appearance-change-theme 2661d60159f04fde
-settings-appearance-description c2de33744738cc97
+settings-appearance-mode 1ea692c0123d1d4f
 settings-appearance-subtitle c75b22e89b7b9857
 settings-application-vim ecd8f5b842be0c94
 settings-application-vim-description cc1b8b9e7bf4249c
@@ -1356,6 +1356,7 @@ settings-credits-cost ddbf594ba549683e
 settings-credits-maximum 227794a301758b0e
 settings-credits-minimum c8c74f1658249cfa
 settings-credits-whole-dollars 3845efcebeb5803d
+settings-dark-theme-description 8e4409ce0b2b38a4
 settings-date f65bde29db5c8867
 settings-defaults 02d3ea434336f38e
 settings-delete-confirmation f98d0674a01d326e
@@ -1407,6 +1408,7 @@ settings-keywords-usage 54cbc174f526c678
 settings-language 09f155342d72d6e2
 settings-language-description 981c7b5af9832822
 settings-language-system 462d9392f9989aba
+settings-light-theme-description 47d1348baffa1e88
 settings-local-api-base-url 713a97bc05c25576
 settings-local-api-checking 6f6389f0f68c1071
 settings-local-api-connect-help 9904707736f2a3f4
@@ -1452,6 +1454,9 @@ settings-mcp-saved-value b1f1fd41f9058ef0
 settings-mcp-secret-required cbadc6108aa4c332
 settings-mcp-the-server-target-or-name-changed-replace-or-clear-each-saved-val cf653cec80b2be0b
 settings-mcp-will-clear 21a70f56e6f57c02
+settings-mode-dark 185727dd8d933aba
+settings-mode-description 6afd074afdda4e54
+settings-mode-light 5d8c4d745fbf0840
 settings-month-april 3318b5cf3acd7fd1
 settings-month-august 4805588fe784a135
 settings-month-december 88e9eb4cd01870cd
@@ -2193,7 +2198,7 @@ settings-theme-label-mecha 98041005de941195
 settings-theme-label-olive 37686cd9c019bb89
 settings-theme-label-patina 6b5a0a58e436a6fd
 settings-theme-label-steel dcaaaba8b8945629
-settings-theme-label-system 17878810afa3732f
+settings-theme-label-system bccecf593daa2259
 settings-theme-label-titanium a0c1075598df3519
 settings-theme-motion 84bd2a0bffa4588d
 settings-title 90c87c9fc4bd308d
