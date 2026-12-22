@@ -5,6 +5,9 @@ use gpui::SharedString;
 
 pub(crate) fn update_label(update: &crate::update::Snapshot, messages: &MessageCache) -> String {
     use crate::update::State;
+    if update.preserve_label || update.state == State::Error {
+        return update.label.clone();
+    }
     let key = match update.state {
         State::Disabled => "settings-update-disabled",
         State::Idle => "settings-update-idle",
@@ -15,7 +18,7 @@ pub(crate) fn update_label(update: &crate::update::Snapshot, messages: &MessageC
         State::Ready => "settings-update-ready",
         State::Installing => "settings-update-installing",
         State::RestartRequired => "settings-update-restart-required",
-        State::Error => return update.label.clone(),
+        State::Error => unreachable!("handled above"),
     };
     let label = tr(key);
     match update.version.as_ref() {
@@ -235,5 +238,83 @@ mod tests {
         }
         status.current_period_end = None;
         assert!(period_end(&status, &messages).is_none());
+    }
+
+    #[test]
+    fn update_label_preserves_explicit_failure_and_warning_details_while_localizing_normal_states()
+    {
+        use crate::update::{Snapshot, State, UpdateAction};
+
+        let _locale = crate::ui::i18n::TestLocalizationGuard::enable();
+        let messages = MessageCache::default();
+
+        // Normal Available stays localized across locales.
+        let mut available = Snapshot::initial();
+        available.state = State::Available;
+        available.version = Some("0.0.33".into());
+        available.label = "v0.0.33 is available".into();
+        available.primary = Some(UpdateAction::Download);
+        crate::ui::i18n::apply_preference(Some("en"));
+        assert_eq!(
+            update_label(&available, &messages),
+            "Update available · v0.0.33"
+        );
+        crate::ui::i18n::apply_preference(Some("es"));
+        assert_eq!(
+            update_label(&available, &messages),
+            "Actualización disponible · v0.0.33"
+        );
+
+        // Manual-install failure on State::Available preserves its actionable detail.
+        let mut manual_failure = available.clone();
+        manual_failure.primary = Some(UpdateAction::ManualDownload);
+        manual_failure.label = "This installation needs a manual download: this filesystem does not support atomic Linux bundle replacement. Download v0.0.33 to install manually.".into();
+        manual_failure.preserve_label = true;
+        assert_eq!(
+            update_label(&manual_failure, &messages),
+            manual_failure.label
+        );
+        crate::ui::i18n::apply_preference(Some("en"));
+        assert_eq!(
+            update_label(&manual_failure, &messages),
+            manual_failure.label
+        );
+
+        // Normal Ready stays localized; retained-Ready recheck warning preserves its detail.
+        let mut ready = Snapshot::initial();
+        ready.state = State::Ready;
+        ready.version = Some("0.0.33".into());
+        ready.label = "v0.0.33 is ready to install".into();
+        ready.primary = Some(UpdateAction::Restart);
+        assert_eq!(update_label(&ready, &messages), "Ready to update · v0.0.33");
+
+        let mut recheck_warning = ready.clone();
+        recheck_warning.label = "The downloaded update is ready. Could not check for updates; restarting will verify it again before installation.".into();
+        recheck_warning.preserve_label = true;
+        assert_eq!(
+            update_label(&recheck_warning, &messages),
+            recheck_warning.label
+        );
+
+        // Normal Current stays localized; withdrawn notice preserves its detail.
+        let mut current = Snapshot::initial();
+        current.state = State::Current;
+        current.label = "Up to date".into();
+        assert_eq!(update_label(&current, &messages), "Up to date");
+
+        let mut withdrawn = current.clone();
+        withdrawn.label = "This update is no longer offered. Check again later.".into();
+        withdrawn.preserve_label = true;
+        assert_eq!(update_label(&withdrawn, &messages), withdrawn.label);
+
+        // State::Error always displays update.label verbatim, regardless of preserve_label.
+        let mut error = Snapshot::initial();
+        error.state = State::Error;
+        error.version = Some("0.0.33".into());
+        error.label = "Could not revalidate the update. Maple is still running.".into();
+        error.preserve_label = false;
+        assert_eq!(update_label(&error, &messages), error.label);
+        error.preserve_label = true;
+        assert_eq!(update_label(&error, &messages), error.label);
     }
 }

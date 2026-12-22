@@ -4531,6 +4531,26 @@ fn show_startup_error(error: String) {
     });
 }
 
+fn spawn_update_subscription(
+    root: Entity<MapleApp>,
+    mut update_events: tokio::sync::watch::Receiver<crate::update::Snapshot>,
+    cx: &mut App,
+) {
+    let root = root.downgrade();
+    cx.spawn(async move |cx| {
+        while update_events.changed().await.is_ok() {
+            let snapshot = update_events.borrow_and_update().clone();
+            if root
+                .update(cx, |app, cx| app.set_update(snapshot, cx))
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
 fn dispatch_update_action(action: crate::update::UpdateAction, cx: &mut App) {
     for window in cx.windows() {
         let _ = window.update(cx, |root, _window, cx| {
@@ -4704,7 +4724,7 @@ pub fn run() {
             cx.set_reduce_motion(startup_settings.reduce_motion);
             let window_placement = main_window_placement(startup_settings.window.clone(), cx);
             let updater = crate::update::Controller::new(false);
-            let mut update_events = updater.subscribe();
+            let update_events = updater.subscribe();
             let remote_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let store_resident = Arc::new(std::sync::atomic::AtomicBool::new(false));
             cx.set_global(DesktopLifecycle {
@@ -4881,20 +4901,6 @@ pub fn run() {
                             app.show_store_state(backend.store_state(), cx);
                         })
                         .ok();
-                    // Poll/checkpoint only after current-store settings bootstrap.
-                    let root_window = window;
-                    cx.spawn(async move |cx| {
-                        while update_events.changed().await.is_ok() {
-                            let snapshot = update_events.borrow_and_update().clone();
-                            if root_window
-                                .update(cx, |app: &mut MapleApp, _, cx| app.set_update(snapshot, cx))
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    })
-                    .detach();
                     let root = window
                         .update(cx, |app, window, cx| {
                             // The only window: closing it from the window manager
@@ -4919,6 +4925,10 @@ pub fn run() {
                             cx.entity()
                         })
                         .expect("root entity");
+                    // Poll/checkpoint only after current-store settings bootstrap.
+                    // Follow the root entity rather than the initial window handle so
+                    // closing to the tray and reopening a window keeps update snapshots flowing.
+                    spawn_update_subscription(root.clone(), update_events, cx);
 
                     if let Some(kind) = native_dialog_fixture() {
                         cx.spawn(async move |cx| {
@@ -6181,6 +6191,81 @@ mod tests {
         assert_eq!(
             answer.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+    }
+
+    #[gpui::test]
+    fn updater_subscription_survives_window_close_and_reopen(cx: &mut gpui::TestAppContext) {
+        struct AppHost(Entity<MapleApp>);
+        impl Render for AppHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.0.clone())
+            }
+        }
+        let app = project_shell(cx);
+        let (updater, local_chat) = app.read_with(cx, |app, _| {
+            (app.updater.clone(), app.local_chat.clone().unwrap())
+        });
+        let update_events = updater.subscribe();
+
+        // Open the initial window around `app` and start the update subscription
+        // via the production helper.
+        let first_window = cx.add_window(|_, _| AppHost(app.clone()));
+        assert_eq!(cx.windows().len(), 1);
+        cx.update(|cx| spawn_update_subscription(app.clone(), update_events, cx));
+
+        updater.set_test_state(crate::update::State::Checking);
+        cx.run_until_parked();
+        assert_eq!(
+            local_chat.read_with(cx, |chat, _| chat.update_snapshot_for_test().state),
+            crate::update::State::Checking
+        );
+
+        // Close the initial window (as closing to the system tray does on Linux/Windows)
+        // while keeping `app` alive (held by tray/status owners).
+        first_window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
+
+        // Snapshots published while closed to the tray still reach `MapleApp`.
+        let mut available = crate::update::Snapshot::initial();
+        available.state = crate::update::State::Available;
+        available.version = Some("0.0.33".into());
+        updater.set_test_snapshot(available);
+        cx.run_until_parked();
+        assert_eq!(
+            local_chat.read_with(cx, |chat, _| (
+                chat.update_snapshot_for_test().state,
+                chat.update_snapshot_for_test().version.clone(),
+            )),
+            (crate::update::State::Available, Some("0.0.33".into()))
+        );
+
+        // Reopen a second window with the same `MapleApp` entity and verify
+        // subsequent updater snapshots continue arriving.
+        let _second = cx.add_window(|_, _| AppHost(app.clone()));
+        assert_eq!(cx.windows().len(), 1);
+        let mut ready = crate::update::Snapshot::initial();
+        ready.state = crate::update::State::Ready;
+        ready.version = Some("0.0.33".into());
+        ready.primary = Some(crate::update::UpdateAction::Restart);
+        ready.primary_label = "Restart to Update";
+        ready.show_banner = true;
+        updater.set_test_snapshot(ready);
+        cx.run_until_parked();
+        assert_eq!(
+            local_chat.read_with(cx, |chat, _| (
+                chat.update_snapshot_for_test().state,
+                chat.update_snapshot_for_test().version.clone(),
+                chat.update_snapshot_for_test().primary,
+            )),
+            (
+                crate::update::State::Ready,
+                Some("0.0.33".into()),
+                Some(crate::update::UpdateAction::Restart),
+            )
         );
     }
 
