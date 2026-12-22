@@ -350,3 +350,31 @@ def test_body_honors_earliest_applicable_timeout(
     with ThreadPoolExecutor() as pool, pytest.raises(MapleError) as exc:
         pool.submit(next, chunks).result(timeout=2)
     assert exc.value.kind == "Timeout"
+
+
+def test_timeout_overflow_is_config(client):
+    with pytest.raises(MapleError) as exc:
+        send(client, request_timeout_s=1e300)
+    assert exc.value.kind == "Config"
+    with pytest.raises(MapleError) as exc:
+        send(client, stream_idle_timeout_s=1e300)
+    assert exc.value.kind == "Config"
+
+
+def test_close_drains_queued_and_cancel_drops_after_read(server, client):
+    server.chunks = [b"x"] * 32
+    response = send(client)
+    response.close()
+    chunks = response.iter_chunks()
+    with pytest.raises(MapleError) as exc:
+        next(chunks)
+    assert exc.value.kind == "Cancelled"
+
+
+def test_non_sse_slow_consumer_hits_absolute_deadline(server, client):
+    server.headers = [("content-type", "application/json")]
+    response = send(client, request_timeout_s=0.4, stream_idle_timeout_s=5)
+    time.sleep(0.55)
+    with pytest.raises(MapleError) as exc:
+        next(response.iter_chunks())
+    assert exc.value.kind == "Timeout"

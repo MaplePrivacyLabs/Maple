@@ -1,8 +1,9 @@
 //! PyO3 binding for the Maple Rust SDK. All deadlines/cancel ownership live here;
 //! the plugin maps `MapleError` kinds to httpx errors + Hermes FailoverReasons.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant as StdInstant};
 
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -19,6 +20,7 @@ use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 const VERSION: &str = "0.1.0";
+const MAX_TIMEOUT_S: f64 = 2_592_000.0; // 30 days; avoids Duration/Instant overflow
 const ALLOWED_PATHS: &[&str] = &[
     "/v1/models",
     "/v1/models/catalog",
@@ -150,6 +152,9 @@ struct MapleResponse {
     rx: Mutex<mpsc::Receiver<StreamMsg>>,
     token: Arc<CancelState>,
     abort: AbortHandle,
+    ended: Arc<AtomicBool>,
+    closed: AtomicBool,
+    non_sse_deadline: Option<StdInstant>,
 }
 
 impl Drop for MapleResponse {
@@ -168,21 +173,39 @@ impl MapleResponse {
         slf
     }
     fn __next__(&self, py: Python<'_>) -> PyResult<Option<Py<PyBytes>>> {
-        if self.token.is_cancelled() {
+        if self.token.is_cancelled() || self.closed.load(Ordering::SeqCst) {
             return Err(py_err("Cancelled", "request cancelled"));
+        }
+        if let Some(deadline) = self.non_sse_deadline {
+            if StdInstant::now() >= deadline {
+                self.token.cancel();
+                self.abort.abort();
+                return Err(py_err("Timeout", "request deadline exceeded"));
+            }
         }
         let msg = py.detach(|| {
             let mut guard = self.rx.lock().unwrap_or_else(|p| p.into_inner());
             guard.blocking_recv()
         });
+        if self.token.is_cancelled() || self.closed.load(Ordering::SeqCst) {
+            return Err(py_err("Cancelled", "request cancelled"));
+        }
+        if let Some(deadline) = self.non_sse_deadline {
+            if StdInstant::now() >= deadline {
+                self.token.cancel();
+                self.abort.abort();
+                return Err(py_err("Timeout", "request deadline exceeded"));
+            }
+        }
         match msg {
             Some(StreamMsg::Chunk(bytes)) => Ok(Some(PyBytes::new(py, &bytes).unbind())),
             Some(StreamMsg::Error(kind, msg)) => Err(py_err(&kind, msg)),
-            Some(StreamMsg::End) | None => {
-                if self.token.is_cancelled() {
-                    Err(py_err("Cancelled", "request cancelled"))
-                } else {
+            Some(StreamMsg::End) => Ok(None),
+            None => {
+                if self.ended.load(Ordering::SeqCst) {
                     Ok(None)
+                } else {
+                    Err(py_err("Protocol", "stream ended without authenticated finality"))
                 }
             }
         }
@@ -191,8 +214,12 @@ impl MapleResponse {
         self.token.cancel();
     }
     fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         self.token.cancel();
         self.abort.abort();
+        if let Ok(mut guard) = self.rx.try_lock() {
+            while guard.try_recv().is_ok() {}
+        }
     }
 }
 
@@ -349,11 +376,11 @@ impl MapleClient {
         stream_idle_timeout_s: f64,
         cancel_token: Option<Py<CancelToken>>,
     ) -> PyResult<MapleResponse> {
-        if !request_timeout_s.is_finite() || request_timeout_s < 0.0 {
-            return Err(py_err("Config", "request_timeout_s must be a non-negative finite number"));
+        if !request_timeout_s.is_finite() || request_timeout_s < 0.0 || request_timeout_s > MAX_TIMEOUT_S {
+            return Err(py_err("Config", "request_timeout_s must be finite, non-negative and <= 30 days"));
         }
-        if !stream_idle_timeout_s.is_finite() || stream_idle_timeout_s < 0.0 {
-            return Err(py_err("Config", "stream_idle_timeout_s must be a non-negative finite number"));
+        if !stream_idle_timeout_s.is_finite() || stream_idle_timeout_s < 0.0 || stream_idle_timeout_s > MAX_TIMEOUT_S {
+            return Err(py_err("Config", "stream_idle_timeout_s must be finite, non-negative and <= 30 days"));
         }
         if !path.starts_with('/') || path.contains("://") || path.contains('#') {
             return Err(py_err("Config", "path must be relative (e.g. /v1/chat/completions)"));
@@ -381,8 +408,10 @@ impl MapleClient {
             .map(|t| t.borrow(py).state.clone())
             .unwrap_or_else(|| Arc::new(CancelState::new()));
         let api_key = api_key.to_string();
-        let request_timeout = Duration::from_secs_f64(request_timeout_s);
-        let idle_timeout = Duration::from_secs_f64(stream_idle_timeout_s);
+        let request_timeout = Duration::try_from_secs_f64(request_timeout_s)
+            .map_err(|_| py_err("Config", "invalid request_timeout_s"))?;
+        let idle_timeout = Duration::try_from_secs_f64(stream_idle_timeout_s)
+            .map_err(|_| py_err("Config", "invalid stream_idle_timeout_s"))?;
         let inner = Arc::clone(&self.inner);
         let token_for_task = Arc::clone(&token);
         let token_for_send = Arc::clone(&token);
@@ -390,7 +419,9 @@ impl MapleClient {
 
         let prepared = py.detach(|| {
             runtime().block_on(async move {
-                let deadline = Instant::now() + request_timeout;
+                let deadline = Instant::now()
+                    .checked_add(request_timeout)
+                    .ok_or(("Config", "request deadline overflow".to_string()))?;
                 if token_for_send.is_cancelled() {
                     return Err(("Cancelled", "request cancelled".to_string()));
                 }
@@ -438,12 +469,14 @@ impl MapleClient {
                             .eq_ignore_ascii_case("text/event-stream")
                     })
                     .unwrap_or(false);
-                Ok::<_, (&'static str, String)>((status, headers, body, sse, deadline))
+                let non_sse_deadline = if sse { None } else { Some(deadline.into_std()) };
+                Ok::<_, (&'static str, String)>((status, headers, body, sse, deadline, non_sse_deadline))
             })
         }).map_err(|(kind, message)| py_err(kind, message))?;
 
-        let (status, headers, body, sse, request_deadline) = prepared;
+        let (status, headers, body, sse, request_deadline, non_sse_deadline) = prepared;
         let (tx, rx) = mpsc::channel::<StreamMsg>(8);
+        let ended = Arc::new(AtomicBool::new(false));
         let handle = runtime().spawn(stream_task(
             body,
             tx,
@@ -451,6 +484,7 @@ impl MapleClient {
             sse,
             request_deadline,
             idle_timeout,
+            Arc::clone(&ended),
         ));
         let abort = handle.abort_handle();
         Ok(MapleResponse {
@@ -459,6 +493,9 @@ impl MapleClient {
             rx: Mutex::new(rx),
             token,
             abort,
+            ended,
+            closed: AtomicBool::new(false),
+            non_sse_deadline,
         })
     }
 }
@@ -482,12 +519,13 @@ async fn stream_task(
     sse: bool,
     request_deadline: Instant,
     idle_timeout: Duration,
+    ended: Arc<AtomicBool>,
 ) {
     loop {
         if token.is_cancelled() {
             return;
         }
-        let idle_deadline = Instant::now() + idle_timeout;
+        let Some(idle_deadline) = Instant::now().checked_add(idle_timeout) else { return; };
         let read_deadline = if sse {
             idle_deadline
         } else {
@@ -514,7 +552,9 @@ async fn stream_task(
                 return;
             }
             None => {
-                let _ = send_msg(&tx, &token, StreamMsg::End).await;
+                if send_msg(&tx, &token, StreamMsg::End).await {
+                    ended.store(true, Ordering::SeqCst);
+                }
                 return;
             }
         }
