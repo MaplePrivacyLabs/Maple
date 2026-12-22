@@ -774,14 +774,14 @@ mod tests {
 
         let cases = [
             Case {
-                name: "free auto quick routes to DeepSeek 1214 on dedicated Maple i03",
+                name: "free auto quick routes to DeepSeek 1214 on dedicated Maple i02",
                 selector: AUTO_QUICK_MODEL_ID,
                 plan: ModelPlan::Free,
                 bucket: 73,
                 continuum_available: true,
                 expected_access: true,
                 expected_public_model: QUICK_MODEL_ID,
-                expected_provider: "maple-i03",
+                expected_provider: "maple-i02",
                 expected_provider_model: QUICK_MODEL_ID,
                 expected_source: RouteSelectionSource::StaticSplit,
             },
@@ -798,26 +798,26 @@ mod tests {
                 expected_source: RouteSelectionSource::StaticSplit,
             },
             Case {
-                name: "paid auto quick routes to DeepSeek 1214 on dedicated Maple i03",
+                name: "paid auto quick routes to DeepSeek 1214 on dedicated Maple i02",
                 selector: AUTO_QUICK_MODEL_ID,
                 plan: ModelPlan::Paid,
                 bucket: 73,
                 continuum_available: true,
                 expected_access: true,
                 expected_public_model: QUICK_MODEL_ID,
-                expected_provider: "maple-i03",
+                expected_provider: "maple-i02",
                 expected_provider_model: QUICK_MODEL_ID,
                 expected_source: RouteSelectionSource::StaticSplit,
             },
             Case {
-                name: "retired 1017 DeepSeek selector aliases to dedicated 1214 on i03",
+                name: "retired 1017 DeepSeek selector aliases to dedicated 1214 on i02",
                 selector: DEEPSEEK_V4_1_FLASH_MODEL_ID,
                 plan: ModelPlan::Paid,
                 bucket: 73,
                 continuum_available: true,
                 expected_access: true,
                 expected_public_model: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                expected_provider: "maple-i03",
+                expected_provider: "maple-i02",
                 expected_provider_model: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                 expected_source: RouteSelectionSource::StaticSplit,
             },
@@ -835,14 +835,14 @@ mod tests {
             },
             Case {
                 name:
-                    "retired 1017 DeepSeek selector on Free plan aliases to dedicated 1214 on i03",
+                    "retired 1017 DeepSeek selector on Free plan aliases to dedicated 1214 on i02",
                 selector: DEEPSEEK_V4_1_FLASH_MODEL_ID,
                 plan: ModelPlan::Free,
                 bucket: 73,
                 continuum_available: true,
                 expected_access: true,
                 expected_public_model: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                expected_provider: "maple-i03",
+                expected_provider: "maple-i02",
                 expected_provider_model: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                 expected_source: RouteSelectionSource::StaticSplit,
             },
@@ -1749,7 +1749,7 @@ mod tests {
             .select_active_completion_route(&proxy_router, &request)
             .expect("route");
 
-        assert_eq!(selected.proxy.provider_name, "maple-i03");
+        assert_eq!(selected.proxy.provider_name, "maple-i02");
         assert_eq!(selected.public_model_id, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID);
         assert_eq!(
             selected.provider_model_id,
@@ -1762,7 +1762,7 @@ mod tests {
         assert_eq!(selected.bucket, None);
         assert_eq!(selected.selection_source, RouteSelectionSource::StaticSplit);
 
-        // 100% of buckets route to i03 even while i04 is ready.
+        // 100% of buckets route to i02 even while i03 and i04 are ready.
         for bucket in 0..100u8 {
             let mut req = request.clone();
             req.account_uuid = uuid_for_bucket(bucket);
@@ -1771,7 +1771,7 @@ mod tests {
                 .expect("1214 route");
             assert_eq!(
                 route.provider,
-                ProviderId::Maple(MapleInstanceId::I03),
+                ProviderId::Maple(MapleInstanceId::I02),
                 "bucket {bucket}"
             );
             assert_eq!(route.bucket, None, "bucket {bucket}");
@@ -1782,16 +1782,16 @@ mod tests {
             );
         }
 
-        // Drained i04 readiness alone never authorizes traffic to i04 when i03 is absent.
-        let i04_only = proxy_router_with_both_providers()
+        // Drained i03/i04 readiness alone never authorizes traffic when i02 is absent.
+        let i03_i04_only = proxy_router_with_both_providers()
             .with_maple_api_key(Some("test-key".to_string()))
             .with_maple_readiness(crate::provider_client::MapleReadiness::for_test_instances(
-                &[MapleInstanceId::I04],
+                &[MapleInstanceId::I03, MapleInstanceId::I04],
             ));
         assert_eq!(
             router
-                .select_active_completion_route(&i04_only, &request)
-                .expect_err("drained i04 must not serve 1214"),
+                .select_active_completion_route(&i03_i04_only, &request)
+                .expect_err("drained i03/i04 must not serve 1214"),
             ProviderRoutingError::NoEligibleRoute(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID.to_string())
         );
     }
@@ -2177,18 +2177,18 @@ mod tests {
                 selected
             };
 
-            // Healthy: Quick runs DeepSeek 1214 on dedicated Maple i03 while i04 is drained.
+            // Healthy: Quick runs DeepSeek 1214 on dedicated Maple i02 while i03 is drained.
             for sticky in [None, Some(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID), Some("ergo")] {
                 let selected = deepseek_1214_route(sticky);
-                assert_eq!(selected.provider, ProviderId::Maple(MapleInstanceId::I03));
+                assert_eq!(selected.provider, ProviderId::Maple(MapleInstanceId::I02));
                 assert_eq!(selected.selection_source, RouteSelectionSource::StaticSplit);
             }
 
-            // Active 1214 replica (i03) out: Auto Quick falls back to 1017 on shared Tinfoil
-            // without routing to drained i04.
+            // Active 1214 replica (i02) out: Auto Quick falls back to 1017 on shared Tinfoil
+            // without routing to drained i03.
             open_route_with_capacity_failure(
                 &router,
-                ProviderId::Maple(MapleInstanceId::I03),
+                ProviderId::Maple(MapleInstanceId::I02),
                 DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                 DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                 503,
@@ -2288,7 +2288,7 @@ mod tests {
             .with_maple_api_key(Some("test-key".to_string()))
             .with_maple_readiness(
                 crate::provider_client::MapleReadiness::for_test_unready_instances(&[
-                    MapleInstanceId::I03,
+                    MapleInstanceId::I02,
                 ]),
             );
         let snapshot = router.model_availability(
@@ -2685,15 +2685,15 @@ mod tests {
                 (
                     AUTO_QUICK_MODEL_ID,
                     DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                    MapleInstanceId::I04,
-                    ProviderId::Maple(MapleInstanceId::I03),
+                    MapleInstanceId::I03,
+                    ProviderId::Maple(MapleInstanceId::I02),
                     1,
                 ),
                 (
                     DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                     DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                    MapleInstanceId::I04,
-                    ProviderId::Maple(MapleInstanceId::I03),
+                    MapleInstanceId::I03,
+                    ProviderId::Maple(MapleInstanceId::I02),
                     1,
                 ),
                 (
