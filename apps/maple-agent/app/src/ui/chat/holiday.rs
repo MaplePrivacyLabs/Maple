@@ -81,6 +81,7 @@ impl ChatScreen {
                         .flex_1()
                         .min_w_0()
                         .h_auto()
+                        .rounded(theme::RADIUS_MD)
                         .p_1()
                         .gap_2()
                         .justify_start()
