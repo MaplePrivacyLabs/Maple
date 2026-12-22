@@ -129,11 +129,11 @@ pub fn default_button(id: impl Into<ElementId>) -> HoverBackground {
 /// [`default_button`] for WCAG contrast until legacy callers migrate globally.
 pub fn primary_button(id: impl Into<ElementId>) -> HoverBackground {
     pill(id)
-        .bg(gpui::rgb(theme::accent()))
+        .bg(gpui::rgb(theme::accent_fill()))
         .text_color(gpui::rgb(theme::on_accent()))
         .hover(|style| style.cursor_pointer())
         .active(|style| press_depth(style.bg(gpui::rgb(theme::send_bottom()))))
-        .hover_bg(gpui::rgb(theme::accent_hover()))
+        .hover_bg(gpui::rgb(theme::accent_fill_hover()))
 }
 /// Neutral pill for the second action beside a [`primary_button`]
 /// (Cancel, Back, alternate sign-in): a pebble fill that darkens on hover.
