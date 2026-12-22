@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/maple-agent", "crates/maple-agent-kdf", "crates/maple-billing", "crates/maple-agent-updater", "crates/maple-code-mode", "crates/pi-ai", "crates/pi-agent-core", "crates/pi-coding-agent", "crates/store-bench", "app"]
+members = ["crates/maple-agent", "crates/maple-agent-kdf", "crates/maple-billing", "crates/maple-agent-updater", "crates/maple-code-mode", "crates/pi-ai", "crates/pi-agent-core", "crates/pi-coding-agent", "crates/rquickjs-compat", "crates/store-bench", "app"]
 
 [workspace.package]
 edition = "2024"
@@ -54,3 +54,6 @@ strip = true
 [patch.crates-io]
 libsqlite3-sys = { git = "https://github.com/MaplePrivacyLabs/rusqlite.git", rev = "853a8daf0f20b47123d228762490d2bdd52ad77c" }
 maple-sdk = { path = "../../sdk/rust" }
+# CUA requires rquickjs 0.14, whose QuickJS has RUSTSEC-2026-0709. This serves the
+# same API from the patched rquickjs-core 0.15; see crates/rquickjs-compat/src/lib.rs.
+rquickjs = { path = "crates/rquickjs-compat" }

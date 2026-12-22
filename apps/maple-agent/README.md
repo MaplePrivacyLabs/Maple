@@ -32,6 +32,9 @@ crates/pi-coding-agent/
                       prompt templates, the extension API, the built-in tools
                       and the agent session, after Pi's coding-agent core. The
                       pi-* crates have no Maple dependencies.
+crates/rquickjs-compat/
+                      The rquickjs 0.14 API the pinned CUA driver needs, on the
+                      patched 0.15 engine. Remove once CUA moves to 0.15.
 crates/store-bench/   Local store benchmarks.
 docs/                 Architecture, UI, testing and release guides.
 scripts/              Build, packaging and verification tools.
