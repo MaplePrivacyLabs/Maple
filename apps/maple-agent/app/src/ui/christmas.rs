@@ -57,7 +57,8 @@ pub fn wordmark(height: Pixels, color: u32) -> Div {
                     .left_0()
                     .top(height * -0.22)
                     .w(width)
-                    .h(width * 0.1),
+                    // The 400 × 60 overlay extends into the center of the M.
+                    .h(width * 0.15),
             )
         })
 }
