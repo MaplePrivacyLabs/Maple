@@ -25,6 +25,12 @@ import {
   type ClientPlatform
 } from "./clientPlatform";
 import { validateRecoveryCode } from "./recoveryCode";
+import type {
+  PasskeyAssertionCredentialJSON,
+  PasskeyCreationOptionsJSON,
+  PasskeyRegistrationCredentialJSON,
+  PasskeyRequestOptionsJSON
+} from "./webauthn";
 
 let apiUrl = "";
 let apiPcrConfig: PcrConfig = snapshotPcrConfig();
@@ -563,6 +569,134 @@ export async function changePassword(currentPassword: string, newPassword: strin
     { apiUrl: targetApiUrl, pcrConfig, kind: "user" }
   );
   installCredentialUpdate(result.data, result.authority.snapshot, result.apiUrl);
+}
+
+export const PASSKEY_2FA_REQUIRED_CODE = "passkey_2fa_required";
+const PASSKEY_2FA_REQUIRED_STATUS = 403;
+const ERROR_CODE_HEADER = "x-opensecret-error-code";
+
+/**
+ * True when legacy `/login` refused an account that has passkey two-factor
+ * enabled. The password was correct; the client must sign in with `loginV2`.
+ */
+export function isPasskey2faRequiredError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const { status, headers } = error as Error & { status?: number; headers?: Headers };
+  const isForbidden = status === PASSKEY_2FA_REQUIRED_STATUS;
+  return isForbidden && headers?.get(ERROR_CODE_HEADER) === PASSKEY_2FA_REQUIRED_CODE;
+}
+
+export type LoginV2Response =
+  | ({ status: "authenticated" } & LoginResponse)
+  | {
+      status: "passkey_required";
+      challenge_id: string;
+      public_key_options: PasskeyRequestOptionsJSON;
+    };
+
+/**
+ * Password step of the two-step sign-in. Accounts without passkeys are signed
+ * in immediately; accounts with passkeys get a challenge to finish with
+ * `finishPasskeyLogin` on the same transport session.
+ */
+export async function loginV2(
+  email: string,
+  password: string,
+  client_id: string
+): Promise<LoginV2Response> {
+  const expected = snapshotTransportV2Auth(apiUrl, "user");
+  const response = await encryptedApiCall<
+    { email: string; password: string; client_id: string },
+    LoginV2Response
+  >(`${apiUrl}/login/v2`, "POST", { email, password, client_id });
+  if (response.status === "authenticated") installLoginResponse(response, expected);
+  return response;
+}
+
+/**
+ * Finishes the two-step sign-in with the assertion the authenticator produced;
+ * the challenge only resolves on the transport session that issued it.
+ */
+export async function finishPasskeyLogin(
+  challengeId: string,
+  credential: PasskeyAssertionCredentialJSON
+): Promise<LoginResponse> {
+  const expected = snapshotTransportV2Auth(apiUrl, "user");
+  const response = await encryptedApiCall<
+    { challenge_id: string; credential: PasskeyAssertionCredentialJSON },
+    LoginResponse
+  >(`${apiUrl}/login/v2/passkey/finish`, "POST", { challenge_id: challengeId, credential });
+  return installLoginResponse(response, expected);
+}
+
+export type PasskeyRegistrationStart = {
+  challenge_id: string;
+  public_key_options: PasskeyCreationOptionsJSON;
+};
+
+export type PasskeyMetadata = {
+  id: string;
+  label: string;
+  /** Lowercase algorithm name: `"es384"`, `"es256"`, or `"rs256"`. */
+  cose_alg: string;
+  created_at: string;
+  last_used_at: string | null;
+  backup_eligible: boolean;
+  backup_state: boolean;
+  transports: string[];
+};
+
+export type PasskeyRegistrationResult = {
+  passkey: PasskeyMetadata;
+  user_verified: boolean;
+  access_token: string;
+  refresh_token: string;
+};
+
+/** Starts enrolling the account's first passkey; the password confirms the signed-in user. */
+export async function startPasskeyRegistration(
+  currentPassword: string,
+  label: string
+): Promise<PasskeyRegistrationStart> {
+  return authenticatedApiCall<
+    { current_password: string; label: string },
+    PasskeyRegistrationStart
+  >(
+    `${apiUrl}/protected/passkeys/register/start`,
+    "POST",
+    { current_password: currentPassword, label },
+    "Failed to start passkey registration"
+  );
+}
+
+/**
+ * Finishes enrollment and installs the fresh session OpenSecret issues for it;
+ * enrolling the first passkey signs out every other session.
+ */
+export async function finishPasskeyRegistration(
+  challengeId: string,
+  credential: PasskeyRegistrationCredentialJSON
+): Promise<PasskeyRegistrationResult> {
+  const targetApiUrl = apiUrl;
+  const pcrConfig = snapshotPcrConfig(apiPcrConfig);
+  const result = await authenticatedApiCallWithAuthority<
+    { challenge_id: string; credential: PasskeyRegistrationCredentialJSON },
+    PasskeyRegistrationResult
+  >(
+    `${targetApiUrl}/protected/passkeys/register/finish`,
+    "POST",
+    { challenge_id: challengeId, credential },
+    "Failed to finish passkey registration",
+    { apiUrl: targetApiUrl, pcrConfig, kind: "user" }
+  );
+  installTransportV2Credentials(
+    result.apiUrl,
+    "user",
+    result.data.access_token,
+    result.data.refresh_token,
+    result.authority.snapshot
+  );
+  return result.data;
 }
 
 export async function initiateGitHubAuth(

@@ -16,16 +16,39 @@ import {
   SERIALIZED_SESSION_VERSION,
   TransportV2UntrustedRecoveryHint,
   type SerializedTransportV2Session,
+  type TransportV2RecoveryCode,
   type TransportV2LogicalResponse
 } from "./session";
 
 const OAUTH_CONTINUATION_PREFIX = "opensecret:transport-v2:oauth-session:v1:";
+// OpenSecret keeps each passkey challenge in enclave memory bound to the
+// transport session that started it, so the finish step only works on that
+// same session and the start step needs one that will outlive the ceremony.
+const PASSKEY_START_TARGETS = new Set(["/login/v2", "/protected/passkeys/register/start"]);
+const PASSKEY_FINISH_TARGETS = new Set([
+  "/login/v2/passkey/finish",
+  "/protected/passkeys/register/finish"
+]);
+// The enclave challenge lives five minutes; one extra minute covers a slow
+// authenticator prompt and clock drift between the SDK and the enclave.
+const PASSKEY_START_MIN_SESSION_REMAINING_MS = 6 * 60_000;
 const NON_REPLAYABLE_AUTH_TARGETS = new Set([
   "/auth/github/callback",
   "/auth/google/callback",
   "/auth/apple/callback",
-  "/auth/native-handoff/redeem"
+  "/auth/native-handoff/redeem",
+  ...PASSKEY_FINISH_TARGETS
 ]);
+
+/** The transport session that held a passkey challenge is gone; the ceremony must start over. */
+export class TransportV2PasskeyRestartRequired extends TransportV2UntrustedRecoveryHint {
+  constructor(code: TransportV2RecoveryCode) {
+    super(code);
+    this.message =
+      "The secure session ended during passkey verification. Start again from the password step.";
+    this.name = "TransportV2PasskeyRestartRequired";
+  }
+}
 
 export type TransportV2OAuthProvider = "github" | "google" | "apple";
 
@@ -347,11 +370,13 @@ export class TransportV2Runtime {
   async #clientFor(
     apiUrl: string,
     pcrConfig?: PcrConfig,
-    signal?: AbortSignal | null
+    signal?: AbortSignal | null,
+    minRemainingMs = 0
   ): Promise<TransportV2Client> {
     const identity = this.#identity(apiUrl, pcrConfig);
     const current = this.#clients.get(identity.scope);
-    if (current?.isUsable()) return current;
+    const usableUntil = Date.now() + minRemainingMs;
+    if (current?.isUsable(usableUntil)) return current;
     if (current) this.#retire(identity.scope, current);
 
     const generation = this.#generation(identity.scope);
@@ -393,7 +418,7 @@ export class TransportV2Runtime {
     const client = await waitForSharedEstablishment(pending.promise, signal);
     if (this.#generation(identity.scope) !== pending.generation) {
       this.#retire(identity.scope, client);
-      return this.#clientFor(identity.apiUrl, identity.policy, signal);
+      return this.#clientFor(identity.apiUrl, identity.policy, signal, minRemainingMs);
     }
     this.#clients.set(identity.scope, client);
     return client;
@@ -466,9 +491,12 @@ export class TransportV2Runtime {
     const request = snapshotRequest(input.request);
     const { signal, beforeSend, canReplay } = input;
     const oauthCallback = input.oauthCallback ? { ...input.oauthCallback } : undefined;
-    const sessionBound =
-      oauthCallback !== undefined ||
-      NON_REPLAYABLE_AUTH_TARGETS.has(request.target.split("?", 1)[0]);
+    const path = request.target.split("?", 1)[0];
+    const sessionBound = oauthCallback !== undefined || NON_REPLAYABLE_AUTH_TARGETS.has(path);
+    const passkeyFinish = PASSKEY_FINISH_TARGETS.has(path);
+    const minRemainingMs = PASSKEY_START_TARGETS.has(path)
+      ? PASSKEY_START_MIN_SESSION_REMAINING_MS
+      : 0;
     try {
       signal?.throwIfAborted();
       let client: TransportV2Client;
@@ -482,7 +510,7 @@ export class TransportV2Runtime {
         this.#invalidateScope(identity.scope);
         this.#clients.set(identity.scope, client);
       } else {
-        client = await this.#clientFor(identity.apiUrl, identity.policy, signal);
+        client = await this.#clientFor(identity.apiUrl, identity.policy, signal, minRemainingMs);
       }
 
       let logical: TransportV2LogicalResponse;
@@ -494,6 +522,9 @@ export class TransportV2Runtime {
           break;
         } catch (error) {
           this.#retire(identity.scope, client);
+          if (passkeyFinish && error instanceof TransportV2UntrustedRecoveryHint) {
+            throw new TransportV2PasskeyRestartRequired(error.code);
+          }
           if (
             attempt !== 0 ||
             sessionBound ||

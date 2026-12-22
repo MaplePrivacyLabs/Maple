@@ -15,6 +15,7 @@ import {
 } from "./transportV2/authRuntime";
 import { utf8, type TransportV2Credential, type TransportV2Header } from "./transportV2/protocol";
 import {
+  TransportV2PasskeyRestartRequired,
   transportV2LogicalTarget,
   transportV2Runtime,
   type TransportV2OAuthProvider,
@@ -107,6 +108,8 @@ function anonymousPath(kind: "user" | "platform", target: string): boolean {
   }
   return (
     path === "/login" ||
+    path === "/login/v2" ||
+    path === "/login/v2/passkey/finish" ||
     path === "/register" ||
     path.startsWith("/password-reset/") ||
     path === "/auth/github" ||
@@ -329,6 +332,9 @@ async function performTransportV2Call<T, U>(
     };
   } catch (error) {
     if (isAccountCredentialMismatchError(error)) throw error;
+    // A passkey ceremony cannot continue on a new session; callers need the
+    // typed error to send the user back to the first step.
+    if (error instanceof TransportV2PasskeyRestartRequired) throw error;
     return {
       status: 500,
       hasData: false,
