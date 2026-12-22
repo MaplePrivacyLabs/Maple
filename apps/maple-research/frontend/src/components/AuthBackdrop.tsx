@@ -85,7 +85,7 @@ vec3 field(vec2 px) {
   float light = rim * 0.24 + halo * 0.12 + bands * 0.1 + sheen * 0.12 * (0.35 + halo)
               + (n2 - 0.45) * 0.18 + touch * 0.3 + ripple * 0.07;
   float phase = 0.15 + d * 0.3 + n * 0.22 + q.x * 0.04 + touch * 0.05;
-  float inside = smoothstep(0.05, -0.35, d);
+  float inside = 1.0 - smoothstep(-0.35, 0.05, d);
   return vec3(max(light, 0.0), phase, inside);
 }
 
@@ -115,7 +115,7 @@ void main() {
   float dotMask = 1.0 - smoothstep(half_ - aa, half_ + aa, edge);
   vec3 dotTint = holo(g.y + seed * 0.06);
 
-  float vignette = smoothstep(1.15, 0.25, length(q));
+  float vignette = 1.0 - smoothstep(0.25, 1.15, length(q));
   vec3 col;
   if (u_dark > 0.5) {
     vec3 base = mix(vec3(0.030, 0.022, 0.020), vec3(0.070, 0.042, 0.034), vignette);
@@ -182,14 +182,19 @@ export function AuthBackdrop() {
     let raf = 0;
     let last = 0;
     let lost = false;
+    let shown = false;
 
     const resize = () => {
       dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
       width = canvas.clientWidth;
       height = canvas.clientHeight;
-      canvas.width = Math.round(width * dpr);
-      canvas.height = Math.round(height * dpr);
-      gl.viewport(0, 0, canvas.width, canvas.height);
+      const pixelWidth = Math.round(width * dpr);
+      const pixelHeight = Math.round(height * dpr);
+      // Assigning a size clears the drawing buffer, even to the same value.
+      if (canvas.width === pixelWidth && canvas.height === pixelHeight) return;
+      canvas.width = pixelWidth;
+      canvas.height = pixelHeight;
+      gl.viewport(0, 0, pixelWidth, pixelHeight);
     };
 
     const draw = (now: number) => {
@@ -205,18 +210,24 @@ export function AuthBackdrop() {
       gl.uniform1f(uDark, document.documentElement.classList.contains("dark") ? 1 : 0);
       gl.uniform3f(uPointer, pointer.x, height - pointer.y, still ? 0 : pointer.presence);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
+      // The canvas is opaque, so it stays hidden over the CSS gradient until it has a frame.
+      if (!shown) {
+        shown = true;
+        canvas.style.visibility = "visible";
+      }
     };
 
     const loop = (now: number) => {
       if (now - last >= FRAME_INTERVAL_MS - 1) draw(now);
       if (!lost && !reducedMotion.matches && !document.hidden) raf = requestAnimationFrame(loop);
     };
-    // Also the single-frame path: reduced motion draws once here and does not loop.
+    // Draws now, in the caller's frame, so a resize or theme change never shows a cleared
+    // buffer. With reduced motion this is the only frame.
     const restart = () => {
       cancelAnimationFrame(raf);
       if (lost) return;
-      last = 0;
-      raf = requestAnimationFrame(loop);
+      draw(performance.now());
+      if (!reducedMotion.matches && !document.hidden) raf = requestAnimationFrame(loop);
     };
 
     const onMove = (event: PointerEvent) => {
@@ -272,7 +283,7 @@ export function AuthBackdrop() {
       aria-hidden="true"
       className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_center,#f5f0ec,#e7ded9)] dark:bg-[radial-gradient(ellipse_at_center,#1a0f0c,#080605)]"
     >
-      <canvas ref={canvasRef} className="block h-full w-full" />
+      <canvas ref={canvasRef} className="invisible block h-full w-full" />
     </div>
   );
 }
