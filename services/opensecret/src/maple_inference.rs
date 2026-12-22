@@ -509,18 +509,14 @@ enum ReleasePin {
 // Hardened Gen-2 single-use 4x B300 TP4 release serving Ben v4 Inkling 2 Small
 // Uncensored (`benthecarman/Inkling-2-Small-uncensored@71d34fec...`) as
 // `inkling-2-small-uncensored`
-// (`MaplePrivacyLabs/inference-inkling-2-small-uncensored@v0.10.0`,
+// (`MaplePrivacyLabs/inference-inkling-2-small-uncensored@v0.14.0`,
 // `cvm-version: 0.15.9+gpu`).
-// DRAFT NOTE: currently embeds the live qualified staging canonical JSON on i01
-// (no `provenance.github` block); replace with the signed `v0.10.0` GitHub
-// Release canonical JSON and digest once `inference-inkling-2-small-uncensored#1`
-// merges and `v0.10.0` is tagged.
 const I01_CURRENT_RELEASE: ReleasePin = ReleasePin::EmbeddedConfigV3 {
-    name: "/mapleprivacylabs/inference-inkling-2-small-uncensored/v0.10.0",
+    name: "/mapleprivacylabs/inference-inkling-2-small-uncensored/v0.14.0",
     canonical_config: include_bytes!(
-        "maple_inference_configs/inference-inkling-2-small-uncensored-v0.10.0.canonical.json"
+        "maple_inference_configs/inference-inkling-2-small-uncensored-v0.14.0.canonical.json"
     ),
-    config_digest: "46737e1a31e4efb7d36f197aa8030a15238d8271ccc7d0c6aa28b221693a7d1c",
+    config_digest: "4d47b86c2632c16204a0ef29f50a0654646dd519fd7974a5a6cb8160fbcc7f3a",
     runtime_repo: "tinfoilsh/cvmimage",
     runtime_tag: "v0.15.9",
     runtime_digest: "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
@@ -2132,11 +2128,11 @@ mod tests {
         };
         assert_eq!(
             *name,
-            "/mapleprivacylabs/inference-inkling-2-small-uncensored/v0.10.0"
+            "/mapleprivacylabs/inference-inkling-2-small-uncensored/v0.14.0"
         );
         assert_eq!(
             *config_digest,
-            "46737e1a31e4efb7d36f197aa8030a15238d8271ccc7d0c6aa28b221693a7d1c"
+            "4d47b86c2632c16204a0ef29f50a0654646dd519fd7974a5a6cb8160fbcc7f3a"
         );
         assert_eq!(
             hex::encode(Sha256::digest(canonical_config)),
@@ -2157,7 +2153,7 @@ mod tests {
         assert!(matches!(
             &policy.trust_modes()[0],
             Trust::EmbeddedConfig { name: Some(n), .. }
-                if n == "/mapleprivacylabs/inference-inkling-2-small-uncensored/v0.10.0"
+                if n == "/mapleprivacylabs/inference-inkling-2-small-uncensored/v0.14.0"
         ));
         assert!(approves(&policy, &I01_CURRENT_RELEASE));
         assert!(!approves(&policy, &I02_CURRENT_RELEASE));
