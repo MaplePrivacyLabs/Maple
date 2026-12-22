@@ -593,6 +593,26 @@ diesel::table! {
 }
 
 diesel::table! {
+    user_passkeys (id) {
+        id -> Uuid,
+        project_id -> Int4,
+        user_id -> Uuid,
+        rp_id -> Text,
+        credential_id -> Bytea,
+        cose_alg -> Text,
+        public_key_data -> Bytea,
+        sign_count -> Int8,
+        transports -> Array<Nullable<Text>>,
+        backup_eligible -> Bool,
+        backup_state -> Bool,
+        label -> Text,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+        last_used_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
     user_preferences (id) {
         id -> Int8,
         user_id -> Uuid,
@@ -708,6 +728,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     user_instructions,
     user_messages,
     user_oauth_connections,
+    user_passkeys,
     user_preferences,
     user_seed_wrappings,
     users,

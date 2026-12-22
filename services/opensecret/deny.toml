@@ -4,11 +4,11 @@
 unsound = "all"
 unmaintained = "none"
 ignore = [
-    { id = "RUSTSEC-2023-0071", reason = "No patched rsa release; Tinfoil uses RSA public-key verification only, while the advisory affects private-key operations" },
+    { id = "RUSTSEC-2023-0071", reason = "No patched release is reachable from Tinfoil v0.3.0 (rsa 0.9.10, public-key verification only, while the advisory affects private-key operations). webauthn-rs-core 0.6.2 also verifies RSA public keys but resolves the patched rsa 0.10.0 series, so this ignore remains for Tinfoil only." },
     # Reviewed for Tinfoil v0.3.0 (574c1880) and EHBP v0.7.2 (b7c8708f).
-    # This exception is local to the backend; an advisory-ID ignore does not
+    # These exceptions are local to the backend; advisory-ID ignores do not
     # enforce these source pins.
-    { id = "RUSTSEC-2026-0387", reason = "Tinfoil v0.3.0 reaches crypto-bigint 0.5.5 only through p256/p384, to verify ECDSA signatures over public attestation and Sigstore data. OpenSecret uses the TLS transport mode, so EHBP's HPKE is compiled but not used. Re-review when Tinfoil/EHBP pins, crypto consumers or HPKE suite selection change; remove after upgrading the affected dependency." },
+    { id = "RUSTSEC-2026-0387", reason = "Tinfoil v0.3.0 reaches the affected crypto-bigint 0.5.5 only through p256/p384 0.13, to verify ECDSA signatures over public attestation and Sigstore data; OpenSecret uses the TLS transport mode, so EHBP's HPKE is compiled but not used. webauthn-rs-core 0.6.2 verifies ES256/ES384 passkey assertions through crypto-glue and reaches the patched crypto-bigint 0.7.12 (advisory patched >= 0.7.6). Re-review when Tinfoil/EHBP pins, crypto consumers or HPKE suite selection change; remove after upgrading the affected dependency." },
 ]
 
 [bans]
