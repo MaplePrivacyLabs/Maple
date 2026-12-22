@@ -1,0 +1,811 @@
+use super::*;
+use crate::auth_sessions::{
+    new_managed_host_session_record, AuthSessionRecord, HostProofAlgorithm, RevocationReason,
+    SessionBinding, SessionCategory,
+};
+use crate::jwt::{issue_durable_user_tokens_with_passkey, validate_jwt};
+use crate::models::{
+    auth_sessions::{NewAuthSessionRow, UserSessionIssuanceGuard},
+    schema::{auth_sessions, user_passkeys, user_seed_wrappings},
+    user_passkeys::{NewUserPasskey, UserPasskey},
+};
+use crate::passkeys::{
+    canonical_public_key_bytes,
+    test_authenticator::{SoftwareAuthenticator, SoftwareCurve},
+    StepUpAction, StepUpGrant,
+};
+use crate::seed_wrapping::{
+    compute_password_passkey_auth_binding, new_password_passkey_seed_wrapping,
+    passkey_credential_lookup_hash, SEED_WRAP_VERSION_V1,
+};
+use chrono::Utc;
+
+const NEW_PASSWORD: &str = "updated-password-for-passkey-lifecycle";
+const REQUEST_SESSION: [u8; 16] = [0xAA; 16];
+
+struct PasskeyFixture {
+    account: AuthenticatedFixture,
+    seed: Zeroizing<Vec<u8>>,
+    verifier: Zeroizing<String>,
+    passkeys: [UserPasskey; 2],
+    access_token: String,
+    user_session: Uuid,
+    managed_session: Uuid,
+}
+
+impl PasskeyFixture {
+    async fn new(label: &str) -> Self {
+        let account = authenticated_password_fixture(label).await;
+        let app = &account.app_state;
+        let user = &account.user;
+        let seed = Zeroizing::new(
+            app.decrypt_seed_for_auth_context(user, &account.auth_context)
+                .unwrap(),
+        );
+        let verifier = app
+            .verify_user_password(user, account.password.to_string())
+            .await
+            .unwrap()
+            .unwrap()
+            .verifier;
+        let passkeys = {
+            let conn = &mut app.db.get_pool().get().unwrap();
+            UserSeedWrapping::delete_for_user_and_kind(
+                conn,
+                user.uuid,
+                CredentialKind::Password.as_str(),
+            )
+            .unwrap();
+            ["Laptop", "Security key"].map(|label| {
+                let authenticator = SoftwareAuthenticator::new(
+                    SoftwareCurve::P256,
+                    "localhost",
+                    "http://localhost:3000",
+                );
+                let canonical_key =
+                    canonical_public_key_bytes(&authenticator.expected_cose_key()).unwrap();
+                let passkey = NewUserPasskey {
+                    id: Uuid::new_v4(),
+                    user_id: user.uuid,
+                    project_id: user.project_id,
+                    rp_id: authenticator.rp_id,
+                    credential_id: authenticator.credential_id,
+                    cose_alg: "ES256".to_owned(),
+                    public_key_data: canonical_key,
+                    sign_count: 0,
+                    transports: vec![],
+                    backup_eligible: authenticator.backup_eligible,
+                    backup_state: false,
+                    label: label.to_owned(),
+                }
+                .insert_capped(conn)
+                .unwrap();
+                let (kind, identifier) = AppState::password_login_identifier_for_user(user);
+                let facts = passkey.password_facts(kind, &identifier, &verifier);
+                new_password_passkey_seed_wrapping(&TEST_ROOT_KEY, user, &facts, &seed)
+                    .unwrap()
+                    .insert(conn)
+                    .unwrap();
+                passkey
+            })
+        };
+        let auth_context = passkey_context(user, &passkeys[0], &verifier);
+        let (user_session, token, _) = issue_durable_user_tokens_with_passkey(
+            user,
+            &auth_context,
+            app,
+            None,
+            UserSessionIssuanceGuard::None,
+            Some(passkeys[0].id),
+        )
+        .unwrap();
+        let managed_session = Uuid::new_v4();
+        let deployment = app.app_mode.to_string();
+        let host_key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key();
+        let managed_record = new_managed_host_session_record(
+            managed_session,
+            user.uuid,
+            user.project_id,
+            deployment.clone(),
+            HostProofAlgorithm::Ed25519,
+            hex::encode(host_key.as_bytes()),
+            Uuid::new_v4(),
+            None,
+            Utc::now().timestamp(),
+        );
+        let binding = SessionBinding {
+            session_id: managed_session,
+            user_id: user.uuid,
+            project_id: user.project_id,
+            deployment: &deployment,
+            category: SessionCategory::ManagedWorkHost,
+        };
+        let sealed = binding.seal(&TEST_ROOT_KEY, &managed_record).unwrap();
+        let row = NewAuthSessionRow::from_sealed(&managed_record, sealed).unwrap();
+        diesel::insert_into(auth_sessions::table)
+            .values(row)
+            .execute(&mut app.db.get_pool().get().unwrap())
+            .unwrap();
+        Self {
+            account,
+            seed,
+            verifier,
+            passkeys,
+            access_token: token.token,
+            user_session,
+            managed_session,
+        }
+    }
+
+    fn grant(&self, action: StepUpAction, passkey_id: Uuid, session: [u8; 16]) -> String {
+        self.account
+            .app_state
+            .passkey_step_up_grants()
+            .insert(
+                SessionId::from_bytes(session),
+                StepUpGrant {
+                    user_id: self.account.user.uuid,
+                    project_id: self.account.user.project_id,
+                    action,
+                    passkey_id,
+                    verified_password_verifier: self.verifier.clone(),
+                    expected_password_enc: self.account.user.password_enc.clone().unwrap(),
+                },
+            )
+            .unwrap()
+    }
+
+    async fn change_password(&self, grant: Option<&str>) -> axum::http::Response<Body> {
+        let app = &self.account.app_state;
+        let router = crate::web::protected_routes::router(app.clone()).route_layer(
+            axum::middleware::from_fn_with_state(app.clone(), validate_jwt),
+        );
+        let body = match grant {
+            Some(token) => json!({ "new_password": NEW_PASSWORD, "step_up_token": token }),
+            None => {
+                json!({ "new_password": NEW_PASSWORD, "current_password": self.account.password })
+            }
+        };
+        let request = v2_request(
+            "POST",
+            "/protected/change_password",
+            Some(body),
+            Some(self.access_token.clone()),
+        );
+        send(router, request).await
+    }
+
+    async fn manage_recovery(
+        &self,
+        method: &'static str,
+        path: &str,
+        grant: Option<&str>,
+    ) -> axum::http::Response<Body> {
+        send(
+            recovery_router(self.account.app_state.clone()),
+            v2_request(
+                method,
+                path,
+                Some(json!({ "step_up_token": grant })),
+                Some(self.access_token.clone()),
+            ),
+        )
+        .await
+    }
+
+    fn reset_proof(&self) -> (ResetProofFixture, PasswordResetRequest) {
+        let app = &self.account.app_state;
+        let project = first_active_project(app);
+        let code = "PKLIFE01";
+        let secret = "passkey-lifecycle-reset-fixture";
+        let reset =
+            insert_reset_request_fixture(app, &project, &self.account.user, code, secret, 24);
+        (
+            proof_fixture(&self.account.email, code, secret, project.client_id),
+            reset,
+        )
+    }
+
+    fn enroll_recovery(&self) -> RecoveryCode {
+        let code = RecoveryCode {
+            secret: Zeroizing::new([0x22; 32]),
+        };
+        let user = &self.account.user;
+        let wrapping = new_recovery_seed_wrapping(&TEST_ROOT_KEY, user, &code, &self.seed).unwrap();
+        self.account
+            .app_state
+            .db
+            .create_user_seed_wrapping(wrapping)
+            .unwrap();
+        code
+    }
+
+    fn assert_revoked(&self, reason: RevocationReason) {
+        let app = &self.account.app_state;
+        let user = app.db.get_user_by_uuid(self.account.user.uuid).unwrap();
+        assert!(user.legacy_tokens_revoked_before.is_some());
+        for session_id in [self.user_session, self.managed_session] {
+            let record = self.session_record(session_id);
+            assert!(record.revoked_at.is_some());
+            assert_eq!(record.revocation_reason, Some(reason));
+        }
+    }
+
+    fn session_record(&self, session_id: Uuid) -> AuthSessionRecord {
+        let app = &self.account.app_state;
+        let row = app.db.get_auth_session(session_id).unwrap().unwrap();
+        SessionBinding {
+            session_id,
+            user_id: self.account.user.uuid,
+            project_id: self.account.user.project_id,
+            deployment: &app.app_mode.to_string(),
+            category: SessionCategory::from_str_strict(&row.category).unwrap(),
+        }
+        .open(&TEST_ROOT_KEY, &row.ciphertext)
+        .unwrap()
+    }
+
+    async fn assert_passkeys_rewrapped(&self) {
+        let app = &self.account.app_state;
+        let user = app.db.get_user_by_uuid(self.account.user.uuid).unwrap();
+        let new_verifier = app
+            .verify_user_password(&user, NEW_PASSWORD.to_string())
+            .await
+            .unwrap()
+            .unwrap()
+            .verifier;
+        let stored_keys = app.db.get_user_passkeys_for_user(user.uuid).unwrap();
+        assert_eq!(stored_keys.len(), self.passkeys.len());
+        for passkey in &self.passkeys {
+            assert!(stored_keys.iter().any(|row| row.id == passkey.id));
+            let old_context = passkey_context(&user, passkey, &self.verifier);
+            assert!(app
+                .decrypt_seed_for_auth_context(&user, &old_context)
+                .is_err());
+            let new_context = passkey_context(&user, passkey, &new_verifier);
+            let seed = app
+                .decrypt_seed_for_auth_context(&user, &new_context)
+                .unwrap();
+            assert_eq!(seed.as_slice(), self.seed.as_slice());
+        }
+        assert_no_wraps(app, user.uuid, CredentialKind::Password);
+    }
+
+    fn cleanup(self) {
+        self.account
+            .app_state
+            .db
+            .delete_user(&self.account.user)
+            .unwrap();
+    }
+}
+
+fn passkey_context(
+    user: &crate::models::users::User,
+    passkey: &UserPasskey,
+    verifier: &str,
+) -> AuthContext {
+    let (kind, identifier) = AppState::password_login_identifier_for_user(user);
+    let facts = passkey.password_facts(kind, &identifier, verifier);
+    let binding =
+        compute_password_passkey_auth_binding(&TEST_ROOT_KEY, user.project_id, user.uuid, &facts)
+            .unwrap();
+    AuthContext::new(
+        AuthMethod::PasswordPasskey,
+        user.project_id,
+        *binding.as_bytes(),
+    )
+}
+
+fn assert_no_wraps(app: &AppState, user_id: Uuid, kind: CredentialKind) {
+    assert!(app
+        .db
+        .get_user_seed_wrappings_for_user_and_kind(user_id, kind.as_str())
+        .unwrap()
+        .is_empty());
+}
+
+fn recover_mode(code: &str) -> Value {
+    json!({ "recover_passkeys": { "recovery_code": code } })
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable migrated recovery test database"]
+async fn password_change_requires_step_up_and_issues_a_session_for_the_asserted_passkey() {
+    let f = PasskeyFixture::new("pk-change").await;
+    assert_eq!(
+        f.change_password(None).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let wrong_action = f.grant(
+        StepUpAction::RecoveryEnroll,
+        f.passkeys[1].id,
+        REQUEST_SESSION,
+    );
+    assert_eq!(
+        f.change_password(Some(&wrong_action)).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let other_session = f.grant(StepUpAction::ChangePassword, f.passkeys[1].id, [0xBB; 16]);
+    assert_eq!(
+        f.change_password(Some(&other_session)).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let removed_key = f.grant(
+        StepUpAction::ChangePassword,
+        Uuid::new_v4(),
+        REQUEST_SESSION,
+    );
+    assert_eq!(
+        f.change_password(Some(&removed_key)).await.status(),
+        StatusCode::CONFLICT
+    );
+    let grant = f.grant(
+        StepUpAction::ChangePassword,
+        f.passkeys[1].id,
+        REQUEST_SESSION,
+    );
+    let response = f.change_password(Some(&grant)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_json(response).await;
+    assert!(body["refresh_token"].is_string());
+    let claims = validate_token(
+        body["access_token"].as_str().unwrap(),
+        &f.account.app_state,
+        TRANSPORT_V2_USER_ACCESS,
+    )
+    .unwrap();
+    assert_eq!(
+        AuthContext::from_claims(&claims).unwrap().method,
+        AuthMethod::PasswordPasskey
+    );
+    let sid = claims.session_id.unwrap().parse().unwrap();
+    let session = f.session_record(sid);
+    assert_eq!(session.passkey_id, Some(f.passkeys[1].id));
+    assert!(session.revoked_at.is_none());
+    f.assert_revoked(RevocationReason::PasswordChanged);
+    f.assert_passkeys_rewrapped().await;
+    f.cleanup();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable migrated recovery test database"]
+async fn recovery_management_requires_the_grant_for_each_action() {
+    let f = PasskeyFixture::new("pk-manage").await;
+    let app = &f.account.app_state;
+    let user_id = f.account.user.uuid;
+    let steps = [
+        (
+            "POST",
+            "/protected/recovery-code/enroll",
+            StepUpAction::RecoveryEnroll,
+        ),
+        (
+            "POST",
+            "/protected/recovery-code/rotate",
+            StepUpAction::RecoveryRotate,
+        ),
+        (
+            "DELETE",
+            "/protected/recovery-code",
+            StepUpAction::RecoveryDisable,
+        ),
+    ];
+    for (method, route, action) in steps {
+        let before = app.db.get_recovery_wrap(user_id).unwrap();
+        assert_eq!(
+            f.manage_recovery(method, route, None).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let wrong = f.grant(
+            StepUpAction::ChangePassword,
+            f.passkeys[0].id,
+            REQUEST_SESSION,
+        );
+        assert_eq!(
+            f.manage_recovery(method, route, Some(&wrong))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            app.db
+                .get_recovery_wrap(user_id)
+                .unwrap()
+                .map(|wrap| wrap.id),
+            before.as_ref().map(|wrap| wrap.id),
+        );
+
+        let grant = f.grant(action, f.passkeys[1].id, REQUEST_SESSION);
+        let response = f.manage_recovery(method, route, Some(&grant)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let after = app.db.get_recovery_wrap(user_id).unwrap();
+        match after {
+            Some(wrap) => {
+                assert_ne!(Some(wrap.id), before.map(|old| old.id));
+                let body = response_json(response).await;
+                let code = RecoveryCode::parse(body["recovery_code"].as_str().unwrap()).unwrap();
+                let binding = compute_recovery_auth_binding(
+                    &TEST_ROOT_KEY,
+                    f.account.user.project_id,
+                    user_id,
+                    code.secret_bytes(),
+                )
+                .unwrap();
+                let seed = decrypt_seed_v1(
+                    &TEST_ROOT_KEY,
+                    &wrap.seed_enc,
+                    user_id,
+                    f.account.user.project_id,
+                    CredentialKind::Recovery,
+                    &binding,
+                )
+                .unwrap();
+                assert_eq!(seed.as_slice(), f.seed.as_slice());
+            }
+            None => assert_eq!(action, StepUpAction::RecoveryDisable),
+        }
+        assert_eq!(
+            f.manage_recovery(method, route, Some(&grant))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    f.cleanup();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable migrated recovery test database"]
+async fn preserving_reset_rewraps_each_passkey_and_requires_passkey_login() {
+    let f = PasskeyFixture::new("pk-preserve").await;
+    let recovery = f.enroll_recovery();
+    let app = &f.account.app_state;
+    let (proof, request) = f.reset_proof();
+    let router = login_router(app.clone());
+    let mut bad_proof = proof.request_body();
+    bad_proof["proof"]["plaintext_secret"] = json!("incorrect-reset-secret");
+    let options_uri = "/password-reset/v2/options";
+    assert_generic_bad_request(
+        send(
+            router.clone(),
+            v2_request("POST", options_uri, Some(bad_proof), None),
+        )
+        .await,
+    )
+    .await;
+    let response = send(
+        router.clone(),
+        v2_request("POST", options_uri, Some(proof.request_body()), None),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(response).await,
+        json!({
+            "passkeys_enrolled": true, "recovery_enrolled": true, "destructive_reset_available": true,
+        })
+    );
+    assert!(!reset_request_by_id(app, request.id).is_reset);
+
+    let response = complete_request(
+        router,
+        complete_body(&proof, NEW_PASSWORD, preserve_mode(&recovery.display())),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(response).await,
+        json!({
+            "message": "Password reset successful.", "passkey_login_required": true,
+        })
+    );
+    assert!(reset_request_by_id(app, request.id).is_reset);
+    f.assert_revoked(RevocationReason::PasswordChanged);
+    f.assert_passkeys_rewrapped().await;
+    f.cleanup();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable migrated recovery test database"]
+async fn lost_passkey_recovery_requires_new_password_and_returns_no_tokens() {
+    let f = PasskeyFixture::new("pk-recover").await;
+    let recovery = f.enroll_recovery();
+    let app = &f.account.app_state;
+    let (proof, request) = f.reset_proof();
+    let router = login_router(app.clone());
+    let body = complete_body(&proof, NEW_PASSWORD, recover_mode(&recovery.display()));
+    let mut invalid = body.clone();
+    invalid["proof"]["plaintext_secret"] = json!("incorrect-reset-secret");
+    assert_generic_bad_request(complete_request(router.clone(), invalid).await).await;
+    let mut missing = body.clone();
+    missing.as_object_mut().unwrap().remove("new_password");
+    assert_eq!(
+        complete_request(router.clone(), missing).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mut too_short = body.clone();
+    too_short["new_password"] = json!("short");
+    assert!(complete_request(router.clone(), too_short)
+        .await
+        .status()
+        .is_client_error());
+    assert_generic_bad_request(
+        complete_request(
+            router.clone(),
+            complete_body(&proof, NEW_PASSWORD, recover_mode("malformed-code")),
+        )
+        .await,
+    )
+    .await;
+    assert!(!reset_request_by_id(app, request.id).is_reset);
+
+    let wrong_code = RecoveryCode {
+        secret: Zeroizing::new([0x23; 32]),
+    };
+    assert_generic_bad_request(
+        complete_request(
+            router.clone(),
+            complete_body(&proof, NEW_PASSWORD, recover_mode(&wrong_code.display())),
+        )
+        .await,
+    )
+    .await;
+    assert!(reset_request_by_id(app, request.id).is_reset);
+    let (proof, request) = f.reset_proof();
+    let body = complete_body(&proof, NEW_PASSWORD, recover_mode(&recovery.display()));
+    let response = complete_request(router, body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(response).await,
+        json!({ "message": "Password reset successful." })
+    );
+    let user = &f.account.user;
+    assert_eq!(app.db.count_user_passkeys_for_user(user.uuid).unwrap(), 0);
+    assert_no_wraps(app, user.uuid, CredentialKind::PasswordPasskey);
+    let login = app
+        .authenticate_user(
+            Some(f.account.email.clone()),
+            None,
+            NEW_PASSWORD.to_string(),
+            user.project_id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let seed = app
+        .decrypt_seed_for_auth_context(&login.user, &login.auth_context)
+        .unwrap();
+    assert_eq!(seed.as_slice(), f.seed.as_slice());
+    assert!(app
+        .authenticate_user(
+            Some(f.account.email.clone()),
+            None,
+            f.account.password.to_string(),
+            user.project_id
+        )
+        .await
+        .unwrap()
+        .is_none());
+    f.assert_revoked(RevocationReason::PasskeyRecovered);
+    assert!(reset_request_by_id(app, request.id).is_reset);
+    f.cleanup();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable migrated recovery test database"]
+async fn destructive_reset_clears_passkeys_and_every_previous_session() {
+    let f = PasskeyFixture::new("pk-destruct").await;
+    f.enroll_recovery();
+    let app = &f.account.app_state;
+    let (proof, request) = f.reset_proof();
+    let response = complete_request(
+        login_router(app.clone()),
+        complete_body(&proof, NEW_PASSWORD, destructive_mode(true)),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_json(response).await;
+    assert!(body["access_token"].is_string());
+    assert!(body["refresh_token"].is_string());
+    let user_id = f.account.user.uuid;
+    assert_eq!(app.db.count_user_passkeys_for_user(user_id).unwrap(), 0);
+    assert_no_wraps(app, user_id, CredentialKind::Recovery);
+    assert_no_wraps(app, user_id, CredentialKind::PasswordPasskey);
+    assert!(app.db.get_auth_session(f.user_session).unwrap().is_none());
+    assert!(app
+        .db
+        .get_auth_session(f.managed_session)
+        .unwrap()
+        .is_none());
+    assert!(reset_request_by_id(app, request.id).is_reset);
+    f.cleanup();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum InvalidPasskeyState {
+    ReplacedPublicKey,
+    SwappedWrap,
+    DifferentSeed,
+    MissingWrap,
+    ExtraPasswordWrap,
+}
+
+impl InvalidPasskeyState {
+    fn apply(self, f: &PasskeyFixture) {
+        let app = &f.account.app_state;
+        let user = &f.account.user;
+        let [first, second] = &f.passkeys;
+        let get_wrap = |key: &UserPasskey| {
+            let lookup = passkey_credential_lookup_hash(
+                &TEST_ROOT_KEY,
+                user.project_id,
+                user.uuid,
+                &key.rp_id,
+                &key.credential_id,
+            )
+            .unwrap();
+            app.db
+                .get_user_seed_wrapping_by_credential(
+                    user.uuid,
+                    CredentialKind::PasswordPasskey.as_str(),
+                    lookup.as_bytes(),
+                    SEED_WRAP_VERSION_V1,
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let conn = &mut app.db.get_pool().get().unwrap();
+        match self {
+            Self::ReplacedPublicKey => {
+                diesel::update(user_passkeys::table.find(second.id))
+                    .set(user_passkeys::public_key_data.eq(&first.public_key_data))
+                    .execute(conn)
+                    .unwrap();
+            }
+            Self::SwappedWrap => {
+                let copied = get_wrap(first);
+                diesel::update(user_seed_wrappings::table.find(get_wrap(second).id))
+                    .set(user_seed_wrappings::seed_enc.eq(copied.seed_enc))
+                    .execute(conn)
+                    .unwrap();
+            }
+            Self::DifferentSeed => {
+                // The second wrap still authenticates, but the seed bytes differ.
+                let mut other_seed = f.seed.clone();
+                other_seed.push(b' ');
+                let (kind, identifier) = AppState::password_login_identifier_for_user(user);
+                let facts = second.password_facts(kind, &identifier, &f.verifier);
+                let wrapping =
+                    new_password_passkey_seed_wrapping(&TEST_ROOT_KEY, user, &facts, &other_seed)
+                        .unwrap();
+                wrapping.upsert_by_credential(conn).unwrap();
+            }
+            Self::MissingWrap => {
+                diesel::delete(user_seed_wrappings::table.find(get_wrap(second).id))
+                    .execute(conn)
+                    .unwrap();
+            }
+            Self::ExtraPasswordWrap => {
+                app.new_password_seed_wrapping_for_user(user, &f.verifier, &f.seed)
+                    .unwrap()
+                    .insert(conn)
+                    .unwrap();
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct CredentialSnapshot {
+    password_enc: Option<Vec<u8>>,
+    legacy_cutoff: Option<i64>,
+    updated_at: chrono::DateTime<Utc>,
+    passkeys: Vec<(Uuid, Vec<u8>, Vec<u8>)>,
+    wraps: Vec<(i64, Vec<u8>, i32)>,
+    sessions: Vec<(Uuid, Vec<u8>, Option<i64>)>,
+    reset_used: bool,
+}
+
+fn snapshot(f: &PasskeyFixture, request: &PasswordResetRequest) -> CredentialSnapshot {
+    let app = &f.account.app_state;
+    let id = f.account.user.uuid;
+    let user = app.db.get_user_by_uuid(id).unwrap();
+    let conn = &mut app.db.get_pool().get().unwrap();
+    CredentialSnapshot {
+        password_enc: user.password_enc,
+        legacy_cutoff: user.legacy_tokens_revoked_before,
+        updated_at: user.updated_at,
+        passkeys: user_passkeys::table
+            .filter(user_passkeys::user_id.eq(id))
+            .order(user_passkeys::id)
+            .select((
+                user_passkeys::id,
+                user_passkeys::credential_id,
+                user_passkeys::public_key_data,
+            ))
+            .load(conn)
+            .unwrap(),
+        wraps: user_seed_wrappings::table
+            .filter(user_seed_wrappings::user_id.eq(id))
+            .order(user_seed_wrappings::id)
+            .select((
+                user_seed_wrappings::id,
+                user_seed_wrappings::seed_enc,
+                user_seed_wrappings::recovery_use_count,
+            ))
+            .load(conn)
+            .unwrap(),
+        sessions: auth_sessions::table
+            .filter(auth_sessions::user_id.eq(id))
+            .order(auth_sessions::session_id)
+            .select((
+                auth_sessions::session_id,
+                auth_sessions::ciphertext,
+                auth_sessions::revoked_at,
+            ))
+            .load(conn)
+            .unwrap(),
+        reset_used: reset_request_by_id(app, request.id).is_reset,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable migrated recovery test database"]
+async fn credential_lifecycle_rejects_inconsistent_passkey_rows_and_wraps_without_writing() {
+    for invalid in [
+        InvalidPasskeyState::ReplacedPublicKey,
+        InvalidPasskeyState::SwappedWrap,
+        InvalidPasskeyState::DifferentSeed,
+        InvalidPasskeyState::MissingWrap,
+        InvalidPasskeyState::ExtraPasswordWrap,
+    ] {
+        let f = PasskeyFixture::new("pk-invalid").await;
+        let recovery = f.enroll_recovery();
+        let (proof, request) = f.reset_proof();
+        let router = login_router(f.account.app_state.clone());
+        invalid.apply(&f);
+        let before = snapshot(&f, &request);
+
+        let grant = f.grant(
+            StepUpAction::ChangePassword,
+            f.passkeys[0].id,
+            REQUEST_SESSION,
+        );
+        assert_eq!(
+            f.change_password(Some(&grant)).await.status(),
+            StatusCode::CONFLICT,
+            "{invalid:?}"
+        );
+        assert_eq!(
+            snapshot(&f, &request),
+            before,
+            "password change wrote with {invalid:?}"
+        );
+
+        let response = complete_request(
+            router.clone(),
+            complete_body(&proof, NEW_PASSWORD, preserve_mode(&recovery.display())),
+        )
+        .await;
+        assert_generic_bad_request(response).await;
+        assert_eq!(
+            snapshot(&f, &request),
+            before,
+            "preserving reset wrote with {invalid:?}"
+        );
+
+        let response = complete_request(
+            router,
+            complete_body(&proof, NEW_PASSWORD, recover_mode(&recovery.display())),
+        )
+        .await;
+        assert_generic_bad_request(response).await;
+        assert_eq!(
+            snapshot(&f, &request),
+            before,
+            "lost-passkey recovery wrote with {invalid:?}"
+        );
+        f.cleanup();
+    }
+}

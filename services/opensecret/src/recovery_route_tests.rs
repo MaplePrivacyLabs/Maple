@@ -1,3 +1,5 @@
+mod passkey_lifecycle;
+
 use crate::{
     db::setup_test_db,
     generate_reset_hash,
@@ -783,7 +785,8 @@ async fn recovery_error_responses_are_sanitized() {
             Extension(fixture.auth_context.clone()),
             Extension(session.clone()),
             Decrypted(EnrollRecoveryRequest {
-                current_password: fixture.password.to_string(),
+                current_password: Some(fixture.password.to_string()),
+                step_up_token: None,
             }),
         )
         .await,
@@ -793,7 +796,8 @@ async fn recovery_error_responses_are_sanitized() {
             Extension(fixture.auth_context.clone()),
             Extension(session.clone()),
             Decrypted(RotateRecoveryRequest {
-                current_password: fixture.password.to_string(),
+                current_password: Some(fixture.password.to_string()),
+                step_up_token: None,
             }),
         )
         .await,
@@ -803,7 +807,8 @@ async fn recovery_error_responses_are_sanitized() {
             Extension(fixture.auth_context.clone()),
             Extension(session),
             Decrypted(DisableRecoveryRequest {
-                current_password: fixture.password.to_string(),
+                current_password: Some(fixture.password.to_string()),
+                step_up_token: None,
             }),
         )
         .await,
@@ -902,7 +907,7 @@ fn insert_enrolled_recovery_wrap(app_state: &AppState, user: &crate::models::use
         .expect("the options fixture wrap should seal");
     app_state
         .db
-        .insert_recovery_wrap_if_absent(user, wrapping)
+        .insert_recovery_wrap_if_absent(user, None, wrapping)
         .expect("the options fixture wrap should insert");
 }
 
@@ -1012,7 +1017,7 @@ async fn password_reset_v2_options_reveals_status_after_proof_without_consuming_
     assert_eq!(revealed.status(), StatusCode::OK);
     assert_eq!(
         response_json(revealed).await,
-        json!({ "recovery_enrolled": true, "destructive_reset_available": true })
+        json!({ "recovery_enrolled": true, "passkeys_enrolled": false, "destructive_reset_available": true })
     );
 
     // The code is matched without regard to case or whitespace, so a
@@ -1274,7 +1279,7 @@ async fn password_reset_v2_options_rejects_copied_reset_rows_across_users_and_pr
     assert_eq!(own_response.status(), StatusCode::OK);
     assert_eq!(
         response_json(own_response).await,
-        json!({ "recovery_enrolled": false, "destructive_reset_available": true }),
+        json!({ "recovery_enrolled": false, "passkeys_enrolled": false, "destructive_reset_available": true }),
         "each account learns only its own enrollment state"
     );
 
@@ -1555,7 +1560,7 @@ async fn enroll_recovery_over_authenticated_seed(
         .expect("enrollment wrap should seal");
     app_state
         .db
-        .insert_recovery_wrap_if_absent(user, wrapping)
+        .insert_recovery_wrap_if_absent(user, None, wrapping)
         .expect("enrollment wrap should insert");
     code.display().to_string()
 }
@@ -1848,7 +1853,8 @@ async fn password_reset_v2_preserving_completion_preserves_seed_wrap_and_encrypt
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = response_json(response).await;
-    assert!(body["message"].as_str().is_some());
+    assert_eq!(body.as_object().unwrap().len(), 3);
+    assert_eq!(body["message"], json!("Password reset successful."));
     assert!(body["access_token"].as_str().is_some_and(|t| !t.is_empty()));
     assert!(body["refresh_token"]
         .as_str()
