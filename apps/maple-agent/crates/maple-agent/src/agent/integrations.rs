@@ -330,20 +330,26 @@ impl CuaDetection {
             .is_some_and(AgentIntegrationPermissions::ready)
     }
 
-    fn card(&self, stored: Option<&StoredIntegration>) -> AgentIntegration {
+    fn card(
+        &self,
+        stored: Option<&StoredIntegration>,
+        default_enabled: Option<bool>,
+    ) -> AgentIntegration {
         AgentIntegration {
             id: CUA_INTEGRATION_ID.to_string(),
             name: CUA_NAME.to_string(),
             description: CUA_DESCRIPTION.to_string(),
             availability: self.availability,
-            backend: stored.map(StoredIntegration::backend),
+            backend: stored
+                .map(StoredIntegration::backend)
+                .or_else(|| default_enabled.map(|_| AgentIntegrationBackend::Embedded)),
             version: self
                 .permissions
                 .is_some()
                 .then(|| super::cua::CUA_VERSION.to_string()),
             permissions: self.permissions.clone(),
             setup_available: self.setup_available,
-            enabled_for_new_tasks: stored.is_some_and(|entry| entry.enabled),
+            enabled_for_new_tasks: default_enabled.unwrap_or(false),
             detail: self.detail.clone(),
         }
     }
@@ -394,8 +400,27 @@ fn project_integrations(
     user_id: &str,
     detections: &Detections,
 ) -> Result<Vec<AgentIntegration>, String> {
+    project_integrations_with(
+        paths,
+        user_id,
+        detections,
+        super::cua::managed_x11_desktop(),
+    )
+}
+
+fn project_integrations_with(
+    paths: &AgentPathLayout,
+    user_id: &str,
+    detections: &Detections,
+    managed_x11_desktop: bool,
+) -> Result<Vec<AgentIntegration>, String> {
     let stored = load_stored_integrations(paths, user_id)?;
-    let mut cards = vec![detections.cua.card(stored.entry(CUA_INTEGRATION_ID))];
+    let cua_default = cua_default_in(&stored, managed_x11_desktop);
+    let mut cards = vec![
+        detections
+            .cua
+            .card(stored.entry(CUA_INTEGRATION_ID), cua_default),
+    ];
     cards.extend(
         catalog::entries()
             .iter()
@@ -410,6 +435,22 @@ fn set_integration_default(
     request: &AgentSetIntegrationEnabledRequest,
     detections: &Detections,
 ) -> Result<Vec<AgentIntegration>, String> {
+    set_integration_default_with(
+        paths,
+        user_id,
+        request,
+        detections,
+        super::cua::managed_x11_desktop(),
+    )
+}
+
+fn set_integration_default_with(
+    paths: &AgentPathLayout,
+    user_id: &str,
+    request: &AgentSetIntegrationEnabledRequest,
+    detections: &Detections,
+    managed_x11_desktop: bool,
+) -> Result<Vec<AgentIntegration>, String> {
     let id = request.id.trim();
     require_known_integration(id)?;
     match catalog::entry(id) {
@@ -420,9 +461,15 @@ fn set_integration_default(
             entry,
             detections.of(entry),
         )?,
-        None => set_cua_default(paths, user_id, request.enabled, &detections.cua)?,
+        None => set_cua_default(
+            paths,
+            user_id,
+            request.enabled,
+            &detections.cua,
+            managed_x11_desktop,
+        )?,
     }
-    project_integrations(paths, user_id, detections)
+    project_integrations_with(paths, user_id, detections, managed_x11_desktop)
 }
 
 /// Enabling needs a usable installation; disabling never looks at it, so a
@@ -466,13 +513,24 @@ fn set_external_agent_default(
 /// Read where a task must keep working, so an unusable file reads as not set
 /// up.
 pub(in crate::agent) fn cua_default(paths: &AgentPathLayout, user_id: &str) -> Option<bool> {
+    let managed_x11_desktop = super::cua::managed_x11_desktop();
     match load_stored_integrations(paths, user_id) {
-        Ok(stored) => stored.entry(CUA_INTEGRATION_ID).map(|entry| entry.enabled),
+        Ok(stored) => cua_default_in(&stored, managed_x11_desktop),
         Err(error) => {
             log::warn!("{error}; built-in CUA reads as not set up");
             None
         }
     }
+}
+
+/// The effective default for new tasks. A saved choice always wins. On a
+/// Tinfoil confidential sandbox's managed X11 desktop the host wrapper sets
+/// the managed-X11 marker, so CUA is on before any saved choice exists.
+fn cua_default_in(stored: &StoredIntegrations, managed_x11_desktop: bool) -> Option<bool> {
+    stored
+        .entry(CUA_INTEGRATION_ID)
+        .map(|entry| entry.enabled)
+        .or_else(|| managed_x11_desktop.then_some(true))
 }
 
 /// The external agents switched on in Settings. Read where a task must
@@ -506,6 +564,7 @@ fn set_cua_default(
     user_id: &str,
     enabled: bool,
     detection: &CuaDetection,
+    managed_x11_desktop: bool,
 ) -> Result<(), String> {
     let mut stored = load_stored_integrations(paths, user_id)?;
     if enabled {
@@ -529,6 +588,13 @@ fn set_cua_default(
         }
     } else if let Some(entry) = stored.entry_mut(CUA_INTEGRATION_ID) {
         entry.enabled = false;
+    } else if cua_default_in(&stored, managed_x11_desktop).is_some() {
+        // Persist an explicit off choice over the managed-desktop default.
+        stored.integrations.push(StoredIntegration {
+            id: CUA_INTEGRATION_ID.to_string(),
+            enabled: false,
+            backend: StoredBackend::Embedded,
+        });
     }
     save_stored_integrations(paths, user_id, &stored)
 }
@@ -540,20 +606,35 @@ fn select_embedded_backend(
     user_id: &str,
     detections: &Detections,
 ) -> Result<Vec<AgentIntegration>, String> {
+    select_embedded_backend_with(
+        paths,
+        user_id,
+        detections,
+        super::cua::managed_x11_desktop(),
+    )
+}
+
+fn select_embedded_backend_with(
+    paths: &AgentPathLayout,
+    user_id: &str,
+    detections: &Detections,
+    managed_x11_desktop: bool,
+) -> Result<Vec<AgentIntegration>, String> {
     if detections.cua.ready() {
         ensure_no_custom_integration_collision(&saved_mcp_servers(paths, user_id)?)?;
         let mut stored = load_stored_integrations(paths, user_id)?;
+        let enabled = cua_default_in(&stored, managed_x11_desktop).unwrap_or(false);
         match stored.entry_mut(CUA_INTEGRATION_ID) {
             Some(entry) => entry.backend = StoredBackend::Embedded,
             None => stored.integrations.push(StoredIntegration {
                 id: CUA_INTEGRATION_ID.to_string(),
-                enabled: false,
+                enabled,
                 backend: StoredBackend::Embedded,
             }),
         }
         save_stored_integrations(paths, user_id, &stored)?;
     }
-    project_integrations(paths, user_id, detections)
+    project_integrations_with(paths, user_id, detections, managed_x11_desktop)
 }
 
 fn saved_mcp_servers(

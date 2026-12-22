@@ -315,6 +315,86 @@ fn cua_is_enabled_only_once_set_up_and_never_over_a_custom_server() {
 }
 
 #[test]
+fn managed_x11_desktop_defaults_cua_on_and_keeps_an_explicit_off() {
+    let temporary = tempfile::tempdir().unwrap();
+    let paths = paths(temporary.path());
+    let ready = detections(
+        CliDetection::default(),
+        CliDetection::default(),
+        ready_cua(),
+    );
+
+    let stored = load_stored_integrations(&paths, "user").unwrap();
+    assert_eq!(cua_default_in(&stored, false), None);
+    assert_eq!(cua_default_in(&stored, true), Some(true));
+
+    let cards = project_integrations_with(&paths, "user", &ready, true).unwrap();
+    let cua = card(&cards, "cua-driver");
+    assert!(cua.enabled_for_new_tasks);
+    assert_eq!(cua.backend, Some(AgentIntegrationBackend::Embedded));
+
+    // An explicit device choice wins over the managed-desktop default.
+    let cards =
+        set_integration_default_with(&paths, "user", &request("cua-driver", false), &ready, true)
+            .unwrap();
+    let cua = card(&cards, "cua-driver");
+    assert!(!cua.enabled_for_new_tasks);
+    let stored = load_stored_integrations(&paths, "user").unwrap();
+    assert_eq!(cua_default_in(&stored, true), Some(false));
+
+    // Finishing setup must not overwrite the explicit off choice either.
+    let cards = select_embedded_backend_with(&paths, "user", &ready, true).unwrap();
+    assert!(!card(&cards, "cua-driver").enabled_for_new_tasks);
+}
+
+#[test]
+fn managed_x11_default_does_not_turn_on_cua_elsewhere() {
+    let temporary = tempfile::tempdir().unwrap();
+    let paths = paths(temporary.path());
+    let ready = detections(
+        CliDetection::default(),
+        CliDetection::default(),
+        ready_cua(),
+    );
+
+    let cards = project_integrations_with(&paths, "user", &ready, false).unwrap();
+    let cua = card(&cards, "cua-driver");
+    assert!(!cua.enabled_for_new_tasks);
+    assert_eq!(cua.backend, None);
+
+    // Switching off where there is no implicit on default leaves nothing set up.
+    set_integration_default_with(&paths, "user", &request("cua-driver", false), &ready, false)
+        .unwrap();
+    let stored = load_stored_integrations(&paths, "user").unwrap();
+    assert_eq!(cua_default_in(&stored, false), None);
+    assert!(stored.entry(CUA_INTEGRATION_ID).is_none());
+
+    // A normal setup still records the backend without enabling CUA.
+    let cards = select_embedded_backend_with(&paths, "user", &ready, false).unwrap();
+    let cua = card(&cards, "cua-driver");
+    assert!(!cua.enabled_for_new_tasks);
+    assert_eq!(cua.backend, Some(AgentIntegrationBackend::Embedded));
+}
+
+#[test]
+fn managed_x11_setup_keeps_a_fresh_device_default_on() {
+    let temporary = tempfile::tempdir().unwrap();
+    let paths = paths(temporary.path());
+    let ready = detections(
+        CliDetection::default(),
+        CliDetection::default(),
+        ready_cua(),
+    );
+
+    let cards = select_embedded_backend_with(&paths, "user", &ready, true).unwrap();
+    let cua = card(&cards, "cua-driver");
+    assert!(cua.enabled_for_new_tasks);
+    assert_eq!(cua.backend, Some(AgentIntegrationBackend::Embedded));
+    let stored = load_stored_integrations(&paths, "user").unwrap();
+    assert_eq!(cua_default_in(&stored, true), Some(true));
+}
+
+#[test]
 fn a_cua_named_server_already_saved_does_not_block_other_saves() {
     for name in ["cua-driver", "Cua Driver", "cua_driver", CUA_NAME] {
         assert!(is_cua_identity(name), "{name}");
