@@ -144,7 +144,7 @@ fn maple_instance_routes_keep_shared_cache_namespace_and_billing_identity() {
     assert_eq!(route_keys.len(), 2);
 }
 
-/// Dedicated models on i02/i03/i04 (including retired 1017 selectors aliased
+/// Dedicated models on i01/i03/i04 (including retired 1017 selectors aliased
 /// onto i03/i04) and stock Kimi on shared Tinfoil, end to end through the
 /// request rewrite a send applies and the usage event billing prices.
 #[test]
@@ -157,7 +157,7 @@ fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_fam
     let inkling_uncensored = crate::model_config::INKLING_2_SMALL_UNCENSORED_MODEL_ID;
     let kimi = crate::model_config::KIMI_K3_1_PRO_MODEL_ID;
     assert_eq!(kimi, "kimi-k3-1-pro");
-    let i02 = ProviderId::Maple(MapleInstanceId::I02);
+    let i01 = ProviderId::Maple(MapleInstanceId::I01);
     let i03 = ProviderId::Maple(MapleInstanceId::I03);
     let i04 = ProviderId::Maple(MapleInstanceId::I04);
     let proxies = ProxyRouter::new(
@@ -191,7 +191,7 @@ fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_fam
             inkling_uncensored,
             inkling_uncensored,
             Uuid::from_u128(17),
-            i02,
+            i01,
             1.0,
         ),
         (deepseek_1214, deepseek_1214, Uuid::from_u128(17), i03, 1.0),

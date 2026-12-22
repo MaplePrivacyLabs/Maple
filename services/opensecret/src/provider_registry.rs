@@ -12,7 +12,7 @@ use crate::model_config::{
 };
 
 pub(crate) const SHADOW_ROUTING_POLICY_VERSION: &str = "routing-v2-weighted-v8";
-pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v18";
+pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v19";
 
 /// A backend-owned dedicated inference deployment. Its identity is internal to
 /// routing; customer pricing and accounting continue to use the Maple family.
@@ -419,10 +419,12 @@ const INKLING_2_SMALL_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
     enabled: true,
 }];
 
-// Dedicated Maple i02 serves Ben v4 Inkling 2 Small Uncensored and nothing else.
-// Stock Inkling 2 Small on shared Tinfoil is never a fallback for the uncensored model.
+// Dedicated hardened Gen-2 single-use TP4 guest i01 serves Ben v4 Inkling 2
+// Small Uncensored and nothing else, draining legacy 0.14.17 i02 ahead of
+// Stage B cross-host rotation. Stock Inkling 2 Small on shared Tinfoil is
+// never a fallback for the uncensored model.
 const INKLING_2_SMALL_UNCENSORED_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
-    provider: ProviderId::Maple(MapleInstanceId::I02),
+    provider: ProviderId::Maple(MapleInstanceId::I01),
     provider_model_id: INKLING_2_SMALL_UNCENSORED_MODEL_ID,
     response_model_id: INKLING_2_SMALL_UNCENSORED_MODEL_ID,
     weight: 100,
@@ -501,26 +503,47 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn retired_1017_uncensored_has_no_route_and_i01_is_fully_drained() {
+    fn retired_1017_uncensored_has_no_route_and_i02_is_fully_drained_while_i01_serves_inkling_uncensored(
+    ) {
         assert!(PROVIDER_REGISTRY
             .completion_model(DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID)
             .is_none());
         let i01 = ProviderId::Maple(MapleInstanceId::I01);
+        let i02 = ProviderId::Maple(MapleInstanceId::I02);
         for model in PROVIDER_REGISTRY.completion_models() {
             assert!(
-                model.routes.iter().all(|route| route.provider != i01),
-                "drained i01 must not receive routes for {}",
+                model.routes.iter().all(|route| route.provider != i02),
+                "drained i02 must not receive routes for {}",
                 model.public_model_id
             );
+            if model.public_model_id != INKLING_2_SMALL_UNCENSORED_MODEL_ID {
+                assert!(
+                    model.routes.iter().all(|route| route.provider != i01),
+                    "i01 must serve only inkling-2-small-uncensored, not {}",
+                    model.public_model_id
+                );
+            }
         }
-        // i01 remains registered in PROVIDERS so it can be re-pinned cleanly in place.
-        assert!(PROVIDER_REGISTRY.provider(i01).is_some());
+        // i02 remains registered in PROVIDERS so Stage B can re-pin it cleanly in place.
+        assert!(PROVIDER_REGISTRY.provider(i02).is_some());
+        let inkling = PROVIDER_REGISTRY
+            .completion_model(INKLING_2_SMALL_UNCENSORED_MODEL_ID)
+            .unwrap();
+        assert_eq!(
+            inkling
+                .routes
+                .iter()
+                .map(|route| (route.provider, route.weight, route.enabled))
+                .collect::<Vec<_>>(),
+            vec![(i01, 100, true)]
+        );
         for route in PROVIDER_REGISTRY
             .completion_model(DEEPSEEK_V4_1_FLASH_MODEL_ID)
             .unwrap()
             .routes
         {
             assert_ne!(route.provider, i01);
+            assert_ne!(route.provider, i02);
             assert_eq!(route.provider_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
         }
     }
@@ -778,7 +801,7 @@ mod tests {
                 ),
                 (
                     INKLING_2_SMALL_UNCENSORED_MODEL_ID,
-                    ProviderId::Maple(MapleInstanceId::I02),
+                    ProviderId::Maple(MapleInstanceId::I01),
                     INKLING_2_SMALL_UNCENSORED_MODEL_ID,
                     INKLING_2_SMALL_UNCENSORED_MODEL_ID
                 ),

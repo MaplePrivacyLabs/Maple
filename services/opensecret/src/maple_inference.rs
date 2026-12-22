@@ -65,6 +65,10 @@ pub(crate) struct MapleEndpoint {
     staged_releases: &'static [ReleasePin],
 }
 
+// i01 is a dedicated hardened Gen-2 single-use 4x B300 TP4 guest serving
+// `inkling-2-small-uncensored` (`cvm-version: 0.15.9+gpu`, FORMAT_V3
+// `Trust::EmbeddedConfig`). `dp_ranks` is `None` because TP4 shares a single
+// KV cache across all 4 GPUs.
 const I01_ENDPOINT: MapleEndpoint = MapleEndpoint {
     instance: MapleInstanceId::I01,
     host: "i01.tfinf.maple.ai",
@@ -73,6 +77,9 @@ const I01_ENDPOINT: MapleEndpoint = MapleEndpoint {
     current_release: Some(&I01_CURRENT_RELEASE),
     staged_releases: &[],
 };
+// i02 retains its LegacyV2 `v0.9.0` pin while draining out of
+// `inkling-2-small-uncensored` rotation during Stage A, before Stage B
+// re-pins i02 to hardened Gen-2 `deepseek-v4-1-flash-1214@v0.3.0`.
 const I02_ENDPOINT: MapleEndpoint = MapleEndpoint {
     instance: MapleInstanceId::I02,
     host: "i02.tfinf.maple.ai",
@@ -498,18 +505,31 @@ enum ReleasePin {
 // artifact. A staged i02 update must never broaden i01's attestation policy.
 // These identify the published artifact and its launch measurement, not a
 // cached live quote. Remove retired entries after rollout completes.
-// i01 serves uncensored DeepSeek; i02 independently serves uncensored Inkling 2 Small.
-const I01_CURRENT_RELEASE: ReleasePin = ReleasePin::LegacyV2 {
-    repo: "MaplePrivacyLabs/inference-deepseek-uncensored",
-    tag: "v0.1.0+b300",
-    digest: "6a8e906bc31caaccf5b6bbe84dec99c7213ec1d77aa360df464d531744590ac2",
-    snp_launch: "9e01436661dff4702b622a51a7bbcb83ce0a61d0c2bdc2de5a2492fc1dec70bb1997df829147a154e11fdfc6dbe044fe",
+//
+// Hardened Gen-2 single-use 4x B300 TP4 release serving Ben v4 Inkling 2 Small
+// Uncensored (`benthecarman/Inkling-2-Small-uncensored@71d34fec...`) as
+// `inkling-2-small-uncensored`
+// (`MaplePrivacyLabs/inference-inkling-2-small-uncensored@v0.10.0`,
+// `cvm-version: 0.15.9+gpu`).
+// DRAFT NOTE: currently embeds the live qualified staging canonical JSON on i01
+// (no `provenance.github` block); replace with the signed `v0.10.0` GitHub
+// Release canonical JSON and digest once `inference-inkling-2-small-uncensored#1`
+// merges and `v0.10.0` is tagged.
+const I01_CURRENT_RELEASE: ReleasePin = ReleasePin::EmbeddedConfigV3 {
+    name: "/mapleprivacylabs/inference-inkling-2-small-uncensored/v0.10.0",
+    canonical_config: include_bytes!(
+        "maple_inference_configs/inference-inkling-2-small-uncensored-v0.10.0.canonical.json"
+    ),
+    config_digest: "46737e1a31e4efb7d36f197aa8030a15238d8271ccc7d0c6aa28b221693a7d1c",
+    runtime_repo: "tinfoilsh/cvmimage",
+    runtime_tag: "v0.15.9",
+    runtime_digest: "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
+    snp_launch: "12d98a61423b818fe31df99ebc4b952a235e087e0c0d8bf3febb7a0aaa9b37b722589f7ac060b9d140236963553680a4",
 };
 
-// The published, measured artifact that serves Ben v4 Inkling 2 Small Uncensored
-// (`benthecarman/Inkling-2-Small-uncensored@71d34fec...`) as `inkling-2-small-uncensored`.
-// It is the only release i02 may run, and it belongs to no other guest. Former stock
-// DeepSeek releases must not become eligible through this route.
+// Draining LegacyV2 `v0.9.0` artifact on i02 (`0.14.17`). Retained during
+// Stage A while `inkling-2-small-uncensored` shifts to hardened Gen-2 i01;
+// will be replaced by hardened Gen-2 `inference-deepseek@v0.3.0` in Stage B.
 const I02_CURRENT_RELEASE: ReleasePin = ReleasePin::LegacyV2 {
     repo: "MaplePrivacyLabs/inference-inkling-2-small-uncensored",
     tag: "v0.9.0",
@@ -1345,8 +1365,15 @@ mod tests {
     }
 
     #[test]
-    fn i03_and_i04_approve_only_their_own_embedded_v3_releases_and_retired_ergo_is_not_approved_anywhere(
+    fn i01_i03_and_i04_approve_only_their_own_embedded_v3_releases_and_retired_releases_are_rejected(
     ) {
+        let i01_policy = policy_for(endpoint(MapleInstanceId::I01));
+        assert_eq!(i01_policy.approved.len(), 1);
+        assert!(approves(&i01_policy, &I01_CURRENT_RELEASE));
+        assert!(!approves(&i01_policy, &I02_CURRENT_RELEASE));
+        assert!(!approves(&i01_policy, &I03_CURRENT_RELEASE));
+        assert!(!approves(&i01_policy, &I04_CURRENT_RELEASE));
+
         let i03_policy = policy_for(endpoint(MapleInstanceId::I03));
         assert_eq!(i03_policy.approved.len(), 1);
         assert!(approves(&i03_policy, &I03_CURRENT_RELEASE));
@@ -1367,10 +1394,20 @@ mod tests {
             digest: "8bd7f560a241347cb29753994b7ba54e01e14e5c01c1bb9b54d169bc96171d38",
             snp_launch: "df4d9565e1d155676493b5ac355ed3348c02d7da4584bb8fdc84a8e0cba891db306903df6e5b083c070ee366c599daa2",
         };
+        const RETIRED_1017_UNCENSORED_RELEASE: ReleasePin = ReleasePin::LegacyV2 {
+            repo: "MaplePrivacyLabs/inference-deepseek-uncensored",
+            tag: "v0.1.0+b300",
+            digest: "6a8e906bc31caaccf5b6bbe84dec99c7213ec1d77aa360df464d531744590ac2",
+            snp_launch: "9e01436661dff4702b622a51a7bbcb83ce0a61d0c2bdc2de5a2492fc1dec70bb1997df829147a154e11fdfc6dbe044fe",
+        };
         for instance in MapleInstanceId::ALL {
             let policy = policy_for(endpoint(instance));
             assert!(!policy.approved.is_empty(), "{instance:?}");
             assert!(!approves(&policy, &RETIRED_ERGO_RELEASE), "{instance:?}");
+            assert!(
+                !approves(&policy, &RETIRED_1017_UNCENSORED_RELEASE),
+                "{instance:?}"
+            );
         }
     }
 
@@ -1386,17 +1423,12 @@ mod tests {
         else {
             panic!("i02 uses LegacyV2");
         };
-        let ReleasePin::LegacyV2 {
-            repo: i01_repo,
-            digest: i01_digest,
-            snp_launch: i01_launch,
-            ..
-        } = I01_CURRENT_RELEASE
-        else {
-            panic!("i01 uses LegacyV2");
-        };
+        let other_repo = "MaplePrivacyLabs/inference-deepseek-uncensored";
+        let other_digest = "6a8e906bc31caaccf5b6bbe84dec99c7213ec1d77aa360df464d531744590ac2";
+        let other_launch: Register = "9e01436661dff4702b622a51a7bbcb83ce0a61d0c2bdc2de5a2492fc1dec70bb1997df829147a154e11fdfc6dbe044fe"
+            .parse()
+            .unwrap();
         let launch: Register = pin_launch.parse().unwrap();
-        let other_launch: Register = i01_launch.parse().unwrap();
 
         assert!(policy
             .check_identity(pin_repo, pin_tag, pin_digest, &launch)
@@ -1407,9 +1439,9 @@ mod tests {
             .is_ok());
 
         for (repo, tag, digest, launch) in [
-            (i01_repo, pin_tag, pin_digest, &launch),
+            (other_repo, pin_tag, pin_digest, &launch),
             (pin_repo, "v0.1.1", pin_digest, &launch),
-            (pin_repo, pin_tag, i01_digest, &launch),
+            (pin_repo, pin_tag, other_digest, &launch),
             (pin_repo, pin_tag, pin_digest, &other_launch),
             (pin_repo, pin_tag, "", &launch),
             ("", "", "", &launch),
@@ -2081,33 +2113,56 @@ mod tests {
     }
 
     #[test]
-    fn uncensored_i01_approves_only_its_new_release() {
-        let policy = policy_for(endpoint(MapleInstanceId::I01));
+    fn inkling_uncensored_i01_approves_only_its_embedded_v3_release() {
+        let ep = endpoint(MapleInstanceId::I01);
+        assert_eq!(ep.dp_ranks, None);
+        let policy = policy_for(ep);
         assert_eq!(policy.approved.len(), 1);
-        let ApprovedRelease::LegacyV2 {
-            repo,
-            tag,
-            digest,
+        let ApprovedRelease::EmbeddedConfigV3 {
+            name,
+            canonical_config,
+            config_digest,
+            runtime_repo,
+            runtime_tag,
+            runtime_digest,
             snp_launch,
         } = &policy.approved[0]
         else {
-            panic!("i01 uses LegacyV2");
+            panic!("i01 uses EmbeddedConfigV3");
         };
-        assert_eq!(*repo, "MaplePrivacyLabs/inference-deepseek-uncensored");
-        assert_eq!(*tag, "v0.1.0+b300");
         assert_eq!(
-            *digest,
-            "6a8e906bc31caaccf5b6bbe84dec99c7213ec1d77aa360df464d531744590ac2"
+            *name,
+            "/mapleprivacylabs/inference-inkling-2-small-uncensored/v0.10.0"
+        );
+        assert_eq!(
+            *config_digest,
+            "46737e1a31e4efb7d36f197aa8030a15238d8271ccc7d0c6aa28b221693a7d1c"
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(canonical_config)),
+            *config_digest
+        );
+        assert_eq!(*runtime_repo, "tinfoilsh/cvmimage");
+        assert_eq!(*runtime_tag, "v0.15.9");
+        assert_eq!(
+            *runtime_digest,
+            "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c"
         );
         assert_eq!(
             snp_launch.to_string(),
-            "9e01436661dff4702b622a51a7bbcb83ce0a61d0c2bdc2de5a2492fc1dec70bb1997df829147a154e11fdfc6dbe044fe"
+            "12d98a61423b818fe31df99ebc4b952a235e087e0c0d8bf3febb7a0aaa9b37b722589f7ac060b9d140236963553680a4"
         );
-        assert_eq!(
-            policy.repos(),
-            ["MaplePrivacyLabs/inference-deepseek-uncensored"]
-        );
+        assert!(policy.repos().is_empty());
+        assert_eq!(policy.trust_modes().len(), 1);
+        assert!(matches!(
+            &policy.trust_modes()[0],
+            Trust::EmbeddedConfig { name: Some(n), .. }
+                if n == "/mapleprivacylabs/inference-inkling-2-small-uncensored/v0.10.0"
+        ));
+        assert!(approves(&policy, &I01_CURRENT_RELEASE));
         assert!(!approves(&policy, &I02_CURRENT_RELEASE));
+        assert!(!approves(&policy, &I03_CURRENT_RELEASE));
+        assert!(!approves(&policy, &I04_CURRENT_RELEASE));
     }
 
     #[test]
@@ -2135,6 +2190,7 @@ mod tests {
                     ("MaplePrivacyLabs/inference-deepseek", "v0.1.0")
                 );
                 assert_ne!(repo, "MaplePrivacyLabs/inference-ergo");
+                assert_ne!(repo, "MaplePrivacyLabs/inference-deepseek-uncensored");
                 for retired_digest in [
                     "7f421e8aefdd63181b71b9d202ac6a3b05b976c6ecb156354a20ff691931f5be",
                     "1d92cd06f7b47179bf81612f6a41fdb0a329253affef1803f0cdeb5175cc80c4",
@@ -2142,6 +2198,7 @@ mod tests {
                     "04f20127da49f217f38ab77811fbc28569d3d3449a3e9d3df60a6d013619df48",
                     "4bc5f2119cb55e125c9cc5c57e3fe120df98f8145dc675c8d201ac01882989ec",
                     "8bd7f560a241347cb29753994b7ba54e01e14e5c01c1bb9b54d169bc96171d38",
+                    "6a8e906bc31caaccf5b6bbe84dec99c7213ec1d77aa360df464d531744590ac2",
                 ] {
                     assert_ne!(digest, retired_digest);
                 }
@@ -2152,6 +2209,7 @@ mod tests {
                     "abf70017eeafe941c049b3b49c04619a7d34d8827fe1ea8026e00205b638d96319fa4525f7aa468e7c4f09650c9deb13",
                     "3f35fb1e92c599564e85e2b9adae8778bf8a9f553a8c936132301f09d4aa31a4a505b1c8f96cef407c53f4df67d23030",
                     "df4d9565e1d155676493b5ac355ed3348c02d7da4584bb8fdc84a8e0cba891db306903df6e5b083c070ee366c599daa2",
+                    "9e01436661dff4702b622a51a7bbcb83ce0a61d0c2bdc2de5a2492fc1dec70bb1997df829147a154e11fdfc6dbe044fe",
                 ] {
                     assert_ne!(snp_launch.to_string(), retired_launch);
                 }

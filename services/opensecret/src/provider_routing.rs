@@ -2696,6 +2696,13 @@ mod tests {
                     ProviderId::Maple(MapleInstanceId::I03),
                     1,
                 ),
+                (
+                    crate::model_config::INKLING_2_SMALL_UNCENSORED_MODEL_ID,
+                    crate::model_config::INKLING_2_SMALL_UNCENSORED_MODEL_ID,
+                    MapleInstanceId::I02,
+                    ProviderId::Maple(MapleInstanceId::I01),
+                    1,
+                ),
             ] {
                 let mut request = intent(selector, model);
                 request.account_uuid = uuid_for_bucket(75);
