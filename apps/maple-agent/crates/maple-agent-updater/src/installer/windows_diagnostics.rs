@@ -365,7 +365,7 @@ impl InstallError {
                 detail: None,
                 native_error: None,
             },
-            Self::NotifyOnly(_) => WindowsInstallerDiagnostic {
+            Self::NotifyOnly(_) | Self::NotifyOnlyOs { .. } => WindowsInstallerDiagnostic {
                 operation: None,
                 mutations_started: None,
                 reason: "manual-installation-required".into(),

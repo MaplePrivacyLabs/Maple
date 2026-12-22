@@ -613,9 +613,10 @@ fn main() {
     }
     // Every later mode may open a store whose checks re-launch this binary.
     maple_agent::store::integrity::register_checker_entry();
+    let role = startup_role(cli.mode.as_ref());
     #[cfg(windows)]
     if let Err(error) = windows_ownership::prepare() {
-        init_logging(LogOutput::FileAndStderr);
+        init_logging(LogOutput::FileAndStderr, role);
         log::error!("Cannot prepare Windows per-user object ownership: {error}");
         std::process::exit(1);
     }
@@ -626,7 +627,7 @@ fn main() {
     let _ = PROCESS_START.set(std::time::Instant::now());
     match cli.mode {
         Some(Mode::Host { command }) => {
-            init_logging(LogOutput::FileOnly);
+            init_logging(LogOutput::FileOnly, role);
             let result = match &command {
                 HostCommand::Serve => host::run(configured_api_url()),
                 HostCommand::Stop => host::stop(&configured_api_url()),
@@ -639,7 +640,7 @@ fn main() {
             }
         }
         Some(Mode::Remote { command }) => {
-            init_logging(LogOutput::FileOnly);
+            init_logging(LogOutput::FileOnly, role);
             if let Err(error) = run_remote(command) {
                 eprintln!("{error}");
                 std::process::exit(1);
@@ -654,7 +655,7 @@ fn main() {
             disabled_mode("acp", "acp");
             #[cfg(feature = "acp")]
             {
-                init_logging(LogOutput::FileOnly);
+                init_logging(LogOutput::FileOnly, role);
                 if let Err(error) = run_acp() {
                     log::error!("{error}");
                     eprintln!("{error}");
@@ -674,7 +675,7 @@ fn main() {
             }
             #[cfg(feature = "proxy")]
             {
-                init_logging(LogOutput::FileAndStderr);
+                init_logging(LogOutput::FileAndStderr, role);
                 if let Err(error) = run_proxy(args) {
                     log::error!("{error}");
                     eprintln!("{error}");
@@ -683,14 +684,14 @@ fn main() {
             }
         }
         Some(Mode::Unlock) => {
-            init_logging(LogOutput::FileOnly);
+            init_logging(LogOutput::FileOnly, role);
             if let Err(error) = run_unlock() {
                 eprintln!("{error}");
                 std::process::exit(1);
             }
         }
         Some(Mode::Usage { json }) => {
-            init_logging(LogOutput::FileOnly);
+            init_logging(LogOutput::FileOnly, role);
             if let Err(error) = run_usage(json) {
                 eprintln!("{error}");
                 std::process::exit(1);
@@ -704,7 +705,7 @@ fn main() {
             }
         },
         Some(Mode::Login(args)) => {
-            init_logging(LogOutput::FileOnly);
+            init_logging(LogOutput::FileOnly, role);
             if let Err(error) = run_login(args) {
                 log::error!("{error}");
                 eprintln!("{error}");
@@ -712,7 +713,7 @@ fn main() {
             }
         }
         Some(Mode::Logout) => {
-            init_logging(LogOutput::FileOnly);
+            init_logging(LogOutput::FileOnly, role);
             if let Err(error) = run_logout() {
                 log::error!("{error}");
                 eprintln!("{error}");
@@ -996,7 +997,46 @@ enum LogOutput {
     FileOnly,
 }
 
-fn init_logging(output: LogOutput) {
+fn startup_role(mode: Option<&Mode>) -> &'static str {
+    match mode {
+        None => "desktop",
+        Some(Mode::Host { command }) => match command {
+            HostCommand::Serve => "host",
+            HostCommand::Stop => "host-stop",
+            HostCommand::AuthorizeManaged(_) => "host-authorize-managed",
+        },
+        Some(Mode::Remote { .. }) => "remote",
+        Some(Mode::Acp { .. }) => "acp",
+        Some(Mode::Proxy(_)) => "proxy",
+        Some(Mode::Login(_)) => "login",
+        Some(Mode::Logout) => "logout",
+        Some(Mode::Unlock) => "unlock",
+        Some(Mode::Usage { .. }) => "usage",
+        Some(Mode::PythonCheck) => "python-check",
+    }
+}
+
+fn home_relative_log_path(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    let Some(relative) = home.and_then(|home| path.strip_prefix(home).ok()) else {
+        return path.display().to_string();
+    };
+    let home = if cfg!(windows) { "%USERPROFILE%" } else { "~" };
+    format!("{home}{}{}", std::path::MAIN_SEPARATOR, relative.display())
+}
+
+fn format_startup_log(
+    version: &str,
+    role: &str,
+    pid: u32,
+    os: &str,
+    log_file: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> String {
+    let log_display = home_relative_log_path(log_file, home);
+    format!("maple-agent {version} ({role}, pid={pid}) starting on {os}; log file: {log_display}")
+}
+
+fn init_logging(output: LogOutput, role: &'static str) {
     let paths = backend::store_paths();
     let log_file = paths.log_file();
     let file = paths
@@ -1029,10 +1069,15 @@ fn init_logging(output: LogOutput) {
         default_hook(info);
     }));
     log::info!(
-        "maple-agent {} starting on {}; log file: {}",
-        env!("CARGO_PKG_VERSION"),
-        system_info::os_description(),
-        log_file.display()
+        "{}",
+        format_startup_log(
+            env!("CARGO_PKG_VERSION"),
+            role,
+            std::process::id(),
+            &system_info::os_description(),
+            &log_file,
+            dirs::home_dir().as_deref(),
+        )
     );
 }
 
@@ -1182,12 +1227,19 @@ mod tests {
     fn host_error_exit_leaves_sanitized_log_after_process_exit() {
         const CHILD_OPERATION: &str = "MAPLE_TEST_HOST_ERROR_LOG_CHILD";
         if let Ok(operation) = std::env::var(CHILD_OPERATION) {
-            super::init_logging(super::LogOutput::FileOnly);
             let command = match operation.as_str() {
                 "serve" => HostCommand::Serve,
                 "stop" => HostCommand::Stop,
                 _ => panic!("invalid child operation"),
             };
+            super::init_logging(
+                super::LogOutput::FileOnly,
+                match &command {
+                    HostCommand::Serve => "host",
+                    HostCommand::Stop => "host-stop",
+                    HostCommand::AuthorizeManaged(_) => "host-authorize-managed",
+                },
+            );
             super::exit_host_error(
                 &command,
                 "failed to build the billing HTTP client: builder error: https://fake-user:fake-password@example.invalid/private?token=fake-token account=fake-account",
@@ -1415,6 +1467,87 @@ mod tests {
             IntegrityOutcome::Partial {
                 reason: CheckIncomplete::CheckerUnavailable
             }
+        );
+    }
+
+    #[test]
+    fn startup_role_and_log_format_distinguish_process_modes() {
+        assert_eq!(super::startup_role(None), "desktop");
+        assert_eq!(
+            super::startup_role(Some(&Mode::Host {
+                command: HostCommand::Serve,
+            })),
+            "host"
+        );
+        assert_eq!(
+            super::startup_role(Some(&Mode::Host {
+                command: HostCommand::Stop,
+            })),
+            "host-stop"
+        );
+        assert_eq!(
+            super::startup_role(Some(&Mode::Acp {
+                client_args: Vec::new(),
+            })),
+            "acp"
+        );
+        assert_eq!(
+            super::startup_role(Some(&Mode::Proxy(super::ProxyArgs {
+                host: "127.0.0.1".into(),
+                port: 8080,
+                api_key: None,
+                cors: false,
+            }))),
+            "proxy"
+        );
+        assert_eq!(
+            super::startup_role(Some(&Mode::Login(LoginArgs::default()))),
+            "login"
+        );
+        assert_eq!(super::startup_role(Some(&Mode::Logout)), "logout");
+        assert_eq!(super::startup_role(Some(&Mode::Unlock)), "unlock");
+        assert_eq!(
+            super::startup_role(Some(&Mode::Usage { json: false })),
+            "usage"
+        );
+        assert_eq!(
+            super::startup_role(Some(&Mode::PythonCheck)),
+            "python-check"
+        );
+        let home = std::path::PathBuf::from("/home/alice");
+        let log_file = home.join(".local/share/maple-agent-prod/store-v1/logs/maple-agent.log");
+        let desktop_line = super::format_startup_log(
+            "0.0.33",
+            "desktop",
+            4242,
+            "Linux Mint 22",
+            &log_file,
+            Some(&home),
+        );
+        let expected_prefix = if cfg!(windows) { "%USERPROFILE%" } else { "~" };
+        let expected_log = format!(
+            "{expected_prefix}{}.local/share/maple-agent-prod/store-v1/logs/maple-agent.log",
+            std::path::MAIN_SEPARATOR
+        );
+        assert_eq!(
+            desktop_line,
+            format!(
+                "maple-agent 0.0.33 (desktop, pid=4242) starting on Linux Mint 22; log file: {expected_log}"
+            )
+        );
+        assert!(!desktop_line.contains("alice"));
+        assert_eq!(
+            super::format_startup_log(
+                "0.0.33",
+                "host",
+                4243,
+                "Linux Mint 22",
+                &log_file,
+                Some(&home),
+            ),
+            format!(
+                "maple-agent 0.0.33 (host, pid=4243) starting on Linux Mint 22; log file: {expected_log}"
+            )
         );
     }
 

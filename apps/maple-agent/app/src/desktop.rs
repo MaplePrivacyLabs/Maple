@@ -1204,7 +1204,9 @@ impl MapleApp {
                 return;
             }
             self.restart_prompt_pending = true;
-            let title = self.updater.snapshot().version.as_deref().map_or_else(
+            let snapshot_version = self.updater.snapshot().version;
+            let prompt_version = snapshot_version.as_deref().unwrap_or("unknown").to_owned();
+            let title = snapshot_version.as_deref().map_or_else(
                 || tr("update-confirmation-title"),
                 |version| {
                     tr_args(
@@ -1233,32 +1235,93 @@ impl MapleApp {
             let backend = self.backend.clone();
             let install_backend = backend.clone();
             let bridge = cx.spawn(async move |this, cx| {
-                let accepted = answer.await == Ok(1);
-                let confirmed = this
-                    .update(cx, |this, cx| {
-                        if !accepted
-                            || !this.store_ready
-                            || this.backend.store_state() != maple_agent::store::StoreState::Open
-                            || this.updater.snapshot().state != crate::update::State::Ready
-                        {
-                            return false;
+                let answer_result = answer.await;
+                let accepted = answer_result == Ok(1);
+                if !accepted {
+                    let dismissal = match answer_result {
+                        Ok(_) => "later",
+                        Err(_) => "closed",
+                    };
+                    log::info!(
+                        "update confirmation dismissed: version={prompt_version} reason={dismissal}"
+                    );
+                }
+                let confirmed_version = match this.update(cx, |this, cx| {
+                    if !accepted {
+                        return None;
+                    }
+                    let snapshot = this.updater.snapshot();
+                    let current_version = snapshot.version.as_deref().unwrap_or(&prompt_version);
+                    if !this.store_ready {
+                        log::warn!(
+                            "update restart rejected after confirmation: version={current_version} reason=store-not-ready"
+                        );
+                        return None;
+                    }
+                    if this.backend.store_state() != maple_agent::store::StoreState::Open {
+                        log::warn!(
+                            "update restart rejected after confirmation: version={current_version} reason=store-not-open"
+                        );
+                        return None;
+                    }
+                    if snapshot.state != crate::update::State::Ready {
+                        log::warn!(
+                            "update restart rejected after confirmation: version={current_version} reason=update-not-ready"
+                        );
+                        return None;
+                    }
+                    if let Some(state) = cx.try_global::<DesktopLifecycle>()
+                        && state.closing.replace(true)
+                    {
+                        log::warn!(
+                            "update restart rejected after confirmation: version={current_version} reason=app-closing"
+                        );
+                        return None;
+                    }
+                    persist_window_state();
+                    Some(current_version.to_owned())
+                }) {
+                    Ok(confirmed_version) => confirmed_version,
+                    Err(_) => {
+                        if accepted {
+                            log::warn!(
+                                "update restart rejected after confirmation: version={prompt_version} reason=app-dropped"
+                            );
                         }
-                        if let Some(state) = cx.try_global::<DesktopLifecycle>()
-                            && state.closing.replace(true)
-                        {
-                            return false;
-                        }
-                        persist_window_state();
-                        true
-                    })
-                    .unwrap_or(false);
-                let installed = if confirmed {
-                    backend
+                        None
+                    }
+                };
+                let confirmed = confirmed_version.is_some();
+                let installed = if let Some(confirmed_version) = confirmed_version {
+                    match backend
                         .spawn(async move { controller.install(install_backend).await })
                         .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .flatten()
+                    {
+                        Ok(Ok(Some(path))) => {
+                            log::info!(
+                                "update install committed; handoff to restart: version={confirmed_version}"
+                            );
+                            Some(path)
+                        }
+                        Ok(Ok(None)) => {
+                            log::warn!(
+                                "update install ended without commit; cancelling quit: version={confirmed_version} outcome=no-commit"
+                            );
+                            None
+                        }
+                        Ok(Err(_)) => {
+                            log::warn!(
+                                "update install failed; cancelling quit: version={confirmed_version} outcome=error"
+                            );
+                            None
+                        }
+                        Err(_) => {
+                            log::warn!(
+                                "update install task failed to join; cancelling quit: version={confirmed_version} outcome=join-error"
+                            );
+                            None
+                        }
+                    }
                 } else {
                     None
                 };
@@ -2723,11 +2786,13 @@ fn may_finish_quit(cx: &App) -> bool {
 
 fn restart_installed_update(path: PathBuf, cx: &mut App) {
     let Some(state) = cx.try_global::<DesktopLifecycle>().cloned() else {
+        log::warn!("update restart skipped: reason=missing-lifecycle");
         return;
     };
     if state.updater.restart_path().as_ref() != Some(&path)
         || !state.backend.is_retired_after_update()
     {
+        log::warn!("update restart skipped: reason=uncommitted-or-active-backend");
         return;
     }
     #[cfg(target_os = "windows")]
@@ -2764,6 +2829,7 @@ fn restart_installed_update(path: PathBuf, cx: &mut App) {
     #[cfg(not(target_os = "windows"))]
     {
         state.quit_completed.set(true);
+        log::info!("update restart invoking gpui restart");
         #[cfg(target_os = "macos")]
         native_quit::allow_update_restart();
         cx.set_restart_path(path);
@@ -4611,7 +4677,7 @@ fn reveal_diagnostic_log_for(
 }
 
 pub fn run() {
-    crate::init_logging(crate::LogOutput::FileAndStderr);
+    crate::init_logging(crate::LogOutput::FileAndStderr, "desktop");
     log::debug!("startup: logging ready at {} ms", crate::startup_elapsed());
     #[cfg(target_os = "linux")]
     let restart_path = match crate::self_launch::executable() {
