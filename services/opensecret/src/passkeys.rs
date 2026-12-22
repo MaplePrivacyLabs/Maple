@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 use uuid::Uuid;
@@ -44,6 +45,12 @@ const CHALLENGE_TTL: Duration = AUTHENTICATOR_TIMEOUT;
 const CHALLENGE_ID_BYTES: usize = 32;
 const MAX_CHALLENGES_PER_USER: usize = 8;
 const MAX_CHALLENGES_GLOBAL: usize = 4_096;
+
+/// Short-lived monotonic TTL for single-use action-scoped step-up tokens.
+pub(crate) const STEP_UP_GRANT_TTL: Duration = Duration::from_secs(2 * 60);
+const STEP_UP_TOKEN_BYTES: usize = 32;
+const MAX_STEP_UP_GRANTS_PER_USER: usize = 8;
+const MAX_STEP_UP_GRANTS_GLOBAL: usize = 4_096;
 
 /// Advertised `pubKeyCredParams` order (decision D-008): prefer ES384, preserve
 /// mandatory ES256 for Apple Secure Enclave, keep RS256 for legacy TPMs, and
@@ -92,6 +99,28 @@ pub enum ChallengeStoreError {
     GlobalCapacityReached,
     #[error("passkey challenge store lock poisoned")]
     LockPoisoned,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum StepUpGrantError {
+    #[error("per-user passkey step-up grant limit reached")]
+    UserCapacityReached,
+    #[error("global passkey step-up grant limit reached")]
+    GlobalCapacityReached,
+    #[error("passkey step-up grant store lock poisoned")]
+    LockPoisoned,
+}
+
+/// Sensitive actions gated by the reusable two-step passkey step-up ceremony.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepUpAction {
+    RegisterPasskey,
+    DeletePasskey,
+    ChangePassword,
+    RecoveryEnroll,
+    RecoveryRotate,
+    RecoveryDisable,
 }
 
 /// The pinned `webauthn-rs-core` verifier plus the RP identity it was
@@ -506,10 +535,44 @@ pub fn backup_eligible_is_unchanged(stored: bool, asserted: bool) -> bool {
     stored == asserted
 }
 
+pub(crate) struct PreparedAuthenticationCredentials {
+    pub(crate) credentials: Vec<Credential>,
+    pub(crate) verified_public_keys: HashMap<CredentialID, Vec<u8>>,
+}
+
+/// Reconstructs the `webauthn-rs-core` credential list and matching canonical
+/// public key map for an authentication or step-up assertion ceremony.
+pub(crate) fn prepare_authentication_credentials(
+    passkeys: &[UserPasskey],
+    expected_rp_id: &str,
+) -> Result<PreparedAuthenticationCredentials, PasskeyError> {
+    let mut credentials = Vec::with_capacity(passkeys.len());
+    let mut verified_public_keys = HashMap::with_capacity(passkeys.len());
+    for passkey in passkeys {
+        let credential = credential_from_stored_passkey(passkey, expected_rp_id)?;
+        let canonical_key = canonical_public_key_bytes(&credential.cred)?;
+        verified_public_keys.insert(credential.cred_id.clone(), canonical_key);
+        credentials.push(credential);
+    }
+    Ok(PreparedAuthenticationCredentials {
+        credentials,
+        verified_public_keys,
+    })
+}
+
+/// Whether an in-flight registration ceremony is enabling passkey 2FA for the
+/// first time or enrolling an additional passkey after step-up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegistrationMode {
+    First,
+    Additional { step_up_passkey_id: Uuid },
+}
+
 /// Enclave-memory state for an in-flight passkey registration ceremony.
 pub(crate) struct PendingRegistrationChallenge {
     pub(crate) user_id: Uuid,
     pub(crate) project_id: i32,
+    pub(crate) mode: RegistrationMode,
     pub(crate) label: String,
     pub(crate) verified_password_verifier: Zeroizing<String>,
     pub(crate) expected_password_enc: Vec<u8>,
@@ -521,6 +584,7 @@ impl fmt::Debug for PendingRegistrationChallenge {
         f.debug_struct("PendingRegistrationChallenge")
             .field("user_id", &self.user_id)
             .field("project_id", &self.project_id)
+            .field("mode", &self.mode)
             .field("label", &"[redacted]")
             .field("verified_password_verifier", &"[redacted]")
             .field("expected_password_enc", &"[redacted]")
@@ -559,9 +623,41 @@ impl fmt::Debug for PendingLoginChallenge {
     }
 }
 
+/// Enclave-memory state for an in-flight `/protected/passkeys/step-up/*`
+/// assertion ceremony.
+pub(crate) struct PendingStepUpChallenge {
+    pub(crate) user_id: Uuid,
+    pub(crate) project_id: i32,
+    pub(crate) action: StepUpAction,
+    pub(crate) verified_password_verifier: Zeroizing<String>,
+    pub(crate) expected_password_enc: Vec<u8>,
+    pub(crate) authentication_state: AuthenticationState,
+    /// Canonical public key bytes for each credential passed into
+    /// `authentication_state`, keyed by `credential_id`.
+    pub(crate) verified_public_keys: HashMap<CredentialID, Vec<u8>>,
+}
+
+impl fmt::Debug for PendingStepUpChallenge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingStepUpChallenge")
+            .field("user_id", &self.user_id)
+            .field("project_id", &self.project_id)
+            .field("action", &self.action)
+            .field("verified_password_verifier", &"[redacted]")
+            .field("expected_password_enc", &"[redacted]")
+            .field("authentication_state", &"[redacted]")
+            .field(
+                "verified_public_keys_count",
+                &self.verified_public_keys.len(),
+            )
+            .finish()
+    }
+}
+
 pub(crate) enum PendingPasskeyChallenge {
     Registration(Box<PendingRegistrationChallenge>),
     Login(Box<PendingLoginChallenge>),
+    StepUp(Box<PendingStepUpChallenge>),
 }
 
 impl PendingPasskeyChallenge {
@@ -569,6 +665,7 @@ impl PendingPasskeyChallenge {
         match self {
             Self::Registration(pending) => pending.user_id,
             Self::Login(pending) => pending.user_id,
+            Self::StepUp(pending) => pending.user_id,
         }
     }
 
@@ -576,6 +673,7 @@ impl PendingPasskeyChallenge {
         match self {
             Self::Registration(_) => ChallengeKind::Registration,
             Self::Login(_) => ChallengeKind::Login,
+            Self::StepUp(_) => ChallengeKind::StepUp,
         }
     }
 }
@@ -585,6 +683,7 @@ impl fmt::Debug for PendingPasskeyChallenge {
         match self {
             Self::Registration(pending) => f.debug_tuple("Registration").field(pending).finish(),
             Self::Login(pending) => f.debug_tuple("Login").field(pending).finish(),
+            Self::StepUp(pending) => f.debug_tuple("StepUp").field(pending).finish(),
         }
     }
 }
@@ -593,6 +692,7 @@ impl fmt::Debug for PendingPasskeyChallenge {
 enum ChallengeKind {
     Registration,
     Login,
+    StepUp,
 }
 
 struct StoredPasskeyChallenge {
@@ -764,6 +864,24 @@ impl PasskeyChallengeStore {
         }
     }
 
+    pub(crate) fn consume_step_up(
+        &self,
+        challenge_id: &str,
+        session_id: SessionId,
+        user_id: Uuid,
+    ) -> Option<PendingStepUpChallenge> {
+        match self.consume_at(
+            challenge_id,
+            session_id,
+            Some(user_id),
+            ChallengeKind::StepUp,
+            Instant::now(),
+        ) {
+            Some(PendingPasskeyChallenge::StepUp(pending)) => Some(*pending),
+            _ => None,
+        }
+    }
+
     /// Removes and returns the stored challenge only when the ID, initiating
     /// `TransportSession`, expected user (if any), and challenge kind all match
     /// and the entry has not expired. A session/user/kind mismatch leaves the
@@ -791,6 +909,206 @@ impl PasskeyChallengeStore {
             .entries
             .remove(challenge_id)
             .map(|entry| entry.payload)
+    }
+
+    #[cfg(test)]
+    fn len_at(&self, now: Instant) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        inner.entries.retain(|_, entry| entry.expires_at > now);
+        inner.entries.len()
+    }
+}
+
+/// Verified single-use step-up grant held in enclave memory after a successful
+/// password + passkey assertion ceremony. Bound to the initiating
+/// `TransportSession`, `user_id`, `action`, `passkey_id`, and `users.password_enc`
+/// CAS snapshot.
+pub(crate) struct StepUpGrant {
+    pub(crate) user_id: Uuid,
+    pub(crate) project_id: i32,
+    pub(crate) action: StepUpAction,
+    pub(crate) passkey_id: Uuid,
+    pub(crate) verified_password_verifier: Zeroizing<String>,
+    pub(crate) expected_password_enc: Vec<u8>,
+}
+
+impl fmt::Debug for StepUpGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StepUpGrant")
+            .field("user_id", &self.user_id)
+            .field("project_id", &self.project_id)
+            .field("action", &self.action)
+            .field("passkey_id", &self.passkey_id)
+            .field("verified_password_verifier", &"[redacted]")
+            .field("expected_password_enc", &"[redacted]")
+            .finish()
+    }
+}
+
+struct StoredStepUpGrant {
+    session_id: SessionId,
+    expires_at: Instant,
+    grant: StepUpGrant,
+}
+
+#[derive(Default)]
+struct StepUpGrantStoreInner {
+    entries: HashMap<String, StoredStepUpGrant>,
+}
+
+/// Bounded enclave-memory store for single-use, action-scoped `step_up_token`
+/// grants issued by `/protected/passkeys/step-up/finish`.
+///
+/// Enforces:
+/// - 2-minute monotonic (`Instant`) TTL;
+/// - per-`TransportSession` cap of 1 (issuing a new grant replaces any prior
+///   unconsumed grant on the same session);
+/// - per-`user_id` cap of 8;
+/// - global cap of 4,096.
+#[derive(Clone)]
+pub(crate) struct StepUpGrantStore {
+    inner: Arc<Mutex<StepUpGrantStoreInner>>,
+    ttl: Duration,
+    max_per_user: usize,
+    max_total: usize,
+}
+
+impl fmt::Debug for StepUpGrantStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let active_count = self.inner.lock().map(|inner| inner.entries.len()).ok();
+        f.debug_struct("StepUpGrantStore")
+            .field("active_count", &active_count)
+            .field("ttl", &self.ttl)
+            .field("max_per_user", &self.max_per_user)
+            .field("max_total", &self.max_total)
+            .finish()
+    }
+}
+
+impl Default for StepUpGrantStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StepUpGrantStore {
+    pub(crate) fn new() -> Self {
+        Self::with_limits(
+            STEP_UP_GRANT_TTL,
+            MAX_STEP_UP_GRANTS_PER_USER,
+            MAX_STEP_UP_GRANTS_GLOBAL,
+        )
+    }
+
+    pub(crate) fn with_limits(ttl: Duration, max_per_user: usize, max_total: usize) -> Self {
+        assert!(
+            max_per_user > 0,
+            "per-user step-up grant cap must be positive"
+        );
+        assert!(max_total > 0, "global step-up grant cap must be positive");
+        Self {
+            inner: Arc::new(Mutex::new(StepUpGrantStoreInner::default())),
+            ttl,
+            max_per_user,
+            max_total,
+        }
+    }
+
+    pub(crate) fn ttl_secs(&self) -> u64 {
+        self.ttl.as_secs()
+    }
+
+    pub(crate) fn insert(
+        &self,
+        session_id: SessionId,
+        grant: StepUpGrant,
+    ) -> Result<String, StepUpGrantError> {
+        self.insert_at(session_id, grant, Instant::now())
+    }
+
+    fn insert_at(
+        &self,
+        session_id: SessionId,
+        grant: StepUpGrant,
+        now: Instant,
+    ) -> Result<String, StepUpGrantError> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| StepUpGrantError::LockPoisoned)?;
+
+        inner.entries.retain(|_, entry| entry.expires_at > now);
+
+        // Per-session cap of 1: replacing any prior unconsumed grant for this
+        // TransportSession keeps a retry on the same session from exhausting
+        // the user's slot budget.
+        inner
+            .entries
+            .retain(|_, entry| entry.session_id != session_id);
+
+        let user_id = grant.user_id;
+        let user_count = inner
+            .entries
+            .values()
+            .filter(|entry| entry.grant.user_id == user_id)
+            .count();
+        if user_count >= self.max_per_user {
+            return Err(StepUpGrantError::UserCapacityReached);
+        }
+
+        if inner.entries.len() >= self.max_total {
+            return Err(StepUpGrantError::GlobalCapacityReached);
+        }
+
+        let token = URL_SAFE_NO_PAD.encode(generate_random::<STEP_UP_TOKEN_BYTES>());
+        let expires_at = now
+            .checked_add(self.ttl)
+            .expect("step-up grant TTL must fit in Instant");
+        inner.entries.insert(
+            token.clone(),
+            StoredStepUpGrant {
+                session_id,
+                expires_at,
+                grant,
+            },
+        );
+        Ok(token)
+    }
+
+    pub(crate) fn consume(
+        &self,
+        token: &str,
+        session_id: SessionId,
+        user_id: Uuid,
+        expected_action: StepUpAction,
+    ) -> Option<StepUpGrant> {
+        self.consume_at(token, session_id, user_id, expected_action, Instant::now())
+    }
+
+    /// Removes and returns the stored grant only when the token, initiating
+    /// `TransportSession`, `user_id`, and `StepUpAction` all match and the
+    /// entry has not expired. A mismatch leaves the grant in place for its
+    /// legitimate owner.
+    fn consume_at(
+        &self,
+        token: &str,
+        session_id: SessionId,
+        user_id: Uuid,
+        expected_action: StepUpAction,
+        now: Instant,
+    ) -> Option<StepUpGrant> {
+        let mut inner = self.inner.lock().ok()?;
+        inner.entries.retain(|_, entry| entry.expires_at > now);
+
+        let matches = inner.entries.get(token).is_some_and(|entry| {
+            entry.session_id == session_id
+                && entry.grant.user_id == user_id
+                && entry.grant.action == expected_action
+        });
+        if !matches {
+            return None;
+        }
+        inner.entries.remove(token).map(|entry| entry.grant)
     }
 
     #[cfg(test)]
@@ -1578,6 +1896,7 @@ mod tests {
         PendingPasskeyChallenge::Registration(Box::new(PendingRegistrationChallenge {
             user_id,
             project_id: 1,
+            mode: RegistrationMode::First,
             label: "SecretLabel".to_owned(),
             verified_password_verifier: Zeroizing::new(verifier.to_owned()),
             expected_password_enc: b"encrypted-pw-secret".to_vec(),
@@ -1706,5 +2025,210 @@ mod tests {
         assert!(!store_debug.contains(&challenge_id));
         assert!(!store_debug.contains("SecretLabel"));
         assert!(store_debug.contains("pending_count: Some(1)"));
+    }
+
+    #[test]
+    fn step_up_action_serializes_with_expected_wire_names() {
+        for (action, expected_json) in [
+            (StepUpAction::RegisterPasskey, "\"register_passkey\""),
+            (StepUpAction::DeletePasskey, "\"delete_passkey\""),
+            (StepUpAction::ChangePassword, "\"change_password\""),
+            (StepUpAction::RecoveryEnroll, "\"recovery_enroll\""),
+            (StepUpAction::RecoveryRotate, "\"recovery_rotate\""),
+            (StepUpAction::RecoveryDisable, "\"recovery_disable\""),
+        ] {
+            let encoded = serde_json::to_string(&action).unwrap();
+            assert_eq!(encoded, expected_json);
+            let decoded: StepUpAction = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, action);
+        }
+
+        assert!(serde_json::from_str::<StepUpAction>("\"unknown_action\"").is_err());
+    }
+
+    fn dummy_step_up_grant(
+        user_id: Uuid,
+        action: StepUpAction,
+        passkey_id: Uuid,
+        verifier: &str,
+    ) -> StepUpGrant {
+        StepUpGrant {
+            user_id,
+            project_id: 1,
+            action,
+            passkey_id,
+            verified_password_verifier: Zeroizing::new(verifier.to_owned()),
+            expected_password_enc: b"step-up-pw-enc-secret".to_vec(),
+        }
+    }
+
+    #[test]
+    fn step_up_grant_store_enforces_binding_single_use_ttl_and_caps() {
+        let ttl = Duration::from_secs(120);
+        let store = StepUpGrantStore::with_limits(ttl, 2, 3);
+        let now = Instant::now();
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let pk_alice = Uuid::new_v4();
+        let pk_bob = Uuid::new_v4();
+        let s1 = SessionId::from_bytes([11u8; 16]);
+        let s2 = SessionId::from_bytes([12u8; 16]);
+        let s3 = SessionId::from_bytes([13u8; 16]);
+        let s4 = SessionId::from_bytes([14u8; 16]);
+        let s5 = SessionId::from_bytes([15u8; 16]);
+
+        // Per-session cap of 1 replaces prior grant on the same TransportSession.
+        let first_token = store
+            .insert_at(
+                s1,
+                dummy_step_up_grant(alice, StepUpAction::RegisterPasskey, pk_alice, "v1"),
+                now,
+            )
+            .unwrap();
+        let active_token = store
+            .insert_at(
+                s1,
+                dummy_step_up_grant(alice, StepUpAction::DeletePasskey, pk_alice, "v2"),
+                now,
+            )
+            .unwrap();
+        assert_ne!(first_token, active_token);
+        assert_eq!(store.len_at(now), 1);
+        assert!(store
+            .consume_at(&first_token, s1, alice, StepUpAction::RegisterPasskey, now)
+            .is_none());
+
+        // Per-user cap of 2 allows a 2nd session for Alice, then rejects a 3rd.
+        let _alice_s2 = store
+            .insert_at(
+                s2,
+                dummy_step_up_grant(alice, StepUpAction::ChangePassword, pk_alice, "v3"),
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            store.insert_at(
+                s3,
+                dummy_step_up_grant(alice, StepUpAction::RecoveryEnroll, pk_alice, "v4"),
+                now,
+            ),
+            Err(StepUpGrantError::UserCapacityReached)
+        );
+
+        // Global cap of 3 accepts Bob on s4, then rejects a 4th global grant.
+        let _bob_s4 = store
+            .insert_at(
+                s4,
+                dummy_step_up_grant(bob, StepUpAction::DeletePasskey, pk_bob, "v5"),
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            store.insert_at(
+                s5,
+                dummy_step_up_grant(bob, StepUpAction::DeletePasskey, pk_bob, "v6"),
+                now,
+            ),
+            Err(StepUpGrantError::GlobalCapacityReached)
+        );
+
+        // Wrong session, wrong user, or wrong action is rejected without
+        // consuming the legitimate owner's grant.
+        assert!(store
+            .consume_at(&active_token, s2, alice, StepUpAction::DeletePasskey, now)
+            .is_none());
+        assert!(store
+            .consume_at(&active_token, s1, bob, StepUpAction::DeletePasskey, now)
+            .is_none());
+        assert!(store
+            .consume_at(&active_token, s1, alice, StepUpAction::RegisterPasskey, now)
+            .is_none());
+
+        // Legitimate owner consumes once just before TTL; replay fails.
+        let consumed = store
+            .consume_at(
+                &active_token,
+                s1,
+                alice,
+                StepUpAction::DeletePasskey,
+                now + ttl - Duration::from_millis(1),
+            )
+            .expect("matching owner should consume grant");
+        assert_eq!(consumed.user_id, alice);
+        assert_eq!(consumed.passkey_id, pk_alice);
+        assert_eq!(consumed.action, StepUpAction::DeletePasskey);
+        assert_eq!(consumed.verified_password_verifier.as_str(), "v2");
+        assert!(store
+            .consume_at(&active_token, s1, alice, StepUpAction::DeletePasskey, now)
+            .is_none());
+
+        // Monotonic TTL expiry purges remaining entries and frees capacity.
+        let after_ttl = now + ttl;
+        assert_eq!(store.len_at(after_ttl), 0);
+        assert!(store
+            .insert_at(
+                s5,
+                dummy_step_up_grant(bob, StepUpAction::RecoveryRotate, pk_bob, "v7"),
+                after_ttl,
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn step_up_grant_and_challenge_debug_redacts_secrets() {
+        let config = WebAuthnConfig::from_app_mode(&AppMode::Local, None).unwrap();
+        let user_id = Uuid::new_v4();
+        let passkey_id = Uuid::new_v4();
+        let secret_verifier = "$argon2id$step-up-secret-verifier-sentinel";
+
+        let authenticator = SoftwareAuthenticator::new(
+            SoftwareCurve::P256,
+            config.rp_id(),
+            "http://localhost:5173",
+        );
+        let (creation_opts, reg_state) = config
+            .start_registration(user_id, "alice@example.com", "Alice", Vec::new())
+            .unwrap();
+        let cred = config
+            .finish_registration(
+                &authenticator.registration_response(&creation_opts),
+                &reg_state,
+            )
+            .unwrap();
+        let (_, auth_state) = config.start_authentication(vec![cred]).unwrap();
+
+        let pending = PendingPasskeyChallenge::StepUp(Box::new(PendingStepUpChallenge {
+            user_id,
+            project_id: 1,
+            action: StepUpAction::DeletePasskey,
+            verified_password_verifier: Zeroizing::new(secret_verifier.to_owned()),
+            expected_password_enc: b"pending-step-up-enc-secret".to_vec(),
+            authentication_state: auth_state,
+            verified_public_keys: HashMap::new(),
+        }));
+        let pending_debug = format!("{pending:?}");
+        assert!(!pending_debug.contains(secret_verifier));
+        assert!(!pending_debug.contains("pending-step-up-enc-secret"));
+        assert!(pending_debug.contains("[redacted]"));
+
+        let grant = dummy_step_up_grant(
+            user_id,
+            StepUpAction::ChangePassword,
+            passkey_id,
+            secret_verifier,
+        );
+        let grant_debug = format!("{grant:?}");
+        assert!(!grant_debug.contains(secret_verifier));
+        assert!(!grant_debug.contains("step-up-pw-enc-secret"));
+        assert!(grant_debug.contains("[redacted]"));
+
+        let store = StepUpGrantStore::new();
+        let token = store
+            .insert(SessionId::from_bytes([19u8; 16]), grant)
+            .unwrap();
+        let store_debug = format!("{store:?}");
+        assert!(!store_debug.contains(secret_verifier));
+        assert!(!store_debug.contains(&token));
+        assert!(store_debug.contains("active_count: Some(1)"));
     }
 }

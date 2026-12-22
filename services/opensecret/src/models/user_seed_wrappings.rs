@@ -175,6 +175,24 @@ impl UserSeedWrapping {
         .execute(conn)
         .map_err(UserSeedWrappingError::DatabaseError)
     }
+
+    pub fn delete_by_credential(
+        conn: &mut PgConnection,
+        lookup_user_id: Uuid,
+        lookup_credential_kind: &str,
+        lookup_credential_hash: &[u8],
+        lookup_wrapping_version: i16,
+    ) -> Result<usize, UserSeedWrappingError> {
+        diesel::delete(
+            user_seed_wrappings::table
+                .filter(user_seed_wrappings::user_id.eq(lookup_user_id))
+                .filter(user_seed_wrappings::credential_kind.eq(lookup_credential_kind))
+                .filter(user_seed_wrappings::credential_lookup_hash.eq(lookup_credential_hash))
+                .filter(user_seed_wrappings::wrapping_version.eq(lookup_wrapping_version)),
+        )
+        .execute(conn)
+        .map_err(UserSeedWrappingError::DatabaseError)
+    }
 }
 
 #[derive(Insertable, Clone, Debug)]
