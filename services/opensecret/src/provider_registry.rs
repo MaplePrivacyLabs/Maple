@@ -12,7 +12,7 @@ use crate::model_config::{
 };
 
 pub(crate) const SHADOW_ROUTING_POLICY_VERSION: &str = "routing-v2-weighted-v8";
-pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v19";
+pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v20";
 
 /// A backend-owned dedicated inference deployment. Its identity is internal to
 /// routing; customer pricing and accounting continue to use the Maple family.
@@ -256,14 +256,15 @@ const DEEPSEEK_V4_1_FLASH_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
     enabled: true,
 }];
 
-// DeepSeek V4.1 Flash 1214 routes 100% to dedicated 4x B300 DEP4 guest i03
-// while i04 is drained out of rotation. Removing i04's route excludes even a
-// healthy remembered i04; client readiness alone never authorizes a guest for
-// this model. Shared Tinfoil serves the 1017 checkpoint, so cross-checkpoint
-// fallback happens at the Auto tier (`auto:quick`, `auto:utility`,
-// `auto:vision`) rather than mixing checkpoints under one ID.
+// DeepSeek V4.1 Flash 1214 routes 100% to dedicated hardened Gen-2 4x B300
+// DEP4 guest i02 (`titanium-7`, `v0.3.0`) while Gen-1 i03 (`titanium-5`,
+// `v0.2.0`) drains for Stage C cross-host HA upgrade. Removing i03's route
+// excludes even a healthy remembered i03; client readiness alone never
+// authorizes a guest for this model. Shared Tinfoil serves the 1017 checkpoint,
+// so cross-checkpoint fallback happens at the Auto tier (`auto:quick`,
+// `auto:utility`, `auto:vision`) rather than mixing checkpoints under one ID.
 const DEEPSEEK_V4_1_FLASH_1214_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
-    provider: ProviderId::Maple(MapleInstanceId::I03),
+    provider: ProviderId::Maple(MapleInstanceId::I02),
     provider_model_id: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
     response_model_id: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
     weight: 100,
@@ -503,17 +504,18 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn retired_1017_uncensored_has_no_route_and_i02_is_fully_drained_while_i01_serves_inkling_uncensored(
+    fn retired_1017_uncensored_has_no_route_and_i03_is_fully_drained_while_i01_serves_inkling_and_i02_serves_1214(
     ) {
         assert!(PROVIDER_REGISTRY
             .completion_model(DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID)
             .is_none());
         let i01 = ProviderId::Maple(MapleInstanceId::I01);
         let i02 = ProviderId::Maple(MapleInstanceId::I02);
+        let i03 = ProviderId::Maple(MapleInstanceId::I03);
         for model in PROVIDER_REGISTRY.completion_models() {
             assert!(
-                model.routes.iter().all(|route| route.provider != i02),
-                "drained i02 must not receive routes for {}",
+                model.routes.iter().all(|route| route.provider != i03),
+                "drained i03 must not receive routes for {}",
                 model.public_model_id
             );
             if model.public_model_id != INKLING_2_SMALL_UNCENSORED_MODEL_ID {
@@ -523,9 +525,16 @@ mod tests {
                     model.public_model_id
                 );
             }
+            if model.public_model_id != DEEPSEEK_V4_1_FLASH_1214_MODEL_ID {
+                assert!(
+                    model.routes.iter().all(|route| route.provider != i02),
+                    "i02 must serve only deepseek-v4-1-flash-1214, not {}",
+                    model.public_model_id
+                );
+            }
         }
-        // i02 remains registered in PROVIDERS so Stage B can re-pin it cleanly in place.
-        assert!(PROVIDER_REGISTRY.provider(i02).is_some());
+        // i03 remains registered in PROVIDERS so Stage C can re-pin it cleanly in place.
+        assert!(PROVIDER_REGISTRY.provider(i03).is_some());
         let inkling = PROVIDER_REGISTRY
             .completion_model(INKLING_2_SMALL_UNCENSORED_MODEL_ID)
             .unwrap();
@@ -544,14 +553,15 @@ mod tests {
         {
             assert_ne!(route.provider, i01);
             assert_ne!(route.provider, i02);
+            assert_ne!(route.provider, i03);
             assert_eq!(route.provider_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
         }
     }
 
     #[test]
-    fn retired_ergo_has_no_route_i03_serves_1214_i04_serves_1214_uncensored_and_kimi_uses_shared_tinfoil(
+    fn retired_ergo_has_no_route_i02_serves_1214_i04_serves_1214_uncensored_and_kimi_uses_shared_tinfoil(
     ) {
-        let i03 = ProviderId::Maple(MapleInstanceId::I03);
+        let i02 = ProviderId::Maple(MapleInstanceId::I02);
         let i04 = ProviderId::Maple(MapleInstanceId::I04);
         assert!(PROVIDER_REGISTRY.completion_model("ergo").is_none());
 
@@ -584,14 +594,14 @@ mod tests {
                 ))
                 .collect::<Vec<_>>(),
             vec![(
-                i03,
+                i02,
                 DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                 DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                 100,
                 true,
             )]
         );
-        // i03 serves only stock DeepSeek V4.1 Flash 1214, and i04 serves only
+        // i02 serves only stock DeepSeek V4.1 Flash 1214, and i04 serves only
         // Ben's DeepSeek V4.1 Flash 1214 Uncensored (never stock 1214).
         let ds1214_uncensored = PROVIDER_REGISTRY
             .completion_model(DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID)
@@ -626,7 +636,7 @@ mod tests {
             }
             if model.public_model_id != DEEPSEEK_V4_1_FLASH_1214_MODEL_ID {
                 assert!(
-                    model.routes.iter().all(|route| route.provider != i03),
+                    model.routes.iter().all(|route| route.provider != i02),
                     "{}",
                     model.public_model_id
                 );
@@ -825,7 +835,7 @@ mod tests {
                 ),
                 (
                     DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                    ProviderId::Maple(MapleInstanceId::I03),
+                    ProviderId::Maple(MapleInstanceId::I02),
                     DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                     DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
                 ),

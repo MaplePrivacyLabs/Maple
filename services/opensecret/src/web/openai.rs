@@ -9689,7 +9689,7 @@ mod tests {
             start_mock_provider(model_dispatching_quick_mock(Arc::clone(&continuum_sends))).await;
         let provider_client = ProviderClient::for_test(tinfoil_url.clone())
             .expect("test provider client")
-            .with_test_maple(MapleInstanceId::I03, maple_url)
+            .with_test_maple(MapleInstanceId::I02, maple_url)
             .expect("test maple client");
         let proxy_router = ProxyRouter::new(continuum_url, None, tinfoil_url)
             .with_maple_api_key(Some("test-key".to_string()))
@@ -9704,7 +9704,7 @@ mod tests {
         for (index, (expected_model, expected_provider)) in [
             (
                 DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                ProviderId::Maple(MapleInstanceId::I03),
+                ProviderId::Maple(MapleInstanceId::I02),
             ),
             (DEEPSEEK_V4_1_FLASH_MODEL_ID, ProviderId::Tinfoil),
             (GLM_5_3_FLASH_MODEL_ID, ProviderId::Continuum),
@@ -10043,7 +10043,7 @@ mod tests {
             let selected = router
                 .select_active_completion_route(&proxy_router, &intent)
                 .expect("DeepSeek 1214 route");
-            assert_eq!(selected.provider, ProviderId::Maple(MapleInstanceId::I03));
+            assert_eq!(selected.provider, ProviderId::Maple(MapleInstanceId::I02));
         }
     }
 
@@ -10093,7 +10093,7 @@ mod tests {
         open(
             DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
             DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-            ProviderId::Maple(MapleInstanceId::I03),
+            ProviderId::Maple(MapleInstanceId::I02),
             85,
         );
         open(
@@ -10580,7 +10580,7 @@ mod tests {
         let selected = provider_router
             .select_active_completion_route(&proxy_router, &intent)
             .expect("Dedicated Maple DeepSeek 1214 route");
-        assert_eq!(selected.provider, ProviderId::Maple(MapleInstanceId::I03));
+        assert_eq!(selected.provider, ProviderId::Maple(MapleInstanceId::I02));
         let pinned = PinnedCompletionRequest::new(intent, selected.clone());
         remember_started_route(&provider_router, &pinned, &selected);
         assert_eq!(
