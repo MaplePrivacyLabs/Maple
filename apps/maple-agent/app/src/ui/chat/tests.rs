@@ -16470,6 +16470,25 @@ mod state_tests {
     }
 
     #[gpui::test]
+    fn holiday_invitation_yields_to_updates_and_bootstrap(cx: &mut TestAppContext) {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let (chat, cx) = chat_window(cx, |chat, _| {
+            chat.invitation = holiday::Invitation::read(&crate::settings::AppSettings::default());
+        });
+        chat.update(cx, |chat, cx| {
+            assert!(chat.holiday_notice(today, cx).is_some());
+            chat.booting = true;
+            assert!(chat.holiday_notice(today, cx).is_none());
+            chat.booting = false;
+            chat.update.state = crate::update::State::Ready;
+            chat.update.show_banner = true;
+            assert!(chat.holiday_notice(today, cx).is_none());
+            chat.update.show_banner = false;
+            assert!(chat.holiday_notice(today, cx).is_some());
+        });
+    }
+
+    #[gpui::test]
     fn update_controls_route_by_state_without_opening_settings(cx: &mut TestAppContext) {
         use std::cell::RefCell;
         use std::rc::Rc;

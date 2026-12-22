@@ -48,6 +48,8 @@ use computers::{Computer, Destination, Navigate, NavigationChanged};
 mod dialogs;
 mod drafts;
 mod effort;
+mod holiday;
+pub(crate) use holiday::HolidayResponse;
 mod feedback;
 mod navigation;
 mod paging;
@@ -673,6 +675,7 @@ pub struct ChatScreen {
     effort_body: std::cell::Cell<effort::EffortBody>,
     /// Desktop notifications enabled (settings).
     notify_enabled: bool,
+    invitation: holiday::Invitation,
     /// Local-store policy, independent of the selected execution computer.
     notify_details: bool,
     /// Mirrors `window.is_window_active()` from the last render; refreshed
@@ -1740,6 +1743,7 @@ impl ChatScreen {
             effort_keyed: false,
             effort_body: Default::default(),
             notify_enabled: settings.desktop_notifications,
+            invitation: holiday::Invitation::read(&settings),
             notify_details: settings.notification_details_enabled(),
             window_active: true,
             sidebar_plan: None,
@@ -3814,6 +3818,7 @@ impl ChatScreen {
     ) {
         self.tool_details = settings.tool_details;
         self.apply_notification_settings(settings);
+        self.invitation = holiday::Invitation::read(settings);
         self.summaries_enabled = settings.tool_summaries;
         self.composer_vim_enabled = settings.composer_vim_enabled;
         self.steer_active_run_messages = settings.steer_active_run_messages;
@@ -9178,6 +9183,11 @@ impl ChatScreen {
                 column.child(self.render_sidebar_rail(cx))
             })
             .when(expansion > 0., |column| {
+                let invitation = if expansion >= 1. {
+                    self.holiday_notice(chrono::Local::now().date_naive(), cx)
+                } else {
+                    None
+                };
                 column.child(
                     div()
                         .absolute()
@@ -9186,16 +9196,20 @@ impl ChatScreen {
                         .w(SIDEBAR_WIDTH)
                         .h_full()
                         .opacity(expansion)
+                        .flex()
+                        .flex_col()
                         // Fixed bounds keep labels from wrapping as the
                         // outer column narrows; settled frames stay cached.
                         .child(embed_cached_view(
                             self.sidebar.clone(),
                             gpui::StyleRefinement::default()
                                 .w(SIDEBAR_WIDTH)
-                                .h_full()
-                                .flex_none(),
+                                .flex_1()
+                                .min_h_0(),
                             window.is_a11y_active(),
-                        )),
+                        ))
+                        .children(invitation)
+                        .child(div().h(SIDEBAR_FOOTER_HEIGHT).flex_none()),
                 )
             })
             .child(self.render_sidebar_settings(expansion, window, cx))
