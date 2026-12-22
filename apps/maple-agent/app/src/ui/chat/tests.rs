@@ -16496,6 +16496,7 @@ mod state_tests {
                     crate::update::Snapshot {
                         state,
                         label: "v0.0.14 is ready to install".into(),
+                        preserve_label: false,
                         version: Some("0.0.14".into()),
                         remote_candidate: None,
                         primary: Some(crate::update::UpdateAction::Restart),

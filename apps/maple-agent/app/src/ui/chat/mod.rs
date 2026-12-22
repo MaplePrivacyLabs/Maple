@@ -5041,6 +5041,11 @@ impl ChatScreen {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn update_snapshot_for_test(&self) -> &crate::update::Snapshot {
+        &self.update
+    }
+
     /// What the Settings menu says about the updater, when it has
     /// something for the user: a title, an optional line under it, and
     /// whether it failed.

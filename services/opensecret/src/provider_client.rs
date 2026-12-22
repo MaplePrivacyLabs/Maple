@@ -1599,7 +1599,9 @@ mod tests {
         assert_ne!(policies[0], policies[2]);
         assert_ne!(policies[0], policies[3]);
         assert_ne!(policies[1], policies[2]);
-        assert_ne!(policies[1], policies[3]);
+        // i02 (titanium-7) and i04 (titanium-5) are cross-host HA replicas
+        // running the identical signed inference-deepseek@v0.3.0 artifact.
+        assert_eq!(policies[1], policies[3]);
         assert_ne!(policies[2], policies[3]);
         // Retired Ergo release is not approved on any pinned guest.
         let retired_ergo = "MaplePrivacyLabs/inference-ergo";

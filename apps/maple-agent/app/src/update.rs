@@ -47,6 +47,10 @@ pub enum UpdateAction {
 pub struct Snapshot {
     pub state: State,
     pub label: String,
+    /// When true, `label` carries an explicit failure or warning detail that
+    /// `ui::settings::presentation::update_label` displays verbatim instead of
+    /// replacing with the generic localized status for `state`.
+    pub preserve_label: bool,
     pub version: Option<String>,
     /// Exact verified platform document, never reconstructed from a version.
     pub remote_candidate: Option<crate::remote::update::ReleaseIdentity>,
@@ -61,6 +65,7 @@ impl Snapshot {
         Self {
             state,
             label: label.into(),
+            preserve_label: false,
             version: None,
             remote_candidate: None,
             primary: None,
@@ -263,6 +268,10 @@ impl Controller {
         self.publish(Snapshot::new(state, "Test update state"));
     }
     #[cfg(test)]
+    pub(crate) fn set_test_snapshot(&self, snapshot: Snapshot) {
+        self.publish(snapshot);
+    }
+    #[cfg(test)]
     pub(crate) fn set_test_installed(&self, path: PathBuf) {
         self.installed(path, "0.0.2", None);
     }
@@ -376,6 +385,7 @@ impl Controller {
         if previous.state == State::Ready {
             let mut ready = previous;
             ready.label = "The downloaded update is ready. Could not check for updates; restarting will verify it again before installation.".into();
+            ready.preserve_label = true;
             self.publish(ready);
         } else {
             self.fail("Could not check for updates. Your current app is still available.");
@@ -387,6 +397,7 @@ impl Controller {
         }
         let previous = self.snapshot();
         let mut snapshot = Snapshot::new(State::Error, message);
+        snapshot.preserve_label = true;
         snapshot.version = previous.version;
         snapshot.remote_candidate = previous.remote_candidate;
         snapshot.manual_download_url = previous.manual_download_url;
@@ -668,6 +679,7 @@ impl Controller {
                 "{} Download v{} to install manually.",
                 error.message, release.manifest.version
             );
+            snapshot.preserve_label = true;
             self.publish(snapshot);
         } else {
             self.fail(error.message);
@@ -1086,10 +1098,12 @@ impl Controller {
                     );
                     error.to_string()
                 })?;
-                self.publish(Snapshot::new(
+                let mut snapshot = Snapshot::new(
                     State::Current,
                     "This update is no longer offered. Check again later.",
-                ));
+                );
+                snapshot.preserve_label = true;
+                self.publish(snapshot);
                 return Ok(None);
             }
         }
@@ -2463,6 +2477,7 @@ mod tests {
         let snapshot = controller.snapshot();
         assert_eq!(snapshot.state, State::Ready);
         assert_eq!(snapshot.primary, Some(UpdateAction::Restart));
+        assert!(snapshot.preserve_label);
         assert!(snapshot.label.contains("verify it again"));
         assert!(snapshot.manual_download_url.is_some());
         assert!(snapshot.show_banner);
@@ -2613,6 +2628,7 @@ mod tests {
                 .unwrap()
                 .ends_with(&format!("/{filename}"))
         );
+        assert!(snapshot.preserve_label);
         assert!(snapshot.label.contains("install manually"));
         assert!(controller.restart_path().is_none());
     }
