@@ -4,7 +4,7 @@ import fs from "fs";
 import dts from "vite-plugin-dts";
 
 // Custom plugin for .der file handling
-function derPlugin() {
+export function derPlugin() {
   return {
     name: "vite-der-plugin",
     transform(_src: string, id: string) {
