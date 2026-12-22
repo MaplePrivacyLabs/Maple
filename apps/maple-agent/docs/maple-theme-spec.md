@@ -263,8 +263,8 @@ pin the pairs the app draws, and every finish meets them without exemptions:
 knobs and focus rings. The legacy accent button fills with `accent_fill`
 (`accent_fill_hover` hovered), which equals the accent except where the
 accent suits marks better than a label (Titanium, Enamel, Gilded). The
-slider thumb has its own role, `slider_thumb`. A finish's gallery bezel
-(`FinishMeta`) is drawn from its own surfaces, and its chart keeps the
+slider thumb has its own role, `slider_thumb`. Gallery previews draw a miniature window over each theme’s artwork.
+Each chart keeps the
 validated light or dark series with gridlines of its own.
 
 A choice made in Settings goes through `theme::transition_to`: the new palette
