@@ -1468,5 +1468,12 @@
     "PCR2": "eb09fef97661a6a09426db93879979aca672f17d98c4e38ac75911e56394335a5ae346d30848f317fd9c118728dbad5a",
     "timestamp": 1797958587,
     "signature": "UjkjM6QFsJI0flK4JBjEAXGHdD1+Cmbfhtf9GGqBHaW7A5Sr9ORfxHrWA6XiJP8Xz+s0MTk0jwroOMHztY9aRdFTfPCQ4KXQqyb0PVvfQsCuBuZsmXVHmnF+fi3wh/W8"
+  },
+  {
+    "PCR2": "d48960806cbcabc5bcda1bc545582026c1491def56e2a293ecadf2e5e96ca01d79b267d49bb0373858bfd782bcb772b2",
+    "PCR0": "05c793841282f72efadafbee1f135e8d484ba779fd77eb4024991b1fba0fe061ae4d01af11cdafed05ce44c07ed51136",
+    "PCR1": "bc67af8ae9cb82a9d9e39f939e39294d7a3f03a4bc8d3b5a5ea3efa47e9ee23f35fa5a1d4f865bda8b5e0f64d1828ceb",
+    "timestamp": 1797963965,
+    "signature": "YBvUfmg0uYgEggD4t+1/1sNcQQQb7wYTbeHnhilRw4boLxlY/fKh0hPlkn1ct/qUhCW93xcy8zmrAsNH6O9z/he5ul0LCmdKeIzDcXOqB2zhoGJUaht6lPdQ8/zf6WIt"
   }
 ]
