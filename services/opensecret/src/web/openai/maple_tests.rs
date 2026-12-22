@@ -144,8 +144,8 @@ fn maple_instance_routes_keep_shared_cache_namespace_and_billing_identity() {
     assert_eq!(route_keys.len(), 2);
 }
 
-/// Dedicated models on i01/i02/i03/i04 (including retired 1017 selectors aliased
-/// onto i02/i03 cross-host HA and i04) and stock Kimi on shared Tinfoil, end to end
+/// Dedicated models on i01/i02/i03 (including retired 1017 selectors aliased
+/// onto i02/i03 while i04 drains) and stock Kimi on shared Tinfoil, end to end
 /// through the request rewrite a send applies and the usage event billing prices.
 #[test]
 fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_family() {
@@ -160,7 +160,6 @@ fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_fam
     let i01 = ProviderId::Maple(MapleInstanceId::I01);
     let i02 = ProviderId::Maple(MapleInstanceId::I02);
     let i03 = ProviderId::Maple(MapleInstanceId::I03);
-    let i04 = ProviderId::Maple(MapleInstanceId::I04);
     let proxies = ProxyRouter::new(
         "http://continuum.invalid".to_owned(),
         None,
@@ -177,14 +176,14 @@ fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_fam
             deepseek_1017_uncensored,
             deepseek_1214_uncensored,
             Uuid::from_u128(17),
-            i04,
+            i03,
             1.0,
         ),
         (
             deepseek_1214_uncensored,
             deepseek_1214_uncensored,
             Uuid::from_u128(17),
-            i04,
+            i03,
             1.0,
         ),
         (deepseek_1017, deepseek_1214, Uuid::from_u128(17), i02, 1.0),
@@ -196,7 +195,7 @@ fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_fam
             1.0,
         ),
         (deepseek_1214, deepseek_1214, Uuid::from_u128(17), i02, 1.0),
-        (deepseek_1214, deepseek_1214, Uuid::from_u128(75), i03, 1.0),
+        (deepseek_1214, deepseek_1214, Uuid::from_u128(75), i02, 1.0),
         (kimi, kimi, Uuid::from_u128(17), ProviderId::Tinfoil, 0.95),
     ] {
         let model = paid_aliases.resolve(requested_model);

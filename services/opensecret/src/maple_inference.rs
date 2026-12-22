@@ -89,12 +89,9 @@ const I02_ENDPOINT: MapleEndpoint = MapleEndpoint {
     current_release: Some(&I02_CURRENT_RELEASE),
     staged_releases: &[],
 };
-// i03 (`titanium-5`) and i04 (`titanium-5`) are dedicated hardened Gen-2
-// single-use 4x B300 DEP4 (`TP1+DP4+EP4`) guests using `cvm-version: 0.15.9+gpu`
-// and FORMAT_V3 `Trust::EmbeddedConfig`. i03 serves stock
-// `deepseek-v4-1-flash-1214` in 50/50 cross-host HA with i02 (`titanium-7`),
-// and i04 serves `deepseek-v4-1-flash-1214-uncensored` (staging `v0.1.1` for
-// Stage D in-place update without an extra EIF cycle).
+// i03 (`titanium-5`) serves hardened Gen-2 single-use `deepseek-v4-1-flash-1214-uncensored`
+// (`v0.1.1`) while i04 (`titanium-5`, `v0.1.0`) drains for Stage D zero-downtime
+// cross-host HA cutover (`i02` + `i04` on Stock 1214 `v0.3.0`).
 const I03_ENDPOINT: MapleEndpoint = MapleEndpoint {
     instance: MapleInstanceId::I03,
     host: "i03.tfinf.maple.ai",
@@ -109,7 +106,7 @@ const I04_ENDPOINT: MapleEndpoint = MapleEndpoint {
     base_url: "https://i04.tfinf.maple.ai",
     dp_ranks: Some(4),
     current_release: Some(&I04_CURRENT_RELEASE),
-    staged_releases: &[I04_STAGED_V0_1_1_RELEASE],
+    staged_releases: &[],
 };
 
 pub(crate) const fn endpoint(instance: MapleInstanceId) -> &'static MapleEndpoint {
@@ -542,47 +539,34 @@ const I02_CURRENT_RELEASE: ReleasePin = ReleasePin::EmbeddedConfigV3 {
     snp_launch: "12d98a61423b818fe31df99ebc4b952a235e087e0c0d8bf3febb7a0aaa9b37b722589f7ac060b9d140236963553680a4",
 };
 
-// Hardened Gen-2 single-use 4x B300 DEP4 (`TP1+DP4+EP4`) release on i03
-// (`titanium-5`), matching i02 (`titanium-7`) for 50/50 cross-host HA serving
-// `deepseek-ai/DeepSeek-V4.1-Flash-1214` as `deepseek-v4-1-flash-1214`
-// (`MaplePrivacyLabs/inference-deepseek@v0.3.0`, `cvm-version: 0.15.9+gpu`).
+// Hardened Gen-2 single-use 4x B300 DEP4 (`TP1+DP4+EP4`, BF16 attention)
+// release on i03 (`titanium-5`) serving Ben's
+// `benthecarman/DeepSeek-V4.1-Flash-1214-uncensored@3f350fa8` as
+// `deepseek-v4-1-flash-1214-uncensored`
+// (`MaplePrivacyLabs/inference-deepseek-1214-uncensored@v0.1.1`,
+// `cvm-version: 0.15.9+gpu`, Phase 6 patches including CVE-2026-154355).
 const I03_CURRENT_RELEASE: ReleasePin = ReleasePin::EmbeddedConfigV3 {
-    name: "/mapleprivacylabs/inference-deepseek/v0.3.0",
+    name: "/mapleprivacylabs/inference-deepseek-1214-uncensored/v0.1.1",
     canonical_config: include_bytes!(
-        "maple_inference_configs/inference-deepseek-v0.3.0.canonical.json"
+        "maple_inference_configs/inference-deepseek-1214-uncensored-v0.1.1.canonical.json"
     ),
-    config_digest: "238c671f3ec59191e58d90254b0aaff073fe8a0fe0631ee642eade74718482e2",
+    config_digest: "e75f0010f8f365fd3402a28d2d21377bcdaf06d55805fa829634beff3b8fe65f",
     runtime_repo: "tinfoilsh/cvmimage",
     runtime_tag: "v0.15.9",
     runtime_digest: "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
     snp_launch: "12d98a61423b818fe31df99ebc4b952a235e087e0c0d8bf3febb7a0aaa9b37b722589f7ac060b9d140236963553680a4",
 };
 
-// Hardened Gen-2 single-use 4x B300 DEP4 (`TP1+DP4+EP4`, BF16 attention)
-// release serving Ben's `benthecarman/DeepSeek-V4.1-Flash-1214-uncensored@3f350fa8`
-// as `deepseek-v4-1-flash-1214-uncensored`
-// (`MaplePrivacyLabs/inference-deepseek-1214-uncensored@v0.1.0`,
-// `cvm-version: 0.15.9+gpu`).
+// Draining `v0.1.0` 4x B300 DEP4 release on i04 (`titanium-5`). Retained during
+// Stage C2 while `deepseek-v4-1-flash-1214-uncensored` shifts to patched i03
+// (`v0.1.1`); i04 will move to Stock 1214 `v0.3.0` in Stage D for 50/50
+// cross-host HA (`i02` + `i04`).
 const I04_CURRENT_RELEASE: ReleasePin = ReleasePin::EmbeddedConfigV3 {
     name: "/mapleprivacylabs/inference-deepseek-1214-uncensored/v0.1.0",
     canonical_config: include_bytes!(
         "maple_inference_configs/inference-deepseek-1214-uncensored-v0.1.0.canonical.json"
     ),
     config_digest: "2c0e5be7128f29c4d3a815e9f934e74a80e6e231c6f03a9af5da114862848255",
-    runtime_repo: "tinfoilsh/cvmimage",
-    runtime_tag: "v0.15.9",
-    runtime_digest: "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
-    snp_launch: "12d98a61423b818fe31df99ebc4b952a235e087e0c0d8bf3febb7a0aaa9b37b722589f7ac060b9d140236963553680a4",
-};
-
-// Staged Stage D update for i04 (`MaplePrivacyLabs/inference-deepseek-1214-uncensored@v0.1.1`)
-// adding Phase 6 security & correctness patches (0107 CVE-2026-154355 ReDoS, 0063/0067, 0108/0109).
-const I04_STAGED_V0_1_1_RELEASE: ReleasePin = ReleasePin::EmbeddedConfigV3 {
-    name: "/mapleprivacylabs/inference-deepseek-1214-uncensored/v0.1.1",
-    canonical_config: include_bytes!(
-        "maple_inference_configs/inference-deepseek-1214-uncensored-v0.1.1.canonical.json"
-    ),
-    config_digest: "e75f0010f8f365fd3402a28d2d21377bcdaf06d55805fa829634beff3b8fe65f",
     runtime_repo: "tinfoilsh/cvmimage",
     runtime_tag: "v0.15.9",
     runtime_digest: "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
@@ -1382,30 +1366,24 @@ mod tests {
         assert!(!approves(&i01_policy, &I02_CURRENT_RELEASE));
         assert!(!approves(&i01_policy, &I03_CURRENT_RELEASE));
         assert!(!approves(&i01_policy, &I04_CURRENT_RELEASE));
-        assert!(!approves(&i01_policy, &I04_STAGED_V0_1_1_RELEASE));
 
-        // i02 (titanium-7) and i03 (titanium-5) are cross-host HA replicas
-        // running the identical signed inference-deepseek@v0.3.0 artifact.
         let i02_policy = policy_for(endpoint(MapleInstanceId::I02));
         assert_eq!(i02_policy.approved.len(), 1);
         assert!(approves(&i02_policy, &I02_CURRENT_RELEASE));
-        assert!(approves(&i02_policy, &I03_CURRENT_RELEASE));
         assert!(!approves(&i02_policy, &I01_CURRENT_RELEASE));
+        assert!(!approves(&i02_policy, &I03_CURRENT_RELEASE));
         assert!(!approves(&i02_policy, &I04_CURRENT_RELEASE));
-        assert!(!approves(&i02_policy, &I04_STAGED_V0_1_1_RELEASE));
 
         let i03_policy = policy_for(endpoint(MapleInstanceId::I03));
         assert_eq!(i03_policy.approved.len(), 1);
         assert!(approves(&i03_policy, &I03_CURRENT_RELEASE));
-        assert!(approves(&i03_policy, &I02_CURRENT_RELEASE));
+        assert!(!approves(&i03_policy, &I02_CURRENT_RELEASE));
         assert!(!approves(&i03_policy, &I04_CURRENT_RELEASE));
-        assert!(!approves(&i03_policy, &I04_STAGED_V0_1_1_RELEASE));
         assert!(!approves(&i03_policy, &I01_CURRENT_RELEASE));
 
         let i04_policy = policy_for(endpoint(MapleInstanceId::I04));
-        assert_eq!(i04_policy.approved.len(), 2);
+        assert_eq!(i04_policy.approved.len(), 1);
         assert!(approves(&i04_policy, &I04_CURRENT_RELEASE));
-        assert!(approves(&i04_policy, &I04_STAGED_V0_1_1_RELEASE));
         assert!(!approves(&i04_policy, &I03_CURRENT_RELEASE));
         assert!(!approves(&i04_policy, &I01_CURRENT_RELEASE));
         assert!(!approves(&i04_policy, &I02_CURRENT_RELEASE));
@@ -2154,13 +2132,8 @@ mod tests {
         );
         assert!(policy.repos().is_empty());
         assert!(!approves(&policy, &I01_CURRENT_RELEASE));
-        assert!(approves(&policy, &I03_CURRENT_RELEASE));
+        assert!(!approves(&policy, &I03_CURRENT_RELEASE));
         assert!(!approves(&policy, &I04_CURRENT_RELEASE));
-        assert!(!approves(&policy, &I04_STAGED_V0_1_1_RELEASE));
-
-        let i03_ep = endpoint(MapleInstanceId::I03);
-        assert_eq!(i03_ep.dp_ranks, Some(4));
-        assert_eq!(policy_for(i03_ep), policy);
     }
 
     #[test]
@@ -2219,11 +2192,7 @@ mod tests {
     #[test]
     fn retired_releases_are_not_approved_on_either_guest() {
         for instance in MapleInstanceId::ALL {
-            if instance == MapleInstanceId::I04 {
-                assert_eq!(endpoint(instance).staged_releases.len(), 1);
-            } else {
-                assert!(endpoint(instance).staged_releases.is_empty());
-            }
+            assert!(endpoint(instance).staged_releases.is_empty());
             for approved in policy_for(endpoint(instance)).approved {
                 let (repo, tag, digest, snp_launch) = match approved {
                     ApprovedRelease::LegacyV2 {

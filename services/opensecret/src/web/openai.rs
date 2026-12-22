@@ -10043,10 +10043,7 @@ mod tests {
             let selected = router
                 .select_active_completion_route(&proxy_router, &intent)
                 .expect("DeepSeek 1214 route");
-            assert!(matches!(
-                selected.provider,
-                ProviderId::Maple(MapleInstanceId::I02 | MapleInstanceId::I03)
-            ));
+            assert_eq!(selected.provider, ProviderId::Maple(MapleInstanceId::I02));
         }
     }
 
@@ -10098,12 +10095,6 @@ mod tests {
             DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
             ProviderId::Maple(MapleInstanceId::I02),
             85,
-        );
-        open(
-            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-            ProviderId::Maple(MapleInstanceId::I03),
-            95,
         );
         open(
             DEEPSEEK_V4_1_FLASH_MODEL_ID,
@@ -10589,10 +10580,7 @@ mod tests {
         let selected = provider_router
             .select_active_completion_route(&proxy_router, &intent)
             .expect("Dedicated Maple DeepSeek 1214 route");
-        assert!(matches!(
-            selected.provider,
-            ProviderId::Maple(MapleInstanceId::I02 | MapleInstanceId::I03)
-        ));
+        assert_eq!(selected.provider, ProviderId::Maple(MapleInstanceId::I02));
         let pinned = PinnedCompletionRequest::new(intent, selected.clone());
         remember_started_route(&provider_router, &pinned, &selected);
         assert_eq!(
