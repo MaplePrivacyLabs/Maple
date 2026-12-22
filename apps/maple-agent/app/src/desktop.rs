@@ -1204,6 +1204,11 @@ impl MapleApp {
                 return;
             }
             self.restart_prompt_pending = true;
+            let target_version = self
+                .updater
+                .snapshot()
+                .version
+                .unwrap_or_else(|| "unknown".into());
             let title = self.updater.snapshot().version.as_deref().map_or_else(
                 || tr("update-confirmation-title"),
                 |version| {
@@ -1233,32 +1238,90 @@ impl MapleApp {
             let backend = self.backend.clone();
             let install_backend = backend.clone();
             let bridge = cx.spawn(async move |this, cx| {
-                let accepted = answer.await == Ok(1);
-                let confirmed = this
-                    .update(cx, |this, cx| {
-                        if !accepted
-                            || !this.store_ready
-                            || this.backend.store_state() != maple_agent::store::StoreState::Open
-                            || this.updater.snapshot().state != crate::update::State::Ready
-                        {
-                            return false;
+                let answer_result = answer.await;
+                let accepted = answer_result == Ok(1);
+                if !accepted {
+                    let dismissal = match answer_result {
+                        Ok(_) => "later",
+                        Err(_) => "closed",
+                    };
+                    log::info!(
+                        "update confirmation dismissed: version={target_version} reason={dismissal}"
+                    );
+                }
+                let confirmed = match this.update(cx, |this, cx| {
+                    if !accepted {
+                        return false;
+                    }
+                    if !this.store_ready {
+                        log::warn!(
+                            "update restart rejected after confirmation: version={target_version} reason=store-not-ready"
+                        );
+                        return false;
+                    }
+                    if this.backend.store_state() != maple_agent::store::StoreState::Open {
+                        log::warn!(
+                            "update restart rejected after confirmation: version={target_version} reason=store-not-open"
+                        );
+                        return false;
+                    }
+                    if this.updater.snapshot().state != crate::update::State::Ready {
+                        log::warn!(
+                            "update restart rejected after confirmation: version={target_version} reason=update-not-ready"
+                        );
+                        return false;
+                    }
+                    if let Some(state) = cx.try_global::<DesktopLifecycle>()
+                        && state.closing.replace(true)
+                    {
+                        log::warn!(
+                            "update restart rejected after confirmation: version={target_version} reason=app-closing"
+                        );
+                        return false;
+                    }
+                    persist_window_state();
+                    true
+                }) {
+                    Ok(confirmed) => confirmed,
+                    Err(_) => {
+                        if accepted {
+                            log::warn!(
+                                "update restart rejected after confirmation: version={target_version} reason=app-dropped"
+                            );
                         }
-                        if let Some(state) = cx.try_global::<DesktopLifecycle>()
-                            && state.closing.replace(true)
-                        {
-                            return false;
-                        }
-                        persist_window_state();
-                        true
-                    })
-                    .unwrap_or(false);
+                        false
+                    }
+                };
                 let installed = if confirmed {
-                    backend
+                    match backend
                         .spawn(async move { controller.install(install_backend).await })
                         .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .flatten()
+                    {
+                        Ok(Ok(Some(path))) => {
+                            log::info!(
+                                "update install committed; handoff to restart: version={target_version}"
+                            );
+                            Some(path)
+                        }
+                        Ok(Ok(None)) => {
+                            log::warn!(
+                                "update install ended without commit; cancelling quit: version={target_version} outcome=no-commit"
+                            );
+                            None
+                        }
+                        Ok(Err(_)) => {
+                            log::warn!(
+                                "update install failed; cancelling quit: version={target_version} outcome=error"
+                            );
+                            None
+                        }
+                        Err(_) => {
+                            log::warn!(
+                                "update install task failed to join; cancelling quit: version={target_version} outcome=join-error"
+                            );
+                            None
+                        }
+                    }
                 } else {
                     None
                 };
@@ -2723,11 +2786,13 @@ fn may_finish_quit(cx: &App) -> bool {
 
 fn restart_installed_update(path: PathBuf, cx: &mut App) {
     let Some(state) = cx.try_global::<DesktopLifecycle>().cloned() else {
+        log::warn!("update restart skipped: reason=missing-lifecycle");
         return;
     };
     if state.updater.restart_path().as_ref() != Some(&path)
         || !state.backend.is_retired_after_update()
     {
+        log::warn!("update restart skipped: reason=uncommitted-or-active-backend");
         return;
     }
     #[cfg(target_os = "windows")]
@@ -2764,6 +2829,7 @@ fn restart_installed_update(path: PathBuf, cx: &mut App) {
     #[cfg(not(target_os = "windows"))]
     {
         state.quit_completed.set(true);
+        log::info!("update restart invoking gpui restart");
         #[cfg(target_os = "macos")]
         native_quit::allow_update_restart();
         cx.set_restart_path(path);
@@ -4591,7 +4657,7 @@ fn reveal_diagnostic_log_for(
 }
 
 pub fn run() {
-    crate::init_logging(crate::LogOutput::FileAndStderr);
+    crate::init_logging(crate::LogOutput::FileAndStderr, "desktop");
     log::debug!("startup: logging ready at {} ms", crate::startup_elapsed());
     #[cfg(target_os = "linux")]
     let restart_path = match crate::self_launch::executable() {

@@ -587,6 +587,9 @@ impl Controller {
     async fn stage_prepared(&self, prepared: PreparedUpdate) -> Result<(), InstallationFailure> {
         // A restored Ready flag is never trusted. Extract/check the signed
         // package before offering Restart, then check it again at installation.
+        let started = std::time::Instant::now();
+        let version = prepared.release.manifest.version.clone();
+        let stage_version = version.clone();
         let mut releases = self.0.releases.lock().await;
         let previous = releases.installation.take();
         let previous_lock = releases.install_lock.take();
@@ -597,24 +600,48 @@ impl Controller {
                 None => {
                     maple_agent_updater::installer::acquire_install_lock(&prepared.installed_path)
                         .map(hold_install_lock)
-                        .map_err(InstallationFailure::from)?
+                        .map_err(|error| {
+                            log::warn!(
+                                "update staging failed: version={stage_version} phase=acquire-install-lock {} elapsed_ms={}",
+                                format_install_error_diagnostic(&error),
+                                started.elapsed().as_millis()
+                            );
+                            InstallationFailure::from(error)
+                        })?
                 }
             };
             if let Some(previous) = previous {
                 match maple_agent_updater::installer::revalidate(&previous, &prepared) {
                     Ok(()) => return Ok((previous, lock)),
                     Err(error) => {
+                        log::warn!(
+                            "update staging failed: version={stage_version} phase=revalidate-staging {} elapsed_ms={}",
+                            format_install_error_diagnostic(&error),
+                            started.elapsed().as_millis()
+                        );
                         let _ = maple_agent_updater::installer::discard_preparation(&previous);
                         return Err(error.into());
                     }
                 }
             }
-            let installation = maple_agent_updater::installer::prepare(&prepared)
-                .map_err(InstallationFailure::from)?;
+            let installation = maple_agent_updater::installer::prepare(&prepared).map_err(|error| {
+                log::warn!(
+                    "update staging failed: version={stage_version} phase=prepare-staging {} elapsed_ms={}",
+                    format_install_error_diagnostic(&error),
+                    started.elapsed().as_millis()
+                );
+                InstallationFailure::from(error)
+            })?;
             Ok::<_, InstallationFailure>((installation, lock))
         })
         .await
-        .map_err(|_| "Could not prepare the update".to_string())??;
+        .map_err(|_| {
+            log::warn!(
+                "update staging failed: version={version} phase=staging-task kind=join-error elapsed_ms={}",
+                started.elapsed().as_millis()
+            );
+            "Could not prepare the update".to_string()
+        })??;
         let mut releases = self.0.releases.lock().await;
         releases.installation = Some(installation);
         releases.install_lock = Some(lock);
@@ -822,13 +849,17 @@ impl Controller {
         backend: Arc<crate::backend::AgentBackend>,
         remote: Option<(crate::remote::update::ReleaseIdentity, [u8; 16])>,
     ) -> Result<Option<PathBuf>, String> {
+        let source = if remote.is_some() { "remote" } else { "local" };
         if let Some(path) = self.restart_path() {
+            log::info!("update install short-circuited: source={source} reason=already-installed");
             return Ok(Some(path));
         }
         if self.0.cancel.is_cancelled() {
+            log::warn!("update install skipped: source={source} reason=cancelled");
             return Ok(None);
         }
         let Ok(_operation) = self.0.operation.try_lock() else {
+            log::warn!("update install skipped: source={source} reason=operation-busy");
             return Ok(None);
         };
         let previous = self.snapshot();
@@ -889,8 +920,15 @@ impl Controller {
         backend: Arc<crate::backend::AgentBackend>,
         remote: Option<(crate::remote::update::ReleaseIdentity, [u8; 16])>,
     ) -> Result<Option<PathBuf>, InstallationFailure> {
+        let source = if remote.is_some() { "remote" } else { "local" };
+        let started = std::time::Instant::now();
         let api_url = backend.api_url().to_owned();
-        let service = self.service().await?;
+        let service = self.service().await.inspect_err(|_| {
+            log::warn!(
+                "update install failed: source={source} phase=init-service kind=service-unavailable elapsed_ms={}",
+                started.elapsed().as_millis()
+            );
+        })?;
         let prepared = self
             .0
             .releases
@@ -898,20 +936,33 @@ impl Controller {
             .await
             .prepared
             .clone()
-            .ok_or("No verified update is ready")?;
+            .ok_or_else(|| {
+                log::warn!(
+                    "update install failed: source={source} phase=load-prepared kind=not-prepared elapsed_ms={}",
+                    started.elapsed().as_millis()
+                );
+                "No verified update is ready"
+            })?;
+        let version = prepared.release.manifest.version.clone();
         if remote
             .as_ref()
             .is_some_and(|(expected, _)| *expected != release_identity(&prepared.release))
         {
+            log::warn!(
+                "update install failed: source={source} version={version} phase=verify-remote-target kind=target-mismatch elapsed_ms={}",
+                started.elapsed().as_millis()
+            );
             return Err("That exact remote update is no longer ready".into());
         }
+        log::info!("update install starting: source={source} version={version}");
         let mut installing = Snapshot::new(State::Installing, "Preparing to restart and update…");
-        installing.version = Some(prepared.release.manifest.version.clone());
+        installing.version = Some(version.clone());
         installing.remote_candidate = Some(release_identity(&prepared.release));
         installing.manual_download_url = manual_download_url(&prepared.release);
         self.publish(installing);
         let installed_path = service.installed_path.clone();
         let staging = prepared.clone();
+        let stage_version = version.clone();
         let mut releases = self.0.releases.lock().await;
         let saved = releases.installation.take();
         let saved_lock = releases.install_lock.take();
@@ -921,28 +972,57 @@ impl Controller {
                 Some(lock) => lock,
                 None => maple_agent_updater::installer::acquire_install_lock(&installed_path)
                     .map(hold_install_lock)
-                    .map_err(InstallationFailure::from)?,
+                    .map_err(|error| {
+                        log::warn!(
+                            "update install failed: source={source} version={stage_version} phase=acquire-install-lock {} elapsed_ms={}",
+                            format_install_error_diagnostic(&error),
+                            started.elapsed().as_millis()
+                        );
+                        InstallationFailure::from(error)
+                    })?,
             };
             let preparation = match saved {
                 Some(preparation) => {
                     if let Err(error) =
                         maple_agent_updater::installer::revalidate(&preparation, &staging)
                     {
+                        log::warn!(
+                            "update install failed: source={source} version={stage_version} phase=revalidate-staging {} elapsed_ms={}",
+                            format_install_error_diagnostic(&error),
+                            started.elapsed().as_millis()
+                        );
                         let _ = maple_agent_updater::installer::discard_preparation(&preparation);
                         return Err(error.into());
                     }
                     preparation
                 }
-                None => maple_agent_updater::installer::prepare(&staging)
-                    .map_err(InstallationFailure::from)?,
+                None => maple_agent_updater::installer::prepare(&staging).map_err(|error| {
+                    log::warn!(
+                        "update install failed: source={source} version={stage_version} phase=prepare-staging {} elapsed_ms={}",
+                        format_install_error_diagnostic(&error),
+                        started.elapsed().as_millis()
+                    );
+                    InstallationFailure::from(error)
+                })?,
             };
             Ok::<_, InstallationFailure>((lock, preparation))
         })
         .await
-        .map_err(|_| "Could not prepare installation".to_string())??;
+        .map_err(|_| {
+            log::warn!(
+                "update install failed: source={source} version={version} phase=staging-task kind=join-error elapsed_ms={}",
+                started.elapsed().as_millis()
+            );
+            "Could not prepare installation".to_string()
+        })??;
         let fresh = match service.updater.revalidate(&prepared).await {
             Ok(fresh) => fresh,
-            Err(_) => {
+            Err(error) => {
+                log::warn!(
+                    "update install failed: source={source} version={version} phase=revalidate-feed {} elapsed_ms={}",
+                    format_updater_error_diagnostic(error.as_ref()),
+                    started.elapsed().as_millis()
+                );
                 if remote.is_some() {
                     let mut releases = self.0.releases.lock().await;
                     releases.installation = Some(preparation);
@@ -961,27 +1041,42 @@ impl Controller {
         match fresh {
             Revalidation::Ready(_) => {}
             Revalidation::Superseded(release) => {
+                log::info!(
+                    "update install superseded: source={source} version={version} next_version={} elapsed_ms={}",
+                    release.manifest.version,
+                    started.elapsed().as_millis()
+                );
                 discard_preparation(preparation).await;
                 drop(lock);
                 self.0.releases.lock().await.prepared = None;
-                service
-                    .updater
-                    .clear_prepared()
-                    .await
-                    .map_err(|e| e.to_string())?;
+                service.updater.clear_prepared().await.map_err(|error| {
+                    log::warn!(
+                        "update install failed: source={source} version={version} phase=clear-prepared {} elapsed_ms={}",
+                        format_updater_error_diagnostic(error.as_ref()),
+                        started.elapsed().as_millis()
+                    );
+                    error.to_string()
+                })?;
                 self.accept_release(service, release).await;
                 return Ok(None);
             }
             Revalidation::Withdrawn => {
+                log::info!(
+                    "update install withdrawn: source={source} version={version} elapsed_ms={}",
+                    started.elapsed().as_millis()
+                );
                 discard_preparation(preparation).await;
                 drop(lock);
                 self.0.releases.lock().await.prepared = None;
                 self.0.releases.lock().await.release = None;
-                service
-                    .updater
-                    .clear_prepared()
-                    .await
-                    .map_err(|e| e.to_string())?;
+                service.updater.clear_prepared().await.map_err(|error| {
+                    log::warn!(
+                        "update install failed: source={source} version={version} phase=clear-prepared {} elapsed_ms={}",
+                        format_updater_error_diagnostic(error.as_ref()),
+                        started.elapsed().as_millis()
+                    );
+                    error.to_string()
+                })?;
                 self.publish(Snapshot::new(
                     State::Current,
                     "This update is no longer offered. Check again later.",
@@ -992,21 +1087,31 @@ impl Controller {
         // Commit every pending frontend patch before asking the host to drain.
         // Failed saves leave the live store and installation untouched.
         if let Err(error) = crate::desktop::flush_frontend_state(&backend).await {
+            log::warn!(
+                "update install failed: source={source} version={version} phase=flush-frontend-state kind=frontend-state elapsed_ms={}",
+                started.elapsed().as_millis()
+            );
             discard_preparation(preparation).await;
             return Err(error.into());
         }
         let recovery_api = api_url.clone();
-        let installed_version = prepared.release.manifest.version.clone();
+        let installed_version = version.clone();
         let controller = self.clone();
         let updater = service.updater.clone();
         let result = tokio::task::spawn_blocking(move || {
             // Refresh effective permissions after the asynchronous discovery
             // check, before stopping a healthy host or closing admission.
             if let Err(error) = maple_agent_updater::installer::preflight_installation(&prepared.installed_path) {
+                log::warn!(
+                    "update install failed: source={source} version={installed_version} phase=preflight {} elapsed_ms={}",
+                    format_install_error_diagnostic(&error),
+                    started.elapsed().as_millis()
+                );
                 let _ = maple_agent_updater::installer::discard_preparation(&preparation);
                 return Err(InstallationFailure::from(error));
             }
             let manual_failure = std::cell::Cell::new(false);
+            let replace_failed = std::cell::Cell::new(false);
             let fence = match remote {
                 Some((_, operation)) => crate::host::acquire_remote_update_fence(&api_url, operation)
                     .map_err(|error| InstallationFailure {
@@ -1021,6 +1126,13 @@ impl Controller {
             let mut host_fence = match fence {
                 Ok(fence) => Some(fence),
                 Err(error) => {
+                    log::warn!(
+                        "update install failed: source={source} version={installed_version} phase=acquire-host-fence kind={} recover_host={} retry_ready={} elapsed_ms={}",
+                        classify_host_fence_error(&error.message),
+                        error.recover_host,
+                        error.retry_ready,
+                        started.elapsed().as_millis()
+                    );
                     if error.retry_ready {
                         let mut releases = controller.0.releases.blocking_lock();
                         releases.installation = Some(preparation);
@@ -1037,6 +1149,12 @@ impl Controller {
                 // while both process fences and the commit guard are held.
                 let installed = maple_agent_updater::installer::replace(&preparation, &prepared).map_err(|error| {
                     manual_failure.set(error.requires_manual_installation());
+                    replace_failed.set(true);
+                    log::warn!(
+                        "update install failed: source={source} version={installed_version} phase=replace {} elapsed_ms={}",
+                        format_install_error_diagnostic(&error),
+                        started.elapsed().as_millis()
+                    );
                     error.to_string()
                 })?;
                 if installed.durability_warning {
@@ -1047,14 +1165,34 @@ impl Controller {
                 let restart_path = installed.restart_path();
                 backend.retire_after_update();
                 controller.installed(restart_path.clone(), &installed_version, host_fence.take());
+                log::info!(
+                    "update install committed: source={source} version={installed_version} durability_warning={} elapsed_ms={}",
+                    installed.durability_warning,
+                    started.elapsed().as_millis()
+                );
                 Ok(restart_path)
-            }).map_err(|error| error.to_string());
+            }).map_err(|error| {
+                if !replace_failed.get() {
+                    log::warn!(
+                        "update install failed: source={source} version={installed_version} phase=commit-guard {} elapsed_ms={}",
+                        format_updater_error_diagnostic(error.as_ref()),
+                        started.elapsed().as_millis()
+                    );
+                }
+                error.to_string()
+            });
             drop(host_fence);
             if result.is_err() {
                 let _ = maple_agent_updater::installer::discard_preparation(&preparation);
             }
             result.map_err(|message| InstallationFailure { message, manual: manual_failure.get(), recover_host: true, retry_ready: false })
-        }).await.map_err(|_| "Installation did not complete; retry or reinstall Maple".to_string())?;
+        }).await.map_err(|_| {
+            log::warn!(
+                "update install failed: source={source} version={version} phase=commit-task kind=join-error elapsed_ms={}",
+                started.elapsed().as_millis()
+            );
+            "Installation did not complete; retry or reinstall Maple".to_string()
+        })?;
         match result {
             Ok(path) => Ok(Some(path)),
             Err(error) => {
@@ -1067,6 +1205,10 @@ impl Controller {
                     .await
                     .is_err()
                 {
+                    log::warn!(
+                        "update host recovery failed after failed install: source={source} version={version} elapsed_ms={}",
+                        started.elapsed().as_millis()
+                    );
                     return Err(InstallationFailure {
                         message: format!(
                             "{}. Quit and reopen Maple to restore its host.",
@@ -1075,6 +1217,10 @@ impl Controller {
                         ..error
                     });
                 }
+                log::info!(
+                    "update host recovery succeeded after failed install: source={source} version={version} elapsed_ms={}",
+                    started.elapsed().as_millis()
+                );
                 Err(InstallationFailure {
                     message: format!(
                         "{}. Quit and reopen Maple before continuing work.",
@@ -1084,6 +1230,188 @@ impl Controller {
                 })
             }
         }
+    }
+}
+
+fn format_install_error_diagnostic(error: &maple_agent_updater::installer::InstallError) -> String {
+    let kind = error.diagnostic_kind();
+    let manual = error.requires_manual_installation();
+    match error.raw_os_error() {
+        Some(errno) => format!("kind={kind} manual={manual} errno={errno}"),
+        None => format!("kind={kind} manual={manual}"),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UpdaterErrorDiagnostic {
+    kind: &'static str,
+    http_status: Option<u16>,
+    errno: Option<i32>,
+}
+
+fn classify_updater_error(error: &(dyn std::error::Error + 'static)) -> UpdaterErrorDiagnostic {
+    let mut http_status = None;
+    let mut errno = None;
+    let mut reqwest_kind = None;
+    let mut io_timeout = false;
+
+    let mut current = Some(error);
+    while let Some(cause) = current {
+        if errno.is_none()
+            && let Some(io_err) = cause.downcast_ref::<std::io::Error>()
+        {
+            errno = io_err.raw_os_error();
+            if io_err.kind() == std::io::ErrorKind::TimedOut {
+                io_timeout = true;
+            }
+        }
+        if reqwest_kind.is_none()
+            && let Some(req_err) = cause.downcast_ref::<reqwest::Error>()
+        {
+            http_status = req_err.status().map(|status| status.as_u16());
+            reqwest_kind = Some(if req_err.is_timeout() {
+                "timeout"
+            } else if req_err.is_connect() {
+                classify_connect_error_chain(req_err)
+            } else if req_err.is_redirect() {
+                "redirect"
+            } else if req_err.is_status() {
+                "http-status"
+            } else if req_err.is_body() || req_err.is_decode() {
+                "http-body"
+            } else if req_err.is_request() {
+                "http-request"
+            } else if req_err.is_builder() {
+                "http-builder"
+            } else {
+                "http"
+            });
+        }
+        current = cause.source();
+    }
+
+    let kind = reqwest_kind.unwrap_or_else(|| {
+        if io_timeout {
+            "timeout"
+        } else {
+            classify_updater_message_chain(error)
+        }
+    });
+
+    UpdaterErrorDiagnostic {
+        kind,
+        http_status,
+        errno,
+    }
+}
+
+fn classify_connect_error_chain(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(cause) = current {
+        let lower = cause.to_string().to_ascii_lowercase();
+        if lower.contains("dns")
+            || lower.contains("failed to lookup")
+            || lower.contains("name or service not known")
+            || lower.contains("temporary failure in name resolution")
+            || lower.contains("nodename nor servname")
+            || lower.contains("no address associated")
+        {
+            return "dns";
+        }
+        if lower.contains("tls")
+            || lower.contains("certificate")
+            || lower.contains("handshake")
+            || lower.contains("rustls")
+        {
+            return "tls";
+        }
+        current = cause.source();
+    }
+    "connect"
+}
+
+fn classify_updater_message_chain(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    let mut current = Some(error);
+    while let Some(cause) = current {
+        let lower = cause.to_string().to_ascii_lowercase();
+        if lower.contains("timed out") || lower.contains("timeout") {
+            return "timeout";
+        }
+        if lower.contains("dns")
+            || lower.contains("failed to lookup")
+            || lower.contains("name or service not known")
+            || lower.contains("temporary failure in name resolution")
+            || lower.contains("nodename nor servname")
+            || lower.contains("no address associated")
+        {
+            return "dns";
+        }
+        if lower.contains("tls") || lower.contains("certificate") || lower.contains("handshake") {
+            return "tls";
+        }
+        if lower.contains("redirect") {
+            return "redirect";
+        }
+        if lower.contains("update metadata is unavailable")
+            || lower.contains("compressed update http response")
+            || lower.contains("update request failed")
+            || lower.contains("cannot read update metadata")
+        {
+            return "http";
+        }
+        if lower.contains("signature")
+            || lower.contains("envelope")
+            || lower.contains("manifest")
+            || lower.contains("sha-256")
+            || lower.contains("payload")
+            || lower.contains("signed")
+            || lower.contains("release")
+            || lower.contains("not an upgrade")
+        {
+            return "verify";
+        }
+        if lower.contains("updater state")
+            || lower.contains("update transaction")
+            || lower.contains("rollback")
+            || lower.contains("superseded")
+            || lower.contains("no longer current")
+            || lower.contains("belongs to another")
+        {
+            return "state";
+        }
+        current = cause.source();
+    }
+    "other"
+}
+
+fn format_updater_error_diagnostic(error: &(dyn std::error::Error + 'static)) -> String {
+    let diag = classify_updater_error(error);
+    let mut parts = format!("kind={}", diag.kind);
+    if let Some(status) = diag.http_status {
+        parts.push_str(&format!(" status={status}"));
+    }
+    if let Some(errno) = diag.errno {
+        parts.push_str(&format!(" errno={errno}"));
+    }
+    parts
+}
+
+fn classify_host_fence_error(message: &str) -> &'static str {
+    if message.contains("Another Maple host is starting") {
+        "host-starting"
+    } else if message.contains("still shutting down") {
+        "host-stopping"
+    } else if message.contains("update ownership") {
+        "ownership-lock"
+    } else if message.contains("prepare update shutdown")
+        || message.contains("prepare remote update shutdown")
+    {
+        "shutdown-init"
+    } else if message.contains("active") || message.contains("running") || message.contains("busy")
+    {
+        "host-busy"
+    } else {
+        "host-fence"
     }
 }
 
@@ -2268,5 +2596,98 @@ mod tests {
         );
         assert!(snapshot.label.contains("install manually"));
         assert!(controller.restart_path().is_none());
+    }
+
+    #[test]
+    fn revalidation_and_install_error_diagnostics_are_fixed_and_privacy_safe() {
+        #[derive(Debug)]
+        struct TestError {
+            message: String,
+            source: Option<Box<dyn std::error::Error + 'static>>,
+        }
+        impl std::fmt::Display for TestError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.message)
+            }
+        }
+        impl std::error::Error for TestError {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.source.as_deref()
+            }
+        }
+
+        let secret = "https://updates.example.invalid/secret?token=fake-token /home/fake-user/.local/maple-agent.app";
+        for (message, expected_kind) in [
+            (
+                format!(
+                    "update request failed: dns error: failed to lookup address information: Name or service not known ({secret})"
+                ),
+                "dns",
+            ),
+            (
+                format!("update metadata request timed out ({secret})"),
+                "timeout",
+            ),
+            (format!("tls handshake failed for {secret}"), "tls"),
+            (
+                format!("too many update redirects for {secret}"),
+                "redirect",
+            ),
+            (format!("update metadata is unavailable ({secret})"), "http"),
+            (
+                format!("update payload SHA-256 mismatch ({secret})"),
+                "verify",
+            ),
+            (
+                format!("another update transaction is in progress ({secret})"),
+                "state",
+            ),
+            (format!("unexpected failure ({secret})"), "other"),
+        ] {
+            let error = TestError {
+                message,
+                source: None,
+            };
+            let diag = classify_updater_error(&error);
+            assert_eq!(diag.kind, expected_kind);
+            let rendered = format_updater_error_diagnostic(&error);
+            assert!(rendered.starts_with(&format!("kind={expected_kind}")));
+            assert!(!rendered.contains("fake-token"));
+            assert!(!rendered.contains("fake-user"));
+            assert!(!rendered.contains("https://"));
+        }
+
+        let io_wrapped = TestError {
+            message: format!("update request failed: {secret}"),
+            source: Some(Box::new(std::io::Error::from_raw_os_error(110))),
+        };
+        let io_rendered = format_updater_error_diagnostic(&io_wrapped);
+        assert_eq!(io_rendered, "kind=http errno=110");
+
+        let install_diag = format_install_error_diagnostic(
+            &maple_agent_updater::installer::InstallError::NotifyOnlyOs {
+                reason: "this filesystem does not support atomic Linux bundle replacement",
+                raw_os_error: 22,
+            },
+        );
+        assert_eq!(install_diag, "kind=notify-only-os manual=true errno=22");
+
+        assert_eq!(
+            classify_host_fence_error("Another Maple host is starting"),
+            "host-starting"
+        );
+        assert_eq!(
+            classify_host_fence_error("Maple host is still shutting down"),
+            "host-stopping"
+        );
+        assert_eq!(
+            classify_host_fence_error("Could not acquire Maple update ownership"),
+            "ownership-lock"
+        );
+        assert_eq!(
+            classify_host_fence_error("Could not prepare update shutdown"),
+            "shutdown-init"
+        );
+        assert_eq!(classify_host_fence_error(secret), "host-fence");
     }
 }

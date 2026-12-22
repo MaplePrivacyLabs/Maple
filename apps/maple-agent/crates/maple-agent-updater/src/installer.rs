@@ -106,6 +106,11 @@ impl std::fmt::Display for WindowsActivationStage {
 pub enum InstallError {
     #[error("This installation needs a manual download: {0}")]
     NotifyOnly(&'static str),
+    #[error("This installation needs a manual download: {reason}")]
+    NotifyOnlyOs {
+        reason: &'static str,
+        raw_os_error: i32,
+    },
     #[error("Another updater is installing this application; try again shortly")]
     Busy,
     #[error("The prepared update is invalid: {0}")]
@@ -160,11 +165,40 @@ impl InstallError {
     /// Keep them typed until the controller offers a verified manual download.
     pub fn requires_manual_installation(&self) -> bool {
         match self {
-            Self::NotifyOnly(_) => true,
+            Self::NotifyOnly(_) | Self::NotifyOnlyOs { .. } => true,
             Self::Io(error) => permission_error(error),
             Self::WindowsActivation { source, .. } => source.requires_manual_installation(),
             Self::WindowsOperation { source, .. } => source.requires_manual_installation(),
             _ => false,
+        }
+    }
+
+    /// Fixed privacy-safe diagnostic category for logs (never includes paths or
+    /// arbitrary error text).
+    pub fn diagnostic_kind(&self) -> &'static str {
+        match self {
+            Self::NotifyOnly(_) => "notify-only",
+            Self::NotifyOnlyOs { .. } => "notify-only-os",
+            Self::Busy => "busy",
+            Self::Invalid(_) => "invalid",
+            Self::CodeSignature => "code-signature",
+            Self::WindowsCodeSignature { .. } => "windows-code-signature",
+            Self::Io(error) if permission_error(error) => "permission-denied",
+            Self::Io(_) => "io",
+            Self::WindowsOperation { source, .. } => source.diagnostic_kind(),
+            Self::WindowsActivation { source, .. } => source.diagnostic_kind(),
+        }
+    }
+
+    /// Numeric OS error code when available, including Linux `renameat2`
+    /// errors mapped to `NotifyOnlyOs`.
+    pub fn raw_os_error(&self) -> Option<i32> {
+        match self {
+            Self::NotifyOnlyOs { raw_os_error, .. } => Some(*raw_os_error),
+            Self::Io(error) => error.raw_os_error(),
+            Self::WindowsOperation { source, .. } => source.raw_os_error(),
+            Self::WindowsActivation { source, .. } => source.raw_os_error(),
+            _ => None,
         }
     }
 
@@ -177,7 +211,7 @@ impl InstallError {
             Self::CodeSignature | Self::WindowsCodeSignature { .. } => 0x4E00_0001,
             Self::Busy => 0x4E00_0002,
             Self::Invalid(_) => 0x4E00_0003,
-            Self::NotifyOnly(_) => 0x4E00_0004,
+            Self::NotifyOnly(_) | Self::NotifyOnlyOs { .. } => 0x4E00_0004,
             Self::Io(error) => error
                 .raw_os_error()
                 .filter(|code| *code != 0)
@@ -370,6 +404,64 @@ mod windows_activation_error_tests {
             assert_eq!(error.requires_manual_installation(), manual);
             assert_eq!(error.windows_activation_exit_code(), Some(0x4D01_0000));
         }
+    }
+
+    #[test]
+    fn install_error_diagnostics_preserve_kind_manual_and_os_errno() {
+        let notify_os = InstallError::NotifyOnlyOs {
+            reason: "this filesystem does not support atomic Linux bundle replacement",
+            raw_os_error: 22,
+        };
+        assert_eq!(
+            notify_os.to_string(),
+            "This installation needs a manual download: this filesystem does not support atomic Linux bundle replacement"
+        );
+        assert!(notify_os.requires_manual_installation());
+        assert_eq!(notify_os.diagnostic_kind(), "notify-only-os");
+        assert_eq!(notify_os.raw_os_error(), Some(22));
+        assert_eq!(notify_os.windows_installer_exit_code(), 0x4E00_0004);
+
+        assert_eq!(
+            InstallError::NotifyOnly("manual").diagnostic_kind(),
+            "notify-only"
+        );
+        assert_eq!(InstallError::NotifyOnly("manual").raw_os_error(), None);
+        assert_eq!(InstallError::Busy.diagnostic_kind(), "busy");
+        assert_eq!(InstallError::Busy.raw_os_error(), None);
+        assert_eq!(InstallError::Invalid("bad").diagnostic_kind(), "invalid");
+        assert_eq!(
+            InstallError::CodeSignature.diagnostic_kind(),
+            "code-signature"
+        );
+        assert_eq!(
+            InstallError::WindowsCodeSignature {
+                status: 0x800B_0109
+            }
+            .diagnostic_kind(),
+            "windows-code-signature"
+        );
+
+        let io_err = InstallError::Io(io::Error::from_raw_os_error(28));
+        assert_eq!(io_err.diagnostic_kind(), "io");
+        assert_eq!(io_err.raw_os_error(), Some(28));
+
+        let perm_err = InstallError::Io(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert_eq!(perm_err.diagnostic_kind(), "permission-denied");
+        assert!(perm_err.requires_manual_installation());
+
+        let wrapped = InstallError::WindowsOperation {
+            operation: WindowsInstallOperation::Preparation,
+            source: Box::new(InstallError::Io(io::Error::from_raw_os_error(32))),
+            mutations_started: Some(false),
+        };
+        assert_eq!(wrapped.diagnostic_kind(), "io");
+        assert_eq!(wrapped.raw_os_error(), Some(32));
+
+        let activation = InstallError::WindowsActivation {
+            stage: WindowsActivationStage::PointerCommit,
+            source: Box::new(InstallError::Io(io::Error::from_raw_os_error(5))),
+        };
+        assert_eq!(activation.raw_os_error(), Some(5));
     }
 }
 

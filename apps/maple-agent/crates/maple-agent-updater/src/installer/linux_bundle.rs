@@ -458,6 +458,17 @@ fn replace_with_synchronizer(
     Ok(installed)
 }
 
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn map_exchange_error(error: io::Error) -> InstallError {
+    if let Some(code @ (libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)) = error.raw_os_error() {
+        return InstallError::NotifyOnlyOs {
+            reason: "this filesystem does not support atomic Linux bundle replacement",
+            raw_os_error: code,
+        };
+    }
+    error.into()
+}
+
 fn exchange(installed: &Path, staged: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -476,16 +487,7 @@ fn exchange(installed: &Path, staged: &Path) -> Result<()> {
             )
         } != 0
         {
-            let error = io::Error::last_os_error();
-            if matches!(
-                error.raw_os_error(),
-                Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
-            ) {
-                return Err(InstallError::NotifyOnly(
-                    "this filesystem does not support atomic Linux bundle replacement",
-                ));
-            }
-            return Err(error.into());
+            return Err(map_exchange_error(io::Error::last_os_error()));
         }
         Ok(())
     }

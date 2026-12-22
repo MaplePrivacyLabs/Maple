@@ -520,3 +520,27 @@ fn post_exchange_sync_failure_is_a_committed_update() {
     assert!(discard(&prepared).is_err());
     drop(lock);
 }
+
+#[test]
+fn exchange_error_mapping_preserves_errno_for_unsupported_and_io_failures() {
+    for code in [libc::ENOSYS, libc::EINVAL, libc::EOPNOTSUPP] {
+        let error = map_exchange_error(io::Error::from_raw_os_error(code));
+        assert!(error.requires_manual_installation());
+        assert_eq!(error.diagnostic_kind(), "notify-only-os");
+        assert_eq!(error.raw_os_error(), Some(code));
+        assert_eq!(
+            error.to_string(),
+            "This installation needs a manual download: this filesystem does not support atomic Linux bundle replacement"
+        );
+    }
+
+    let busy = map_exchange_error(io::Error::from_raw_os_error(libc::EBUSY));
+    assert!(!busy.requires_manual_installation());
+    assert_eq!(busy.diagnostic_kind(), "io");
+    assert_eq!(busy.raw_os_error(), Some(libc::EBUSY));
+
+    let denied = map_exchange_error(io::Error::from_raw_os_error(libc::EACCES));
+    assert!(denied.requires_manual_installation());
+    assert_eq!(denied.diagnostic_kind(), "permission-denied");
+    assert_eq!(denied.raw_os_error(), Some(libc::EACCES));
+}
