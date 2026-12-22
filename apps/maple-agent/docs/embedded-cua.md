@@ -179,6 +179,13 @@ task keeps that switch in the composer independently of the card. Switching
 it on for a loaded task binds at once and keeps it off, with the reason, when
 binding fails. Changing it while the task runs is refused.
 
+On a Tinfoil confidential sandbox, the guest host wrapper marks its managed
+X11 desktop with `MAPLE_MANAGED_X11_DESKTOP=1`. While that managed desktop is
+available, built-in computer use is on by default for new tasks and the
+Settings card reports it enabled, without a saved setup step. Switching it off
+records an explicit device choice that survives restarts. Local computers and
+standard `exe.dev` sandboxes do not set that marker and keep CUA off by default.
+
 ## macOS development bundle
 
 Raw command-line binaries do not provide the stable application identity that

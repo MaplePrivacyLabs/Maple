@@ -239,6 +239,9 @@ Enabling an integration sets a device-local default for new tasks. A new
 desktop task records every external coding agent enabled in Settings and keeps
 that independent per-task list in the composer. It likewise records its own
 CUA choice once CUA is set up on the device; a task with no CUA choice has it off.
+On a Tinfoil confidential sandbox with its managed X11 desktop available, CUA
+is on by default for new tasks and the Settings switch shows it on; switching
+it off saves an explicit device choice. Other hosts keep it off until enabled.
 Maple no longer looks for a separately installed CuaDriver application: a
 custom server under one of CUA's names never runs for a task, and a device
 setting that selected the external backend reads as not set up. Custom STDIO
