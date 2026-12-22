@@ -216,7 +216,7 @@ python="$tmp/venv/bin/python"
 "$tmp/venv/bin/maturin" build --locked -i "$python" --out "$tmp"
 "$python" -m pip install --no-deps "$tmp"/*.whl
 "$python" -I -c 'import maple_sdk; print(maple_sdk.__version__)'
-"$python" -m pip install --only-binary=:all: pytest==9.2.0 cryptography==51.0.1
+"$python" -m pip install --only-binary=:all: pytest==9.2.0 'cryptography>=47'
 "$python" -I -m pytest -q tests
 """
 
