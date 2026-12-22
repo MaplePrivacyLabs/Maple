@@ -520,6 +520,20 @@ class AgentLaneTests(unittest.TestCase):
 class ClientLaneTests(unittest.TestCase):
     """The SDK, proxy, Research and service lanes."""
 
+    def test_python_sdk_builds_the_binding_and_its_in_tree_rust_dependency(self):
+        for event in (PR, QUEUE, PUSH):
+            for path in ("Cargo.toml", "Cargo.lock", "pyproject.toml", "src/lib.rs",
+                         "python/maple_sdk/__init__.py", "tests/test_client.py"):
+                with self.subTest(event=event, path=path):
+                    self.assertEqual(selected(["sdk/python/" + path], event), {"sdk-python"})
+            for path in ("sdk/rust/src/client.rs", "sdk/rust/Cargo.toml", "flake.lock"):
+                self.assertIn("sdk-python", selected([path], event))
+            self.assertNotIn("sdk-python", selected(["sdk/rust/tests/client.rs"], event))
+            self.assertEqual(selected([".github/workflows/sdk-publish-pypi.yml"], event), {"repo"})
+        self.assertIn("sdk-python", selected([], labels=["ci:full"]))
+        self.assertIn("sdk-python", active(NIGHTLY))
+        self.assertIn("sdk-python", active(DISPATCH))
+
     def test_component_inputs_select_their_lanes(self):
         for path, pr, push in (
             ("sdk/rust/tests/x.rs", {"sdk-rust", "os-sdk-e2e"}, {"sdk-rust", "os-sdk-e2e"}),

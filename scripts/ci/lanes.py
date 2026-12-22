@@ -206,6 +206,19 @@ SDK_CRATE = (
     ' "$(python3 -I -c \'import pathlib, tomllib; print(tomllib.loads('
     'pathlib.Path("sdk/rust/Cargo.toml").read_text())["package"]["version"])\')"'
 )
+# Exercise the installed abi3 wheel before adding any test dependencies.
+SDK_PYTHON = """\
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+python3 -m venv "$tmp/venv"
+python="$tmp/venv/bin/python"
+"$python" -m pip install --only-binary=:all: maturin==1.17.0
+"$tmp/venv/bin/maturin" build --locked -i "$python" --out "$tmp"
+"$python" -m pip install --no-deps "$tmp"/*.whl
+"$python" -I -c 'import maple_sdk; print(maple_sdk.__version__)'
+"$python" -m pip install --only-binary=:all: pytest==9.2.0 cryptography==51.0.1
+"$python" -I -m pytest -q tests
+"""
 
 
 def deny(manifest: str, component: str) -> str:
@@ -347,6 +360,8 @@ LANES: Tuple[Lane, ...] = (
                       "scripts/ci/opensecret-release/prod-signing-key.pem",
                       "scripts/ci/opensecret-release/trusted_root.json"),
          runner=GITHUB, flake=".#pages", run=SDK_CRATE, hook="sdk_rust"),  # .#pages: a Python with tomllib
+    Lane("sdk-python", ("sdk/python/**", "flake.nix", "flake.lock"), also=RUST_SDK,
+         runner=GITHUB, flake=".#ci", workdir="sdk/python", run=SDK_PYTHON),
     Lane("proxy", ("proxy/**", "!proxy/Dockerfile"), also=RUST_SDK, runner=GITHUB, flake="./proxy",
          workdir="proxy", run='just check && RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features'
                              " && cargo machete",

@@ -64,6 +64,7 @@ ENVIRONMENTS = {
     "pcr-signing-dev": frozenset({"OPENSECRET_PCR_SIGNING_BWS_ACCESS_TOKEN"}),
     "pcr-signing-prod": frozenset({"OPENSECRET_PCR_SIGNING_BWS_ACCESS_TOKEN"}),
     "sdk-npm": frozenset({"NPM_BOOTSTRAP_TOKEN"}),
+    "sdk-pypi": frozenset(),
     "sdk-crates": frozenset({"CRATES_BOOTSTRAP_TOKEN"}),
 }
 # Actions-cache writers; a key under these prefixes feeds release.yml's fallbacks.
