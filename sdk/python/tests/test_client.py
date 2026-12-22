@@ -1,0 +1,352 @@
+"""Exercise the public Python API against an attested, encrypted loopback peer."""
+
+import base64
+import gc
+import socket
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event
+
+import maple_sdk
+import pytest
+from maple_sdk import CancelToken, MapleClient, MapleError, MapleResponse
+
+KEY = "fixture-api-key-canary"
+ROOT = b"test-namespace!!" * 2
+ENCODED = base64.b64encode(ROOT).decode()
+PATH = "/v1/chat/completions"
+
+
+@pytest.fixture
+def client(server):
+    return MapleClient(server.url, "development", allow_insecure_loopback=True)
+
+
+def send(client, **kwargs):
+    return client.request("POST", PATH, [], b"{}", KEY, **kwargs)
+
+
+def test_import_without_site_packages():
+    # -I -S removes the working directory, PYTHONPATH and site-packages.
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-c",
+            """
+import importlib.util
+import sys
+from pathlib import Path
+assert importlib.util.find_spec("httpx") is None
+sys.path.insert(0, sys.argv[1])
+import maple_sdk
+assert maple_sdk.__version__ == "0.1.0"
+assert "httpx" not in sys.modules
+assert "maple_sdk.httpx" not in sys.modules
+assert maple_sdk.MapleClient()
+""",
+            str(Path(maple_sdk.__file__).resolve().parents[1]),
+        ],
+        check=True,
+        timeout=10,
+    )
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "[::1]"])
+def test_loopback_requires_opt_in(host):
+    url = f"http://{host}:8080"
+    with pytest.raises(MapleError) as exc:
+        MapleClient(url)
+    assert exc.value.kind == "Config"
+    MapleClient(url, allow_insecure_loopback=True)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://example.invalid",
+        "http://localhost.example.invalid",
+        "http://localhost.",
+        "http://localhost@127.0.0.1",
+        "http://127.0.0.2",
+        "http://127.1",
+        "http://2130706433",
+        "http://0x7f000001",
+        "http://[::ffff:127.0.0.1]",
+        "http://%6cocalhost",
+        "ftp://localhost",
+        f"https://{KEY}@example.invalid",
+        f"https://example.invalid?key={KEY}",
+    ],
+)
+def test_loopback_flag_never_loosens_other_url_rules(url):
+    with pytest.raises(MapleError) as exc:
+        MapleClient(url, allow_insecure_loopback=True)
+    assert exc.value.kind == "Config"
+    assert KEY not in repr(exc.value)
+
+
+def test_environment_must_be_explicitly_supported():
+    with pytest.raises(MapleError) as exc:
+        MapleClient(pcr0_env="staging")
+    assert exc.value.kind == "Config"
+
+
+@pytest.mark.parametrize(
+    "root",
+    [ROOT[:-1], ROOT + b"!", ENCODED[:-1], ENCODED + "=", "A" * 42 + "B=", KEY],
+)
+def test_namespace_rejects_bad_size_encoding_and_nonzero_pad_bits(root):
+    with pytest.raises(MapleError) as exc:
+        MapleClient(cache_namespace_root=root)
+    assert exc.value.kind == "Config"
+    assert str(root) not in repr(exc.value)
+
+
+@pytest.mark.parametrize("root", [ROOT, ENCODED])
+def test_request_metadata_and_binary_body(server, root):
+    client = MapleClient(
+        server.url, cache_namespace_root=root, allow_insecure_loopback=True
+    )
+    headers = (
+        ("X-Option", "first"),
+        ("X-Option", "second"),
+        ("Authorization", "ignored"),
+    )
+    path = PATH + "?option=a%20b"
+    response = client.request("POST", path, headers, b"\x00\xff", KEY)
+    assert isinstance(response, MapleResponse)
+    assert list(response.iter_chunks()) == server.chunks
+    (request,) = server.requests
+    assert request.metadata["credential"] == {"kind": "api_key", "value": KEY}
+    assert request.metadata["cache_namespace_root"] == ENCODED
+    assert request.metadata["target"] == path
+    assert request.metadata["headers"] == [
+        {"name": "x-option", "value": "first"},
+        {"name": "x-option", "value": "second"},
+    ]
+    assert request.body == b"\x00\xff"
+
+
+@pytest.mark.parametrize(
+    "method, path, headers",
+    [
+        ("GET", f"/private/{KEY}", []),
+        ("GET", "https://example.invalid/v1/models", []),
+        ("INVALID METHOD", PATH, []),
+        ("POST", PATH, [("invalid name", KEY)]),
+        ("POST", PATH, [("x-test", f"\r\n{KEY}")]),
+    ],
+)
+def test_invalid_request_is_local_and_redacted(
+    server, method, path, headers, capfd, caplog
+):
+    client = MapleClient(
+        server.url, cache_namespace_root=ROOT, allow_insecure_loopback=True
+    )
+    with pytest.raises(MapleError) as exc:
+        client.request(method, path, headers, b"body-canary", KEY)
+    assert exc.value.kind == "Config"
+    assert exc.value.message
+    assert not server.handshake.entered.is_set()
+    output = capfd.readouterr()
+    evidence = repr((client, exc.value, exc.value.message, output, caplog.text))
+    for secret in (KEY, ROOT.decode(), ENCODED, "body-canary"):
+        assert secret not in evidence
+
+
+@pytest.mark.parametrize("seconds", [float("nan"), float("inf"), -1.0])
+def test_invalid_timeout_is_config(client, seconds):
+    with pytest.raises(MapleError) as exc:
+        send(client, request_timeout_s=seconds)
+    assert exc.value.kind == "Config"
+
+
+def test_connection_refused_is_network():
+    # Reserve a local port without listening so no other peer can answer.
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        url = f"http://127.0.0.1:{sock.getsockname()[1]}"
+        with pytest.raises(MapleError) as exc:
+            send(MapleClient(url, allow_insecure_loopback=True), request_timeout_s=3)
+    assert exc.value.kind == "Network"
+
+
+def test_bad_attestation_stops_before_inference(server, client):
+    server.bad_attestation = True
+    with pytest.raises(MapleError) as exc:
+        send(client)
+    assert exc.value.kind == "Attestation"
+    assert not server.requests
+
+
+@pytest.mark.parametrize("status", [400, 401, 429, 500, 503])
+def test_backend_errors_are_responses_without_retry(server, client, status):
+    server.status = status
+    server.headers += [("x-opensecret-detail", "a"), ("x-opensecret-detail", "b")]
+    server.chunks = [b'{"error":', b'"test"}']
+    response = send(client)
+    assert response.status == status
+    assert isinstance(response.headers, list)
+    assert [v for k, v in response.headers if k == "x-opensecret-detail"] == ["a", "b"]
+    assert list(response.iter_chunks()) == server.chunks
+    assert len(server.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "fault", ["truncate", "post_terminal", "corrupt", "stream_error"]
+)
+def test_protocol_failure_is_never_replayed(server, client, fault):
+    setattr(server, fault, True)
+    with pytest.raises(MapleError) as exc:
+        # Coalesced records can fail authentication before Start is returned.
+        list(send(client).iter_chunks())
+    assert exc.value.kind == "Protocol"
+    assert len(server.requests) == 1
+
+
+def test_three_turns_reuse_session_with_per_request_credentials(server, client):
+    for turn in range(3):
+        response = client.request("GET", "/v1/models", [], None, f"{KEY}-{turn}")
+        assert list(response.iter_chunks()) == server.chunks
+        request = server.requests[turn]
+        assert request.metadata["credential"]["value"] == f"{KEY}-{turn}"
+        assert request.metadata["body_present"] is False
+    assert len(server.sessions) == 1
+    assert len({r.request_id for r in server.requests}) == 3
+
+
+@pytest.mark.parametrize("recoveries", [1, 2])
+def test_only_one_marked_recovery_resend(server, client, recoveries):
+    server.recoveries = recoveries
+    if recoveries == 1:
+        assert list(send(client).iter_chunks()) == server.chunks
+    else:
+        with pytest.raises(MapleError) as exc:
+            send(client)
+        assert exc.value.kind == "Protocol"
+    first, second = server.requests
+    assert first.session_id != second.session_id
+    assert first.request_id != second.request_id
+    assert first.metadata == second.metadata
+    assert first.body == second.body
+
+
+def test_pre_cancelled_never_handshakes(server, client):
+    token = CancelToken()
+    assert not token.is_cancelled
+    token.cancel()
+    token.cancel()
+    assert token.is_cancelled
+    with pytest.raises(MapleError) as exc:
+        send(client, cancel_token=token)
+    assert exc.value.kind == "Cancelled"
+    assert not server.handshake.entered.is_set()
+
+
+@pytest.mark.parametrize("phase", ["handshake", "start"])
+def test_cancel_before_headers(server, client, phase):
+    gate = getattr(server, phase)
+    gate.release.clear()
+    token = CancelToken()
+    with ThreadPoolExecutor() as pool:
+        pending = pool.submit(send, client, cancel_token=token, request_timeout_s=5)
+        assert gate.entered.wait(3)
+        token.cancel()
+        with pytest.raises(MapleError) as exc:
+            pending.result(timeout=2)
+        assert exc.value.kind == "Cancelled"
+
+
+@pytest.mark.parametrize("source", ["token", "response"])
+def test_cancel_wakes_blocked_iterator(server, client, source):
+    server.after_first.release.clear()
+    token = CancelToken()
+    response = send(client, cancel_token=token, stream_idle_timeout_s=5)
+    chunks = response.iter_chunks()
+    assert next(chunks) == server.chunks[0]
+    reading = Event()
+
+    def read():
+        reading.set()
+        return next(chunks)
+
+    with ThreadPoolExecutor() as pool:
+        pending = pool.submit(read)
+        assert reading.wait(2)
+        (response if source == "response" else token).cancel()
+        assert token.is_cancelled
+        with pytest.raises(MapleError) as exc:
+            pending.result(timeout=2)
+        assert exc.value.kind == "Cancelled"
+
+
+@pytest.mark.parametrize("close", [True, False])
+def test_close_and_drop_cancel_unconsumed_stream(server, client, close):
+    server.chunks = [b"x"] * 32
+    token = CancelToken()
+    response = send(client, cancel_token=token)
+    if close:
+        response.close()
+        response.close()
+    else:
+        del response
+        gc.collect()
+    assert token.is_cancelled
+
+
+def test_concurrent_requests_release_gil_and_share_session(server, client):
+    server.start.release.clear()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        requests = [pool.submit(send, client, request_timeout_s=5) for _ in range(2)]
+        try:
+            assert server.wait_for_requests(2)
+        finally:
+            server.start.release.set()
+        for pending in requests:
+            assert list(pending.result(timeout=2).iter_chunks()) == server.chunks
+    assert len(server.sessions) == 1
+
+
+def test_request_deadline_includes_authenticated_start(server, client):
+    server.start.release.clear()
+    with pytest.raises(MapleError) as exc:
+        send(client, request_timeout_s=0.5)
+    assert server.start.entered.is_set()
+    assert exc.value.kind == "Timeout"
+
+
+def test_sse_outlives_original_request_deadline(server, client):
+    server.headers = [("content-type", "Text/Event-Stream; charset=utf-8")]
+    server.after_first.release.clear()
+    response = send(client, request_timeout_s=0.5, stream_idle_timeout_s=4)
+    chunks = response.iter_chunks()
+    assert next(chunks) == server.chunks[0]
+    time.sleep(0.6)
+    server.after_first.release.set()
+    assert list(chunks) == server.chunks[1:]
+
+
+@pytest.mark.parametrize(
+    "content_type, total, idle",
+    [
+        ("application/json", 0.5, 5),
+        ("application/json", 5, 0.5),
+        ("text/event-stream", 5, 0.5),
+    ],
+)
+def test_body_honors_earliest_applicable_timeout(
+    server, client, content_type, total, idle
+):
+    server.headers = [("content-type", content_type)]
+    server.after_first.release.clear()
+    response = send(client, request_timeout_s=total, stream_idle_timeout_s=idle)
+    chunks = response.iter_chunks()
+    assert next(chunks) == server.chunks[0]
+    with ThreadPoolExecutor() as pool, pytest.raises(MapleError) as exc:
+        pool.submit(next, chunks).result(timeout=2)
+    assert exc.value.kind == "Timeout"

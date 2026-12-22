@@ -1,0 +1,16 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "maple-sdk"
+version = "0.1.0"
+description = "Attested, encrypted streaming inference with the Maple Rust SDK"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE.md"]
+dependencies = []
+
+[tool.maturin]
+python-source = "python"
+module-name = "maple_sdk._native"
