@@ -428,7 +428,10 @@ impl Controller {
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        log::warn!("saved update could not be verified: {error:#}");
+                        log::warn!(
+                            "saved update could not be verified: {}",
+                            format_updater_error_diagnostic(error.as_ref())
+                        );
                         self.fail("Saved update could not be verified; checking again")
                     }
                 }
@@ -534,7 +537,10 @@ impl Controller {
                 true
             }
             Err(error) => {
-                log::warn!("update check failed: {error:#}");
+                log::warn!(
+                    "update check failed: {}",
+                    format_updater_error_diagnostic(error.as_ref())
+                );
                 self.recheck_failed(previous);
                 false
             }
@@ -734,7 +740,10 @@ impl Controller {
                 }
             }
             Err(error) => {
-                log::warn!("update download failed: {error:#}");
+                log::warn!(
+                    "update download failed: {}",
+                    format_updater_error_diagnostic(error.as_ref())
+                );
                 self.fail("Could not download or verify the update. Retry when you are ready.")
             }
         }

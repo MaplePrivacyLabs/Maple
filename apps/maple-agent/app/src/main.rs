@@ -1016,8 +1016,24 @@ fn startup_role(mode: Option<&Mode>) -> &'static str {
     }
 }
 
-fn format_startup_log(version: &str, role: &str, pid: u32, os: &str) -> String {
-    format!("maple-agent {version} ({role}, pid={pid}) starting on {os}")
+fn home_relative_log_path(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    let Some(relative) = home.and_then(|home| path.strip_prefix(home).ok()) else {
+        return path.display().to_string();
+    };
+    let home = if cfg!(windows) { "%USERPROFILE%" } else { "~" };
+    format!("{home}{}{}", std::path::MAIN_SEPARATOR, relative.display())
+}
+
+fn format_startup_log(
+    version: &str,
+    role: &str,
+    pid: u32,
+    os: &str,
+    log_file: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> String {
+    let log_display = home_relative_log_path(log_file, home);
+    format!("maple-agent {version} ({role}, pid={pid}) starting on {os}; log file: {log_display}")
 }
 
 fn init_logging(output: LogOutput, role: &'static str) {
@@ -1053,14 +1069,15 @@ fn init_logging(output: LogOutput, role: &'static str) {
         default_hook(info);
     }));
     log::info!(
-        "{}; log file: {}",
+        "{}",
         format_startup_log(
             env!("CARGO_PKG_VERSION"),
             role,
             std::process::id(),
             &system_info::os_description(),
-        ),
-        log_file.display()
+            &log_file,
+            dirs::home_dir().as_deref(),
+        )
     );
 }
 
@@ -1497,13 +1514,40 @@ mod tests {
             super::startup_role(Some(&Mode::PythonCheck)),
             "python-check"
         );
-        assert_eq!(
-            super::format_startup_log("0.0.33", "desktop", 4242, "Linux Mint 22"),
-            "maple-agent 0.0.33 (desktop, pid=4242) starting on Linux Mint 22"
+        let home = std::path::PathBuf::from("/home/alice");
+        let log_file = home.join(".local/share/maple-agent-prod/store-v1/logs/maple-agent.log");
+        let desktop_line = super::format_startup_log(
+            "0.0.33",
+            "desktop",
+            4242,
+            "Linux Mint 22",
+            &log_file,
+            Some(&home),
+        );
+        let expected_prefix = if cfg!(windows) { "%USERPROFILE%" } else { "~" };
+        let expected_log = format!(
+            "{expected_prefix}{}.local/share/maple-agent-prod/store-v1/logs/maple-agent.log",
+            std::path::MAIN_SEPARATOR
         );
         assert_eq!(
-            super::format_startup_log("0.0.33", "host", 4243, "Linux Mint 22"),
-            "maple-agent 0.0.33 (host, pid=4243) starting on Linux Mint 22"
+            desktop_line,
+            format!(
+                "maple-agent 0.0.33 (desktop, pid=4242) starting on Linux Mint 22; log file: {expected_log}"
+            )
+        );
+        assert!(!desktop_line.contains("alice"));
+        assert_eq!(
+            super::format_startup_log(
+                "0.0.33",
+                "host",
+                4243,
+                "Linux Mint 22",
+                &log_file,
+                Some(&home),
+            ),
+            format!(
+                "maple-agent 0.0.33 (host, pid=4243) starting on Linux Mint 22; log file: {expected_log}"
+            )
         );
     }
 
