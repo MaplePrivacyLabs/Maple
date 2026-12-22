@@ -53,8 +53,8 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        CFBundleShortVersionString: 3.4.14
-        CFBundleVersion: 3.4.14
+        CFBundleShortVersionString: 3.4.15
+        CFBundleVersion: 3.4.15
     entitlements:
       path: maple_iOS/maple_iOS.entitlements
     scheme:
