@@ -364,6 +364,32 @@ impl RecoveryCodeEvent {
     }
 }
 
+/// Notification metadata only: passkey credentials never enter the email layer.
+#[derive(Clone, Copy)]
+pub enum PasskeyEvent {
+    Enrolled,
+    Removed,
+    Disabled,
+}
+
+impl PasskeyEvent {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Enrolled => "Passkey added",
+            Self::Removed => "Passkey removed",
+            Self::Disabled => "Two-factor authentication disabled",
+        }
+    }
+
+    fn details(self) -> &'static str {
+        match self {
+            Self::Enrolled => "A passkey was added to your account for two-factor authentication. If you set up this passkey, no action is needed.",
+            Self::Removed => "A passkey was removed from your account. Your remaining passkeys still protect your account with two-factor authentication.",
+            Self::Disabled => "Your last passkey was removed, so passkey two-factor authentication is no longer enabled on your account. You can add a new passkey at any time in your account security settings.",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum PasswordResetRecovery {
     Removed,
@@ -394,6 +420,7 @@ enum AccountEmail<'a> {
     PasswordReset { code: &'a str },
     PasswordResetConfirmation { recovery: PasswordResetRecovery },
     RecoveryCodeChange { event: RecoveryCodeEvent },
+    PasskeyChange { event: PasskeyEvent },
     AccountDeletion { code: &'a str },
     AccountDeletionConfirmation,
 }
@@ -446,6 +473,10 @@ fn account_message(
         AccountEmail::RecoveryCodeChange { event } => (
             format!("{} for your {} account", event.title(), project_name),
             legacy_recovery_code_html(project_name, &team_name, support_email, event),
+        ),
+        AccountEmail::PasskeyChange { event } => (
+            format!("{} for your {} account", event.title(), project_name),
+            legacy_passkey_change_html(project_name, &team_name, support_email, event),
         ),
         AccountEmail::AccountDeletion { code } => (
             format!("Account Deletion Request for Your {} Account", project_name),
@@ -614,6 +645,26 @@ fn legacy_recovery_code_html(
 <body style="font-family:ui-sans-serif,system-ui,sans-serif;"><div style="max-width:600px;margin:0 auto;padding:20px;">
 <h1>{title}</h1><p>A security setting changed on your {project} account.</p><p>{details}</p>
 <p>If you did not make this change, change your password and review your recovery settings, then contact us immediately at <a href="mailto:{support_email}">{support_email}</a>.</p>
+<p>Best regards,<br>The {team} Team</p></div></body></html>"#,
+        title = event.title(),
+        details = maple_templates::escape_html(event.details()),
+    )
+}
+
+fn legacy_passkey_change_html(
+    project_name: &str,
+    team_name: &str,
+    support_email: &str,
+    event: PasskeyEvent,
+) -> String {
+    let project = maple_templates::escape_html(project_name);
+    let team = maple_templates::escape_html(team_name);
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>{title}</title></head>
+<body style="font-family:ui-sans-serif,system-ui,sans-serif;"><div style="max-width:600px;margin:0 auto;padding:20px;">
+<h1>{title}</h1><p>A security setting changed on your {project} account.</p><p>{details}</p>
+<p>If you did not make this change, change your password and review your passkeys and active sessions, then contact us immediately at <a href="mailto:{support_email}">{support_email}</a>.</p>
 <p>Best regards,<br>The {team} Team</p></div></body></html>"#,
         title = event.title(),
         details = maple_templates::escape_html(event.details()),
@@ -840,6 +891,32 @@ pub fn notify_recovery_code_changed(
         .await
         {
             error!("Failed to send recovery code notification: {:?}", e);
+        }
+    });
+}
+
+/// Called only after a passkey enrollment or removal transaction commits.
+/// Delivery is best effort and never blocks returning the passkey response.
+pub fn notify_passkey_changed(
+    app_state: &crate::AppState,
+    user: &crate::models::users::User,
+    event: PasskeyEvent,
+) {
+    let Some(to_email) = user.email.clone() else {
+        return;
+    };
+    let app_state = app_state.clone();
+    let project_id = user.project_id;
+    tokio::spawn(async move {
+        if let Err(e) = send_account_security_email(
+            &app_state,
+            project_id,
+            to_email,
+            AccountEmail::PasskeyChange { event },
+        )
+        .await
+        {
+            error!("Failed to send passkey security notification: {:?}", e);
         }
     });
 }
@@ -1235,7 +1312,7 @@ pub async fn send_account_deletion_confirmation_email(
 mod tests {
     use super::{
         account_message, account_reply_to, maple_templates, sender, with_account_reply_to,
-        AccountEmail, AccountMessage, CreateEmailBaseOptions, PasswordResetRecovery,
+        AccountEmail, AccountMessage, CreateEmailBaseOptions, PasskeyEvent, PasswordResetRecovery,
         RecoveryCodeEvent,
     };
 
@@ -1397,6 +1474,9 @@ mod tests {
                 AccountEmail::RecoveryCodeChange { .. } => {
                     unreachable!("tested by recovery_notifications_cover_each_event")
                 }
+                AccountEmail::PasskeyChange { .. } => {
+                    unreachable!("tested by passkey_notifications_cover_each_event")
+                }
                 AccountEmail::AccountDeletion { .. } => Expected {
                     maple_subject: "Confirm your Maple account deletion",
                     maple_campaign: "delete-account",
@@ -1523,6 +1603,69 @@ mod tests {
         let message = account_message(
             AccountEmail::RecoveryCodeChange {
                 event: RecoveryCodeEvent::Enrolled,
+            },
+            "<Project & Co>",
+            "<Team & Co>",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(message.html.contains("&lt;Project &amp; Co&gt;"));
+        assert!(message.html.contains("&lt;Team &amp; Co&gt;"));
+        assert!(!message.html.contains("<Project"));
+        assert!(!message.html.contains("<Team"));
+    }
+
+    #[test]
+    fn passkey_notifications_cover_each_event() {
+        for (event, title, detail) in [
+            (
+                PasskeyEvent::Enrolled,
+                "Passkey added",
+                "A passkey was added to your account",
+            ),
+            (
+                PasskeyEvent::Removed,
+                "Passkey removed",
+                "Your remaining passkeys still protect your account",
+            ),
+            (
+                PasskeyEvent::Disabled,
+                "Two-factor authentication disabled",
+                "Your last passkey was removed",
+            ),
+        ] {
+            for (project, org, support) in [
+                ("Maple", "OpenSecret", "support@maple.ai"),
+                ("Other", "Other Org", "support@opensecret.cloud"),
+            ] {
+                let message = account_message(AccountEmail::PasskeyChange { event }, project, org)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    message.subject,
+                    format!("{title} for your {project} account")
+                );
+                assert!(message.html.contains(detail));
+                assert!(
+                    message.html.contains("If you did not") || message.html.contains("Wasn't you?")
+                );
+                assert!(message.html.contains(&format!("mailto:{support}")));
+                assert!(!message.html.contains("{{"));
+                if project == "Maple" {
+                    assert!(message.html.contains("tile-reset-done.png"));
+                    assert!(message.html.contains("The Maple team"));
+                    assert!(!message.html.contains("opensecret.cloud"));
+                    assert!(!message.html.contains("trymaple.ai"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn passkey_notifications_escape_project_and_team_names() {
+        let message = account_message(
+            AccountEmail::PasskeyChange {
+                event: PasskeyEvent::Enrolled,
             },
             "<Project & Co>",
             "<Team & Co>",

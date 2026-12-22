@@ -3,8 +3,8 @@ use crate::client_app::ClientApp;
 use crate::models::auth_sessions::{RevokeSessionOutcome, UserSessionIssuanceGuard};
 use crate::models::user_passkeys::UserPasskeyError;
 use crate::passkeys::{
-    backup_eligible_is_unchanged, canonical_public_key_bytes, credential_from_stored_passkey,
-    sign_count_is_monotonic, ChallengeStoreError, PendingLoginChallenge, PendingPasskeyChallenge,
+    backup_eligible_is_unchanged, prepare_authentication_credentials, sign_count_is_monotonic,
+    ChallengeStoreError, PendingLoginChallenge, PendingPasskeyChallenge,
 };
 use crate::seed_wrapping::{
     compute_password_passkey_auth_binding, decrypt_seed_v1, passkey_credential_lookup_hash,
@@ -41,7 +41,6 @@ use axum::{
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use tokio::spawn;
@@ -668,24 +667,15 @@ async fn login_v2_internal(
             reservation.release();
             let webauthn = data.webauthn().ok_or(ApiError::ServiceUnavailable)?;
 
-            let mut credentials = Vec::with_capacity(passkeys.len());
-            let mut verified_public_keys = HashMap::with_capacity(passkeys.len());
-            for passkey in &passkeys {
-                let credential = credential_from_stored_passkey(passkey, webauthn.rp_id())
-                    .map_err(|_| {
-                        error!("Stored passkey metadata failed validation on login/v2");
-                        ApiError::InternalServerError
-                    })?;
-                let canonical_key = canonical_public_key_bytes(&credential.cred).map_err(|_| {
-                    error!("Failed to canonicalize stored passkey public key");
+            let prepared = prepare_authentication_credentials(&passkeys, webauthn.rp_id())
+                .map_err(|_| {
+                    error!("Stored passkey metadata failed validation on login/v2");
                     ApiError::InternalServerError
                 })?;
-                verified_public_keys.insert(credential.cred_id.clone(), canonical_key);
-                credentials.push(credential);
-            }
 
-            let (public_key_options, authentication_state) =
-                webauthn.start_authentication(credentials).map_err(|e| {
+            let (public_key_options, authentication_state) = webauthn
+                .start_authentication(prepared.credentials)
+                .map_err(|e| {
                     error!("Failed to start WebAuthn login challenge: {:?}", e);
                     ApiError::InternalServerError
                 })?;
@@ -700,7 +690,7 @@ async fn login_v2_internal(
                         verified_password_verifier: snapshot.verifier,
                         expected_password_enc: snapshot.password_enc,
                         authentication_state,
-                        verified_public_keys,
+                        verified_public_keys: prepared.verified_public_keys,
                     })),
                 )
                 .map_err(|err| match err {

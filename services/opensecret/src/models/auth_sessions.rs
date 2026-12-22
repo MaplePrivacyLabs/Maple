@@ -102,6 +102,12 @@ pub enum RevokeAnySessionOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UserSessionRevocationScope {
+    MatchingPasskey(Uuid),
+    AllActive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RevokeOtherSessionsOutcome {
     pub revoked_count: u64,
     pub revoked_user_count: u64,
@@ -1360,6 +1366,130 @@ impl AuthSessionRow {
                 revoked_at: now,
             })
         })
+    }
+
+    /// Revokes all active `user`-category sessions for `user_id` whose
+    /// AEAD-authenticated `AuthSessionRecord.passkey_id` matches `passkey_id`
+    /// with `RevocationReason::PasskeyRemoved`. Leaves other passkeys' `user`
+    /// sessions and all `managed_work_host` sessions untouched. Caller must
+    /// hold the `users` row lock inside an open transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn revoke_user_sessions_for_passkey_in_tx(
+        conn: &mut PgConnection,
+        user_id: Uuid,
+        project_id: i32,
+        deployment: &str,
+        enclave_key: &[u8],
+        passkey_id: Uuid,
+        now: i64,
+    ) -> Result<u64, DBError> {
+        Self::revoke_matching_user_sessions_in_tx(
+            conn,
+            user_id,
+            project_id,
+            deployment,
+            enclave_key,
+            UserSessionRevocationScope::MatchingPasskey(passkey_id),
+            RevocationReason::PasskeyRemoved,
+            now,
+        )
+    }
+
+    /// Revokes all active `user`-category sessions for `user_id` with `reason`,
+    /// leaving `managed_work_host` sessions untouched. Caller must hold the
+    /// `users` row lock inside an open transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn revoke_all_user_sessions_with_reason_in_tx(
+        conn: &mut PgConnection,
+        user_id: Uuid,
+        project_id: i32,
+        deployment: &str,
+        enclave_key: &[u8],
+        reason: RevocationReason,
+        now: i64,
+    ) -> Result<u64, DBError> {
+        Self::revoke_matching_user_sessions_in_tx(
+            conn,
+            user_id,
+            project_id,
+            deployment,
+            enclave_key,
+            UserSessionRevocationScope::AllActive,
+            reason,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn revoke_matching_user_sessions_in_tx(
+        conn: &mut PgConnection,
+        user_id: Uuid,
+        project_id: i32,
+        deployment: &str,
+        enclave_key: &[u8],
+        scope: UserSessionRevocationScope,
+        reason: RevocationReason,
+        now: i64,
+    ) -> Result<u64, DBError> {
+        let rows = auth_sessions::table
+            .filter(auth_sessions::user_id.eq(user_id))
+            .filter(auth_sessions::category.eq(SessionCategory::User.as_str()))
+            .for_update()
+            .load::<Self>(conn)?;
+
+        let mut revoked_count = 0u64;
+        for row in rows {
+            if row.project_id != project_id {
+                continue;
+            }
+            let binding = SessionBinding {
+                session_id: row.session_id,
+                user_id,
+                project_id,
+                deployment,
+                category: SessionCategory::User,
+            };
+            let Ok(mut record) = binding.open(enclave_key, &row.ciphertext) else {
+                continue;
+            };
+            if !record.is_active(now) {
+                continue;
+            }
+            let matches_scope = match scope {
+                UserSessionRevocationScope::MatchingPasskey(target_id) => {
+                    record.passkey_id == Some(target_id)
+                }
+                UserSessionRevocationScope::AllActive => true,
+            };
+            if !matches_scope {
+                continue;
+            }
+
+            record.revoked_at = Some(now);
+            record.revocation_reason = Some(reason);
+            record.previous_refresh_jti = None;
+            record.previous_refresh_grace_until = None;
+            record.revision = record
+                .revision
+                .checked_add(1)
+                .ok_or(DBError::InvalidSessionState)?;
+            let new_revision =
+                i64::try_from(record.revision).map_err(|_| DBError::InvalidSessionState)?;
+            let ciphertext = binding
+                .seal(enclave_key, &record)
+                .map_err(DBError::EncryptionError)?;
+
+            diesel::update(auth_sessions::table.find(row.session_id))
+                .set((
+                    auth_sessions::revision.eq(new_revision),
+                    auth_sessions::revoked_at.eq(Some(now)),
+                    auth_sessions::ciphertext.eq(ciphertext),
+                    auth_sessions::updated_at.eq(diesel::dsl::now),
+                ))
+                .execute(conn)?;
+            revoked_count += 1;
+        }
+        Ok(revoked_count)
     }
 
     /// Marks all active `user` and `managed_work_host` sessions for `user_id`

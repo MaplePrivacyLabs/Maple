@@ -1159,9 +1159,12 @@ pub struct AppState {
     /// Pinned `webauthn-rs-core` verifier derived from `app_mode`. `None`
     /// fails closed: every passkey operation must be rejected.
     webauthn: Option<passkeys::WebAuthnConfig>,
-    /// Bounded enclave-memory store for in-flight WebAuthn registration and
-    /// login challenges.
+    /// Bounded enclave-memory store for in-flight WebAuthn registration,
+    /// login, and step-up challenges.
     passkey_challenges: passkeys::PasskeyChallengeStore,
+    /// Bounded enclave-memory store for single-use action-scoped step-up
+    /// grants issued by `/protected/passkeys/step-up/finish`.
+    passkey_step_up_grants: passkeys::StepUpGrantStore,
 }
 
 pub(crate) struct VerifiedPasswordSnapshot {
@@ -1703,6 +1706,7 @@ impl AppStateBuilder {
             remote_relay_token: self.remote_relay_token,
             webauthn,
             passkey_challenges: passkeys::PasskeyChallengeStore::new(),
+            passkey_step_up_grants: passkeys::StepUpGrantStore::new(),
         })
     }
 }
@@ -1774,6 +1778,10 @@ impl AppState {
 
     pub(crate) fn passkey_challenges(&self) -> &passkeys::PasskeyChallengeStore {
         &self.passkey_challenges
+    }
+
+    pub(crate) fn passkey_step_up_grants(&self) -> &passkeys::StepUpGrantStore {
+        &self.passkey_step_up_grants
     }
 
     pub fn os_flags(&self) -> Option<&os_flags::OsFlagsClient> {
@@ -1951,7 +1959,7 @@ impl AppState {
             .map(|_| ())
     }
 
-    fn new_password_seed_wrapping_for_user(
+    pub(crate) fn new_password_seed_wrapping_for_user(
         &self,
         user: &User,
         decrypted_password_verifier: &str,
