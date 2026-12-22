@@ -774,14 +774,14 @@ mod tests {
 
         let cases = [
             Case {
-                name: "free auto quick routes to DeepSeek 1214 on dedicated Maple i03 (50/50 bucket 73)",
+                name: "free auto quick routes to DeepSeek 1214 on dedicated Maple i02",
                 selector: AUTO_QUICK_MODEL_ID,
                 plan: ModelPlan::Free,
                 bucket: 73,
                 continuum_available: true,
                 expected_access: true,
                 expected_public_model: QUICK_MODEL_ID,
-                expected_provider: "maple-i03",
+                expected_provider: "maple-i02",
                 expected_provider_model: QUICK_MODEL_ID,
                 expected_source: RouteSelectionSource::StaticSplit,
             },
@@ -798,26 +798,26 @@ mod tests {
                 expected_source: RouteSelectionSource::StaticSplit,
             },
             Case {
-                name: "paid auto quick routes to DeepSeek 1214 on dedicated Maple i03 (50/50 bucket 73)",
+                name: "paid auto quick routes to DeepSeek 1214 on dedicated Maple i02",
                 selector: AUTO_QUICK_MODEL_ID,
                 plan: ModelPlan::Paid,
                 bucket: 73,
                 continuum_available: true,
                 expected_access: true,
                 expected_public_model: QUICK_MODEL_ID,
-                expected_provider: "maple-i03",
+                expected_provider: "maple-i02",
                 expected_provider_model: QUICK_MODEL_ID,
                 expected_source: RouteSelectionSource::StaticSplit,
             },
             Case {
-                name: "retired 1017 DeepSeek selector aliases to dedicated 1214 on i03 (50/50 bucket 73)",
+                name: "retired 1017 DeepSeek selector aliases to dedicated 1214 on i02",
                 selector: DEEPSEEK_V4_1_FLASH_MODEL_ID,
                 plan: ModelPlan::Paid,
                 bucket: 73,
                 continuum_available: true,
                 expected_access: true,
                 expected_public_model: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                expected_provider: "maple-i03",
+                expected_provider: "maple-i02",
                 expected_provider_model: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                 expected_source: RouteSelectionSource::StaticSplit,
             },
@@ -835,26 +835,26 @@ mod tests {
             },
             Case {
                 name:
-                    "retired 1017 DeepSeek selector on Free plan aliases to dedicated 1214 on i03 (50/50 bucket 73)",
+                    "retired 1017 DeepSeek selector on Free plan aliases to dedicated 1214 on i02",
                 selector: DEEPSEEK_V4_1_FLASH_MODEL_ID,
                 plan: ModelPlan::Free,
                 bucket: 73,
                 continuum_available: true,
                 expected_access: true,
                 expected_public_model: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                expected_provider: "maple-i03",
+                expected_provider: "maple-i02",
                 expected_provider_model: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                 expected_source: RouteSelectionSource::StaticSplit,
             },
             Case {
-                name: "retired 1017 uncensored selector aliases to 1214 uncensored on i04 for Paid",
+                name: "retired 1017 uncensored selector aliases to 1214 uncensored on i03 for Paid",
                 selector: DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
                 plan: ModelPlan::Paid,
                 bucket: 73,
                 continuum_available: true,
                 expected_access: true,
                 expected_public_model: DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
-                expected_provider: "maple-i04",
+                expected_provider: "maple-i03",
                 expected_provider_model: DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
                 expected_source: RouteSelectionSource::StaticSplit,
             },
@@ -866,7 +866,7 @@ mod tests {
                 continuum_available: true,
                 expected_access: false,
                 expected_public_model: DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
-                expected_provider: "maple-i04",
+                expected_provider: "maple-i03",
                 expected_provider_model: DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
                 expected_source: RouteSelectionSource::StaticSplit,
             },
@@ -989,9 +989,8 @@ mod tests {
                 "{}",
                 case.name
             );
-            let expected_bucket = if case.expected_public_model == DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
-                || (case.expected_public_model == GLM_5_3_MODEL_ID && case.continuum_available)
-            {
+            let weighted_model = matches!(case.expected_public_model, GLM_5_3_MODEL_ID);
+            let expected_bucket = if weighted_model && case.continuum_available {
                 Some(case.bucket)
             } else {
                 None
@@ -1504,7 +1503,7 @@ mod tests {
                 DEEPSEEK_V4_1_FLASH_MODEL_ID,
             ),
             (
-                ProviderId::Maple(MapleInstanceId::I04),
+                ProviderId::Maple(MapleInstanceId::I03),
                 DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
                 DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
             ),
@@ -1733,7 +1732,7 @@ mod tests {
     }
 
     #[test]
-    fn resolved_free_auto_quick_splits_50_50_between_i02_and_i03_cross_host_ha() {
+    fn resolved_free_auto_quick_routes_100_percent_to_i02_while_i04_is_drained() {
         let router = ProviderRouter::default();
         let proxy_router = proxy_router_with_maple();
 
@@ -1750,7 +1749,7 @@ mod tests {
             .select_active_completion_route(&proxy_router, &request)
             .expect("route");
 
-        assert_eq!(selected.proxy.provider_name, "maple-i03");
+        assert_eq!(selected.proxy.provider_name, "maple-i02");
         assert_eq!(selected.public_model_id, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID);
         assert_eq!(
             selected.provider_model_id,
@@ -1760,23 +1759,22 @@ mod tests {
             selected.response_model_id,
             DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
         );
-        assert_eq!(selected.bucket, Some(50));
+        assert_eq!(selected.bucket, None);
         assert_eq!(selected.selection_source, RouteSelectionSource::StaticSplit);
 
-        // 50/50 split: buckets 0..50 -> i02, 50..100 -> i03.
+        // 100% of buckets route to i02 while i03 serves uncensored and i04 drains.
         for bucket in 0..100u8 {
             let mut req = request.clone();
             req.account_uuid = uuid_for_bucket(bucket);
             let route = router
                 .select_active_completion_route(&proxy_router, &req)
                 .expect("1214 route");
-            let expected = if bucket < 50 {
-                ProviderId::Maple(MapleInstanceId::I02)
-            } else {
-                ProviderId::Maple(MapleInstanceId::I03)
-            };
-            assert_eq!(route.provider, expected, "bucket {bucket}");
-            assert_eq!(route.bucket, Some(bucket), "bucket {bucket}");
+            assert_eq!(
+                route.provider,
+                ProviderId::Maple(MapleInstanceId::I02),
+                "bucket {bucket}"
+            );
+            assert_eq!(route.bucket, None, "bucket {bucket}");
             assert_eq!(
                 route.selection_source,
                 RouteSelectionSource::StaticSplit,
@@ -1784,16 +1782,16 @@ mod tests {
             );
         }
 
-        // Uncensored i04 readiness alone never authorizes stock 1214 traffic when i02 and i03 are absent.
-        let i04_only = proxy_router_with_both_providers()
+        // i03/i04 readiness alone never authorizes stock 1214 traffic when i02 is absent.
+        let i03_i04_only = proxy_router_with_both_providers()
             .with_maple_api_key(Some("test-key".to_string()))
             .with_maple_readiness(crate::provider_client::MapleReadiness::for_test_instances(
-                &[MapleInstanceId::I04],
+                &[MapleInstanceId::I03, MapleInstanceId::I04],
             ));
         assert_eq!(
             router
-                .select_active_completion_route(&i04_only, &request)
-                .expect_err("i04 must not serve stock 1214"),
+                .select_active_completion_route(&i03_i04_only, &request)
+                .expect_err("i03/i04 must not serve stock 1214"),
             ProviderRoutingError::NoEligibleRoute(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID.to_string())
         );
     }
@@ -2179,28 +2177,17 @@ mod tests {
                 selected
             };
 
-            // Healthy: Quick runs DeepSeek 1214 on dedicated Maple HA (i02 or i03).
+            // Healthy: Quick runs DeepSeek 1214 on dedicated Maple i02 while i04 drains.
             for sticky in [None, Some(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID), Some("ergo")] {
                 let selected = deepseek_1214_route(sticky);
-                assert!(matches!(
-                    selected.provider,
-                    ProviderId::Maple(MapleInstanceId::I02 | MapleInstanceId::I03)
-                ));
+                assert_eq!(selected.provider, ProviderId::Maple(MapleInstanceId::I02));
                 assert_eq!(selected.selection_source, RouteSelectionSource::StaticSplit);
             }
 
-            // Both 1214 HA replicas (i02 and i03) out: Auto Quick falls back to 1017 on shared Tinfoil.
+            // Active 1214 replica (i02) out: Auto Quick falls back to 1017 on shared Tinfoil.
             open_route_with_capacity_failure(
                 &router,
                 ProviderId::Maple(MapleInstanceId::I02),
-                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                503,
-                45,
-            );
-            open_route_with_capacity_failure(
-                &router,
-                ProviderId::Maple(MapleInstanceId::I03),
                 DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                 DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                 503,
@@ -2301,7 +2288,6 @@ mod tests {
             .with_maple_readiness(
                 crate::provider_client::MapleReadiness::for_test_unready_instances(&[
                     MapleInstanceId::I02,
-                    MapleInstanceId::I03,
                 ]),
             );
         let snapshot = router.model_availability(
@@ -2684,30 +2670,30 @@ mod tests {
                 (
                     DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
                     DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
-                    MapleInstanceId::I01,
-                    ProviderId::Maple(MapleInstanceId::I04),
+                    MapleInstanceId::I04,
+                    ProviderId::Maple(MapleInstanceId::I03),
                     1,
                 ),
                 (
                     DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
                     DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
-                    MapleInstanceId::I01,
-                    ProviderId::Maple(MapleInstanceId::I04),
+                    MapleInstanceId::I04,
+                    ProviderId::Maple(MapleInstanceId::I03),
                     1,
                 ),
                 (
                     AUTO_QUICK_MODEL_ID,
                     DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                     MapleInstanceId::I04,
-                    ProviderId::Maple(MapleInstanceId::I03),
-                    2,
+                    ProviderId::Maple(MapleInstanceId::I02),
+                    1,
                 ),
                 (
                     DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                     DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                     MapleInstanceId::I04,
-                    ProviderId::Maple(MapleInstanceId::I03),
-                    2,
+                    ProviderId::Maple(MapleInstanceId::I02),
+                    1,
                 ),
                 (
                     crate::model_config::INKLING_2_SMALL_UNCENSORED_MODEL_ID,
@@ -2749,7 +2735,7 @@ mod tests {
     }
 
     #[test]
-    fn internal_tinfoil_fallback_stays_on_tinfoil_and_1214_uncensored_stays_on_i04_with_i01_drained(
+    fn internal_tinfoil_fallback_stays_on_tinfoil_and_1214_uncensored_stays_on_i03_with_i04_drained(
     ) {
         for surface in [
             InferenceSurface::ChatCompletions,
@@ -2757,7 +2743,7 @@ mod tests {
         ] {
             let router = ProviderRouter::default();
             let waiting = proxy_router_with_maple().with_maple_readiness(
-                crate::provider_client::MapleReadiness::for_test_instances(&[MapleInstanceId::I04]),
+                crate::provider_client::MapleReadiness::for_test_instances(&[MapleInstanceId::I03]),
             );
             let ready = proxy_router_with_maple();
             let mut stock = intent(AUTO_QUICK_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID);
@@ -2783,7 +2769,7 @@ mod tests {
                 &uncensored.requested_model_id,
                 StickyRoute {
                     public_model_id: DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID.to_owned(),
-                    provider: ProviderId::Maple(MapleInstanceId::I01),
+                    provider: ProviderId::Maple(MapleInstanceId::I04),
                     provider_model_id: DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID.to_owned(),
                 },
             );
@@ -2791,7 +2777,7 @@ mod tests {
                 let selected = router
                     .select_active_completion_route(proxies, &uncensored)
                     .unwrap();
-                assert_eq!(selected.provider, ProviderId::Maple(MapleInstanceId::I04));
+                assert_eq!(selected.provider, ProviderId::Maple(MapleInstanceId::I03));
                 assert_eq!(
                     selected.public_model_id,
                     DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID
