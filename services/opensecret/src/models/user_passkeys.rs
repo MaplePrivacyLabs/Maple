@@ -1,4 +1,5 @@
 use crate::models::schema::user_passkeys;
+use crate::seed_wrapping::{PasswordLoginIdentifierKind, PasswordPasskeyFacts};
 use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use thiserror::Error;
@@ -64,6 +65,22 @@ pub struct UserPasskey {
 }
 
 impl UserPasskey {
+    pub(crate) fn password_facts<'a>(
+        &'a self,
+        identifier_kind: PasswordLoginIdentifierKind,
+        identifier: &'a str,
+        verifier: &'a str,
+    ) -> PasswordPasskeyFacts<'a> {
+        PasswordPasskeyFacts {
+            login_identifier_kind: identifier_kind,
+            normalized_login_identifier: identifier,
+            decrypted_password_verifier: verifier,
+            rp_id: &self.rp_id,
+            credential_id: &self.credential_id,
+            canonical_public_key: &self.public_key_data,
+        }
+    }
+
     pub fn get_for_user(
         conn: &mut PgConnection,
         lookup_user_id: Uuid,

@@ -29,6 +29,7 @@ use crate::{
 };
 use crate::{AccountPasskeyState, User};
 use crate::{ApiError, AppState};
+use crate::{PasswordResetV2Outcome, RecoveryResetMode};
 use axum::{
     body::{Body, HttpBody},
     extract::{Path, State},
@@ -106,16 +107,18 @@ pub struct PasswordResetV2OptionsRequest {
 #[derive(Serialize)]
 pub struct PasswordResetV2OptionsResponse {
     pub recovery_enrolled: bool,
+    pub passkeys_enrolled: bool,
     pub destructive_reset_available: bool,
 }
 
-/// The informed choice between the two V2 reset completions. Preserve keeps
-/// the enrolled seed by presenting the recovery code; Destructive discards
-/// every encrypted credential and must explicitly acknowledge the data loss.
+/// Preserve and RecoverPasskeys keep the enrolled seed using the recovery
+/// code. Destructive discards the encrypted credentials and requires explicit
+/// acknowledgment of data loss.
 #[derive(Deserialize, Clone)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum CompletePasswordResetMode {
     Preserve { recovery_code: String },
+    RecoverPasskeys { recovery_code: String },
     Destructive { acknowledge_data_loss: bool },
 }
 
@@ -130,8 +133,16 @@ pub struct CompletePasswordResetV2Request {
 #[derive(Serialize)]
 pub struct CompletePasswordResetV2Response {
     pub message: String,
-    pub access_token: String,
-    pub refresh_token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub passkey_login_required: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Deserialize, Clone)]
@@ -1426,7 +1437,7 @@ fn map_reset_proof_error(e: Error) -> ApiError {
 ///
 /// Verifies the existing email reset proof — the same proof legacy
 /// `/password-reset/confirm` verifies, mapped onto one sanitized error — and
-/// only after it succeeds reveals whether recovery is enrolled. The check is
+/// only after it succeeds reveals recovery and passkey enrollment. The check is
 /// read-only: the reset request is neither consumed nor modified, so
 /// repeated calls stay safe until the request expires or is consumed by a
 /// completion. An unauthenticated caller learns nothing about account state.
@@ -1455,8 +1466,12 @@ pub async fn password_reset_v2_options(
         .recovery_wrap_exists(user.uuid)
         .map_err(|_| ApiError::InternalServerError)?;
 
+    let passkeys_enrolled = data
+        .user_has_any_passkey_state(user.uuid)
+        .map_err(|_| ApiError::InternalServerError)?;
     let response = PasswordResetV2OptionsResponse {
         recovery_enrolled,
+        passkeys_enrolled,
         destructive_reset_available: true,
     };
     encrypt_response(&data, &transport_session, &response).await
@@ -1483,24 +1498,9 @@ fn map_preserving_completion_error(e: Error) -> ApiError {
     }
 }
 
-/// Recovery-aware password reset completion.
-///
-/// Re-verifies the existing email reset proof — the same read-only proof the
-/// options route verifies — and then performs the requested completion:
-///
-/// - **Preserve** opens the enrolled recovery wrap with the submitted
-///   recovery code and installs a new password credential over the same
-///   seed. The recovery wrap, seed-key-encrypted data, and OAuth
-///   connections are left unchanged.
-/// - **Destructive** requires an explicit data-loss acknowledgment and
-///   reuses the legacy destructive reset path unchanged; it creates no
-///   recovery wrap.
-///
-/// Both modes revalidate the reset request at commit time inside the
-/// transaction that mutates credentials, so a concurrent completion,
-/// password change, disablement, or rotation either wins the whole commit
-/// or loses without consuming anything. On success the caller receives new
-/// access and refresh tokens bound to the new password credential.
+/// Re-verifies email reset proof before completing the chosen mode. The
+/// credential transaction checks the proof again at commit time. A reset
+/// that preserves or removes enrolled passkeys requires a fresh sign-in.
 pub async fn password_reset_v2_complete(
     account: AccountDiagnostic,
     State(data): State<Arc<AppState>>,
@@ -1536,23 +1536,30 @@ pub async fn password_reset_v2_complete(
         )
         .map_err(map_reset_proof_error)?;
 
-    let new_auth_context = match request.mode {
+    let outcome = match request.mode {
         CompletePasswordResetMode::Preserve { recovery_code } => data
             .complete_preserving_password_reset_v2(
                 &user,
                 &selected_request,
                 &recovery_code,
                 request.new_password,
+                RecoveryResetMode::Preserve,
+            )
+            .await
+            .map_err(map_preserving_completion_error)?,
+        CompletePasswordResetMode::RecoverPasskeys { recovery_code } => data
+            .complete_preserving_password_reset_v2(
+                &user,
+                &selected_request,
+                &recovery_code,
+                request.new_password,
+                RecoveryResetMode::RecoverPasskeys,
             )
             .await
             .map_err(map_preserving_completion_error)?,
         CompletePasswordResetMode::Destructive {
             acknowledge_data_loss: true,
-        } => {
-            // Reuse the legacy destructive reset path unchanged: it
-            // reverifies the proof, reseeds, disconnects OAuth, revokes
-            // API keys, and installs the new password wrap without creating
-            // recovery state.
+        } => PasswordResetV2Outcome::Password(
             data.confirm_password_reset(
                 request.proof.email,
                 request.proof.alphanumeric_code,
@@ -1561,31 +1568,36 @@ pub async fn password_reset_v2_complete(
                 project.id,
             )
             .await
-            .map_err(map_reset_proof_error)?
-        }
+            .map_err(map_reset_proof_error)?,
+        ),
         CompletePasswordResetMode::Destructive {
             acknowledge_data_loss: false,
-        } => {
-            return Err(ApiError::BadRequest);
-        }
+        } => return Err(ApiError::BadRequest),
     };
 
-    // Tokens are bound to the new password credential and a fresh durable session.
-    let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
-    let (_sid, access_token, refresh_token) = issue_durable_user_tokens(
-        &user,
-        &new_auth_context,
-        &data,
-        client_app,
-        UserSessionIssuanceGuard::None,
-    )?;
-
-    account.authenticated(&user, AccountAuth::PasswordReset);
-    let response = CompletePasswordResetV2Response {
+    let mut response = CompletePasswordResetV2Response {
         message: "Password reset successful.".to_string(),
-        access_token: access_token.token,
-        refresh_token: refresh_token.token,
+        access_token: None,
+        refresh_token: None,
+        passkey_login_required: false,
     };
+    match outcome {
+        PasswordResetV2Outcome::Password(new_auth_context) => {
+            let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
+            let (_sid, access_token, refresh_token) = issue_durable_user_tokens(
+                &user,
+                &new_auth_context,
+                &data,
+                client_app,
+                UserSessionIssuanceGuard::None,
+            )?;
+            account.authenticated(&user, AccountAuth::PasswordReset);
+            response.access_token = Some(access_token.token);
+            response.refresh_token = Some(refresh_token.token);
+        }
+        PasswordResetV2Outcome::PasskeyLoginRequired => response.passkey_login_required = true,
+        PasswordResetV2Outcome::PasskeysRecovered => {}
+    }
     encrypt_response(&data, &transport_session, &response).await
 }
 

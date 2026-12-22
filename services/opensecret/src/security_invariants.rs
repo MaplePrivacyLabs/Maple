@@ -1053,7 +1053,9 @@ fn password_credential_lifecycle_rewraps_seed_and_reissues_tokens() {
         "password change route must require the current signed AuthContext extension"
     );
     for required_pattern in [
-        ".authenticate_user(",
+        "require_current_password(",
+        "StepUpAction::ChangePassword",
+        "change_passkey_password(",
         ".update_user_password_and_seed_wrap(",
         "&auth_context",
         "issue_durable_user_tokens(",
@@ -2175,8 +2177,12 @@ fn recovery_stepup_gates_before_seed_open_and_insert() {
         let user_guard = body
             .find("require_email_password_user(&user)?;")
             .expect("{name} must reject guest and OAuth-only users first");
+        let passkey_guard = body
+            .find("passkey_step_up_for_credential_change(")
+            .expect("recovery management must enforce passkey step-up");
+        assert!(user_guard < passkey_guard);
         let password_guard = body
-            .find("require_current_password(&data, &user, request.current_password)")
+            .find("require_current_password(&data, &user, current_password)")
             .expect("{name} must verify the current password before any seed or recovery work");
         assert!(
             user_guard < password_guard,
@@ -2187,7 +2193,7 @@ fn recovery_stepup_gates_before_seed_open_and_insert() {
     // The step-up must complete before any seed material is opened, and the
     // wrap must be sealed and verified before any database write.
     let enroll_password_guard = enroll_body
-        .find("require_current_password(&data, &user, request.current_password)")
+        .find("require_current_password(&data, &user, current_password)")
         .expect("enroll must verify the current password");
     let enroll_seed_open = enroll_body
         .find("seed_for_recovery_management(&data, &user, &auth_context)")
@@ -2212,7 +2218,7 @@ fn recovery_stepup_gates_before_seed_open_and_insert() {
     );
 
     let rotate_password_guard = rotate_body
-        .find("require_current_password(&data, &user, request.current_password)")
+        .find("require_current_password(&data, &user, current_password)")
         .expect("rotate must verify the current password");
     let rotate_seed_open = rotate_body
         .find("seed_for_recovery_management(&data, &user, &auth_context)")
@@ -2238,7 +2244,7 @@ fn recovery_stepup_gates_before_seed_open_and_insert() {
 
     // Disablement deletes through the idempotent helper only.
     assert!(
-        disable_body.contains("delete_recovery_wrap_for_user(&user)"),
+        disable_body.contains("delete_recovery_wrap_for_user(&user, proof)"),
         "disable must delete the wrap through the idempotent helper"
     );
 }
@@ -2736,20 +2742,33 @@ fn managed_host_route_denials_and_password_revocation_invariants() {
         "validate_openai_auth must enforce an explicit fail-closed path allowlist for managed hosts"
     );
 
-    // All three password-mutation transactions must revoke durable sessions atomically.
+    // Each password-mutation transaction must revoke durable sessions atomically.
     let db_contents =
         fs::read_to_string(manifest_dir.join("src/db.rs")).expect("db.rs should be readable");
-    for fn_sig in [
-        "fn update_user_password_and_seed_wrap(",
-        "fn complete_destructive_password_reset(",
-        "fn complete_preserving_password_reset(",
+    for (fn_sig, revocation) in [
+        (
+            "fn update_user_password_and_seed_wrap(",
+            "revoke_all_for_user_in_tx",
+        ),
+        (
+            "fn complete_destructive_password_reset(",
+            "revoke_all_for_user_in_tx",
+        ),
+        (
+            "fn complete_preserving_password_reset(",
+            "revoke_all_active_sessions_with_reason_in_tx",
+        ),
+        (
+            "fn change_passkey_password(",
+            "revoke_all_active_sessions_with_reason_in_tx",
+        ),
     ] {
         let start = db_contents
             .rfind(fn_sig)
             .unwrap_or_else(|| panic!("expected implementation of `{fn_sig}`"));
         let body = extract_function_body(&db_contents[start..], fn_sig);
         assert!(
-            body.contains("AuthSessionRow::revoke_all_for_user_in_tx("),
+            body.contains(&format!("AuthSessionRow::{revocation}(")),
             "`{fn_sig}` must atomically revoke durable auth_sessions inside its transaction"
         );
     }
@@ -2839,20 +2858,16 @@ fn auth_email_and_stepup_hardening_invariants() {
             "LimitExceeded",
         ],
     );
-    for fn_sig in [
-        "pub async fn change_password(",
-        "async fn require_current_password(",
-    ] {
-        let body = extract_function_body(&protected_source, fn_sig);
-        assert_patterns_in_order(
-            body,
-            &[
-                "password_stepup.reserve(user.uuid)?;",
-                ".authenticate_user(",
-                "reservation.release();",
-            ],
-        );
-    }
+    let current_password =
+        extract_function_body(&protected_source, "async fn require_current_password(");
+    assert_patterns_in_order(
+        current_password,
+        &[
+            "password_stepup.reserve(user.uuid)?;",
+            ".authenticate_user(",
+            "reservation.release();",
+        ],
+    );
     for fn_sig in [
         "pub async fn enroll_recovery(",
         "pub async fn rotate_recovery(",

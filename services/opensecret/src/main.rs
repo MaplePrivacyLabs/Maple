@@ -53,7 +53,7 @@ use crate::{
     web::platform::common::PROJECT_RESEND_API_KEY,
 };
 use crate::{
-    db::{setup_db, DBConnection, DBError},
+    db::{setup_db, DBConnection, DBError, RecoveryResetWrapping},
     models::users::{NewUser, User, UserError},
 };
 use crate::{
@@ -1179,6 +1179,20 @@ impl fmt::Debug for VerifiedPasswordSnapshot {
             .field("password_enc", &"[redacted]")
             .finish()
     }
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryResetMode {
+    Preserve,
+    RecoverPasskeys,
+}
+
+enum PasswordResetV2Outcome {
+    /// Tokens for a password-only account; the passkey outcomes sign in
+    /// again instead of extending the reset session.
+    Password(AuthContext),
+    PasskeyLoginRequired,
+    PasskeysRecovered,
 }
 
 pub(crate) enum AccountPasskeyState {
@@ -2734,6 +2748,10 @@ impl AppState {
     /// over that same seed, consuming the selected reset request without
     /// touching the recovery wrap or any seed-key-encrypted data.
     ///
+    /// `mode` decides the fate of enrolled passkeys: `Preserve` re-wraps each
+    /// one under the new password and reports that a fresh passkey sign-in is
+    /// required, while `RecoverPasskeys` deletes them and seals a standalone
+    /// password wrap. Only a password-only account receives tokens.
     /// Failure contract:
     /// - A malformed or checksum-invalid code is rejected before any database
     ///   work; the reset request stays usable.
@@ -2749,13 +2767,19 @@ impl AppState {
         reset_request: &PasswordResetRequest,
         recovery_code_input: &str,
         new_password: String,
-    ) -> Result<AuthContext, Error> {
+        mode: RecoveryResetMode,
+    ) -> Result<PasswordResetV2Outcome, Error> {
         // Reject malformed input before any database work; the reset request
         // remains usable for a corrected or destructive attempt.
         let recovery_code = RecoveryCode::parse(recovery_code_input).map_err(|e| {
             debug!("Recovery code rejected as malformed: {}", e);
             Error::InvalidRecoveryCode
         })?;
+
+        let has_passkeys = self.user_has_any_passkey_state(user.uuid)?;
+        if matches!(mode, RecoveryResetMode::RecoverPasskeys) && !has_passkeys {
+            return Err(Error::AuthenticationError);
+        }
 
         let recovery_wrap = self
             .db
@@ -2785,7 +2809,7 @@ impl AppState {
             CredentialKind::Recovery,
             &recovery_auth_binding,
         ) {
-            Ok(seed) => seed,
+            Ok(seed) => zeroize::Zeroizing::new(seed),
             Err(_) => {
                 // Anti-brute-force: a well-formed code that fails AEAD burns
                 // only the selected reset request. Nothing else changes.
@@ -2803,13 +2827,40 @@ impl AppState {
             Error::EncryptionError("Recovery wrap did not contain a valid seed".to_string())
         })?;
 
-        // Seal and verify the new password wrap over the exact opened seed
-        // before entering the transaction.
         let (password_hash, encrypted_password) =
             self.encrypt_user_password_verifier(new_password).await?;
-        let new_wrapping =
-            self.new_password_seed_wrapping_for_user(user, &password_hash, &plaintext_seed)?;
-        let new_auth_context = self.password_auth_context_for_user(user, &password_hash)?;
+        let password_hash = zeroize::Zeroizing::new(password_hash);
+
+        let (wrapping, outcome) = match mode {
+            RecoveryResetMode::Preserve if has_passkeys => (
+                RecoveryResetWrapping::PreservePasskeys {
+                    seed: &plaintext_seed,
+                    new_verifier: &password_hash,
+                },
+                PasswordResetV2Outcome::PasskeyLoginRequired,
+            ),
+            RecoveryResetMode::Preserve => (
+                RecoveryResetWrapping::Password(self.new_password_seed_wrapping_for_user(
+                    user,
+                    &password_hash,
+                    &plaintext_seed,
+                )?),
+                PasswordResetV2Outcome::Password(
+                    self.password_auth_context_for_user(user, &password_hash)?,
+                ),
+            ),
+            RecoveryResetMode::RecoverPasskeys => (
+                RecoveryResetWrapping::RecoverPasskeys {
+                    seed: &plaintext_seed,
+                    new_wrapping: self.new_password_seed_wrapping_for_user(
+                        user,
+                        &password_hash,
+                        &plaintext_seed,
+                    )?,
+                },
+                PasswordResetV2Outcome::PasskeysRecovered,
+            ),
+        };
 
         let deployment = self.app_mode.to_string();
         self.db
@@ -2818,13 +2869,15 @@ impl AppState {
                 reset_request,
                 &recovery_wrap,
                 encrypted_password,
-                new_wrapping,
+                wrapping,
                 &deployment,
                 &self.enclave_key,
             )
             .map_err(Error::from)?;
 
-        self.verify_seed_wrap_for_auth_context(user, &new_auth_context)?;
+        if let PasswordResetV2Outcome::Password(new_auth_context) = &outcome {
+            self.verify_seed_wrap_for_auth_context(user, new_auth_context)?;
+        }
 
         // Send confirmation email in the background
         let app_state = self.clone();
@@ -2843,7 +2896,7 @@ impl AppState {
             }
         });
 
-        Ok(new_auth_context)
+        Ok(outcome)
     }
 
     pub async fn create_platform_password_reset_request(

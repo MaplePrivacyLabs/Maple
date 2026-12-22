@@ -1,14 +1,19 @@
 use crate::client_app::ClientApp;
+use crate::db::PasskeyStepUpProof;
 use crate::email::{notify_recovery_code_changed, RecoveryCodeEvent};
 use crate::encrypt;
-use crate::jwt::{issue_durable_user_tokens, validate_jwt, AuthContext, NewToken, TokenType};
+use crate::jwt::{
+    issue_durable_user_tokens, prepare_durable_user_session, sign_durable_user_tokens,
+    validate_jwt, AuthContext, AuthMethod, NewToken, TokenType,
+};
 use crate::message_signing::SigningAlgorithm;
 use crate::models::auth_sessions::UserSessionIssuanceGuard;
+use crate::passkeys::{StepUpAction, StepUpGrant};
 use crate::private_key::{
     derive_bip85_mnemonic_from_root, plaintext_user_seed_to_mnemonic, VALID_BIP39_WORD_COUNTS,
 };
 use crate::recovery_code::RecoveryCode;
-use crate::seed_wrapping::new_recovery_seed_wrapping;
+use crate::seed_wrapping::{compute_password_passkey_auth_binding, new_recovery_seed_wrapping};
 use crate::web::email_verification_gate::require_verified_user;
 use crate::web::encryption_middleware::{
     decrypt_request, encrypt_response, Decrypted, TransportSession,
@@ -43,6 +48,7 @@ use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 use validator::Validate;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -93,7 +99,8 @@ pub struct ProtectedUserData {
 
 #[derive(Clone, Deserialize)]
 pub struct ChangePasswordRequest {
-    pub current_password: String,
+    pub current_password: Option<String>,
+    pub step_up_token: Option<String>,
     pub new_password: String,
 }
 
@@ -102,6 +109,7 @@ impl std::fmt::Debug for ChangePasswordRequest {
         f.debug_struct("ChangePasswordRequest")
             .field("current_password", &"[redacted]")
             .field("new_password", &"[redacted]")
+            .field("step_up_token", &"[redacted]")
             .finish()
     }
 }
@@ -128,17 +136,20 @@ impl std::fmt::Debug for ConfirmAccountDeletionRequest {
 
 #[derive(Clone, Deserialize)]
 pub struct EnrollRecoveryRequest {
-    pub current_password: String,
+    pub current_password: Option<String>,
+    pub step_up_token: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
 pub struct RotateRecoveryRequest {
-    pub current_password: String,
+    pub current_password: Option<String>,
+    pub step_up_token: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
 pub struct DisableRecoveryRequest {
-    pub current_password: String,
+    pub current_password: Option<String>,
+    pub step_up_token: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -709,75 +720,167 @@ pub async fn change_password(
         return Err(ApiError::InvalidUsernameOrPassword);
     }
 
-    // Atomically reserve a step-up attempt before spending hashing CPU so
-    // concurrent guesses cannot bypass the budget and saturated tables fail
-    // closed instead of running unmetered.
-    let reservation = data.rate_limits.password_stepup.reserve(user.uuid)?;
-
-    // Get email if it exists
-    let email = user.get_email().map(|e| e.to_string());
-
-    match data
-        .authenticate_user(
-            email,
-            Some(user.uuid),
-            change_request.current_password,
-            user.project_id,
+    let step_up = passkey_step_up_for_credential_change(
+        &data,
+        &user,
+        &auth_context,
+        &session_id,
+        change_request.step_up_token.as_deref(),
+        StepUpAction::ChangePassword,
+    )?;
+    let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
+    let (access_token, refresh_token) = if let Some(grant) = step_up {
+        change_passkey_password(
+            &data,
+            &user,
+            &auth_context,
+            &grant,
+            change_request.new_password,
+            client_app,
         )
-        .await
-    {
-        Ok(Some(authenticated_user)) if authenticated_user.user.uuid == user.uuid => {
-            reservation.release();
-            // Current password is correct, proceed with password change
-            match data
-                .update_user_password_and_seed_wrap(
-                    &user,
-                    &auth_context,
-                    change_request.new_password,
-                )
-                .await
-            {
-                Ok(new_auth_context) => {
-                    let client_app =
-                        ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
-                    let (_sid, access_token, refresh_token) = issue_durable_user_tokens(
-                        &user,
-                        &new_auth_context,
-                        &data,
-                        client_app,
-                        UserSessionIssuanceGuard::None,
-                    )?;
-                    let response = json!({
-                        "message": "Password changed successfully",
-                        "access_token": access_token.token,
-                        "refresh_token": refresh_token.token
-                    });
-                    encrypt_response(&data, &session_id, &response).await
+        .await?
+    } else {
+        let current_password = change_request
+            .current_password
+            .ok_or(ApiError::BadRequest)?;
+        require_current_password(&data, &user, current_password).await?;
+        let new_auth_context = data
+            .update_user_password_and_seed_wrap(&user, &auth_context, change_request.new_password)
+            .await
+            .map_err(|err| match err {
+                Error::AuthenticationError => ApiError::InvalidUsernameOrPassword,
+                Error::PasswordHashBusy => ApiError::ServiceUnavailable,
+                _ => {
+                    error!("Error changing password: {:?}", err);
+                    ApiError::InternalServerError
                 }
-                Err(e) => {
-                    error!("Error changing password: {:?}", e);
-                    match e {
-                        Error::AuthenticationError => Err(ApiError::InvalidUsernameOrPassword),
-                        Error::PasswordHashBusy => Err(ApiError::ServiceUnavailable),
-                        _ => Err(ApiError::InternalServerError),
-                    }
-                }
-            }
+            })?;
+        let (_, access_token, refresh_token) = issue_durable_user_tokens(
+            &user,
+            &new_auth_context,
+            &data,
+            client_app,
+            UserSessionIssuanceGuard::None,
+        )?;
+        (access_token, refresh_token)
+    };
+
+    let response = json!({
+        "message": "Password changed successfully",
+        "access_token": access_token.token,
+        "refresh_token": refresh_token.token
+    });
+    encrypt_response(&data, &session_id, &response).await
+}
+
+fn passkey_step_up_for_credential_change(
+    data: &AppState,
+    user: &User,
+    auth_context: &AuthContext,
+    session: &TransportSession,
+    step_up_token: Option<&str>,
+    action: StepUpAction,
+) -> Result<Option<StepUpGrant>, ApiError> {
+    if auth_context.method != AuthMethod::PasswordPasskey {
+        if data
+            .user_has_any_passkey_state(user.uuid)
+            .map_err(|_| ApiError::InternalServerError)?
+        {
+            return Err(ApiError::Passkey2faRequired);
         }
-        Ok(_) | Err(Error::AuthenticationError) => {
-            // Current password is incorrect; retain the reserved attempt.
-            Err(ApiError::InvalidUsernameOrPassword)
-        }
-        Err(Error::PasswordHashBusy) => {
-            reservation.release();
-            Err(ApiError::ServiceUnavailable)
-        }
-        Err(e) => {
-            reservation.release();
-            error!("Error verifying current password: {:?}", e);
-            Err(ApiError::InternalServerError)
-        }
+        return Ok(None);
     }
+
+    let token = step_up_token.ok_or(ApiError::Unauthorized)?;
+    let grant = data
+        .passkey_step_up_grants()
+        .consume(token, session.session_id(), user.uuid, action)
+        .ok_or(ApiError::Unauthorized)?;
+    Ok(Some(grant))
+}
+
+/// Bundles the consumed grant and the opened seed for the credential
+/// transaction; absent for password-only accounts.
+fn passkey_step_up_proof<'a>(
+    grant: Option<&'a StepUpGrant>,
+    enclave_key: &'a [u8],
+    seed: &'a [u8],
+) -> Option<PasskeyStepUpProof<'a>> {
+    grant.map(|grant| PasskeyStepUpProof {
+        grant,
+        enclave_key,
+        seed,
+    })
+}
+
+async fn change_passkey_password(
+    data: &AppState,
+    user: &User,
+    auth_context: &AuthContext,
+    grant: &StepUpGrant,
+    new_password: String,
+    client_app: Option<String>,
+) -> Result<(NewToken, NewToken), ApiError> {
+    let seed = Zeroizing::new(
+        data.decrypt_seed_for_auth_context(user, auth_context)
+            .map_err(|_| ApiError::Unauthorized)?,
+    );
+    let passkey = data
+        .db
+        .get_user_passkey_by_id(user.uuid, grant.passkey_id)
+        .map_err(|_| ApiError::InternalServerError)?
+        .ok_or(ApiError::Conflict)?;
+    let (new_verifier, new_password_enc) = data
+        .encrypt_user_password_verifier(new_password)
+        .await
+        .map_err(|err| match err {
+            Error::PasswordHashBusy => ApiError::ServiceUnavailable,
+            _ => ApiError::InternalServerError,
+        })?;
+    let new_verifier = Zeroizing::new(new_verifier);
+    let (identifier_kind, identifier) = AppState::password_login_identifier_for_user(user);
+    let facts = passkey.password_facts(identifier_kind, &identifier, &new_verifier);
+    let binding = compute_password_passkey_auth_binding(
+        &data.enclave_key,
+        user.project_id,
+        user.uuid,
+        &facts,
+    )
+    .map_err(|_| ApiError::InternalServerError)?;
+    let new_auth_context = AuthContext::new(
+        AuthMethod::PasswordPasskey,
+        user.project_id,
+        *binding.as_bytes(),
+    );
+    let session = prepare_durable_user_session(
+        user,
+        &new_auth_context,
+        data,
+        client_app,
+        Some(grant.passkey_id),
+    )?;
+    let (_, access_token, refresh_token) =
+        sign_durable_user_tokens(user, &new_auth_context, data, &session)?;
+    let proof = PasskeyStepUpProof {
+        grant,
+        enclave_key: &data.enclave_key,
+        seed: &seed,
+    };
+    data.db
+        .change_passkey_password(
+            user,
+            proof,
+            new_password_enc,
+            &new_verifier,
+            &binding,
+            &session.row,
+            &data.app_mode.to_string(),
+        )
+        .map_err(|err| match err {
+            DBError::StaleCredentialState => ApiError::Conflict,
+            _ => ApiError::InternalServerError,
+        })?;
+    Ok((access_token, refresh_token))
 }
 
 pub async fn get_private_key(
@@ -1428,31 +1531,33 @@ async fn require_current_password(
     let reservation = data.rate_limits.password_stepup.reserve(user.uuid)?;
 
     let email = user.get_email().map(|e| e.to_string());
-    let reauthenticated = match data
+    match data
         .authenticate_user(email, Some(user.uuid), current_password, user.project_id)
         .await
     {
         Ok(Some(reauthenticated)) if reauthenticated.user.uuid == user.uuid => {
             reservation.release();
-            reauthenticated
+            Ok(())
+        }
+        Err(Error::Passkey2faRequired) => {
+            reservation.release();
+            Err(ApiError::Passkey2faRequired)
         }
         Ok(_) | Err(Error::AuthenticationError) => {
             // Wrong password or stale credential while check was in flight;
             // retain the reserved step-up attempt.
-            return Err(ApiError::InvalidUsernameOrPassword);
+            Err(ApiError::InvalidUsernameOrPassword)
         }
         Err(Error::PasswordHashBusy) => {
             reservation.release();
-            return Err(ApiError::ServiceUnavailable);
+            Err(ApiError::ServiceUnavailable)
         }
         Err(other) => {
             reservation.release();
-            error!("Recovery password step-up failed: {:?}", other);
-            return Err(ApiError::InternalServerError);
+            error!("Password step-up failed: {:?}", other);
+            Err(ApiError::InternalServerError)
         }
-    };
-    debug_assert_eq!(reauthenticated.user.uuid, user.uuid);
-    Ok(())
+    }
 }
 
 /// Opens the currently enrolled seed through the JWT's signed auth context.
@@ -1502,10 +1607,23 @@ pub async fn enroll_recovery(
     data.rate_limits
         .recovery_management
         .check_available(user.uuid)?;
-    require_current_password(&data, &user, request.current_password).await?;
+    let grant = passkey_step_up_for_credential_change(
+        &data,
+        &user,
+        &auth_context,
+        &transport_session,
+        request.step_up_token.as_deref(),
+        StepUpAction::RecoveryEnroll,
+    )?;
+    if grant.is_none() {
+        let current_password = request.current_password.ok_or(ApiError::BadRequest)?;
+        require_current_password(&data, &user, current_password).await?;
+    }
     data.rate_limits.recovery_management.check(user.uuid)?;
 
-    let plaintext_seed = seed_for_recovery_management(&data, &user, &auth_context).await?;
+    let plaintext_seed =
+        Zeroizing::new(seed_for_recovery_management(&data, &user, &auth_context).await?);
+    let proof = passkey_step_up_proof(grant.as_ref(), &data.enclave_key, &plaintext_seed);
 
     if data
         .db
@@ -1536,7 +1654,7 @@ pub async fn enroll_recovery(
         })?;
 
     data.db
-        .insert_recovery_wrap_if_absent(&user, wrapping)
+        .insert_recovery_wrap_if_absent(&user, proof, wrapping)
         .map_err(|e| {
             debug!(
                 stale_credential = matches!(e, DBError::StaleCredentialState),
@@ -1570,10 +1688,23 @@ pub async fn rotate_recovery(
     data.rate_limits
         .recovery_management
         .check_available(user.uuid)?;
-    require_current_password(&data, &user, request.current_password).await?;
+    let grant = passkey_step_up_for_credential_change(
+        &data,
+        &user,
+        &auth_context,
+        &transport_session,
+        request.step_up_token.as_deref(),
+        StepUpAction::RecoveryRotate,
+    )?;
+    if grant.is_none() {
+        let current_password = request.current_password.ok_or(ApiError::BadRequest)?;
+        require_current_password(&data, &user, current_password).await?;
+    }
     data.rate_limits.recovery_management.check(user.uuid)?;
 
-    let plaintext_seed = seed_for_recovery_management(&data, &user, &auth_context).await?;
+    let plaintext_seed =
+        Zeroizing::new(seed_for_recovery_management(&data, &user, &auth_context).await?);
+    let proof = passkey_step_up_proof(grant.as_ref(), &data.enclave_key, &plaintext_seed);
 
     let old_wrap = data
         .db
@@ -1603,7 +1734,7 @@ pub async fn rotate_recovery(
         })?;
 
     data.db
-        .replace_recovery_wrap_if_unchanged(&user, &old_wrap, replacement)
+        .replace_recovery_wrap_if_unchanged(&user, proof, &old_wrap, replacement)
         .map_err(|e| {
             debug!(
                 stale_credential = matches!(e, DBError::StaleCredentialState),
@@ -1634,29 +1765,37 @@ pub async fn disable_recovery(
     data.rate_limits
         .recovery_management
         .check_available(user.uuid)?;
-    require_current_password(&data, &user, request.current_password).await?;
+    let grant = passkey_step_up_for_credential_change(
+        &data,
+        &user,
+        &auth_context,
+        &transport_session,
+        request.step_up_token.as_deref(),
+        StepUpAction::RecoveryDisable,
+    )?;
+    if grant.is_none() {
+        let current_password = request.current_password.ok_or(ApiError::BadRequest)?;
+        require_current_password(&data, &user, current_password).await?;
+    }
     data.rate_limits.recovery_management.check(user.uuid)?;
 
-    // Confirm the password credential still opens an active seed wrap before
-    // deleting recovery state. Disablement does not require the recovery code.
-    data.verify_seed_wrap_for_auth_context(&user, &auth_context)
-        .map_err(|e| {
-            error!(
-                "Recovery disablement could not verify the active seed wrap: {:?}",
-                e
-            );
-            ApiError::Unauthorized
-        })?;
+    // Disablement still requires an active seed credential.
+    let plaintext_seed =
+        Zeroizing::new(seed_for_recovery_management(&data, &user, &auth_context).await?);
+    let proof = passkey_step_up_proof(grant.as_ref(), &data.enclave_key, &plaintext_seed);
 
     // Idempotent at the API boundary: deleting an absent wrap is a no-op, so
     // a concurrent rotation or disabling race cannot make this fail.
-    let deleted = data.db.delete_recovery_wrap_for_user(&user).map_err(|e| {
-        error!("Failed to delete recovery wrap: {:?}", e);
-        match e {
-            DBError::StaleCredentialState => ApiError::Unauthorized,
-            _ => ApiError::InternalServerError,
-        }
-    })?;
+    let deleted = data
+        .db
+        .delete_recovery_wrap_for_user(&user, proof)
+        .map_err(|e| {
+            error!("Failed to delete recovery wrap: {:?}", e);
+            match e {
+                DBError::StaleCredentialState => ApiError::Unauthorized,
+                _ => ApiError::InternalServerError,
+            }
+        })?;
 
     if deleted > 0 {
         notify_recovery_code_changed(&data, &user, RecoveryCodeEvent::Disabled);
@@ -1675,7 +1814,8 @@ mod tests {
     #[test]
     fn credential_request_debug_output_redacts_secrets() {
         let change_password = ChangePasswordRequest {
-            current_password: "current-password-value".to_string(),
+            current_password: Some("current-password-value".to_string()),
+            step_up_token: Some("step-up-token-value".to_string()),
             new_password: "new-password-value".to_string(),
         };
         let debug = format!("{change_password:?}");
@@ -1683,6 +1823,7 @@ mod tests {
         assert!(debug.contains("[redacted]"));
         assert!(!debug.contains("current-password-value"));
         assert!(!debug.contains("new-password-value"));
+        assert!(!debug.contains("step-up-token-value"));
 
         let confirm_deletion = ConfirmAccountDeletionRequest {
             confirmation_code: "confirmation-code-value".to_string(),

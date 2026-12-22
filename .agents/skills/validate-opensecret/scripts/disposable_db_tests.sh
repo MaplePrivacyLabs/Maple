@@ -267,7 +267,7 @@ done
 recovery_count=0
 for recovery_suite in \
   recovery_db_tests::=12 \
-  recovery_route_tests::=30 \
+  recovery_route_tests::=36 \
   transport_v2::gateway::tests::db_recovery_=1 \
   transport_v2::gateway::tests::db_managed_host_auth_and_durable_revocation_end_to_end=1 \
   transport_v2::gateway::tests::db_sessions_audit_and_revocation_end_to_end=1 \
