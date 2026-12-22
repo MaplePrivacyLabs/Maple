@@ -199,6 +199,13 @@ branch and run `just bump-patch` once in the root `.#ci` shell. Review and
 validate as in step 5. Recheck master and pending PRs before opening yours.
 Leave it unmerged.
 
+If `maple-proxy` runtime inputs changed and a proxy bump was not yet merged
+ahead of the next release, also open a separate `maple-proxy` patch bump PR
+updating `proxy/Cargo.toml`, `proxy/Cargo.lock`, `proxy/README.md`,
+`apps/maple-agent/Cargo.lock`, and `apps/maple-research/frontend/src-tauri/Cargo.lock`
+(verifying `cargo metadata --locked` in all three workspaces) so the next
+Research release does not block on `scripts/ci/proxy_runtime_diff.py`.
+
 ## Report
 
 Report the Maple version, proxy version, tag, exact commit, release URL, main

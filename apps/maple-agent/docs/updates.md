@@ -119,6 +119,13 @@ or PR request alone grants no publication or approval authority.
    `cargo metadata --locked`). Recheck master and open PRs, then commit only
    those two files (`MAPLE_HOOK_SKIP=1` skips a slow local recompile; CI checks
    the PR) and leave the PR unmerged.
+   In the same post-release pass, check whether `maple-proxy` runtime inputs
+   changed since the latest Maple Research release tag (`python3 scripts/ci/proxy_runtime_diff.py <latest_tag> origin/master`)
+   without a `proxy/Cargo.toml` version bump. If so (and no proxy bump PR is
+   already open), open a separate patch bump PR updating `proxy/Cargo.toml`,
+   `proxy/Cargo.lock`, `proxy/README.md`, `apps/maple-agent/Cargo.lock`, and
+   `apps/maple-research/frontend/src-tauri/Cargo.lock` (verify `cargo metadata --locked`
+   across all three workspaces), and merge it once CI is green when authorized.
 
 To fix a bad release, publish a higher version. Clients never install an older
 version, so moving a pointer back does not roll anyone back.
