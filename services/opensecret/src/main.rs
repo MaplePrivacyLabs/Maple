@@ -4154,7 +4154,7 @@ async fn main() -> Result<(), Error> {
         // Spawn a task to refresh AWS credentials
         let refresh_manager = manager.clone();
         tokio::spawn(async move {
-            let refresh_interval = Duration::from_secs(5 * 60 * 60); // 5 hours
+            let refresh_interval = Duration::from_secs(15 * 60); // 15 minutes
             let retry_interval = Duration::from_secs(5); // 5 seconds
 
             loop {
