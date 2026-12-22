@@ -1379,7 +1379,7 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
         Some("552B"),
         Some("16B"),
     )),
-    // Ben v4 abliterated Inkling 2 Small on dedicated i02 (1M lossless BF16).
+    // Ben v4 abliterated Inkling 2 Small on dedicated hardened Gen-2 i01 (TP4, 1M lossless BF16).
     // https://huggingface.co/benthecarman/Inkling-2-Small-uncensored/tree/71d34fecf8627cb6bb747574141aebb3141933fb
     ModelConfigEntry::new(
         INKLING_2_SMALL_UNCENSORED_MODEL_ID,
