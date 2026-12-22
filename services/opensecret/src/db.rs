@@ -329,7 +329,27 @@ pub trait DBConnection {
         user_id: Uuid,
         credential_kind: &str,
     ) -> Result<usize, DBError>;
-    fn create_user_passkey(&self, new_passkey: NewUserPasskey) -> Result<UserPasskey, DBError>;
+    /// Atomically enrolls an account's first passkey in one transaction:
+    /// locks `users` `FOR UPDATE` with CAS on `password_enc`, re-checks that
+    /// no OAuth links/wraps or existing passkeys/composite wraps exist,
+    /// deletes the standalone `password` wrap, inserts `user_passkeys` and the
+    /// composite `password_passkey` wrap, revokes all prior active `user` and
+    /// `managed_work_host` sessions (`RevocationReason::PasskeyEnrolled`) and
+    /// bumps `users.legacy_tokens_revoked_before`, and inserts the new durable
+    /// `PasswordPasskey` session row.
+    #[allow(clippy::too_many_arguments)]
+    fn enroll_first_passkey_atomic(
+        &self,
+        user_id: Uuid,
+        project_id: i32,
+        expected_password_enc: &[u8],
+        new_passkey: NewUserPasskey,
+        new_wrapping: NewUserSeedWrapping,
+        new_session_row: &NewAuthSessionRow,
+        deployment: &str,
+        enclave_key: &[u8],
+        now: i64,
+    ) -> Result<UserPasskey, DBError>;
     fn get_user_passkeys_for_user(&self, user_id: Uuid) -> Result<Vec<UserPasskey>, DBError>;
     fn get_user_passkey_by_id(
         &self,
@@ -348,6 +368,7 @@ pub trait DBConnection {
         user_id: Uuid,
         passkey_id: Uuid,
         sign_count: u32,
+        asserted_backup_eligible: bool,
         backup_state: bool,
     ) -> Result<(), DBError>;
     fn delete_user_passkey_by_id(&self, user_id: Uuid, passkey_id: Uuid) -> Result<(), DBError>;
@@ -1369,9 +1390,98 @@ impl DBConnection for PostgresConnection {
             .map_err(DBError::from)
     }
 
-    fn create_user_passkey(&self, new_passkey: NewUserPasskey) -> Result<UserPasskey, DBError> {
+    fn enroll_first_passkey_atomic(
+        &self,
+        user_id: Uuid,
+        project_id: i32,
+        expected_password_enc: &[u8],
+        new_passkey: NewUserPasskey,
+        new_wrapping: NewUserSeedWrapping,
+        new_session_row: &NewAuthSessionRow,
+        deployment: &str,
+        enclave_key: &[u8],
+        now: i64,
+    ) -> Result<UserPasskey, DBError> {
+        use crate::models::schema::{user_oauth_connections, user_passkeys, user_seed_wrappings};
+        use diesel::OptionalExtension;
+
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
-        new_passkey.insert_capped(conn).map_err(DBError::from)
+        conn.transaction::<_, DBError, _>(|conn| {
+            let locked_user = users::table
+                .filter(users::uuid.eq(user_id))
+                .for_update()
+                .first::<User>(conn)
+                .optional()?
+                .ok_or(DBError::UserNotFound)?;
+
+            if locked_user.project_id != project_id
+                || locked_user.password_enc.as_deref() != Some(expected_password_enc)
+            {
+                return Err(DBError::StaleCredentialState);
+            }
+
+            let oauth_connections: i64 = user_oauth_connections::table
+                .filter(user_oauth_connections::user_id.eq(user_id))
+                .count()
+                .get_result(conn)?;
+            let oauth_wraps: i64 = user_seed_wrappings::table
+                .filter(user_seed_wrappings::user_id.eq(user_id))
+                .filter(user_seed_wrappings::credential_kind.eq(CredentialKind::OAuth.as_str()))
+                .count()
+                .get_result(conn)?;
+            if oauth_connections > 0 || oauth_wraps > 0 {
+                return Err(DBError::StaleCredentialState);
+            }
+
+            let existing_passkeys: i64 = user_passkeys::table
+                .filter(user_passkeys::user_id.eq(user_id))
+                .count()
+                .get_result(conn)?;
+            let existing_passkey_wraps: i64 = user_seed_wrappings::table
+                .filter(user_seed_wrappings::user_id.eq(user_id))
+                .filter(
+                    user_seed_wrappings::credential_kind
+                        .eq(CredentialKind::PasswordPasskey.as_str()),
+                )
+                .count()
+                .get_result(conn)?;
+            if existing_passkeys > 0 || existing_passkey_wraps > 0 {
+                return Err(DBError::StaleCredentialState);
+            }
+
+            let deleted_password_wraps = UserSeedWrapping::delete_for_user_and_kind(
+                conn,
+                user_id,
+                CredentialKind::Password.as_str(),
+            )?;
+            if deleted_password_wraps != 1 {
+                return Err(DBError::StaleCredentialState);
+            }
+
+            let enrolled = new_passkey.insert_capped(conn)?;
+            new_wrapping.insert(conn)?;
+
+            AuthSessionRow::revoke_all_active_sessions_with_reason_in_tx(
+                conn,
+                user_id,
+                project_id,
+                deployment,
+                enclave_key,
+                RevocationReason::PasskeyEnrolled,
+                now,
+            )?;
+
+            AuthSessionRow::insert_user_session_in_tx(
+                conn,
+                deployment,
+                enclave_key,
+                new_session_row,
+                UserSessionIssuanceGuard::None,
+                now,
+            )?;
+
+            Ok(enrolled)
+        })
     }
 
     fn get_user_passkeys_for_user(&self, user_id: Uuid) -> Result<Vec<UserPasskey>, DBError> {
@@ -1409,6 +1519,7 @@ impl DBConnection for PostgresConnection {
         user_id: Uuid,
         passkey_id: Uuid,
         sign_count: u32,
+        asserted_backup_eligible: bool,
         backup_state: bool,
     ) -> Result<(), DBError> {
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
@@ -1417,6 +1528,7 @@ impl DBConnection for PostgresConnection {
             user_id,
             passkey_id,
             sign_count,
+            asserted_backup_eligible,
             backup_state,
         )
         .map_err(DBError::from)

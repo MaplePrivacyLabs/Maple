@@ -555,82 +555,94 @@ impl AuthSessionRow {
         now: i64,
     ) -> Result<Self, DBError> {
         conn.transaction(|conn| {
-            let (db_project_id, legacy_tokens_revoked_before) = users::table
-                .filter(users::uuid.eq(row.user_id))
-                .select((users::project_id, users::legacy_tokens_revoked_before))
-                .for_update()
-                .first::<(i32, Option<i64>)>(conn)
-                .optional()?
-                .ok_or(DBError::UserNotFound)?;
-            if db_project_id != row.project_id {
-                return Err(DBError::InvalidSessionState);
+            Self::insert_user_session_in_tx(conn, deployment, enclave_key, row, guard, now)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_user_session_in_tx(
+        conn: &mut PgConnection,
+        deployment: &str,
+        enclave_key: &[u8],
+        row: &NewAuthSessionRow,
+        guard: UserSessionIssuanceGuard,
+        now: i64,
+    ) -> Result<Self, DBError> {
+        let (db_project_id, legacy_tokens_revoked_before) = users::table
+            .filter(users::uuid.eq(row.user_id))
+            .select((users::project_id, users::legacy_tokens_revoked_before))
+            .for_update()
+            .first::<(i32, Option<i64>)>(conn)
+            .optional()?
+            .ok_or(DBError::UserNotFound)?;
+        if db_project_id != row.project_id {
+            return Err(DBError::InvalidSessionState);
+        }
+        match guard {
+            UserSessionIssuanceGuard::None => {}
+            UserSessionIssuanceGuard::LegacyRefresh { issued_at } => {
+                if let Some(cutoff) = legacy_tokens_revoked_before {
+                    if issued_at.is_none_or(|iat| iat < cutoff) {
+                        return Err(DBError::InvalidSessionState);
+                    }
+                }
             }
-            match guard {
-                UserSessionIssuanceGuard::None => {}
-                UserSessionIssuanceGuard::LegacyRefresh { issued_at } => {
+            UserSessionIssuanceGuard::NativeHandoff {
+                issuing_user_sid,
+                allow_legacy_without_sid,
+                issued_at,
+            } => {
+                if let Some(usid) = issuing_user_sid {
+                    let issuing_row = auth_sessions::table
+                        .find(usid)
+                        .for_update()
+                        .first::<Self>(conn)
+                        .optional()?
+                        .ok_or(DBError::InvalidSessionState)?;
+                    if issuing_row.user_id != row.user_id
+                        || issuing_row.project_id != row.project_id
+                        || issuing_row.category != SessionCategory::User.as_str()
+                    {
+                        return Err(DBError::InvalidSessionState);
+                    }
+                    let issuing_binding = SessionBinding {
+                        session_id: usid,
+                        user_id: row.user_id,
+                        project_id: row.project_id,
+                        deployment,
+                        category: SessionCategory::User,
+                    };
+                    let issuing_record = issuing_binding
+                        .open(enclave_key, &issuing_row.ciphertext)
+                        .map_err(|_| DBError::InvalidSessionState)?;
+                    if !issuing_record.is_active(now) {
+                        return Err(DBError::InvalidSessionState);
+                    }
+                } else {
+                    if !allow_legacy_without_sid {
+                        return Err(DBError::InvalidSessionState);
+                    }
                     if let Some(cutoff) = legacy_tokens_revoked_before {
                         if issued_at.is_none_or(|iat| iat < cutoff) {
                             return Err(DBError::InvalidSessionState);
                         }
                     }
                 }
-                UserSessionIssuanceGuard::NativeHandoff {
-                    issuing_user_sid,
-                    allow_legacy_without_sid,
-                    issued_at,
-                } => {
-                    if let Some(usid) = issuing_user_sid {
-                        let issuing_row = auth_sessions::table
-                            .find(usid)
-                            .for_update()
-                            .first::<Self>(conn)
-                            .optional()?
-                            .ok_or(DBError::InvalidSessionState)?;
-                        if issuing_row.user_id != row.user_id
-                            || issuing_row.project_id != row.project_id
-                            || issuing_row.category != SessionCategory::User.as_str()
-                        {
-                            return Err(DBError::InvalidSessionState);
-                        }
-                        let issuing_binding = SessionBinding {
-                            session_id: usid,
-                            user_id: row.user_id,
-                            project_id: row.project_id,
-                            deployment,
-                            category: SessionCategory::User,
-                        };
-                        let issuing_record = issuing_binding
-                            .open(enclave_key, &issuing_row.ciphertext)
-                            .map_err(|_| DBError::InvalidSessionState)?;
-                        if !issuing_record.is_active(now) {
-                            return Err(DBError::InvalidSessionState);
-                        }
-                    } else {
-                        if !allow_legacy_without_sid {
-                            return Err(DBError::InvalidSessionState);
-                        }
-                        if let Some(cutoff) = legacy_tokens_revoked_before {
-                            if issued_at.is_none_or(|iat| iat < cutoff) {
-                                return Err(DBError::InvalidSessionState);
-                            }
-                        }
-                    }
-                }
             }
-            prune_and_enforce_capacity(
-                conn,
-                row.user_id,
-                row.project_id,
-                deployment,
-                enclave_key,
-                SessionCategory::User,
-                now,
-            )?;
-            diesel::insert_into(auth_sessions::table)
-                .values(row)
-                .get_result(conn)
-                .map_err(map_insert_error)
-        })
+        }
+        prune_and_enforce_capacity(
+            conn,
+            row.user_id,
+            row.project_id,
+            deployment,
+            enclave_key,
+            SessionCategory::User,
+            now,
+        )?;
+        diesel::insert_into(auth_sessions::table)
+            .values(row)
+            .get_result(conn)
+            .map_err(map_insert_error)
     }
 
     /// Atomically verifies that `issuing_user_sid` is still active and
@@ -1350,6 +1362,118 @@ impl AuthSessionRow {
         })
     }
 
+    /// Marks all active `user` and `managed_work_host` sessions for `user_id`
+    /// revoked with `reason` (preserving 90-day audit history), bumps
+    /// `users.legacy_tokens_revoked_before`, and deletes managed-host relay
+    /// leases and admissions for every revoked host. Caller must hold the
+    /// `users` row lock inside an open transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn revoke_all_active_sessions_with_reason_in_tx(
+        conn: &mut PgConnection,
+        user_id: Uuid,
+        project_id: i32,
+        deployment: &str,
+        enclave_key: &[u8],
+        reason: RevocationReason,
+        now: i64,
+    ) -> Result<(), DBError> {
+        User::bump_legacy_tokens_revoked_before_in_tx(conn, user_id, now)?;
+
+        let rows = auth_sessions::table
+            .filter(auth_sessions::user_id.eq(user_id))
+            .for_update()
+            .load::<Self>(conn)?;
+        let mut host_keys = HashSet::new();
+
+        for row in rows {
+            if row.project_id != project_id {
+                continue;
+            }
+            let Some(category) = SessionCategory::from_str_strict(&row.category) else {
+                continue;
+            };
+            let binding = SessionBinding {
+                session_id: row.session_id,
+                user_id,
+                project_id,
+                deployment,
+                category,
+            };
+            let Ok(mut record) = binding.open(enclave_key, &row.ciphertext) else {
+                continue;
+            };
+            if category == SessionCategory::ManagedWorkHost {
+                if let Some(ref host_public_key) = record.host_public_key {
+                    host_keys.insert(host_public_key.clone());
+                }
+            }
+            if !record.is_active(now) {
+                continue;
+            }
+            record.revoked_at = Some(now);
+            record.revocation_reason = Some(reason);
+            record.previous_refresh_jti = None;
+            record.previous_refresh_grace_until = None;
+            record.revision = record
+                .revision
+                .checked_add(1)
+                .ok_or(DBError::InvalidSessionState)?;
+            let new_revision =
+                i64::try_from(record.revision).map_err(|_| DBError::InvalidSessionState)?;
+            let ciphertext = binding
+                .seal(enclave_key, &record)
+                .map_err(DBError::EncryptionError)?;
+
+            diesel::update(auth_sessions::table.find(row.session_id))
+                .set((
+                    auth_sessions::revision.eq(new_revision),
+                    auth_sessions::revoked_at.eq(Some(now)),
+                    auth_sessions::ciphertext.eq(ciphertext),
+                    auth_sessions::updated_at.eq(diesel::dsl::now),
+                ))
+                .execute(conn)?;
+        }
+
+        if !host_keys.is_empty() {
+            let host_key_list: Vec<String> = host_keys.iter().cloned().collect();
+            diesel::delete(
+                remote_enrollment_records::table
+                    .filter(remote_enrollment_records::user_id.eq(user_id))
+                    .filter(remote_enrollment_records::kind.eq_any(["device", "window"]))
+                    .filter(remote_enrollment_records::record_id.eq_any(&host_key_list)),
+            )
+            .execute(conn)?;
+
+            let admissions = remote_enrollment_records::table
+                .filter(remote_enrollment_records::user_id.eq(user_id))
+                .filter(remote_enrollment_records::kind.eq("admission"))
+                .load::<crate::models::remote_enrollment::Record>(conn)?;
+            for row in admissions {
+                let binding = RemoteEnrollmentBinding {
+                    account: user_id,
+                    project: project_id,
+                    deployment,
+                    kind: "admission",
+                    id: &row.record_id,
+                };
+                if let Ok(admission) = binding.open::<AdmissionRecord>(enclave_key, &row.ciphertext)
+                {
+                    if host_keys.contains(&admission.execution) {
+                        diesel::delete(
+                            remote_enrollment_records::table
+                                .find((row.user_id, &row.kind, &row.record_id))
+                                .filter(remote_enrollment_records::nonce.eq(row.nonce))
+                                .filter(remote_enrollment_records::ciphertext.eq(&row.ciphertext)),
+                        )
+                        .execute(conn)?;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Called atomically inside password-change and password-reset
     /// transactions. Always advances `users.legacy_tokens_revoked_before` so
     /// legacy stateless tokens (including OAuth-backed ones) are rejected.
@@ -1365,10 +1489,9 @@ impl AuthSessionRow {
         mode: PasswordResetRevocationMode<'_>,
         now: i64,
     ) -> Result<(), DBError> {
-        User::bump_legacy_tokens_revoked_before_in_tx(conn, user_id, now)?;
-
         match mode {
             PasswordResetRevocationMode::Destructive => {
+                User::bump_legacy_tokens_revoked_before_in_tx(conn, user_id, now)?;
                 diesel::delete(auth_sessions::table.filter(auth_sessions::user_id.eq(user_id)))
                     .execute(conn)?;
                 diesel::delete(
@@ -1376,110 +1499,21 @@ impl AuthSessionRow {
                         .filter(remote_enrollment_records::user_id.eq(user_id)),
                 )
                 .execute(conn)?;
+                Ok(())
             }
             PasswordResetRevocationMode::PreserveAudit {
                 project_id,
                 deployment,
                 enclave_key,
-            } => {
-                let rows = auth_sessions::table
-                    .filter(auth_sessions::user_id.eq(user_id))
-                    .for_update()
-                    .load::<Self>(conn)?;
-                let mut host_keys = HashSet::new();
-
-                for row in rows {
-                    if row.project_id != project_id {
-                        continue;
-                    }
-                    let Some(category) = SessionCategory::from_str_strict(&row.category) else {
-                        continue;
-                    };
-                    let binding = SessionBinding {
-                        session_id: row.session_id,
-                        user_id,
-                        project_id,
-                        deployment,
-                        category,
-                    };
-                    let Ok(mut record) = binding.open(enclave_key, &row.ciphertext) else {
-                        continue;
-                    };
-                    if category == SessionCategory::ManagedWorkHost {
-                        if let Some(ref host_public_key) = record.host_public_key {
-                            host_keys.insert(host_public_key.clone());
-                        }
-                    }
-                    if !record.is_active(now) {
-                        continue;
-                    }
-                    record.revoked_at = Some(now);
-                    record.revocation_reason = Some(RevocationReason::PasswordChanged);
-                    record.previous_refresh_jti = None;
-                    record.previous_refresh_grace_until = None;
-                    record.revision = record
-                        .revision
-                        .checked_add(1)
-                        .ok_or(DBError::InvalidSessionState)?;
-                    let new_revision =
-                        i64::try_from(record.revision).map_err(|_| DBError::InvalidSessionState)?;
-                    let ciphertext = binding
-                        .seal(enclave_key, &record)
-                        .map_err(DBError::EncryptionError)?;
-
-                    diesel::update(auth_sessions::table.find(row.session_id))
-                        .set((
-                            auth_sessions::revision.eq(new_revision),
-                            auth_sessions::revoked_at.eq(Some(now)),
-                            auth_sessions::ciphertext.eq(ciphertext),
-                            auth_sessions::updated_at.eq(diesel::dsl::now),
-                        ))
-                        .execute(conn)?;
-                }
-
-                if !host_keys.is_empty() {
-                    let host_key_list: Vec<String> = host_keys.iter().cloned().collect();
-                    diesel::delete(
-                        remote_enrollment_records::table
-                            .filter(remote_enrollment_records::user_id.eq(user_id))
-                            .filter(remote_enrollment_records::kind.eq_any(["device", "window"]))
-                            .filter(remote_enrollment_records::record_id.eq_any(&host_key_list)),
-                    )
-                    .execute(conn)?;
-
-                    let admissions = remote_enrollment_records::table
-                        .filter(remote_enrollment_records::user_id.eq(user_id))
-                        .filter(remote_enrollment_records::kind.eq("admission"))
-                        .load::<crate::models::remote_enrollment::Record>(conn)?;
-                    for row in admissions {
-                        let binding = RemoteEnrollmentBinding {
-                            account: user_id,
-                            project: project_id,
-                            deployment,
-                            kind: "admission",
-                            id: &row.record_id,
-                        };
-                        if let Ok(admission) =
-                            binding.open::<AdmissionRecord>(enclave_key, &row.ciphertext)
-                        {
-                            if host_keys.contains(&admission.execution) {
-                                diesel::delete(
-                                    remote_enrollment_records::table
-                                        .find((row.user_id, &row.kind, &row.record_id))
-                                        .filter(remote_enrollment_records::nonce.eq(row.nonce))
-                                        .filter(
-                                            remote_enrollment_records::ciphertext
-                                                .eq(&row.ciphertext),
-                                        ),
-                                )
-                                .execute(conn)?;
-                            }
-                        }
-                    }
-                }
-            }
+            } => Self::revoke_all_active_sessions_with_reason_in_tx(
+                conn,
+                user_id,
+                project_id,
+                deployment,
+                enclave_key,
+                RevocationReason::PasswordChanged,
+                now,
+            ),
         }
-
-        Ok(())
     }
 }

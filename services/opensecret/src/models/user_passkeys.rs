@@ -21,6 +21,10 @@ pub enum UserPasskeyError {
     CredentialAlreadyEnrolled,
     #[error("Passkey label must be between 1 and 64 characters after trimming")]
     InvalidLabel,
+    #[error("Passkey sign count did not advance monotonically")]
+    SignCountNotMonotonic,
+    #[error("Passkey backup_eligible flag changed after registration")]
+    BackupEligibleChanged,
 }
 
 /// Trims a user-supplied passkey label and enforces the 1-64 UTF-8 character
@@ -117,33 +121,53 @@ impl UserPasskey {
         Ok(updated)
     }
 
-    /// Records post-verification authentication state. `sign_count` and
-    /// `backup_state` come from the verified assertion; `last_used_at` is
-    /// stamped by the database clock. `backup_eligible` is immutable after
-    /// registration and never written here.
+    /// Records post-verification authentication state atomically under
+    /// `FOR UPDATE`. Re-checks sign-count monotonicity and `backup_eligible`
+    /// immutability against the locked row so concurrent logins cannot record
+    /// a downgraded counter or mutated backup eligibility. `last_used_at` is
+    /// stamped by the database clock; `backup_eligible` is never modified.
     pub fn record_successful_authentication(
         conn: &mut PgConnection,
         lookup_user_id: Uuid,
         lookup_passkey_id: Uuid,
         new_sign_count: u32,
+        asserted_backup_eligible: bool,
         new_backup_state: bool,
     ) -> Result<(), UserPasskeyError> {
-        let rows_affected = diesel::update(
-            user_passkeys::table
+        conn.transaction(|conn| {
+            let current = user_passkeys::table
                 .filter(user_passkeys::user_id.eq(lookup_user_id))
-                .filter(user_passkeys::id.eq(lookup_passkey_id)),
-        )
-        .set((
-            user_passkeys::sign_count.eq(i64::from(new_sign_count)),
-            user_passkeys::backup_state.eq(new_backup_state),
-            user_passkeys::last_used_at.eq(diesel::dsl::now),
-        ))
-        .execute(conn)
-        .map_err(UserPasskeyError::DatabaseError)?;
-        if rows_affected == 0 {
-            return Err(UserPasskeyError::NotFound);
-        }
-        Ok(())
+                .filter(user_passkeys::id.eq(lookup_passkey_id))
+                .for_update()
+                .first::<Self>(conn)
+                .optional()?
+                .ok_or(UserPasskeyError::NotFound)?;
+
+            let stored_sign_count = u32::try_from(current.sign_count)
+                .map_err(|_| UserPasskeyError::SignCountNotMonotonic)?;
+            if !crate::passkeys::sign_count_is_monotonic(stored_sign_count, new_sign_count) {
+                return Err(UserPasskeyError::SignCountNotMonotonic);
+            }
+            if !crate::passkeys::backup_eligible_is_unchanged(
+                current.backup_eligible,
+                asserted_backup_eligible,
+            ) {
+                return Err(UserPasskeyError::BackupEligibleChanged);
+            }
+
+            diesel::update(
+                user_passkeys::table
+                    .filter(user_passkeys::user_id.eq(lookup_user_id))
+                    .filter(user_passkeys::id.eq(lookup_passkey_id)),
+            )
+            .set((
+                user_passkeys::sign_count.eq(i64::from(new_sign_count)),
+                user_passkeys::backup_state.eq(new_backup_state),
+                user_passkeys::last_used_at.eq(diesel::dsl::now),
+            ))
+            .execute(conn)?;
+            Ok(())
+        })
     }
 
     pub fn delete_by_id_for_user(

@@ -786,13 +786,21 @@ fn validate_native_handoff_grant_with_keys(
     Ok((user_id, auth_context, issuing_user_sid, issued_at))
 }
 
-pub(crate) fn issue_durable_user_tokens(
+pub(crate) struct PreparedDurableUserSession {
+    pub(crate) session_id: Uuid,
+    pub(crate) access_jti: Uuid,
+    pub(crate) refresh_jti: Uuid,
+    pub(crate) row: NewAuthSessionRow,
+    pub(crate) approved_at: i64,
+}
+
+pub(crate) fn prepare_durable_user_session(
     user: &User,
     auth_context: &AuthContext,
     app_state: &AppState,
     client_app: Option<String>,
-    guard: UserSessionIssuanceGuard,
-) -> Result<(Uuid, NewToken, NewToken), ApiError> {
+    passkey_id: Option<Uuid>,
+) -> Result<PreparedDurableUserSession, ApiError> {
     if user.project_id != auth_context.project_id || !app_state.allows_project(user.project_id) {
         return Err(ApiError::BadRequest);
     }
@@ -804,7 +812,7 @@ pub(crate) fn issue_durable_user_tokens(
         .config
         .refresh_token_maxage
         .saturating_mul(24 * 60 * 60);
-    let record = new_user_session_record(
+    let mut record = new_user_session_record(
         session_id,
         user.uuid,
         user.project_id,
@@ -813,6 +821,7 @@ pub(crate) fn issue_durable_user_tokens(
         refresh_ttl_secs,
         client_app,
     );
+    record.passkey_id = passkey_id;
     let binding = SessionBinding {
         session_id,
         user_id: user.uuid,
@@ -825,14 +834,69 @@ pub(crate) fn issue_durable_user_tokens(
         .map_err(|_| ApiError::InternalServerError)?;
     let row = NewAuthSessionRow::from_sealed(&record, ciphertext)
         .map_err(|_| ApiError::InternalServerError)?;
+    Ok(PreparedDurableUserSession {
+        session_id,
+        access_jti,
+        refresh_jti,
+        row,
+        approved_at: record.approved_at,
+    })
+}
+
+pub(crate) fn sign_durable_user_tokens(
+    user: &User,
+    auth_context: &AuthContext,
+    app_state: &AppState,
+    prepared: &PreparedDurableUserSession,
+) -> Result<(Uuid, NewToken, NewToken), ApiError> {
+    let access_token = NewToken::new_with_auth_context_and_session(
+        user,
+        TokenType::TransportV2Access,
+        app_state,
+        auth_context,
+        Some(prepared.session_id),
+        Some(prepared.access_jti),
+    )?;
+    let refresh_token = NewToken::new_with_auth_context_and_session(
+        user,
+        TokenType::TransportV2Refresh,
+        app_state,
+        auth_context,
+        Some(prepared.session_id),
+        Some(prepared.refresh_jti),
+    )?;
+    Ok((prepared.session_id, access_token, refresh_token))
+}
+
+pub(crate) fn issue_durable_user_tokens(
+    user: &User,
+    auth_context: &AuthContext,
+    app_state: &AppState,
+    client_app: Option<String>,
+    guard: UserSessionIssuanceGuard,
+) -> Result<(Uuid, NewToken, NewToken), ApiError> {
+    issue_durable_user_tokens_with_passkey(user, auth_context, app_state, client_app, guard, None)
+}
+
+pub(crate) fn issue_durable_user_tokens_with_passkey(
+    user: &User,
+    auth_context: &AuthContext,
+    app_state: &AppState,
+    client_app: Option<String>,
+    guard: UserSessionIssuanceGuard,
+    passkey_id: Option<Uuid>,
+) -> Result<(Uuid, NewToken, NewToken), ApiError> {
+    let prepared =
+        prepare_durable_user_session(user, auth_context, app_state, client_app, passkey_id)?;
+    let deployment = app_state.app_mode.to_string();
     app_state
         .db
         .insert_user_auth_session(
             &deployment,
             &app_state.enclave_key,
-            &row,
+            &prepared.row,
             guard,
-            record.approved_at,
+            prepared.approved_at,
         )
         .map_err(|err| match err {
             crate::DBError::AuthSessionCapacity => ApiError::TooManyRequests,
@@ -842,23 +906,7 @@ pub(crate) fn issue_durable_user_tokens(
             _ => ApiError::InternalServerError,
         })?;
 
-    let access_token = NewToken::new_with_auth_context_and_session(
-        user,
-        TokenType::TransportV2Access,
-        app_state,
-        auth_context,
-        Some(session_id),
-        Some(access_jti),
-    )?;
-    let refresh_token = NewToken::new_with_auth_context_and_session(
-        user,
-        TokenType::TransportV2Refresh,
-        app_state,
-        auth_context,
-        Some(session_id),
-        Some(refresh_jti),
-    )?;
-    Ok((session_id, access_token, refresh_token))
+    sign_durable_user_tokens(user, auth_context, app_state, &prepared)
 }
 
 pub(crate) fn issue_managed_host_tokens(

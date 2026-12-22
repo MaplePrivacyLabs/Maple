@@ -65,9 +65,15 @@ const REDACTED_DEBUG_TYPES: &[&str] = &[
     "ManagedHostRefreshResponse",
     "NewToken",
     "OAuthState",
+    "PasskeyChallengeStore",
+    "PasskeyRegisterFinishResponse",
+    "PasskeyRegisterStartRequest",
     "PasswordResetConfirmPayload",
     "PasswordResetV2OptionsRequest",
     "PasswordResetV2Proof",
+    "PendingLoginChallenge",
+    "PendingPasskeyChallenge",
+    "PendingRegistrationChallenge",
     "PlatformEmailVerification",
     "PrivateKeyBytesResponse",
     "PrivateKeyResponse",
@@ -78,6 +84,7 @@ const REDACTED_DEBUG_TYPES: &[&str] = &[
     "RotateRecoveryRequest",
     "SharedSecret",
     "ThirdPartyTokenResponse",
+    "VerifiedPasswordSnapshot",
     "X25519MlKem768ClientState",
 ];
 
@@ -1220,11 +1227,23 @@ fn password_registration_and_login_issue_tokens_only_after_seed_wrap_verificatio
         );
     }
 
+    let verify_password_body =
+        extract_function_body(&main_contents, "async fn verify_user_password");
+    for required_pattern in [
+        "decrypt_with_key(&secret_key, password_enc)",
+        "verify_password(user_password, &hash_for_verify)",
+    ] {
+        assert!(
+            verify_password_body.contains(required_pattern),
+            "password verifier helper must contain `{required_pattern}`"
+        );
+    }
+
     let authenticate_body = extract_function_body(&main_contents, "async fn authenticate_user");
     for required_pattern in [
-        "decrypt_with_key(&secret_key, user.password_enc.as_ref().unwrap())",
-        "verify_password(user_password, &decrypted_password_hash)",
-        "password_auth_context_for_user(&user, &verifier_for_binding)",
+        "self.verify_user_password(&user, user_password).await?",
+        "self.inspect_account_passkey_state(&user)?",
+        "password_auth_context_for_user(&user, &snapshot.verifier)",
         "verify_seed_wrap_for_auth_context(&user, &auth_context)",
         "AuthenticatedUser { user, auth_context }",
     ] {
@@ -1248,17 +1267,34 @@ fn password_registration_and_login_issue_tokens_only_after_seed_wrap_verificatio
 
     let jwt_contents = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/jwt.rs"))
         .expect("JWT source should be readable");
+    // The trailing "(" anchors the exact fn name so these lookups can never
+    // match issue_durable_user_tokens_with_passkey instead.
     let durable_issuer =
-        extract_function_body(&jwt_contents, "pub(crate) fn issue_durable_user_tokens");
+        extract_function_body(&jwt_contents, "pub(crate) fn issue_durable_user_tokens(");
+    assert!(
+        durable_issuer.contains("issue_durable_user_tokens_with_passkey("),
+        "issue_durable_user_tokens must delegate to issue_durable_user_tokens_with_passkey"
+    );
+    let passkey_durable_issuer = extract_function_body(
+        &jwt_contents,
+        "pub(crate) fn issue_durable_user_tokens_with_passkey(",
+    );
+    for required_pattern in ["insert_user_auth_session(", "sign_durable_user_tokens("] {
+        assert!(
+            passkey_durable_issuer.contains(required_pattern),
+            "durable user token issuer must contain `{required_pattern}`"
+        );
+    }
+    let durable_signer =
+        extract_function_body(&jwt_contents, "pub(crate) fn sign_durable_user_tokens(");
     for required_pattern in [
-        "insert_user_auth_session(",
         "NewToken::new_with_auth_context_and_session(",
         "TokenType::TransportV2Access",
         "TokenType::TransportV2Refresh",
     ] {
         assert!(
-            durable_issuer.contains(required_pattern),
-            "durable user token issuer must contain `{required_pattern}`"
+            durable_signer.contains(required_pattern),
+            "durable user token signer must contain `{required_pattern}`"
         );
     }
 }
@@ -2617,6 +2653,13 @@ fn managed_host_route_denials_and_password_revocation_invariants() {
         .find("protected_host_safe_routes(")
         .expect("host-safe protected router must be mounted");
     let user_only_block = &app_routes[..host_safe_protected_pos];
+    let passkey_routes_pos = app_routes
+        .find("passkey_routes(")
+        .expect("passkey_routes must be mounted");
+    assert!(
+        passkey_routes_pos < host_safe_protected_pos && user_only_block.contains("validate_jwt"),
+        "/protected/passkeys/* must remain strictly behind user-only validate_jwt, never host_safe_router"
+    );
     assert!(
         remote_user_pos < host_safe_protected_pos
             && user_only_block.contains("validate_jwt")
