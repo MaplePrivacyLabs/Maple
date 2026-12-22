@@ -86,6 +86,9 @@ pub enum AwsCredentialError {
     #[error("Authentication error")]
     Authentication,
 
+    #[error("Credential refresh skipped during failure cooldown")]
+    RefreshCooldown,
+
     #[error("Timed out waiting for credentials")]
     Timeout,
 
@@ -101,6 +104,7 @@ impl AwsCredentialError {
             Self::Io(_) => "io",
             Self::Json(_) => "json",
             Self::Authentication => "authentication",
+            Self::RefreshCooldown => "refresh_cooldown",
             Self::Timeout => "timeout",
             Self::ResponseTooLarge { .. } => "response_too_large",
         }
@@ -191,7 +195,7 @@ impl AwsCredentialManager {
         // unreachable parent host does not trigger sequential vsock stalls.
         if let Some(failed_at) = *self.last_refresh_failure.read().await {
             if failed_at.elapsed() < failure_cooldown {
-                return Err(AwsCredentialError::Authentication);
+                return Err(AwsCredentialError::RefreshCooldown);
             }
         }
 
@@ -245,7 +249,7 @@ impl AwsCredentialManager {
         // stale credentials as `Ok`.
         if let Some(failed_at) = *self.last_refresh_failure.read().await {
             if failed_at.elapsed() < min_interval {
-                return Err(AwsCredentialError::Authentication);
+                return Err(AwsCredentialError::RefreshCooldown);
             }
         }
 
@@ -326,6 +330,18 @@ impl AwsCredentialManager {
         .await
         .map_err(|_| AwsCredentialError::Timeout)?
         .map_err(|e| AwsCredentialError::Io(std::io::Error::other(e.to_string())))?
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn backdate_credentials_for_test(&self, age: Duration) {
+        if let Some(entry) = self.credentials.write().await.as_mut() {
+            entry.fetched_at = Instant::now() - age;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn record_refresh_failure_for_test(&self) {
+        *self.last_refresh_failure.write().await = Some(Instant::now());
     }
 
     pub async fn wait_for_credentials(&self) -> AwsCredentials {
@@ -473,23 +489,40 @@ mod tests {
                 .await
             }));
         }
+        let mut timeout_errors = 0;
+        let mut cooldown_errors = 0;
         for task in tasks {
-            assert!(task.await.unwrap().is_err());
+            let err = task
+                .await
+                .unwrap()
+                .expect_err("all concurrent waiters must observe failure");
+            match err {
+                AwsCredentialError::Timeout => timeout_errors += 1,
+                AwsCredentialError::RefreshCooldown => {
+                    assert_eq!(err.category(), "refresh_cooldown");
+                    cooldown_errors += 1;
+                }
+                other => panic!("unexpected error variant during failure cooldown: {other:?}"),
+            }
         }
+        assert_eq!(timeout_errors, 1);
+        assert_eq!(cooldown_errors, 7);
         assert_eq!(
             fetches.load(Ordering::SeqCst),
             1,
             "all concurrent waiters must coalesce on the single failed refresh"
         );
 
-        // Forced refresh during failure cooldown must also return Err (never stale Ok).
+        // Forced refresh during failure cooldown must also return RefreshCooldown (never stale Ok or Authentication).
         let forced = manager
             .force_refresh_with(Duration::from_secs(5), || async {
                 fetches.fetch_add(1, Ordering::SeqCst);
                 Ok(sample_creds("should-not-run"))
             })
-            .await;
-        assert!(forced.is_err());
+            .await
+            .expect_err("forced refresh during cooldown must fail");
+        assert!(matches!(forced, AwsCredentialError::RefreshCooldown));
+        assert_eq!(forced.category(), "refresh_cooldown");
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
     }
 

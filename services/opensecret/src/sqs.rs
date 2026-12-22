@@ -326,10 +326,22 @@ impl SqsEventPublisher {
         let Some(manager) = maybe_manager else {
             return Ok(None);
         };
-        let creds = manager
+        let creds = match manager
             .get_or_refresh_credentials(CREDENTIAL_CACHE_MAX_AGE)
             .await
-            .map_err(|_| SqsError::NoCredentials)?;
+        {
+            Ok(creds) => creds,
+            Err(err) => match manager.get_credentials().await {
+                Some(cached) => {
+                    warn!(
+                        error_category = err.category(),
+                        "Proactive AWS credential refresh failed; falling back to cached enclave credentials"
+                    );
+                    cached
+                }
+                None => return Err(SqsError::NoCredentials),
+            },
+        };
         Ok(Some(Credentials::new(
             creds.access_key_id,
             creds.secret_access_key,
@@ -899,5 +911,54 @@ mod retry_tests {
 
         server.abort();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn resolve_enclave_credentials_falls_back_to_cached_creds_when_proactive_refresh_fails() {
+        // Cached credentials past CREDENTIAL_CACHE_MAX_AGE remain usable when
+        // proactive vsock refresh fails (e.g., parent outage / failure cooldown).
+        let manager = AwsCredentialManager::new();
+        manager
+            .set_credentials(crate::aws_credentials::AwsCredentials {
+                access_key_id: "cached-key".to_string(),
+                secret_access_key: "cached-secret".to_string(),
+                token: "cached-still-valid-token".to_string(),
+                region: DEFAULT_REGION.to_string(),
+            })
+            .await;
+        manager
+            .backdate_credentials_for_test(CREDENTIAL_CACHE_MAX_AGE + Duration::from_secs(300))
+            .await;
+        manager.record_refresh_failure_for_test().await;
+
+        let publisher = SqsEventPublisher::new(
+            "http://127.0.0.1:1/q".to_string(),
+            Some(DEFAULT_REGION.to_string()),
+            Arc::new(RwLock::new(Some(manager))),
+        )
+        .await;
+
+        let resolved = publisher
+            .resolve_enclave_credentials()
+            .await
+            .expect("proactive refresh failure with cached creds must fall back")
+            .expect("enclave mode should return credentials");
+        assert_eq!(resolved.access_key_id(), "cached-key");
+        assert_eq!(resolved.session_token(), Some("cached-still-valid-token"));
+
+        // When no cached credentials exist at all, refresh failure still returns NoCredentials.
+        let empty_manager = AwsCredentialManager::new();
+        empty_manager.record_refresh_failure_for_test().await;
+        let empty_publisher = SqsEventPublisher::new(
+            "http://127.0.0.1:1/q".to_string(),
+            Some(DEFAULT_REGION.to_string()),
+            Arc::new(RwLock::new(Some(empty_manager))),
+        )
+        .await;
+        let err = empty_publisher
+            .resolve_enclave_credentials()
+            .await
+            .expect_err("empty cache with failed refresh must return NoCredentials");
+        assert!(matches!(err, SqsError::NoCredentials));
     }
 }
