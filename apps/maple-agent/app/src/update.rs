@@ -1111,7 +1111,8 @@ impl Controller {
                 return Err(InstallationFailure::from(error));
             }
             let manual_failure = std::cell::Cell::new(false);
-            let replace_failed = std::cell::Cell::new(false);
+            let replace_failure_diag = std::cell::RefCell::new(None);
+            let committed_durability_warning = std::cell::Cell::new(false);
             let fence = match remote {
                 Some((_, operation)) => crate::host::acquire_remote_update_fence(&api_url, operation)
                     .map_err(|error| InstallationFailure {
@@ -1144,17 +1145,13 @@ impl Controller {
                 }
             };
             let _lock = lock;
+            let mut commit_guard_diag = None;
             let result = updater.with_commit_guard(&prepared, || {
                 // replace performs the final payload/tree/codesign checks
                 // while both process fences and the commit guard are held.
                 let installed = maple_agent_updater::installer::replace(&preparation, &prepared).map_err(|error| {
                     manual_failure.set(error.requires_manual_installation());
-                    replace_failed.set(true);
-                    log::warn!(
-                        "update install failed: source={source} version={installed_version} phase=replace {} elapsed_ms={}",
-                        format_install_error_diagnostic(&error),
-                        started.elapsed().as_millis()
-                    );
+                    *replace_failure_diag.borrow_mut() = Some(format_install_error_diagnostic(&error));
                     error.to_string()
                 })?;
                 if installed.durability_warning {
@@ -1165,25 +1162,38 @@ impl Controller {
                 let restart_path = installed.restart_path();
                 backend.retire_after_update();
                 controller.installed(restart_path.clone(), &installed_version, host_fence.take());
-                log::info!(
-                    "update install committed: source={source} version={installed_version} durability_warning={} elapsed_ms={}",
-                    installed.durability_warning,
-                    started.elapsed().as_millis()
-                );
+                committed_durability_warning.set(installed.durability_warning);
                 Ok(restart_path)
             }).map_err(|error| {
-                if !replace_failed.get() {
-                    log::warn!(
-                        "update install failed: source={source} version={installed_version} phase=commit-guard {} elapsed_ms={}",
-                        format_updater_error_diagnostic(error.as_ref()),
-                        started.elapsed().as_millis()
-                    );
+                if replace_failure_diag.borrow().is_none() {
+                    commit_guard_diag = Some(format_updater_error_diagnostic(error.as_ref()));
                 }
                 error.to_string()
             });
             drop(host_fence);
             if result.is_err() {
                 let _ = maple_agent_updater::installer::discard_preparation(&preparation);
+            }
+            drop(_lock);
+            match &result {
+                Ok(_) => log::info!(
+                    "update install committed: source={source} version={installed_version} durability_warning={} elapsed_ms={}",
+                    committed_durability_warning.get(),
+                    started.elapsed().as_millis()
+                ),
+                Err(_) => {
+                    if let Some(diag) = replace_failure_diag.into_inner() {
+                        log::warn!(
+                            "update install failed: source={source} version={installed_version} phase=replace {diag} elapsed_ms={}",
+                            started.elapsed().as_millis()
+                        );
+                    } else if let Some(diag) = commit_guard_diag {
+                        log::warn!(
+                            "update install failed: source={source} version={installed_version} phase=commit-guard {diag} elapsed_ms={}",
+                            started.elapsed().as_millis()
+                        );
+                    }
+                }
             }
             result.map_err(|message| InstallationFailure { message, manual: manual_failure.get(), recover_host: true, retry_ready: false })
         }).await.map_err(|_| {
@@ -1359,6 +1369,15 @@ fn classify_updater_message_chain(error: &(dyn std::error::Error + 'static)) -> 
         {
             return "http";
         }
+        if lower.contains("updater state")
+            || lower.contains("update transaction")
+            || lower.contains("rollback")
+            || lower.contains("superseded")
+            || lower.contains("no longer current")
+            || lower.contains("belongs to another")
+        {
+            return "state";
+        }
         if lower.contains("signature")
             || lower.contains("envelope")
             || lower.contains("manifest")
@@ -1369,15 +1388,6 @@ fn classify_updater_message_chain(error: &(dyn std::error::Error + 'static)) -> 
             || lower.contains("not an upgrade")
         {
             return "verify";
-        }
-        if lower.contains("updater state")
-            || lower.contains("update transaction")
-            || lower.contains("rollback")
-            || lower.contains("superseded")
-            || lower.contains("no longer current")
-            || lower.contains("belongs to another")
-        {
-            return "state";
         }
         current = cause.source();
     }
@@ -2642,6 +2652,10 @@ mod tests {
                 format!("another update transaction is in progress ({secret})"),
                 "state",
             ),
+            (
+                format!("prepared update was superseded by a newer verified release ({secret})"),
+                "state",
+            ),
             (format!("unexpected failure ({secret})"), "other"),
         ] {
             let error = TestError {
@@ -2657,12 +2671,27 @@ mod tests {
             assert!(!rendered.contains("https://"));
         }
 
+        // Code 5 is EIO on Unix and ERROR_ACCESS_DENIED on Windows (never TimedOut).
+        let non_timeout_io = std::io::Error::from_raw_os_error(5);
+        assert_ne!(non_timeout_io.kind(), std::io::ErrorKind::TimedOut);
         let io_wrapped = TestError {
             message: format!("update request failed: {secret}"),
-            source: Some(Box::new(std::io::Error::from_raw_os_error(110))),
+            source: Some(Box::new(non_timeout_io)),
         };
         let io_rendered = format_updater_error_diagnostic(&io_wrapped);
-        assert_eq!(io_rendered, "kind=http errno=110");
+        assert_eq!(io_rendered, "kind=http errno=5");
+
+        let timeout_wrapped = TestError {
+            message: format!("update request failed: {secret}"),
+            source: Some(Box::new(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out",
+            ))),
+        };
+        assert_eq!(
+            format_updater_error_diagnostic(&timeout_wrapped),
+            "kind=timeout"
+        );
 
         let install_diag = format_install_error_diagnostic(
             &maple_agent_updater::installer::InstallError::NotifyOnlyOs {

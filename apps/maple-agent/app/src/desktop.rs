@@ -1204,12 +1204,9 @@ impl MapleApp {
                 return;
             }
             self.restart_prompt_pending = true;
-            let target_version = self
-                .updater
-                .snapshot()
-                .version
-                .unwrap_or_else(|| "unknown".into());
-            let title = self.updater.snapshot().version.as_deref().map_or_else(
+            let snapshot_version = self.updater.snapshot().version;
+            let prompt_version = snapshot_version.as_deref().unwrap_or("unknown").to_owned();
+            let title = snapshot_version.as_deref().map_or_else(
                 || tr("update-confirmation-title"),
                 |version| {
                     tr_args(
@@ -1246,78 +1243,81 @@ impl MapleApp {
                         Err(_) => "closed",
                     };
                     log::info!(
-                        "update confirmation dismissed: version={target_version} reason={dismissal}"
+                        "update confirmation dismissed: version={prompt_version} reason={dismissal}"
                     );
                 }
-                let confirmed = match this.update(cx, |this, cx| {
+                let confirmed_version = match this.update(cx, |this, cx| {
                     if !accepted {
-                        return false;
+                        return None;
                     }
+                    let snapshot = this.updater.snapshot();
+                    let current_version = snapshot.version.as_deref().unwrap_or(&prompt_version);
                     if !this.store_ready {
                         log::warn!(
-                            "update restart rejected after confirmation: version={target_version} reason=store-not-ready"
+                            "update restart rejected after confirmation: version={current_version} reason=store-not-ready"
                         );
-                        return false;
+                        return None;
                     }
                     if this.backend.store_state() != maple_agent::store::StoreState::Open {
                         log::warn!(
-                            "update restart rejected after confirmation: version={target_version} reason=store-not-open"
+                            "update restart rejected after confirmation: version={current_version} reason=store-not-open"
                         );
-                        return false;
+                        return None;
                     }
-                    if this.updater.snapshot().state != crate::update::State::Ready {
+                    if snapshot.state != crate::update::State::Ready {
                         log::warn!(
-                            "update restart rejected after confirmation: version={target_version} reason=update-not-ready"
+                            "update restart rejected after confirmation: version={current_version} reason=update-not-ready"
                         );
-                        return false;
+                        return None;
                     }
                     if let Some(state) = cx.try_global::<DesktopLifecycle>()
                         && state.closing.replace(true)
                     {
                         log::warn!(
-                            "update restart rejected after confirmation: version={target_version} reason=app-closing"
+                            "update restart rejected after confirmation: version={current_version} reason=app-closing"
                         );
-                        return false;
+                        return None;
                     }
                     persist_window_state();
-                    true
+                    Some(current_version.to_owned())
                 }) {
-                    Ok(confirmed) => confirmed,
+                    Ok(confirmed_version) => confirmed_version,
                     Err(_) => {
                         if accepted {
                             log::warn!(
-                                "update restart rejected after confirmation: version={target_version} reason=app-dropped"
+                                "update restart rejected after confirmation: version={prompt_version} reason=app-dropped"
                             );
                         }
-                        false
+                        None
                     }
                 };
-                let installed = if confirmed {
+                let confirmed = confirmed_version.is_some();
+                let installed = if let Some(confirmed_version) = confirmed_version {
                     match backend
                         .spawn(async move { controller.install(install_backend).await })
                         .await
                     {
                         Ok(Ok(Some(path))) => {
                             log::info!(
-                                "update install committed; handoff to restart: version={target_version}"
+                                "update install committed; handoff to restart: version={confirmed_version}"
                             );
                             Some(path)
                         }
                         Ok(Ok(None)) => {
                             log::warn!(
-                                "update install ended without commit; cancelling quit: version={target_version} outcome=no-commit"
+                                "update install ended without commit; cancelling quit: version={confirmed_version} outcome=no-commit"
                             );
                             None
                         }
                         Ok(Err(_)) => {
                             log::warn!(
-                                "update install failed; cancelling quit: version={target_version} outcome=error"
+                                "update install failed; cancelling quit: version={confirmed_version} outcome=error"
                             );
                             None
                         }
                         Err(_) => {
                             log::warn!(
-                                "update install task failed to join; cancelling quit: version={target_version} outcome=join-error"
+                                "update install task failed to join; cancelling quit: version={confirmed_version} outcome=join-error"
                             );
                             None
                         }
