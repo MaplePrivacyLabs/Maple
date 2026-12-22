@@ -49,8 +49,8 @@ const signupCanonicalUrl = appUrl("/signup");
 
 function SignupPage() {
   useRouteMeta({
-    title: "Sign Up | Maple Research",
-    description: "Create a Maple Research account for your private AI workspace.",
+    title: "Sign Up | Maple Chat",
+    description: "Create a Maple Chat account for your private AI workspace.",
     canonicalUrl: signupCanonicalUrl
   });
 

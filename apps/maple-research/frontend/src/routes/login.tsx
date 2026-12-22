@@ -45,8 +45,8 @@ const loginCanonicalUrl = appUrl("/login");
 
 function LoginPage() {
   useRouteMeta({
-    title: "Log In | Maple Research",
-    description: "Log in to Maple Research, your private AI workspace.",
+    title: "Log In | Maple Chat",
+    description: "Log in to Maple Chat, your private AI workspace.",
     canonicalUrl: loginCanonicalUrl
   });
 

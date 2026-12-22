@@ -11,7 +11,7 @@ export function AppEntryPage() {
       <AuthCard className="text-center">
         <img src="/maple-research-icon.svg" alt="" className="mx-auto mb-4 h-14 w-14" />
         <h1 className="text-2xl font-semibold leading-tight text-[#221a18] dark:text-foreground">
-          Maple Research
+          Maple Chat
         </h1>
         <p className="mt-2 text-sm leading-6 text-[#6f625d] dark:text-muted-foreground">
           Log in or sign up to continue.
