@@ -433,24 +433,26 @@ impl ChatScreen {
                 // The same pieces in the same places as the row that takes
                 // over: the attachments in their own row, the text in a
                 // bubble under it, and no bubble without text.
+                // The bubble wears what the landed message's does, metal
+                // included, set into the frame so it stays put while a long
+                // message scrolls inside.
                 let bubble = (!preview.text.trim().is_empty()).then(|| {
-                    crate::ui::typography::chat_reading(div())
-                        .id("pending-send-body")
+                    transcript::user_bubble(div())
                         .debug_selector(|| "pending-send-body".to_string())
                         .max_w(gpui::relative(0.75))
-                        .max_h(px(180.))
-                        .overflow_y_scroll()
-                        // A long message scrolls inside its bubble; the
-                        // pane must not scroll the transcript as well.
-                        .on_scroll(|_, _, cx| cx.stop_propagation())
-                        .px_4()
-                        .py_2()
-                        .rounded(theme::RADIUS_MD)
-                        .bg(gpui::rgb(theme::bg_user_bubble()))
-                        .border_1()
-                        .border_color(gpui::rgb(theme::user_bubble_border()))
-                        .text_color(gpui::rgb(theme::text_primary()))
-                        .child(preview.text.clone())
+                        .child(
+                            crate::ui::typography::chat_reading(div())
+                                .id("pending-send-body")
+                                .max_h(px(180.))
+                                .overflow_y_scroll()
+                                // A long message scrolls inside its bubble;
+                                // the pane must not scroll the transcript as
+                                // well.
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
+                                .px_4()
+                                .py_2()
+                                .child(preview.text.clone()),
+                        )
                 });
                 let body = div()
                     .debug_selector(|| "pending-send-message".to_string())

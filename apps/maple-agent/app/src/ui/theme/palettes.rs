@@ -10,6 +10,7 @@
 //! bezel is drawn from its own surfaces, and its chart keeps the validated
 //! light or dark series with its own gridlines.
 
+use super::materials::{ENAMEL_MATERIAL, GILDED_MATERIAL, MECHA_MATERIAL, TITANIUM_MATERIAL};
 use super::{Appearance, ChartPalette, FinishMeta, PaletteId, Theme, ThemeColors};
 
 const LIGHT_CHART_SERIES: [u32; 5] = [0x2f7ed8, 0x1a9e7a, 0xe09b12, 0x7a5cc8, 0xd2578f];
@@ -55,6 +56,7 @@ pub(super) const GRAPHITE: Theme = Theme {
         bezel_bottom: 0x1b1b22,
         bezel_border: 0x434452,
     },
+    material: None,
     chart: GRAPHITE_CHART,
     colors: ThemeColors {
         bg_app: 0x18181c,
@@ -130,6 +132,7 @@ pub(super) const CLOUD: Theme = Theme {
         bezel_bottom: 0xe2e3ea,
         bezel_border: 0xd4d5de,
     },
+    material: None,
     chart: CLOUD_CHART,
     colors: ThemeColors {
         bg_app: 0xffffff,
@@ -207,6 +210,7 @@ pub(super) const MECHA: Theme = Theme {
         bezel_bottom: 0xcbd2dc,
         bezel_border: 0xb6bdcb,
     },
+    material: Some(&MECHA_MATERIAL),
     chart: ChartPalette {
         grid: 0xdce0e7,
         axis: 0xbec6d3,
@@ -287,6 +291,7 @@ pub(super) const CARBON: Theme = Theme {
         bezel_bottom: 0x000000,
         bezel_border: 0x4f4f53,
     },
+    material: None,
     chart: ChartPalette {
         grid: 0x2a2a2d,
         axis: 0x3a3a3e,
@@ -368,6 +373,7 @@ pub(super) const TITANIUM: Theme = Theme {
         bezel_bottom: 0xb4bcc3,
         bezel_border: 0xa3abb3,
     },
+    material: Some(&TITANIUM_MATERIAL),
     chart: ChartPalette {
         grid: 0xd4d9dd,
         axis: 0xb9c1c8,
@@ -449,6 +455,7 @@ pub(super) const DRACULA: Theme = Theme {
         bezel_bottom: 0x232433,
         bezel_border: 0x62548a,
     },
+    material: None,
     chart: ChartPalette {
         grid: 0x44475a,
         axis: 0x6272a4,
@@ -529,6 +536,7 @@ pub(super) const PATINA: Theme = Theme {
         bezel_bottom: 0x0d1412,
         bezel_border: 0x4f625b,
     },
+    material: None,
     chart: ChartPalette {
         grid: 0x2a3a34,
         axis: 0x3a4f47,
@@ -609,6 +617,7 @@ pub(super) const STEEL: Theme = Theme {
         bezel_bottom: 0x0e151c,
         bezel_border: 0x505f6e,
     },
+    material: None,
     chart: ChartPalette {
         grid: 0x2a3846,
         axis: 0x3a4b5e,
@@ -689,6 +698,7 @@ pub(super) const OLIVE: Theme = Theme {
         bezel_bottom: 0x121410,
         bezel_border: 0x5e644f,
     },
+    material: None,
     chart: ChartPalette {
         grid: 0x323827,
         axis: 0x434a37,
@@ -770,6 +780,7 @@ pub(super) const ENAMEL: Theme = Theme {
         bezel_bottom: 0x162955,
         bezel_border: 0x607aac,
     },
+    material: Some(&ENAMEL_MATERIAL),
     chart: ChartPalette {
         grid: 0x334977,
         axis: 0x49669a,
@@ -850,6 +861,7 @@ pub(super) const GILDED: Theme = Theme {
         bezel_bottom: 0x8a6c30,
         bezel_border: 0x5e4714,
     },
+    material: Some(&GILDED_MATERIAL),
     chart: ChartPalette {
         grid: 0x353022,
         axis: 0x4a3f2a,
