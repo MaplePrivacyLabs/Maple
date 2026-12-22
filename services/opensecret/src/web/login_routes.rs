@@ -1,21 +1,33 @@
 use crate::auth_sessions::{RevocationReason, SessionCategory};
 use crate::client_app::ClientApp;
 use crate::models::auth_sessions::{RevokeSessionOutcome, UserSessionIssuanceGuard};
+use crate::models::user_passkeys::UserPasskeyError;
+use crate::passkeys::{
+    backup_eligible_is_unchanged, canonical_public_key_bytes, credential_from_stored_passkey,
+    sign_count_is_monotonic, ChallengeStoreError, PendingLoginChallenge, PendingPasskeyChallenge,
+};
+use crate::seed_wrapping::{
+    compute_password_passkey_auth_binding, decrypt_seed_v1, passkey_credential_lookup_hash,
+    CredentialKind as SeedCredentialKind, PasswordPasskeyFacts, SEED_WRAP_VERSION_V1,
+};
 use crate::transport_v2::account::{AccountAuth, AccountDiagnostic};
 use crate::transport_v2::envelope::{Credential, CredentialKind};
 use crate::web::encryption_middleware::TransportSession;
 use crate::web::password_policy::validate_password;
-use crate::User;
 use crate::{
     db::DBError,
     email::{send_hello_email, send_verification_email},
-    jwt::{issue_durable_user_tokens, AuthContext, NewToken, TokenType, TRANSPORT_V2_USER_REFRESH},
+    jwt::{
+        issue_durable_user_tokens, issue_durable_user_tokens_with_passkey, AuthContext, AuthMethod,
+        NewToken, TokenType, TRANSPORT_V2_USER_REFRESH,
+    },
     models::email_verification::NewEmailVerification,
 };
 use crate::{
     web::encryption_middleware::{decrypt_request, encrypt_response, Decrypted},
     Error,
 };
+use crate::{AccountPasskeyState, User};
 use crate::{ApiError, AppState};
 use axum::{
     body::{Body, HttpBody},
@@ -29,11 +41,13 @@ use axum::{
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use tokio::spawn;
 use tracing::{error, info};
 use uuid::Uuid;
+use webauthn_rs_core::proto::{PublicKeyCredential, PublicKeyCredentialRequestOptions};
 
 #[derive(Deserialize, Clone)]
 pub struct PasswordResetRequestPayload {
@@ -147,6 +161,20 @@ pub fn router(app_state: Arc<AppState>) -> Router<()> {
             )),
         )
         .route(
+            "/login/v2",
+            post(login_v2).layer(from_fn_with_state(
+                app_state.clone(),
+                decrypt_request::<Credentials>,
+            )),
+        )
+        .route(
+            "/login/v2/passkey/finish",
+            post(login_v2_passkey_finish).layer(from_fn_with_state(
+                app_state.clone(),
+                decrypt_request::<PasskeyLoginFinishRequest>,
+            )),
+        )
+        .route(
             "/register",
             post(register).layer(from_fn_with_state(
                 app_state.clone(),
@@ -212,6 +240,28 @@ pub struct AuthResponse {
     pub email: Option<String>,
     pub access_token: String,
     pub refresh_token: String,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum LoginV2Response {
+    Authenticated {
+        id: Uuid,
+        email: Option<String>,
+        access_token: String,
+        refresh_token: String,
+    },
+    PasskeyRequired {
+        challenge_id: String,
+        public_key_options: PublicKeyCredentialRequestOptions,
+    },
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyLoginFinishRequest {
+    pub challenge_id: String,
+    pub credential: PublicKeyCredential,
 }
 
 #[derive(Clone)]
@@ -434,6 +484,10 @@ async fn login_internal(
             error!("Invalid password attempt");
             Err(ApiError::InvalidUsernameOrPassword)
         }
+        Err(Error::Passkey2faRequired) => {
+            reservation.release();
+            Err(ApiError::Passkey2faRequired)
+        }
         Err(Error::PasswordHashBusy) => {
             reservation.release();
             Err(ApiError::ServiceUnavailable)
@@ -444,6 +498,424 @@ async fn login_internal(
             Err(ApiError::InternalServerError)
         }
     }
+}
+
+pub async fn login_v2(
+    account: AccountDiagnostic,
+    State(data): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Decrypted(creds): Decrypted<Credentials>,
+    Extension(session_id): Extension<TransportSession>,
+) -> Result<Response, ApiError> {
+    let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
+    let response = login_v2_internal(data.clone(), creds, client_app, &session_id, account).await?;
+    encrypt_response(&data, &session_id, &response).await
+}
+
+async fn login_v2_internal(
+    data: Arc<AppState>,
+    creds: Credentials,
+    client_app: Option<String>,
+    session_id: &TransportSession,
+    account: AccountDiagnostic,
+) -> Result<LoginV2Response, ApiError> {
+    let project = data
+        .get_org_project_by_client_id(creds.client_id)
+        .map_err(|_| ApiError::BadRequest)?;
+
+    let login_key = match (&creds.email, &creds.id) {
+        (Some(raw_email), _) => {
+            let normalized = raw_email.trim().to_ascii_lowercase();
+            crate::web::rate_limit::Key::project_email(project.id, &normalized)
+        }
+        (None, Some(id)) => {
+            crate::web::rate_limit::Key::scoped(*id, &[b"guest-login", &project.id.to_be_bytes()])
+        }
+        (None, None) => {
+            error!("Neither email nor ID provided for login/v2");
+            return Err(ApiError::InvalidUsernameOrPassword);
+        }
+    };
+    let reservation = data.rate_limits.login_attempt.reserve(login_key)?;
+
+    async fn dummy_reject(
+        password: String,
+        reservation: crate::web::rate_limit::AdmissionReservation<'_>,
+    ) -> Result<LoginV2Response, ApiError> {
+        match crate::verify_dummy_password(password).await {
+            Ok(()) => Err(ApiError::InvalidUsernameOrPassword),
+            Err(Error::PasswordHashBusy) => {
+                reservation.release();
+                Err(ApiError::ServiceUnavailable)
+            }
+            Err(e) => {
+                error!("Error running dummy password verification: {:?}", e);
+                reservation.release();
+                Err(ApiError::InternalServerError)
+            }
+        }
+    }
+
+    let user = match (&creds.email, &creds.id) {
+        (Some(raw_email), _) => match data.db.get_user_by_email(raw_email.clone(), project.id) {
+            Ok(user) => user,
+            Err(DBError::UserNotFound) => {
+                let trimmed = raw_email.trim();
+                if trimmed != raw_email.as_str() {
+                    match data.db.get_user_by_email(trimmed.to_string(), project.id) {
+                        Ok(user) => user,
+                        Err(DBError::UserNotFound) => {
+                            return dummy_reject(creds.password, reservation).await;
+                        }
+                        Err(e) => {
+                            reservation.release();
+                            error!("Error fetching user by email: {:?}", e);
+                            return Err(ApiError::InternalServerError);
+                        }
+                    }
+                } else {
+                    return dummy_reject(creds.password, reservation).await;
+                }
+            }
+            Err(e) => {
+                reservation.release();
+                error!("Error fetching user by email: {:?}", e);
+                return Err(ApiError::InternalServerError);
+            }
+        },
+        (None, Some(id)) => match data.db.get_user_by_uuid(*id) {
+            Ok(user) => {
+                if !user.is_guest() || user.project_id != project.id {
+                    return dummy_reject(creds.password, reservation).await;
+                }
+                user
+            }
+            Err(DBError::UserNotFound) => {
+                return dummy_reject(creds.password, reservation).await;
+            }
+            Err(e) => {
+                reservation.release();
+                error!("Error fetching user by ID: {:?}", e);
+                return Err(ApiError::InternalServerError);
+            }
+        },
+        (None, None) => unreachable!("checked before reserving login_attempt"),
+    };
+
+    if user.password_enc.is_none() {
+        return dummy_reject(creds.password, reservation).await;
+    }
+
+    let snapshot = match data.verify_user_password(&user, creds.password).await {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => return Err(ApiError::InvalidUsernameOrPassword),
+        Err(Error::PasswordHashBusy) => {
+            reservation.release();
+            return Err(ApiError::ServiceUnavailable);
+        }
+        Err(e) => {
+            reservation.release();
+            error!("Error verifying password on login/v2: {:?}", e);
+            return Err(ApiError::InternalServerError);
+        }
+    };
+
+    let passkey_state = match data.inspect_account_passkey_state(&user) {
+        Ok(state) => state,
+        Err(e) => {
+            reservation.release();
+            error!("Passkey state integrity error on login/v2: {:?}", e);
+            return Err(ApiError::InternalServerError);
+        }
+    };
+
+    match passkey_state {
+        AccountPasskeyState::Disabled => {
+            let auth_context = match data.password_auth_context_for_user(&user, &snapshot.verifier)
+            {
+                Ok(context) => context,
+                Err(e) => {
+                    reservation.release();
+                    error!("Failed to build password auth context: {:?}", e);
+                    return Err(ApiError::InternalServerError);
+                }
+            };
+            if let Err(e) = data.verify_seed_wrap_for_auth_context(&user, &auth_context) {
+                reservation.release();
+                error!(
+                    "Password seed wrap verification failed on login/v2: {:?}",
+                    e
+                );
+                return Err(ApiError::InternalServerError);
+            }
+            reservation.release();
+            let (_sid, access_token, refresh_token) = issue_durable_user_tokens(
+                &user,
+                &auth_context,
+                &data,
+                client_app,
+                UserSessionIssuanceGuard::None,
+            )?;
+            account.authenticated(&user, AccountAuth::Password);
+            Ok(LoginV2Response::Authenticated {
+                id: user.get_id(),
+                email: user.get_email().map(|s| s.to_string()),
+                access_token: access_token.token,
+                refresh_token: refresh_token.token,
+            })
+        }
+        AccountPasskeyState::Enabled { passkeys } => {
+            reservation.release();
+            let webauthn = data.webauthn().ok_or(ApiError::ServiceUnavailable)?;
+
+            let mut credentials = Vec::with_capacity(passkeys.len());
+            let mut verified_public_keys = HashMap::with_capacity(passkeys.len());
+            for passkey in &passkeys {
+                let credential = credential_from_stored_passkey(passkey, webauthn.rp_id())
+                    .map_err(|_| {
+                        error!("Stored passkey metadata failed validation on login/v2");
+                        ApiError::InternalServerError
+                    })?;
+                let canonical_key = canonical_public_key_bytes(&credential.cred).map_err(|_| {
+                    error!("Failed to canonicalize stored passkey public key");
+                    ApiError::InternalServerError
+                })?;
+                verified_public_keys.insert(credential.cred_id.clone(), canonical_key);
+                credentials.push(credential);
+            }
+
+            let (public_key_options, authentication_state) =
+                webauthn.start_authentication(credentials).map_err(|e| {
+                    error!("Failed to start WebAuthn login challenge: {:?}", e);
+                    ApiError::InternalServerError
+                })?;
+
+            let challenge_id = data
+                .passkey_challenges()
+                .insert(
+                    session_id.session_id(),
+                    PendingPasskeyChallenge::Login(Box::new(PendingLoginChallenge {
+                        user_id: user.uuid,
+                        project_id: user.project_id,
+                        verified_password_verifier: snapshot.verifier,
+                        expected_password_enc: snapshot.password_enc,
+                        authentication_state,
+                        verified_public_keys,
+                    })),
+                )
+                .map_err(|err| match err {
+                    ChallengeStoreError::UserCapacityReached
+                    | ChallengeStoreError::GlobalCapacityReached => ApiError::TooManyRequests,
+                    ChallengeStoreError::LockPoisoned => ApiError::InternalServerError,
+                })?;
+
+            Ok(LoginV2Response::PasskeyRequired {
+                challenge_id,
+                public_key_options,
+            })
+        }
+    }
+}
+
+pub async fn login_v2_passkey_finish(
+    account: AccountDiagnostic,
+    State(data): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Decrypted(request): Decrypted<PasskeyLoginFinishRequest>,
+    Extension(session_id): Extension<TransportSession>,
+) -> Result<Response, ApiError> {
+    let webauthn = data.webauthn().ok_or(ApiError::ServiceUnavailable)?;
+
+    data.rate_limits
+        .passkey_assertion
+        .check(crate::web::rate_limit::Key::transport_session(
+            session_id.session_id(),
+        ))?;
+
+    let pending = data
+        .passkey_challenges()
+        .consume_login(&request.challenge_id, session_id.session_id())
+        .ok_or(ApiError::Unauthorized)?;
+
+    let account_reservation = data
+        .rate_limits
+        .passkey_assertion
+        .reserve(crate::web::rate_limit::Key::account(pending.user_id))?;
+
+    let auth_result = webauthn
+        .finish_authentication(&request.credential, &pending.authentication_state)
+        .map_err(|_| ApiError::Unauthorized)?;
+
+    if let Some(user_handle) = request.credential.response.user_handle.as_deref() {
+        if !user_handle.is_empty() && user_handle != pending.user_id.as_bytes() {
+            return Err(ApiError::Unauthorized);
+        }
+    }
+
+    let verified_canonical_public_key = pending
+        .verified_public_keys
+        .get(auth_result.cred_id())
+        .ok_or(ApiError::Unauthorized)?;
+
+    let user = match data.db.get_user_by_uuid(pending.user_id) {
+        Ok(user) => user,
+        Err(DBError::UserNotFound) => return Err(ApiError::Unauthorized),
+        Err(other) => {
+            account_reservation.release();
+            error!(
+                "Failed to load account on passkey login finish: {:?}",
+                other
+            );
+            return Err(ApiError::InternalServerError);
+        }
+    };
+
+    if user.project_id != pending.project_id
+        || user.password_enc.as_deref() != Some(pending.expected_password_enc.as_slice())
+    {
+        return Err(ApiError::Unauthorized);
+    }
+
+    let passkeys = match data.inspect_account_passkey_state(&user) {
+        Ok(AccountPasskeyState::Enabled { passkeys }) => passkeys,
+        Ok(AccountPasskeyState::Disabled) => return Err(ApiError::Unauthorized),
+        Err(e) => {
+            account_reservation.release();
+            error!(
+                "Passkey state integrity error on passkey login finish: {:?}",
+                e
+            );
+            return Err(ApiError::InternalServerError);
+        }
+    };
+
+    let matched_passkey = passkeys
+        .iter()
+        .find(|pk| {
+            pk.credential_id.as_slice() == auth_result.cred_id().as_slice()
+                && pk.rp_id == webauthn.rp_id()
+        })
+        .ok_or(ApiError::Unauthorized)?;
+
+    if matched_passkey.public_key_data != *verified_canonical_public_key {
+        return Err(ApiError::Unauthorized);
+    }
+
+    let stored_sign_count =
+        u32::try_from(matched_passkey.sign_count).map_err(|_| ApiError::InternalServerError)?;
+    if !sign_count_is_monotonic(stored_sign_count, auth_result.counter())
+        || !backup_eligible_is_unchanged(
+            matched_passkey.backup_eligible,
+            auth_result.backup_eligible(),
+        )
+    {
+        return Err(ApiError::Unauthorized);
+    }
+
+    let (login_identifier_kind, normalized_login_identifier) =
+        AppState::password_login_identifier_for_user(&user);
+    let facts = PasswordPasskeyFacts {
+        login_identifier_kind,
+        normalized_login_identifier: &normalized_login_identifier,
+        decrypted_password_verifier: &pending.verified_password_verifier,
+        rp_id: webauthn.rp_id(),
+        credential_id: auth_result.cred_id(),
+        canonical_public_key: verified_canonical_public_key,
+    };
+
+    let auth_binding = compute_password_passkey_auth_binding(
+        &data.enclave_key,
+        user.project_id,
+        user.uuid,
+        &facts,
+    )
+    .map_err(|_| ApiError::InternalServerError)?;
+    let lookup_hash = passkey_credential_lookup_hash(
+        &data.enclave_key,
+        user.project_id,
+        user.uuid,
+        webauthn.rp_id(),
+        auth_result.cred_id(),
+    )
+    .map_err(|_| ApiError::InternalServerError)?;
+
+    let seed_wrap = match data.db.get_user_seed_wrapping_by_credential(
+        user.uuid,
+        SeedCredentialKind::PasswordPasskey.as_str(),
+        lookup_hash.as_bytes(),
+        SEED_WRAP_VERSION_V1,
+    ) {
+        Ok(Some(wrap)) => wrap,
+        Ok(None) => return Err(ApiError::Unauthorized),
+        Err(e) => {
+            account_reservation.release();
+            error!("Failed to load password_passkey wrap: {:?}", e);
+            return Err(ApiError::InternalServerError);
+        }
+    };
+
+    // Unwrap and authenticate the composite seed wrap BEFORE mutating any
+    // passkey usage metadata (sign_count, backup_state, last_used_at).
+    let _verified_seed = zeroize::Zeroizing::new(
+        decrypt_seed_v1(
+            &data.enclave_key,
+            &seed_wrap.seed_enc,
+            user.uuid,
+            user.project_id,
+            SeedCredentialKind::PasswordPasskey,
+            &auth_binding,
+        )
+        .map_err(|_| ApiError::Unauthorized)?,
+    );
+
+    if let Err(err) = data.db.record_user_passkey_authentication(
+        user.uuid,
+        matched_passkey.id,
+        auth_result.counter(),
+        auth_result.backup_eligible(),
+        auth_result.backup_state(),
+    ) {
+        return Err(match err {
+            DBError::UserPasskeyError(
+                UserPasskeyError::SignCountNotMonotonic
+                | UserPasskeyError::BackupEligibleChanged
+                | UserPasskeyError::NotFound,
+            ) => ApiError::Unauthorized,
+            other => {
+                account_reservation.release();
+                error!(
+                    "Failed to record passkey authentication metadata: {:?}",
+                    other
+                );
+                ApiError::InternalServerError
+            }
+        });
+    }
+
+    let auth_context = AuthContext::new(
+        AuthMethod::PasswordPasskey,
+        user.project_id,
+        *auth_binding.as_bytes(),
+    );
+    let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
+    let (_sid, access_token, refresh_token) = issue_durable_user_tokens_with_passkey(
+        &user,
+        &auth_context,
+        &data,
+        client_app,
+        UserSessionIssuanceGuard::None,
+        Some(matched_passkey.id),
+    )?;
+
+    account_reservation.release();
+    account.authenticated(&user, AccountAuth::PasswordPasskey);
+    let auth_response = AuthResponse {
+        id: user.get_id(),
+        email: user.get_email().map(|s| s.to_string()),
+        access_token: access_token.token,
+        refresh_token: refresh_token.token,
+    };
+    encrypt_response(&data, &session_id, &auth_response).await
 }
 
 pub async fn logout(

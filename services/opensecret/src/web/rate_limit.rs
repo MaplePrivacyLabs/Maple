@@ -95,6 +95,25 @@ const PASSWORD_STEPUP_POLICY: Policy = Policy {
     evict_unblocked_on_full: false,
 };
 
+const PASSKEY_CHALLENGE_POLICY: Policy = Policy {
+    limit: 20,
+    window: Duration::from_secs(15 * 60),
+    cooldown: None,
+    max_keys: DEFAULT_MAX_KEYS,
+    evict_unblocked_on_full: true,
+};
+
+const PASSKEY_ASSERTION_POLICY: Policy = Policy {
+    limit: 20,
+    window: Duration::from_secs(15 * 60),
+    cooldown: None,
+    // Keyed by transport session before authentication (like
+    // LOGIN_ATTEMPT_POLICY), so the table must absorb unauthenticated key
+    // sprawl, not just signed-in callers.
+    max_keys: PASSWORD_RESET_MAX_KEYS,
+    evict_unblocked_on_full: true,
+};
+
 const ACCOUNT_DELETION_CONFIRM_POLICY: Policy = Policy {
     limit: 10,
     window: Duration::from_secs(60 * 60),
@@ -485,6 +504,10 @@ pub(crate) struct RateLimits {
     pub(crate) login_attempt: Arc<Limiter>,
     /// Failed current-password step-up attempts (`change_password`, recovery management).
     pub(crate) password_stepup: Arc<Limiter>,
+    /// Passkey ceremony challenge issuance (`/protected/passkeys/register/start`).
+    pub(crate) passkey_challenge: Arc<Limiter>,
+    /// Passkey assertion/registration finish attempts per transport session or account.
+    pub(crate) passkey_assertion: Arc<Limiter>,
     /// Authenticated verification-email resend budget per account.
     pub(crate) verification_email: Arc<Limiter>,
     /// Authenticated account-deletion email request budget per account.
@@ -596,6 +619,14 @@ impl RateLimits {
             register_email: per_hour("register_email", 10, 50_000),
             login_attempt: Arc::new(Limiter::new("login_attempt", LOGIN_ATTEMPT_POLICY)),
             password_stepup: Arc::new(Limiter::new("password_stepup", PASSWORD_STEPUP_POLICY)),
+            passkey_challenge: Arc::new(Limiter::new(
+                "passkey_challenge",
+                PASSKEY_CHALLENGE_POLICY,
+            )),
+            passkey_assertion: Arc::new(Limiter::new(
+                "passkey_assertion",
+                PASSKEY_ASSERTION_POLICY,
+            )),
             verification_email: per_hour("verification_email", 5, DEFAULT_MAX_KEYS),
             account_deletion_request: per_hour("account_deletion_request", 5, DEFAULT_MAX_KEYS),
             account_deletion_confirm: Arc::new(Limiter::new(

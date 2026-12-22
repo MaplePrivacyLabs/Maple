@@ -28,11 +28,7 @@ const SEED_WRAP_DOMAIN: &str = "os.seed-wrap.v1";
 const RECOVERY_LOOKUP_DOMAIN: &str = "os.recovery-lookup.v1";
 const RECOVERY_AUTH_BINDING_DOMAIN: &str = "os.recovery-auth-binding.v1";
 
-// Composite password_passkey wraps: sealed and verified by the passkey
-// enrollment/login routes that land in the follow-up tickets.
-#[allow(dead_code)]
 const PASSWORD_PASSKEY_LOOKUP_DOMAIN: &str = "os.password-passkey-lookup.v1";
-#[allow(dead_code)]
 const PASSWORD_PASSKEY_AUTH_BINDING_DOMAIN: &str = "os.password-passkey-auth-binding.v1";
 
 pub const SEED_WRAP_VERSION_V1: i16 = 1;
@@ -312,7 +308,6 @@ pub fn verify_recovery_seed_wrapping(
 /// Verified facts a composite `password_passkey` wrap commits to (decision
 /// D-001): the step-1 password snapshot plus the step-2 verified passkey
 /// public key.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PasswordPasskeyFacts<'a> {
     pub login_identifier_kind: PasswordLoginIdentifierKind,
@@ -326,7 +321,6 @@ pub struct PasswordPasskeyFacts<'a> {
 
 /// Domain-separated lookup key for one passkey's `password_passkey` wrap so
 /// multiple passkeys coexist per account and `DELETE` targets one exact wrap.
-#[allow(dead_code)]
 pub fn passkey_credential_lookup_hash(
     root_key: &[u8],
     project_id: i32,
@@ -348,7 +342,6 @@ pub fn passkey_credential_lookup_hash(
     )?))
 }
 
-#[allow(dead_code)]
 pub fn compute_password_passkey_auth_binding(
     root_key: &[u8],
     project_id: i32,
@@ -373,7 +366,6 @@ pub fn compute_password_passkey_auth_binding(
     )?))
 }
 
-#[allow(dead_code)]
 pub fn new_password_passkey_seed_wrapping(
     root_key: &[u8],
     user: &User,
@@ -412,7 +404,6 @@ pub fn new_password_passkey_seed_wrapping(
     Ok(wrapping)
 }
 
-#[allow(dead_code)]
 pub fn verify_password_passkey_seed_wrapping(
     root_key: &[u8],
     user: &User,
