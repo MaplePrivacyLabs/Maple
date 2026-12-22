@@ -1395,7 +1395,7 @@ settings-integration-maple-description 6df220f8f6df34ba
 settings-integration-version d94dbeea131c72f3
 settings-keywords-about 274f84d0aa5023f9
 settings-keywords-account 291c31da702e369d
-settings-keywords-appearance 764b9d25e7b9f2ca
+settings-keywords-appearance b88aad03073e0eea
 settings-keywords-apps cf504915b2ac1282
 settings-keywords-billing 2f018149058b669c
 settings-keywords-developer 136446487145060e
@@ -2189,6 +2189,7 @@ settings-steer-active-run-messages-description 0bf4d597e6510b9d
 settings-text-size aa4d8e4805ea9511
 settings-text-size-description 5cd2782d7f3991c4
 settings-theme-label-carbon 1b98f4bc37cafc2d
+settings-theme-label-christmas d5acb0e7936763b1
 settings-theme-label-dark 2e9c6392acfae743
 settings-theme-label-dracula a1d683e6bec14bd1
 settings-theme-label-enamel d03ccb6a7f5d5927

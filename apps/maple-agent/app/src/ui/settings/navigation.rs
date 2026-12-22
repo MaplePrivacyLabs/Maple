@@ -2688,9 +2688,9 @@ mod tests {
             settings.update(app, |this, cx| {
                 this.application_vim.region = SettingsRegion::Pane;
                 this.application_vim.target = Some(SettingsTarget::Appearance(
-                    AppearanceTarget::Theme(Preference::Gilded),
+                    AppearanceTarget::Theme(Preference::Christmas),
                 ));
-                window.focus(&this.theme_card_focus[7], cx);
+                window.focus(&this.theme_card_focus[8], cx);
                 this.choose_mode(Mode::Light, cx);
             })
         });
@@ -2706,7 +2706,7 @@ mod tests {
                     !this
                         .visible_application_targets()
                         .contains(&SettingsTarget::Appearance(AppearanceTarget::Theme(
-                            Preference::Gilded
+                            Preference::Christmas
                         )))
                 );
             })

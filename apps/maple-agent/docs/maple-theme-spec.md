@@ -228,9 +228,10 @@ appearance, including when the device changes while Settings is open.
 
 - Light offers Cloud (default), Mecha and Titanium.
 - Dark offers Graphite (default), Carbon, Dracula, Patina, Steel, Olive,
-  Enamel and Gilded.
+  Enamel, Gilded and Christmas.
 
-All themes are available on every plan.
+All themes are available year-round on every plan. Christmas adds bells
+to the sidebar and a sealed letter to New Task.
 
 Settings has no accent choice; each finish comes with its own. Carbon and
 Steel draw Maple orange bright with an ink label (`#F67D57`), and Titanium's
