@@ -1,0 +1,19 @@
+[package]
+# Named and versioned as the crates.io package it replaces for the pinned CUA
+# driver, through `[patch.crates-io]` in the workspace manifest.
+name = "rquickjs"
+description = "The rquickjs 0.14 API CUA uses, on the patched rquickjs-core 0.15"
+version = "0.14.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = ["rquickjs-core/std"]
+
+[dependencies]
+rquickjs-core = { version = "0.15.0", default-features = false }
