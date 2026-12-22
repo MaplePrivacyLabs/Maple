@@ -228,6 +228,7 @@ pub struct CustomClaims {
 pub enum AuthMethod {
     Password,
     OAuth,
+    PasswordPasskey,
 }
 
 impl AuthMethod {
@@ -235,6 +236,7 @@ impl AuthMethod {
         match self {
             AuthMethod::Password => "password",
             AuthMethod::OAuth => "oauth",
+            AuthMethod::PasswordPasskey => "password_passkey",
         }
     }
 
@@ -242,6 +244,7 @@ impl AuthMethod {
         match value {
             "password" => Ok(AuthMethod::Password),
             "oauth" => Ok(AuthMethod::OAuth),
+            "password_passkey" => Ok(AuthMethod::PasswordPasskey),
             _ => Err(ApiError::InvalidJwt),
         }
     }
@@ -2045,6 +2048,33 @@ mod tests {
             claims.auth_binding.as_deref(),
             Some(expected_binding.as_str())
         );
+    }
+
+    #[test]
+    fn password_passkey_auth_method_round_trips_through_custom_claims() {
+        let auth_context = AuthContext::new(AuthMethod::PasswordPasskey, 7, [9u8; 32]);
+        let mut claims = CustomClaims {
+            sub: Uuid::nil().to_string(),
+            aud: Some(TRANSPORT_V2_USER_ACCESS.to_string()),
+            azp: None,
+            role: None,
+            token_format: None,
+            auth_method: None,
+            project_id: None,
+            auth_binding: None,
+            session_id: None,
+            token_id: None,
+            category: None,
+            host_public_key: None,
+            proof_algorithm: None,
+        };
+
+        auth_context.apply_to_claims(&mut claims);
+        assert_eq!(claims.auth_method.as_deref(), Some("password_passkey"));
+
+        let parsed = AuthContext::from_claims(&claims).unwrap();
+        assert_eq!(parsed.method, AuthMethod::PasswordPasskey);
+        assert_eq!(parsed, auth_context);
     }
 
     #[test]

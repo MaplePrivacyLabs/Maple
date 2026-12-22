@@ -85,6 +85,9 @@ pub enum RevocationReason {
     PasswordChanged,
     RefreshReuseDetected,
     SessionLimitEvicted,
+    PasskeyEnrolled,
+    PasskeyRemoved,
+    PasskeyRecovered,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +117,11 @@ pub struct AuthSessionRecord {
     pub device_name: Option<String>,
     #[serde(default)]
     pub client_app: Option<String>,
+    /// The `user_passkeys.id` this durable session authenticated with. Only
+    /// set for `AuthMethod::PasswordPasskey` sessions; `None` on every
+    /// pre-passkey record.
+    #[serde(default)]
+    pub passkey_id: Option<Uuid>,
 }
 
 impl AuthSessionRecord {
@@ -414,6 +422,7 @@ pub fn new_user_session_record(
         revocation_reason: None,
         device_name: None,
         client_app: sanitize_client_app(client_app.as_deref()),
+        passkey_id: None,
     }
 }
 
@@ -450,6 +459,7 @@ pub fn new_managed_host_session_record(
         revocation_reason: None,
         device_name,
         client_app: Some(SessionCategory::ManagedWorkHost.as_str().to_owned()),
+        passkey_id: None,
     }
 }
 
@@ -675,5 +685,63 @@ mod tests {
         assert_eq!(opened.client_app, None);
         assert_eq!(opened.previous_refresh_jti, None);
         assert_eq!(opened.previous_refresh_grace_until, None);
+        assert_eq!(opened.passkey_id, None);
+    }
+
+    #[test]
+    fn aead_session_record_round_trips_passkey_id_and_passkey_revocation_reasons() {
+        let root = [0x42u8; 32];
+        let sid = Uuid::from_u128(41);
+        let user_id = Uuid::from_u128(42);
+        let passkey_id = Uuid::from_u128(77);
+        let mut record = new_user_session_record(
+            sid,
+            user_id,
+            7,
+            "local".into(),
+            Uuid::from_u128(43),
+            90 * 24 * 60 * 60,
+            None,
+        );
+        record.passkey_id = Some(passkey_id);
+        record.revoked_at = Some(1_700_000_100);
+        record.revocation_reason = Some(RevocationReason::PasskeyEnrolled);
+
+        let binding = SessionBinding {
+            session_id: sid,
+            user_id,
+            project_id: 7,
+            deployment: "local",
+            category: SessionCategory::User,
+        };
+        let ciphertext = binding.seal(&root, &record).unwrap();
+        let opened = binding.open(&root, &ciphertext).unwrap();
+        assert_eq!(opened.passkey_id, Some(passkey_id));
+        assert_eq!(
+            opened.revocation_reason,
+            Some(RevocationReason::PasskeyEnrolled)
+        );
+
+        for reason in [
+            RevocationReason::PasskeyEnrolled,
+            RevocationReason::PasskeyRemoved,
+            RevocationReason::PasskeyRecovered,
+        ] {
+            let json = serde_json::to_string(&reason).unwrap();
+            let parsed: RevocationReason = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, reason);
+        }
+        assert_eq!(
+            serde_json::to_string(&RevocationReason::PasskeyEnrolled).unwrap(),
+            "\"passkey_enrolled\""
+        );
+        assert_eq!(
+            serde_json::to_string(&RevocationReason::PasskeyRemoved).unwrap(),
+            "\"passkey_removed\""
+        );
+        assert_eq!(
+            serde_json::to_string(&RevocationReason::PasskeyRecovered).unwrap(),
+            "\"passkey_recovered\""
+        );
     }
 }

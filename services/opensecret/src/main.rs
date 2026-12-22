@@ -121,6 +121,7 @@ mod model_config;
 mod models;
 mod oauth;
 mod os_flags;
+mod passkeys;
 #[cfg(test)]
 mod password_policy_route_tests;
 mod private_key;
@@ -1108,6 +1109,9 @@ pub struct AppState {
     kagi_client: Option<Arc<crate::kagi::KagiClient>>,
     exa_client: Option<Arc<crate::exa::ExaClient>>,
     remote_relay_token: Option<zeroize::Zeroizing<String>>,
+    /// Pinned `webauthn-rs-core` verifier derived from `app_mode`. `None`
+    /// fails closed: every passkey operation must be rejected.
+    webauthn: Option<passkeys::WebAuthnConfig>,
 }
 
 #[derive(Clone, Default)]
@@ -1577,7 +1581,32 @@ impl AppStateBuilder {
             })?,
         );
 
-        Ok(AppState {
+        let webauthn = match passkeys::WebAuthnConfig::from_app_mode(
+            &app_mode,
+            optional_env("WEBAUTHN_ALLOWED_ORIGINS").as_deref(),
+        ) {
+            Ok(config) => {
+                tracing::info!(
+                    rp_id = %config.rp_id(),
+                    allowed_origins = config.allowed_origins().len(),
+                    "WebAuthn passkey verification enabled"
+                );
+                Some(config)
+            }
+            Err(error) => {
+                // No separate "disabled" info line here: this warn is the
+                // single source, and it carries the actual reason (unsupported
+                // app mode vs rejected WEBAUTHN_ALLOWED_ORIGINS).
+                tracing::warn!(
+                    error = %error,
+                    app_mode = %app_mode,
+                    "WebAuthn disabled; passkey operations will be rejected"
+                );
+                None
+            }
+        };
+
+        let app_state = AppState {
             hosted: hosted::MapleProject::resolve(&app_mode, db.as_ref())?,
             hosted_oauth: None,
             app_mode,
@@ -1601,7 +1630,9 @@ impl AppStateBuilder {
             kagi_client,
             exa_client,
             remote_relay_token: self.remote_relay_token,
-        })
+            webauthn,
+        };
+        Ok(app_state)
     }
 }
 
@@ -1662,6 +1693,13 @@ pub(crate) fn normalize_signup_email(raw: &str) -> Result<String, Error> {
 impl AppState {
     pub(crate) fn maple_dp_rank_hmac_key(&self) -> &[u8; 32] {
         &self.maple_dp_rank_hmac_key
+    }
+
+    /// WebAuthn verifier for the running app mode. `None` fails closed:
+    /// callers must reject every passkey operation when it is absent.
+    #[allow(dead_code)] // Consumed by the passkey routes in ticket 002.
+    pub(crate) fn webauthn(&self) -> Option<&passkeys::WebAuthnConfig> {
+        self.webauthn.as_ref()
     }
 
     pub fn os_flags(&self) -> Option<&os_flags::OsFlagsClient> {
@@ -1802,6 +1840,7 @@ impl AppState {
         let credential_kind = match auth_context.method {
             AuthMethod::Password => CredentialKind::Password,
             AuthMethod::OAuth => CredentialKind::OAuth,
+            AuthMethod::PasswordPasskey => CredentialKind::PasswordPasskey,
         };
         let auth_binding = AuthBinding::from_bytes(auth_context.auth_binding);
         let candidates = self

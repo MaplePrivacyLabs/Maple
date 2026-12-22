@@ -52,6 +52,7 @@ use crate::models::responses::{
 use crate::models::schema::users;
 use crate::models::token_usage::{NewTokenUsage, TokenUsage, TokenUsageError};
 use crate::models::user_api_keys::{NewUserApiKey, UserApiKey, UserApiKeyError};
+use crate::models::user_passkeys::{NewUserPasskey, UserPasskey, UserPasskeyError};
 use crate::models::user_seed_wrappings::{
     NewUserSeedWrapping, UserSeedWrapping, UserSeedWrappingError,
 };
@@ -151,6 +152,8 @@ pub enum DBError {
     CompactionError(#[from] CompactionError),
     #[error("User seed wrapping error: {0}")]
     UserSeedWrappingError(#[from] UserSeedWrappingError),
+    #[error("User passkey error: {0}")]
+    UserPasskeyError(#[from] UserPasskeyError),
     #[error("App data migration error: {0}")]
     AppDataMigrationError(#[from] AppDataMigrationError),
     #[error("Credential state changed during update")]
@@ -326,6 +329,29 @@ pub trait DBConnection {
         user_id: Uuid,
         credential_kind: &str,
     ) -> Result<usize, DBError>;
+    fn create_user_passkey(&self, new_passkey: NewUserPasskey) -> Result<UserPasskey, DBError>;
+    fn get_user_passkeys_for_user(&self, user_id: Uuid) -> Result<Vec<UserPasskey>, DBError>;
+    fn get_user_passkey_by_id(
+        &self,
+        user_id: Uuid,
+        passkey_id: Uuid,
+    ) -> Result<Option<UserPasskey>, DBError>;
+    fn count_user_passkeys_for_user(&self, user_id: Uuid) -> Result<i64, DBError>;
+    fn update_user_passkey_label(
+        &self,
+        user_id: Uuid,
+        passkey_id: Uuid,
+        new_label: &str,
+    ) -> Result<UserPasskey, DBError>;
+    fn record_user_passkey_authentication(
+        &self,
+        user_id: Uuid,
+        passkey_id: Uuid,
+        sign_count: u32,
+        backup_state: bool,
+    ) -> Result<(), DBError>;
+    fn delete_user_passkey_by_id(&self, user_id: Uuid, passkey_id: Uuid) -> Result<(), DBError>;
+    fn delete_user_passkeys_for_user(&self, user_id: Uuid) -> Result<usize, DBError>;
     fn get_app_data_migration(&self, name: &str) -> Result<Option<AppDataMigration>, DBError>;
     fn app_data_migration_exists(&self, name: &str) -> Result<bool, DBError>;
     fn create_app_data_migration(
@@ -1341,6 +1367,69 @@ impl DBConnection for PostgresConnection {
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
         UserSeedWrapping::delete_for_user_and_kind(conn, user_id, credential_kind)
             .map_err(DBError::from)
+    }
+
+    fn create_user_passkey(&self, new_passkey: NewUserPasskey) -> Result<UserPasskey, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        new_passkey.insert_capped(conn).map_err(DBError::from)
+    }
+
+    fn get_user_passkeys_for_user(&self, user_id: Uuid) -> Result<Vec<UserPasskey>, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        UserPasskey::get_for_user(conn, user_id).map_err(DBError::from)
+    }
+
+    fn get_user_passkey_by_id(
+        &self,
+        user_id: Uuid,
+        passkey_id: Uuid,
+    ) -> Result<Option<UserPasskey>, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        UserPasskey::get_by_id_for_user(conn, user_id, passkey_id).map_err(DBError::from)
+    }
+
+    fn count_user_passkeys_for_user(&self, user_id: Uuid) -> Result<i64, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        UserPasskey::count_for_user(conn, user_id).map_err(DBError::from)
+    }
+
+    fn update_user_passkey_label(
+        &self,
+        user_id: Uuid,
+        passkey_id: Uuid,
+        new_label: &str,
+    ) -> Result<UserPasskey, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        UserPasskey::update_label_for_user(conn, user_id, passkey_id, new_label)
+            .map_err(DBError::from)
+    }
+
+    fn record_user_passkey_authentication(
+        &self,
+        user_id: Uuid,
+        passkey_id: Uuid,
+        sign_count: u32,
+        backup_state: bool,
+    ) -> Result<(), DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        UserPasskey::record_successful_authentication(
+            conn,
+            user_id,
+            passkey_id,
+            sign_count,
+            backup_state,
+        )
+        .map_err(DBError::from)
+    }
+
+    fn delete_user_passkey_by_id(&self, user_id: Uuid, passkey_id: Uuid) -> Result<(), DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        UserPasskey::delete_by_id_for_user(conn, user_id, passkey_id).map_err(DBError::from)
+    }
+
+    fn delete_user_passkeys_for_user(&self, user_id: Uuid) -> Result<usize, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        UserPasskey::delete_all_for_user(conn, user_id).map_err(DBError::from)
     }
 
     fn get_app_data_migration(&self, name: &str) -> Result<Option<AppDataMigration>, DBError> {

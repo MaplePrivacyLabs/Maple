@@ -28,6 +28,13 @@ const SEED_WRAP_DOMAIN: &str = "os.seed-wrap.v1";
 const RECOVERY_LOOKUP_DOMAIN: &str = "os.recovery-lookup.v1";
 const RECOVERY_AUTH_BINDING_DOMAIN: &str = "os.recovery-auth-binding.v1";
 
+// Composite password_passkey wraps: sealed and verified by the passkey
+// enrollment/login routes that land in the follow-up tickets.
+#[allow(dead_code)]
+const PASSWORD_PASSKEY_LOOKUP_DOMAIN: &str = "os.password-passkey-lookup.v1";
+#[allow(dead_code)]
+const PASSWORD_PASSKEY_AUTH_BINDING_DOMAIN: &str = "os.password-passkey-auth-binding.v1";
+
 pub const SEED_WRAP_VERSION_V1: i16 = 1;
 // BIP-39 supports at most 24 English words, each at most eight ASCII bytes,
 // separated by 23 spaces. AES-GCM adds a 12-byte nonce and 16-byte tag.
@@ -41,6 +48,7 @@ pub enum CredentialKind {
     Password,
     OAuth,
     Recovery,
+    PasswordPasskey,
 }
 
 impl CredentialKind {
@@ -49,6 +57,7 @@ impl CredentialKind {
             CredentialKind::Password => "password",
             CredentialKind::OAuth => "oauth",
             CredentialKind::Recovery => "recovery",
+            CredentialKind::PasswordPasskey => "password_passkey",
         }
     }
 }
@@ -294,6 +303,135 @@ pub fn verify_recovery_seed_wrapping(
     )?;
 
     if decrypted_seed != seed {
+        return Err(EncryptError::BadData);
+    }
+
+    Ok(())
+}
+
+/// Verified facts a composite `password_passkey` wrap commits to (decision
+/// D-001): the step-1 password snapshot plus the step-2 verified passkey
+/// public key.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasswordPasskeyFacts<'a> {
+    pub login_identifier_kind: PasswordLoginIdentifierKind,
+    pub normalized_login_identifier: &'a str,
+    pub decrypted_password_verifier: &'a str,
+    pub rp_id: &'a str,
+    pub credential_id: &'a [u8],
+    /// Canonical bytes from `crate::passkeys::canonical_public_key_bytes`.
+    pub canonical_public_key: &'a [u8],
+}
+
+/// Domain-separated lookup key for one passkey's `password_passkey` wrap so
+/// multiple passkeys coexist per account and `DELETE` targets one exact wrap.
+#[allow(dead_code)]
+pub fn passkey_credential_lookup_hash(
+    root_key: &[u8],
+    project_id: i32,
+    user_uuid: Uuid,
+    rp_id: &str,
+    credential_id: &[u8],
+) -> Result<CredentialLookupHash, EncryptError> {
+    let mut facts = CanonicalBytes::new(PASSWORD_PASSKEY_LOOKUP_DOMAIN);
+    facts
+        .append_i32(project_id)
+        .append_uuid(user_uuid)
+        .append_str(rp_id)
+        .append_bytes(credential_id);
+
+    Ok(CredentialLookupHash(hmac_with_root_domain_key(
+        root_key,
+        CREDENTIAL_LOOKUP_MAC_INFO,
+        &facts.into_bytes(),
+    )?))
+}
+
+#[allow(dead_code)]
+pub fn compute_password_passkey_auth_binding(
+    root_key: &[u8],
+    project_id: i32,
+    user_uuid: Uuid,
+    facts: &PasswordPasskeyFacts<'_>,
+) -> Result<AuthBinding, EncryptError> {
+    let mut canonical = CanonicalBytes::new(PASSWORD_PASSKEY_AUTH_BINDING_DOMAIN);
+    canonical
+        .append_i32(project_id)
+        .append_uuid(user_uuid)
+        .append_str(facts.login_identifier_kind.as_str())
+        .append_str(facts.normalized_login_identifier)
+        .append_str(facts.decrypted_password_verifier)
+        .append_str(facts.rp_id)
+        .append_bytes(facts.credential_id)
+        .append_bytes(facts.canonical_public_key);
+
+    Ok(AuthBinding(hmac_with_root_domain_key(
+        root_key,
+        AUTH_BINDING_MAC_INFO,
+        &canonical.into_bytes(),
+    )?))
+}
+
+#[allow(dead_code)]
+pub fn new_password_passkey_seed_wrapping(
+    root_key: &[u8],
+    user: &User,
+    facts: &PasswordPasskeyFacts<'_>,
+    plaintext_seed: &[u8],
+) -> Result<NewUserSeedWrapping, EncryptError> {
+    let auth_binding =
+        compute_password_passkey_auth_binding(root_key, user.project_id, user.uuid, facts)?;
+
+    let seed_enc = encrypt_seed_v1(
+        root_key,
+        plaintext_seed,
+        user.uuid,
+        user.project_id,
+        CredentialKind::PasswordPasskey,
+        &auth_binding,
+    )?;
+
+    let credential_lookup_hash = passkey_credential_lookup_hash(
+        root_key,
+        user.project_id,
+        user.uuid,
+        facts.rp_id,
+        facts.credential_id,
+    )?;
+
+    let wrapping = NewUserSeedWrapping::new(
+        user.uuid,
+        CredentialKind::PasswordPasskey.as_str(),
+        credential_lookup_hash.as_bytes().to_vec(),
+        SEED_WRAP_VERSION_V1,
+        seed_enc,
+    );
+
+    verify_password_passkey_seed_wrapping(root_key, user, facts, plaintext_seed, &wrapping)?;
+    Ok(wrapping)
+}
+
+#[allow(dead_code)]
+pub fn verify_password_passkey_seed_wrapping(
+    root_key: &[u8],
+    user: &User,
+    facts: &PasswordPasskeyFacts<'_>,
+    plaintext_seed: &[u8],
+    wrapping: &NewUserSeedWrapping,
+) -> Result<(), EncryptError> {
+    let auth_binding =
+        compute_password_passkey_auth_binding(root_key, user.project_id, user.uuid, facts)?;
+    let decrypted_seed = decrypt_seed_v1(
+        root_key,
+        &wrapping.seed_enc,
+        user.uuid,
+        user.project_id,
+        CredentialKind::PasswordPasskey,
+        &auth_binding,
+    )?;
+
+    if decrypted_seed != plaintext_seed {
         return Err(EncryptError::BadData);
     }
 
@@ -853,6 +991,7 @@ mod tests {
             CredentialKind::Password,
             CredentialKind::OAuth,
             CredentialKind::Recovery,
+            CredentialKind::PasswordPasskey,
         ];
         for kind in kinds {
             let s = kind.as_str();
@@ -860,6 +999,7 @@ mod tests {
                 "password" => CredentialKind::Password,
                 "oauth" => CredentialKind::OAuth,
                 "recovery" => CredentialKind::Recovery,
+                "password_passkey" => CredentialKind::PasswordPasskey,
                 other => panic!("unexpected credential_kind: {}", other),
             };
             assert_eq!(kind, parsed, "round-trip failed for {:?}", kind);
@@ -1382,5 +1522,378 @@ mod tests {
         assert!(
             verify_recovery_seed_wrapping(&ROOT_KEY, &user, &wrong_code, seed, &wrapping).is_err()
         );
+    }
+
+    // Composite password_passkey wrapping helpers
+    fn test_user() -> User {
+        serde_json::from_str(
+            r#"{
+                "id": 1,
+                "uuid": "2f4f7d9c-1cf8-4c0c-8c1a-5e9b3e8bde12",
+                "name": null,
+                "email": null,
+                "password_enc": null,
+                "created_at": "2024-01-01T00:00:00Z",
+                "updated_at": "2024-01-01T00:00:00Z",
+                "project_id": 42
+            }"#,
+        )
+        .unwrap()
+    }
+
+    fn passkey_facts<'a>() -> PasswordPasskeyFacts<'a> {
+        PasswordPasskeyFacts {
+            login_identifier_kind: PasswordLoginIdentifierKind::Email,
+            normalized_login_identifier: "alice@example.com",
+            decrypted_password_verifier: PASSWORD_VERIFIER,
+            rp_id: "maple.ai",
+            credential_id: b"credential-id-1",
+            canonical_public_key: b"canonical-public-key-1",
+        }
+    }
+
+    #[test]
+    fn password_passkey_auth_binding_changes_with_every_verified_fact() {
+        let base = compute_password_passkey_auth_binding(
+            &ROOT_KEY,
+            PROJECT_ID,
+            USER_UUID,
+            &passkey_facts(),
+        )
+        .unwrap();
+
+        let changed_project = compute_password_passkey_auth_binding(
+            &ROOT_KEY,
+            PROJECT_ID + 1,
+            USER_UUID,
+            &passkey_facts(),
+        )
+        .unwrap();
+        assert_ne!(base, changed_project);
+
+        let changed_user = compute_password_passkey_auth_binding(
+            &ROOT_KEY,
+            PROJECT_ID,
+            ATTACKER_UUID,
+            &passkey_facts(),
+        )
+        .unwrap();
+        assert_ne!(base, changed_user);
+
+        let changed_identifier = compute_password_passkey_auth_binding(
+            &ROOT_KEY,
+            PROJECT_ID,
+            USER_UUID,
+            &PasswordPasskeyFacts {
+                normalized_login_identifier: "mallory@example.com",
+                ..passkey_facts()
+            },
+        )
+        .unwrap();
+        assert_ne!(base, changed_identifier);
+
+        let changed_identifier_kind = compute_password_passkey_auth_binding(
+            &ROOT_KEY,
+            PROJECT_ID,
+            USER_UUID,
+            &PasswordPasskeyFacts {
+                login_identifier_kind: PasswordLoginIdentifierKind::GuestUuid,
+                normalized_login_identifier: &normalize_guest_login_identifier(USER_UUID),
+                ..passkey_facts()
+            },
+        )
+        .unwrap();
+        assert_ne!(base, changed_identifier_kind);
+
+        let changed_verifier = compute_password_passkey_auth_binding(
+            &ROOT_KEY,
+            PROJECT_ID,
+            USER_UUID,
+            &PasswordPasskeyFacts {
+                decrypted_password_verifier: ATTACKER_PASSWORD_VERIFIER,
+                ..passkey_facts()
+            },
+        )
+        .unwrap();
+        assert_ne!(base, changed_verifier);
+
+        let changed_rp_id = compute_password_passkey_auth_binding(
+            &ROOT_KEY,
+            PROJECT_ID,
+            USER_UUID,
+            &PasswordPasskeyFacts {
+                rp_id: "localhost",
+                ..passkey_facts()
+            },
+        )
+        .unwrap();
+        assert_ne!(base, changed_rp_id);
+
+        let changed_credential_id = compute_password_passkey_auth_binding(
+            &ROOT_KEY,
+            PROJECT_ID,
+            USER_UUID,
+            &PasswordPasskeyFacts {
+                credential_id: b"credential-id-2",
+                ..passkey_facts()
+            },
+        )
+        .unwrap();
+        assert_ne!(base, changed_credential_id);
+
+        let changed_public_key = compute_password_passkey_auth_binding(
+            &ROOT_KEY,
+            PROJECT_ID,
+            USER_UUID,
+            &PasswordPasskeyFacts {
+                canonical_public_key: b"canonical-public-key-2",
+                ..passkey_facts()
+            },
+        )
+        .unwrap();
+        assert_ne!(base, changed_public_key);
+    }
+
+    #[test]
+    fn password_passkey_auth_binding_is_domain_separated_from_other_kinds() {
+        let passkey_binding = compute_password_passkey_auth_binding(
+            &ROOT_KEY,
+            PROJECT_ID,
+            USER_UUID,
+            &passkey_facts(),
+        )
+        .unwrap();
+
+        let password_binding = compute_password_auth_binding(
+            &ROOT_KEY,
+            PROJECT_ID,
+            USER_UUID,
+            PasswordLoginIdentifierKind::Email,
+            "alice@example.com",
+            PASSWORD_VERIFIER,
+        )
+        .unwrap();
+        assert_ne!(passkey_binding, password_binding);
+
+        let oauth_binding = compute_oauth_auth_binding(
+            &ROOT_KEY,
+            PROJECT_ID,
+            USER_UUID,
+            "google",
+            "google-sub-123",
+        )
+        .unwrap();
+        assert_ne!(passkey_binding, oauth_binding);
+
+        let recovery_binding =
+            compute_recovery_auth_binding(&ROOT_KEY, PROJECT_ID, USER_UUID, &[0xABu8; 32]).unwrap();
+        assert_ne!(passkey_binding, recovery_binding);
+    }
+
+    #[test]
+    fn passkey_credential_lookup_hash_is_scoped_to_user_project_and_credential() {
+        let base =
+            passkey_credential_lookup_hash(&ROOT_KEY, PROJECT_ID, USER_UUID, "maple.ai", b"cred-1")
+                .unwrap();
+
+        let same =
+            passkey_credential_lookup_hash(&ROOT_KEY, PROJECT_ID, USER_UUID, "maple.ai", b"cred-1")
+                .unwrap();
+        assert_eq!(base, same);
+
+        let other_user = passkey_credential_lookup_hash(
+            &ROOT_KEY,
+            PROJECT_ID,
+            ATTACKER_UUID,
+            "maple.ai",
+            b"cred-1",
+        )
+        .unwrap();
+        assert_ne!(base, other_user);
+
+        let other_project = passkey_credential_lookup_hash(
+            &ROOT_KEY,
+            PROJECT_ID + 1,
+            USER_UUID,
+            "maple.ai",
+            b"cred-1",
+        )
+        .unwrap();
+        assert_ne!(base, other_project);
+
+        let other_rp = passkey_credential_lookup_hash(
+            &ROOT_KEY,
+            PROJECT_ID,
+            USER_UUID,
+            "localhost",
+            b"cred-1",
+        )
+        .unwrap();
+        assert_ne!(base, other_rp);
+
+        let other_credential =
+            passkey_credential_lookup_hash(&ROOT_KEY, PROJECT_ID, USER_UUID, "maple.ai", b"cred-2")
+                .unwrap();
+        assert_ne!(base, other_credential);
+    }
+
+    #[test]
+    fn password_passkey_wrap_round_trips_with_matching_facts() {
+        let user = test_user();
+        let facts = passkey_facts();
+        let seed = b"passkey wrap round trip seed";
+
+        let wrapping = new_password_passkey_seed_wrapping(&ROOT_KEY, &user, &facts, seed).unwrap();
+        assert_eq!(wrapping.user_id, user.uuid);
+        assert_eq!(wrapping.credential_kind, "password_passkey");
+        assert_eq!(wrapping.wrapping_version, SEED_WRAP_VERSION_V1);
+
+        verify_password_passkey_seed_wrapping(&ROOT_KEY, &user, &facts, seed, &wrapping).unwrap();
+    }
+
+    #[test]
+    fn password_passkey_wrap_rejects_changed_facts() {
+        let user = test_user();
+        let facts = passkey_facts();
+        let seed = b"passkey wrap changed facts seed";
+        let wrapping = new_password_passkey_seed_wrapping(&ROOT_KEY, &user, &facts, seed).unwrap();
+
+        let changed_verifier = PasswordPasskeyFacts {
+            decrypted_password_verifier: ATTACKER_PASSWORD_VERIFIER,
+            ..passkey_facts()
+        };
+        assert!(verify_password_passkey_seed_wrapping(
+            &ROOT_KEY,
+            &user,
+            &changed_verifier,
+            seed,
+            &wrapping
+        )
+        .is_err());
+
+        let changed_public_key = PasswordPasskeyFacts {
+            canonical_public_key: b"canonical-public-key-2",
+            ..passkey_facts()
+        };
+        assert!(verify_password_passkey_seed_wrapping(
+            &ROOT_KEY,
+            &user,
+            &changed_public_key,
+            seed,
+            &wrapping
+        )
+        .is_err());
+
+        let changed_credential = PasswordPasskeyFacts {
+            credential_id: b"credential-id-2",
+            ..passkey_facts()
+        };
+        assert!(verify_password_passkey_seed_wrapping(
+            &ROOT_KEY,
+            &user,
+            &changed_credential,
+            seed,
+            &wrapping
+        )
+        .is_err());
+
+        let wrong_seed = b"a different seed entirely";
+        assert!(verify_password_passkey_seed_wrapping(
+            &ROOT_KEY, &user, &facts, wrong_seed, &wrapping
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn copied_password_passkey_wrap_cannot_unwrap_as_password_kind() {
+        let user = test_user();
+        let facts = passkey_facts();
+        let seed = b"passkey domain separation seed";
+        let wrapping = new_password_passkey_seed_wrapping(&ROOT_KEY, &user, &facts, seed).unwrap();
+
+        // A standalone password binding over the same verified password
+        // snapshot must not open the composite wrap: the passkey public key
+        // is part of the AAD.
+        let password_binding = compute_password_auth_binding(
+            &ROOT_KEY,
+            user.project_id,
+            user.uuid,
+            PasswordLoginIdentifierKind::Email,
+            "alice@example.com",
+            PASSWORD_VERIFIER,
+        )
+        .unwrap();
+        assert!(decrypt_seed_v1(
+            &ROOT_KEY,
+            &wrapping.seed_enc,
+            user.uuid,
+            user.project_id,
+            CredentialKind::Password,
+            &password_binding,
+        )
+        .is_err());
+
+        // The composite binding under the other credential kinds also
+        // fails: the credential kind itself is committed to the AAD.
+        let passkey_binding =
+            compute_password_passkey_auth_binding(&ROOT_KEY, user.project_id, user.uuid, &facts)
+                .unwrap();
+        assert!(decrypt_seed_v1(
+            &ROOT_KEY,
+            &wrapping.seed_enc,
+            user.uuid,
+            user.project_id,
+            CredentialKind::OAuth,
+            &passkey_binding,
+        )
+        .is_err());
+        assert!(decrypt_seed_v1(
+            &ROOT_KEY,
+            &wrapping.seed_enc,
+            user.uuid,
+            user.project_id,
+            CredentialKind::Recovery,
+            &passkey_binding,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn password_passkey_wrap_rejects_attacker_account_context() {
+        let victim = test_user();
+        let attacker: User = serde_json::from_str(
+            r#"{
+                "id": 2,
+                "uuid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "name": null,
+                "email": null,
+                "password_enc": null,
+                "created_at": "2024-01-01T00:00:00Z",
+                "updated_at": "2024-01-01T00:00:00Z",
+                "project_id": 42
+            }"#,
+        )
+        .unwrap();
+        let facts = passkey_facts();
+        let victim_seed = b"victim passkey seed";
+
+        let victim_wrapping =
+            new_password_passkey_seed_wrapping(&ROOT_KEY, &victim, &facts, victim_seed).unwrap();
+
+        let attacker_facts = PasswordPasskeyFacts {
+            normalized_login_identifier: "attacker@example.com",
+            decrypted_password_verifier: ATTACKER_PASSWORD_VERIFIER,
+            credential_id: b"attacker-credential-id",
+            canonical_public_key: b"attacker-canonical-public-key",
+            ..passkey_facts()
+        };
+        assert!(verify_password_passkey_seed_wrapping(
+            &ROOT_KEY,
+            &attacker,
+            &attacker_facts,
+            victim_seed,
+            &victim_wrapping
+        )
+        .is_err());
     }
 }
