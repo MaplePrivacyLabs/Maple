@@ -2634,7 +2634,7 @@ async fn password_reset_v2_preserving_reset_races_safely_with_disablement() {
     let preserving_ok = complete_res.status() == StatusCode::OK;
     let disable_status = disable_res.status();
     assert!(
-        disable_status == StatusCode::OK || disable_status == StatusCode::UNAUTHORIZED,
+        disable_status == StatusCode::OK || disable_status == StatusCode::CONFLICT,
         "disablement either runs with its live credential or loses it to the preserving commit: got {disable_status:?}"
     );
 

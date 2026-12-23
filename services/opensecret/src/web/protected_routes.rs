@@ -1792,7 +1792,7 @@ pub async fn disable_recovery(
         .map_err(|e| {
             error!("Failed to delete recovery wrap: {:?}", e);
             match e {
-                DBError::StaleCredentialState => ApiError::Unauthorized,
+                DBError::StaleCredentialState => ApiError::Conflict,
                 _ => ApiError::InternalServerError,
             }
         })?;

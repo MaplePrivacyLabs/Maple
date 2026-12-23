@@ -1018,6 +1018,23 @@ fn oauth_login_uses_verified_project_scoped_subject_and_pre_token_unwrap() {
         );
     }
 
+    // OAuth login is mutually exclusive with passkey 2FA in both directions:
+    // an account holding any passkey state fails closed before an OAuth
+    // auth context is ever computed or a token issued.
+    let passkey_state_check = authenticated_body
+        .find("user_has_any_passkey_state(user.uuid)")
+        .expect("OAuth login must check passkey 2FA state");
+    let forbidden_rejection = authenticated_body
+        .find("ApiError::Forbidden")
+        .expect("OAuth login must reject passkey-enabled accounts");
+    let auth_context_computation = authenticated_body
+        .find("oauth_auth_context_for_user(")
+        .expect("OAuth login must compute its auth context");
+    assert!(
+        passkey_state_check < forbidden_rejection && forbidden_rejection < auth_context_computation,
+        "OAuth login must reject passkey-enabled accounts before computing an auth context"
+    );
+
     for required_pattern in [
         "get_project_user_oauth_connection_by_provider_subject(",
         "apple_provider.id",
@@ -2810,25 +2827,50 @@ fn auth_email_and_stepup_hardening_invariants() {
         ],
     );
 
-    // Login atomically reserves a login_attempt slot before DB lookup, runs
-    // dummy password verification for missing/OAuth accounts, preserves exact
-    // legacy whitespace lookup before trimmed fallback, and releases only on
-    // success or non-auth errors.
-    let login_body = extract_function_body(&login_source, "async fn login_internal(");
+    // The shared login resolver atomically reserves a login_attempt slot
+    // before any DB lookup, runs dummy password verification for
+    // missing/OAuth accounts, and preserves the exact legacy whitespace
+    // lookup before the trimmed fallback. Both login routes resolve through
+    // it so their account-lookup behavior cannot drift apart.
+    let resolver_body = extract_function_body(&login_source, "async fn resolve_login_account");
     assert!(
-        login_body.contains("verify_dummy_password("),
-        "login_internal must run dummy password verification for missing/OAuth accounts"
+        resolver_body.contains("dummy_reject(creds.password.clone(), reservation).await"),
+        "the login resolver must reject unknown accounts through the dummy-password path"
     );
     assert_patterns_in_order(
-        login_body,
+        resolver_body,
         &[
             "login_attempt.reserve(login_key)?;",
-            "get_user_by_email(raw_email.clone(), project.id)",
-            "get_user_by_email(trimmed.to_string(), project.id)",
-            ".authenticate_user(",
+            "get_user_by_email(raw_email.clone(), project_id)",
+            "get_user_by_email(trimmed.to_string(), project_id)",
+            "user.password_enc.is_none()",
+        ],
+    );
+    // The shared reject path runs the dummy hash so a missing or OAuth-only
+    // account is indistinguishable from a wrong password, and only
+    // infrastructure failures refund the reserved slot.
+    let dummy_reject_body = extract_function_body(&login_source, "async fn dummy_reject");
+    assert!(
+        dummy_reject_body.contains("verify_dummy_password("),
+        "the dummy reject path must run dummy password verification"
+    );
+    assert_patterns_in_order(
+        dummy_reject_body,
+        &[
+            "verify_dummy_password(password).await",
             "reservation.release();",
         ],
     );
+    for fn_sig in ["async fn login_internal(", "async fn login_v2_internal("] {
+        let body = extract_function_body(&login_source, fn_sig);
+        assert_patterns_in_order(
+            body,
+            &[
+                "resolve_login_account(&data, &creds, project.id).await?;",
+                "reservation.release();",
+            ],
+        );
+    }
 
     // Protected email, step-up, recovery, and API-key creation routes enforce limits.
     assert!(extract_function_body(
@@ -3015,4 +3057,168 @@ fn sqs_and_aws_credentials_resilience_invariants() {
     assert!(sqs_source.contains("MAX_IN_FLIGHT_SQS_SENDS"));
     assert!(sqs_source.contains("invalidate_credentials_on_auth_error"));
     assert!(!sqs_source.contains("CLIENT_MAX_AGE"));
+}
+
+#[test]
+fn passkey_routes_are_user_only_and_absent_from_the_host_safe_router() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let main_contents =
+        fs::read_to_string(manifest_dir.join("src/main.rs")).expect("main should be readable");
+    let app_routes = extract_function_body(&main_contents, "fn application_routes");
+
+    // passkey_routes merges into the user-only block, ahead of the shared
+    // validate_jwt layer and ahead of every host-safe merge, so a
+    // managed_work_host token can never reach a passkey route.
+    let passkey_pos = app_routes
+        .find("passkey_routes(app_state.clone())")
+        .expect("passkey_routes must be mounted in application_routes");
+    let jwt_layer_pos = app_routes
+        .find(".route_layer(from_fn_with_state(app_state.clone(), validate_jwt))")
+        .expect("application_routes must apply the user-only JWT layer");
+    let host_safe_pos = app_routes
+        .find("protected_host_safe_routes(app_state.clone())")
+        .expect("the host-safe protected router must be mounted");
+    assert!(
+        passkey_pos < jwt_layer_pos && passkey_pos < host_safe_pos,
+        "/protected/passkeys/* must sit strictly inside the user-only validate_jwt block"
+    );
+
+    // The host-safe protected router must not mount any passkey surface.
+    let protected_contents = fs::read_to_string(manifest_dir.join("src/web/protected_routes.rs"))
+        .expect("protected routes source should be readable");
+    let host_safe_body = extract_function_body(&protected_contents, "pub fn host_safe_router");
+    assert!(
+        !host_safe_body.contains("passkey"),
+        "host_safe_router must never mount /protected/passkeys/* routes"
+    );
+
+    // The passkey router wires exactly the ceremony surfaces, each behind
+    // its encrypted-request transport layer (the boundary scan enforces the
+    // layer itself; this pins the route inventory in one place).
+    let passkey_contents = fs::read_to_string(manifest_dir.join("src/web/passkey_routes.rs"))
+        .expect("passkey routes source should be readable");
+    let passkey_router = extract_function_body(&passkey_contents, "pub fn router");
+    for route in [
+        "\"/protected/passkeys\"",
+        "\"/protected/passkeys/step-up/start\"",
+        "\"/protected/passkeys/step-up/finish\"",
+        "\"/protected/passkeys/register/start\"",
+        "\"/protected/passkeys/register/finish\"",
+        "\"/protected/passkeys/:id\"",
+    ] {
+        assert!(
+            passkey_router.contains(route),
+            "the passkey router must wire {route}"
+        );
+    }
+    assert_eq!(
+        passkey_router.matches(".route(").count(),
+        7,
+        "the passkey router must serve exactly its ceremony routes (list, step-up start/finish, register start/finish, rename, delete)"
+    );
+}
+
+#[test]
+fn passkey_secret_structs_wrap_verifiers_in_zeroizing() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut findings = Vec::new();
+
+    for root in ["src/passkeys.rs", "src/main.rs"] {
+        let source = fs::read_to_string(manifest_dir.join(root))
+            .unwrap_or_else(|_| panic!("{root} should be readable"));
+        let syntax = syn::parse_file(&source)
+            .unwrap_or_else(|error| panic!("{root} should parse as Rust source: {error}"));
+        let mut visitor = VerifierZeroizingVisitor {
+            source_path: root,
+            findings: Vec::new(),
+        };
+        visitor.visit_file(&syntax);
+        findings.extend(visitor.findings);
+    }
+
+    assert!(
+        findings.is_empty(),
+        "password verifiers held across an await or a challenge lifetime must be Zeroizing-wrapped:\n{}",
+        findings.join("\n")
+    );
+}
+
+struct VerifierZeroizingVisitor<'a> {
+    source_path: &'a str,
+    findings: Vec<String>,
+}
+
+impl<'ast> Visit<'ast> for VerifierZeroizingVisitor<'_> {
+    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        for field in item.fields.iter() {
+            let Some(field_name) = field.ident.as_ref() else {
+                continue;
+            };
+            if !field_name.to_string().ends_with("verifier") {
+                continue;
+            }
+            // Borrowed facts view structs do not own the verifier; the
+            // Zeroizing owner is the struct that produced the borrow.
+            if matches!(field.ty, syn::Type::Reference(_)) {
+                continue;
+            }
+            // A shared verifier service behind Arc (for example the Apple JWT
+            // verifier) is not a password verifier.
+            if matches!(&field.ty, syn::Type::Path(type_path)
+                if type_path.path.segments.first()
+                    .is_some_and(|segment| segment.ident == "Arc"))
+            {
+                continue;
+            }
+            let is_zeroizing = matches!(&field.ty, syn::Type::Path(type_path)
+                if type_path.path.segments.last()
+                    .is_some_and(|segment| segment.ident == "Zeroizing"));
+            if !is_zeroizing {
+                self.findings.push(format!(
+                    "{}: `{}::{}` holds a password verifier outside Zeroizing",
+                    self.source_path, item.ident, field_name
+                ));
+            }
+        }
+        visit::visit_item_struct(self, item);
+    }
+}
+
+#[test]
+fn api_key_routes_stay_reachable_for_2fa_sessions_without_passkey_step_up() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let protected_contents = fs::read_to_string(manifest_dir.join("src/web/protected_routes.rs"))
+        .expect("protected routes source should be readable");
+
+    // API keys are ordinary authenticated-user storage: the routes live in
+    // the user-only protected router, never the host-safe one.
+    let user_router = extract_function_body(&protected_contents, "pub fn router");
+    let host_safe_router = extract_function_body(&protected_contents, "pub fn host_safe_router");
+    for route in ["\"/protected/api-keys\"", "\"/protected/api-keys/:name\""] {
+        assert!(
+            user_router.contains(route),
+            "the user-only protected router must wire {route}"
+        );
+        assert!(
+            !host_safe_router.contains(route),
+            "managed_work_host tokens must never reach {route}"
+        );
+    }
+
+    // Creating an API key must stay a plain authenticated full-user action:
+    // no passkey step-up gate, so 2FA sessions keep using it unchanged.
+    let create_body = extract_function_body(&protected_contents, "pub async fn create_api_key");
+    for forbidden_pattern in [
+        "passkey_step_up_for_credential_change",
+        "StepUpAction",
+        "step_up_token",
+        "Passkey2faRequired",
+    ] {
+        assert!(
+            !create_body.contains(forbidden_pattern),
+            "API-key creation must not grow a passkey step-up gate via `{forbidden_pattern}`"
+        );
+    }
+    assert!(create_body.contains("require_verified_user(&data, &user)?;"));
+    assert!(create_body.contains("api_key_create.check(user.uuid)?;"));
 }

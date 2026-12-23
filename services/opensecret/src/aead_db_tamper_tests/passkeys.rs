@@ -1,0 +1,3835 @@
+use super::*;
+use crate::auth_sessions::{
+    new_managed_host_session_record, HostProofAlgorithm, RevocationReason, SessionBinding,
+    SessionCategory,
+};
+use crate::jwt::{
+    issue_durable_user_tokens, validate_token_with_iat, AuthContext, AuthMethod, NewToken,
+    TRANSPORT_V2_MANAGED_HOST_ACCESS, TRANSPORT_V2_USER_ACCESS,
+};
+use crate::models::auth_sessions::{AuthSessionRow, NewAuthSessionRow, UserSessionIssuanceGuard};
+use crate::models::schema::{user_passkeys, user_seed_wrappings};
+use crate::passkeys::test_authenticator::{SoftwareAuthenticator, SoftwareCurve};
+use crate::passkeys::{canonical_public_key_bytes, cose_key_from_canonical_public_key};
+use crate::transport_v2::{crypto::SessionId, envelope::Credential};
+use crate::web::encryption_middleware::TransportSession;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use diesel::connection::SimpleConnection;
+use diesel::Connection;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+fn v2_request(
+    method: &'static str,
+    uri: &str,
+    body_json: Value,
+    session_id: SessionId,
+    bearer_token: Option<&str>,
+) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json");
+    if uri.starts_with("/protected/") {
+        builder = builder.header("x-maple-client", "maple-web");
+    }
+    let (mut parts, body) = builder
+        .body(Body::from(body_json.to_string()))
+        .expect("request should build")
+        .into_parts();
+    parts.extensions.insert(TransportSession::new(session_id));
+    if let Some(token) = bearer_token {
+        parts.extensions.insert(
+            Credential::new(
+                crate::transport_v2::envelope::CredentialKind::Bearer,
+                token.to_owned(),
+            )
+            .expect("bearer credential should build"),
+        );
+    }
+    Request::from_parts(parts, body)
+}
+
+async fn send_json(
+    app: axum::Router,
+    request: Request<Body>,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let response = app.oneshot(request).await.expect("router should respond");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).expect("response should be JSON");
+    (status, headers, body)
+}
+
+async fn enroll_first_passkey(
+    app: &axum::Router,
+    access_token: &str,
+    password: &str,
+    label: &str,
+    session_id: SessionId,
+    authenticator: &SoftwareAuthenticator,
+) -> Value {
+    let (start_status, _, start_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/register/start",
+            json!({
+                "current_password": password,
+                "label": label,
+            }),
+            session_id,
+            Some(access_token),
+        ),
+    )
+    .await;
+    assert_eq!(start_status, StatusCode::OK, "start response: {start_body}");
+
+    let challenge_id = start_body["challenge_id"].as_str().unwrap();
+    let challenge_b64 = start_body["public_key_options"]["challenge"]
+        .as_str()
+        .unwrap();
+    let credential_json = authenticator.registration_response_json(challenge_b64);
+
+    let (finish_status, _, finish_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/register/finish",
+            json!({
+                "challenge_id": challenge_id,
+                "credential": credential_json,
+            }),
+            session_id,
+            Some(access_token),
+        ),
+    )
+    .await;
+    assert_eq!(
+        finish_status,
+        StatusCode::OK,
+        "finish response: {finish_body}"
+    );
+    finish_body
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_register_and_login_v2_round_trip_es256_and_es384() {
+    let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+
+    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let project = first_active_project(&app_state);
+    let app = crate::application_routes(app_state.clone());
+
+    for (curve, expected_alg) in [
+        (SoftwareCurve::P256, "es256"),
+        (SoftwareCurve::P384, "es384"),
+    ] {
+        let marker = Uuid::new_v4();
+        let email = format!("passkey-rt-{expected_alg}-{marker}@example.com");
+        let password = test_credential(&format!("passkey-rt-{expected_alg}"));
+        let user = app_state
+            .register_user(RegisterCredentials {
+                name: Some("Passkey Tester".to_owned()),
+                email: Some(email.clone()),
+                password: password.to_owned(),
+                client_id: project.client_id,
+            })
+            .await
+            .expect("user should register");
+
+        // Non-2FA login/v2 returns authenticated immediately.
+        let non_2fa_session = SessionId::from_bytes([0x10; 16]);
+        let (status, _, login_body) = send_json(
+            app.clone(),
+            v2_request(
+                "POST",
+                "/login/v2",
+                json!({
+                    "email": email,
+                    "password": password,
+                    "client_id": project.client_id,
+                }),
+                non_2fa_session,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(login_body["status"], "authenticated");
+        let initial_access_token = login_body["access_token"].as_str().unwrap().to_owned();
+
+        // Record original plaintext seed to verify the composite wrap
+        // opens the exact same seed before and after enrollment.
+        let (initial_claims, _) =
+            validate_token_with_iat(&initial_access_token, &app_state, TRANSPORT_V2_USER_ACCESS)
+                .unwrap();
+        let initial_ctx = AuthContext::from_claims(&initial_claims).unwrap();
+        let original_seed = app_state
+            .decrypt_seed_for_auth_context(&user, &initial_ctx)
+            .unwrap();
+        let initial_user_sid =
+            Uuid::parse_str(initial_claims.session_id.as_deref().unwrap()).unwrap();
+
+        // Also create a second active user session AND a managed_work_host
+        // session to prove 1st-passkey enrollment revokes all other sessions.
+        let (other_user_sid, _, _) = issue_durable_user_tokens(
+            &user,
+            &initial_ctx,
+            &app_state,
+            Some("maple-desktop".to_owned()),
+            UserSessionIssuanceGuard::None,
+        )
+        .unwrap();
+
+        let host_sid = Uuid::new_v4();
+        let host_key_hex = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&[0x44u8; 32])
+                .verifying_key()
+                .as_bytes(),
+        );
+        let now = Utc::now().timestamp();
+        let host_record = new_managed_host_session_record(
+            host_sid,
+            user.uuid,
+            user.project_id,
+            app_state.app_mode.to_string(),
+            HostProofAlgorithm::Ed25519,
+            host_key_hex.clone(),
+            Uuid::new_v4(),
+            Some("Work Host".to_owned()),
+            now,
+        );
+        let host_binding = SessionBinding {
+            session_id: host_sid,
+            user_id: user.uuid,
+            project_id: user.project_id,
+            deployment: &app_state.app_mode.to_string(),
+            category: SessionCategory::ManagedWorkHost,
+        };
+        let host_ct = host_binding
+            .seal(&app_state.enclave_key, &host_record)
+            .unwrap();
+        let host_row = NewAuthSessionRow::from_sealed(&host_record, host_ct).unwrap();
+        {
+            let conn = &mut app_state.db.get_pool().get().unwrap();
+            diesel::insert_into(crate::models::schema::auth_sessions::table)
+                .values(&host_row)
+                .execute(conn)
+                .unwrap();
+        }
+
+        // Start registration and inspect advertised WebAuthn options.
+        let reg_session = SessionId::from_bytes([0x11; 16]);
+        let (start_status, _, start_body) = send_json(
+            app.clone(),
+            v2_request(
+                "POST",
+                "/protected/passkeys/register/start",
+                json!({
+                    "current_password": password,
+                    "label": "  MacBook Touch ID  ",
+                }),
+                reg_session,
+                Some(&initial_access_token),
+            ),
+        )
+        .await;
+        assert_eq!(start_status, StatusCode::OK, "start: {start_body}");
+        let algs: Vec<i64> = start_body["public_key_options"]["pubKeyCredParams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["alg"].as_i64().unwrap())
+            .collect();
+        assert_eq!(algs, vec![-35, -7, -257]);
+        assert_eq!(start_body["public_key_options"]["attestation"], "none");
+        assert_eq!(
+            start_body["public_key_options"]["authenticatorSelection"]["userVerification"],
+            "preferred"
+        );
+        assert_eq!(
+            start_body["public_key_options"]["user"]["id"].as_str(),
+            Some(URL_SAFE_NO_PAD.encode(user.uuid.as_bytes()).as_str())
+        );
+
+        // Finish registration with a real software authenticator.
+        let mut authenticator =
+            SoftwareAuthenticator::new(curve, "localhost", "http://localhost:5173");
+        let reg_cred = authenticator.registration_response_json(
+            start_body["public_key_options"]["challenge"]
+                .as_str()
+                .unwrap(),
+        );
+        let (finish_status, _, finish_body) = send_json(
+            app.clone(),
+            v2_request(
+                "POST",
+                "/protected/passkeys/register/finish",
+                json!({
+                    "challenge_id": start_body["challenge_id"].as_str().unwrap(),
+                    "credential": reg_cred,
+                }),
+                reg_session,
+                Some(&initial_access_token),
+            ),
+        )
+        .await;
+        assert_eq!(finish_status, StatusCode::OK, "finish: {finish_body}");
+        assert_eq!(finish_body["passkey"]["label"], "MacBook Touch ID");
+        assert_eq!(finish_body["passkey"]["cose_alg"], expected_alg);
+        assert_eq!(finish_body["user_verified"], true);
+
+        let enrolled_passkey_id =
+            Uuid::parse_str(finish_body["passkey"]["id"].as_str().unwrap()).unwrap();
+        let reg_access_token = finish_body["access_token"].as_str().unwrap();
+
+        // Verify stored public_key_data matches canonical_public_key_bytes.
+        let stored_passkeys = app_state.db.get_user_passkeys_for_user(user.uuid).unwrap();
+        assert_eq!(stored_passkeys.len(), 1);
+        let expected_canonical =
+            canonical_public_key_bytes(&authenticator.expected_cose_key()).unwrap();
+        assert_eq!(stored_passkeys[0].public_key_data, expected_canonical);
+        assert_eq!(
+            cose_key_from_canonical_public_key(&stored_passkeys[0].public_key_data).unwrap(),
+            authenticator.expected_cose_key()
+        );
+
+        // Standalone password wrap was deleted and replaced by 1 composite wrap.
+        assert!(app_state
+            .db
+            .get_user_seed_wrappings_for_user_and_kind(user.uuid, CredentialKind::Password.as_str())
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            app_state
+                .db
+                .get_user_seed_wrappings_for_user_and_kind(
+                    user.uuid,
+                    CredentialKind::PasswordPasskey.as_str()
+                )
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Legacy tokens cutoff bumped.
+        let reloaded_user = app_state.db.get_user_by_uuid(user.uuid).unwrap();
+        assert!(reloaded_user.legacy_tokens_revoked_before.is_some());
+
+        // Verify fresh PasswordPasskey token opens the exact original seed
+        // and records passkey_id on its AuthSessionRecord.
+        let (reg_claims, _) =
+            validate_token_with_iat(reg_access_token, &app_state, TRANSPORT_V2_USER_ACCESS)
+                .unwrap();
+        let reg_ctx = AuthContext::from_claims(&reg_claims).unwrap();
+        assert_eq!(reg_ctx.method, AuthMethod::PasswordPasskey);
+        assert_eq!(
+            app_state
+                .decrypt_seed_for_auth_context(&reloaded_user, &reg_ctx)
+                .unwrap(),
+            original_seed
+        );
+        let new_reg_sid = Uuid::parse_str(reg_claims.session_id.as_deref().unwrap()).unwrap();
+
+        // All prior user and managed_work_host sessions are revoked with
+        // RevocationReason::PasskeyEnrolled; only the new session is active.
+        let deployment = app_state.app_mode.to_string();
+        {
+            let conn = &mut app_state.db.get_pool().get().unwrap();
+            for (sid, category, expected_revoked) in [
+                (initial_user_sid, SessionCategory::User, true),
+                (other_user_sid, SessionCategory::User, true),
+                (host_sid, SessionCategory::ManagedWorkHost, true),
+                (new_reg_sid, SessionCategory::User, false),
+            ] {
+                let row = AuthSessionRow::get(conn, sid).unwrap().unwrap();
+                let binding = SessionBinding {
+                    session_id: sid,
+                    user_id: user.uuid,
+                    project_id: user.project_id,
+                    deployment: &deployment,
+                    category,
+                };
+                let record = binding
+                    .open(&app_state.enclave_key, &row.ciphertext)
+                    .unwrap();
+                if expected_revoked {
+                    assert_eq!(
+                        record.revocation_reason,
+                        Some(RevocationReason::PasskeyEnrolled),
+                        "session {sid} should be revoked with PasskeyEnrolled"
+                    );
+                } else {
+                    assert!(record.revoked_at.is_none());
+                    assert_eq!(record.passkey_id, Some(enrolled_passkey_id));
+                }
+            }
+        }
+
+        // Two-step /login/v2 -> /login/v2/passkey/finish round trip.
+        let login_session = SessionId::from_bytes([0x12; 16]);
+        let (step1_status, _, step1_body) = send_json(
+            app.clone(),
+            v2_request(
+                "POST",
+                "/login/v2",
+                json!({
+                    "email": email,
+                    "password": password,
+                    "client_id": project.client_id,
+                }),
+                login_session,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(step1_status, StatusCode::OK, "login/v2: {step1_body}");
+        assert_eq!(step1_body["status"], "passkey_required");
+
+        authenticator.sign_count = 3;
+        authenticator.backup_state = true;
+        authenticator.user_verified = false; // D-007: UP=1, UV=0 works under preferred
+        let assertion_json = authenticator.assertion_response_json(
+            step1_body["public_key_options"]["challenge"]
+                .as_str()
+                .unwrap(),
+            Some(user.uuid.as_bytes()),
+        );
+
+        let (step2_status, _, step2_body) = send_json(
+            app.clone(),
+            v2_request(
+                "POST",
+                "/login/v2/passkey/finish",
+                json!({
+                    "challenge_id": step1_body["challenge_id"].as_str().unwrap(),
+                    "credential": assertion_json,
+                }),
+                login_session,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(
+            step2_status,
+            StatusCode::OK,
+            "login/v2/passkey/finish: {step2_body}"
+        );
+        let login_access_token = step2_body["access_token"].as_str().unwrap();
+        let (login_claims, _) =
+            validate_token_with_iat(login_access_token, &app_state, TRANSPORT_V2_USER_ACCESS)
+                .unwrap();
+        let login_ctx = AuthContext::from_claims(&login_claims).unwrap();
+        assert_eq!(login_ctx.method, AuthMethod::PasswordPasskey);
+        assert_eq!(
+            app_state
+                .decrypt_seed_for_auth_context(&reloaded_user, &login_ctx)
+                .unwrap(),
+            original_seed
+        );
+
+        // Durable session from /login/v2/passkey/finish records passkey_id.
+        let login_sid = Uuid::parse_str(login_claims.session_id.as_deref().unwrap()).unwrap();
+        {
+            let conn = &mut app_state.db.get_pool().get().unwrap();
+            let row = AuthSessionRow::get(conn, login_sid).unwrap().unwrap();
+            let binding = SessionBinding {
+                session_id: login_sid,
+                user_id: user.uuid,
+                project_id: user.project_id,
+                deployment: &deployment,
+                category: SessionCategory::User,
+            };
+            let record = binding
+                .open(&app_state.enclave_key, &row.ciphertext)
+                .unwrap();
+            assert_eq!(record.passkey_id, Some(enrolled_passkey_id));
+        }
+
+        // Metadata updated after AEAD verify.
+        let updated_passkey = app_state
+            .db
+            .get_user_passkey_by_id(user.uuid, enrolled_passkey_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated_passkey.sign_count, 3);
+        assert!(updated_passkey.backup_state);
+        assert!(updated_passkey.last_used_at.is_some());
+
+        let _ = app_state.db.delete_user(&user);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_legacy_login_returns_401_on_wrong_password_and_403_on_correct_password() {
+    let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+
+    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let project = first_active_project(&app_state);
+    let app = crate::application_routes(app_state.clone());
+    let marker = Uuid::new_v4();
+    let email = format!("passkey-legacy-{marker}@example.com");
+    let password = test_credential("passkey-legacy-login");
+
+    let user = app_state
+        .register_user(RegisterCredentials {
+            name: Some("Legacy Login Tester".to_owned()),
+            email: Some(email.clone()),
+            password: password.to_owned(),
+            client_id: project.client_id,
+        })
+        .await
+        .unwrap();
+    let auth = app_state
+        .authenticate_user(Some(email.clone()), None, password.to_owned(), project.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let token = NewToken::new_with_auth_context(
+        &user,
+        crate::jwt::TokenType::TransportV2Access,
+        &app_state,
+        &auth.auth_context,
+    )
+    .unwrap()
+    .token;
+
+    let authenticator =
+        SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+    enroll_first_passkey(
+        &app,
+        &token,
+        password,
+        "My Key",
+        SessionId::from_bytes([0x21; 16]),
+        &authenticator,
+    )
+    .await;
+
+    // Wrong password returns 401 (matching missing/non-2FA accounts).
+    let (wrong_status, wrong_headers, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login",
+            json!({
+                "email": email,
+                "password": "definitely-not-the-password",
+                "client_id": project.client_id,
+            }),
+            SessionId::from_bytes([0x22; 16]),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(wrong_status, StatusCode::UNAUTHORIZED);
+    assert!(wrong_headers.get(crate::ERROR_CODE_HEADER).is_none());
+
+    // Wrong password on /login/v2 also returns 401.
+    let (wrong_v2_status, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login/v2",
+            json!({
+                "email": email,
+                "password": "definitely-not-the-password",
+                "client_id": project.client_id,
+            }),
+            SessionId::from_bytes([0x23; 16]),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(wrong_v2_status, StatusCode::UNAUTHORIZED);
+
+    // Correct password on legacy /login returns 403 passkey_2fa_required.
+    let (legacy_status, legacy_headers, legacy_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login",
+            json!({
+                "email": email,
+                "password": password,
+                "client_id": project.client_id,
+            }),
+            SessionId::from_bytes([0x24; 16]),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(legacy_status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        legacy_headers
+            .get(crate::ERROR_CODE_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("passkey_2fa_required")
+    );
+    assert_eq!(legacy_body["error"], "passkey_2fa_required");
+    assert!(legacy_body["message"]
+        .as_str()
+        .is_some_and(|m| !m.is_empty()));
+
+    let _ = app_state.db.delete_user(&user);
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_ceremony_rejects_replay_wrong_session_origin_up_zero_counter_and_backup_eligible_flip(
+) {
+    let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+
+    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let project = first_active_project(&app_state);
+    let app = crate::application_routes(app_state.clone());
+    let marker = Uuid::new_v4();
+    let email = format!("passkey-reject-{marker}@example.com");
+    let password = test_credential("passkey-reject");
+
+    let user = app_state
+        .register_user(RegisterCredentials {
+            name: Some("Reject Tester".to_owned()),
+            email: Some(email.clone()),
+            password: password.to_owned(),
+            client_id: project.client_id,
+        })
+        .await
+        .unwrap();
+    let auth = app_state
+        .authenticate_user(Some(email.clone()), None, password.to_owned(), project.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let token = NewToken::new_with_auth_context(
+        &user,
+        crate::jwt::TokenType::TransportV2Access,
+        &app_state,
+        &auth.auth_context,
+    )
+    .unwrap()
+    .token;
+
+    // 1. Register start on session A; wrong session B rejected without consuming.
+    let reg_session_a = SessionId::from_bytes([0x31; 16]);
+    let reg_session_b = SessionId::from_bytes([0x32; 16]);
+    let (status, _, start_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/register/start",
+            json!({ "current_password": password, "label": "Primary" }),
+            reg_session_a,
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let reg_challenge_id = start_body["challenge_id"].as_str().unwrap().to_owned();
+    let reg_challenge_b64 = start_body["public_key_options"]["challenge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut authenticator =
+        SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+    authenticator.backup_eligible = false;
+    authenticator.sign_count = 5;
+
+    let valid_reg_cred = authenticator.registration_response_json(&reg_challenge_b64);
+    let (wrong_sess_status, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/register/finish",
+            json!({ "challenge_id": reg_challenge_id, "credential": valid_reg_cred }),
+            reg_session_b,
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(wrong_sess_status, StatusCode::BAD_REQUEST);
+
+    // Legitimate session A still succeeds, and replaying the same challenge fails.
+    let (ok_reg_status, _, finish_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/register/finish",
+            json!({ "challenge_id": reg_challenge_id, "credential": valid_reg_cred }),
+            reg_session_a,
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(ok_reg_status, StatusCode::OK);
+    let passkey_id = Uuid::parse_str(finish_body["passkey"]["id"].as_str().unwrap()).unwrap();
+    let new_passkey_token = finish_body["access_token"].as_str().unwrap();
+
+    // The old Password token is immediately invalid (standalone wrap deleted +
+    // session revoked), and replaying the challenge even with the fresh
+    // PasswordPasskey token is rejected as already consumed.
+    let (old_token_replay_status, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/register/finish",
+            json!({ "challenge_id": reg_challenge_id, "credential": valid_reg_cred }),
+            reg_session_a,
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(old_token_replay_status, StatusCode::UNAUTHORIZED);
+
+    let (replay_reg_status, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/register/finish",
+            json!({ "challenge_id": reg_challenge_id, "credential": valid_reg_cred }),
+            reg_session_a,
+            Some(new_passkey_token),
+        ),
+    )
+    .await;
+    assert_eq!(replay_reg_status, StatusCode::BAD_REQUEST);
+
+    // Helper to start a fresh /login/v2 challenge.
+    let start_login = |session: SessionId| {
+        let app = app.clone();
+        let email = email.clone();
+        async move {
+            let (st, _, body) = send_json(
+                app,
+                v2_request(
+                    "POST",
+                    "/login/v2",
+                    json!({
+                        "email": email,
+                        "password": password,
+                        "client_id": project.client_id,
+                    }),
+                    session,
+                    None,
+                ),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            (
+                body["challenge_id"].as_str().unwrap().to_owned(),
+                body["public_key_options"]["challenge"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            )
+        }
+    };
+
+    // 2. Wrong TransportSession rejected on /login/v2/passkey/finish, then
+    // legitimate session succeeds and replay fails.
+    let login_a = SessionId::from_bytes([0x33; 16]);
+    let login_b = SessionId::from_bytes([0x34; 16]);
+    let (cid, chal) = start_login(login_a).await;
+    authenticator.sign_count = 6;
+    let assertion = authenticator.assertion_response_json(&chal, None);
+    let (wrong_sess, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login/v2/passkey/finish",
+            json!({ "challenge_id": cid, "credential": assertion }),
+            login_b,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(wrong_sess, StatusCode::UNAUTHORIZED);
+
+    let (ok_login, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login/v2/passkey/finish",
+            json!({ "challenge_id": cid, "credential": assertion }),
+            login_a,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(ok_login, StatusCode::OK);
+
+    let (replay_login, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login/v2/passkey/finish",
+            json!({ "challenge_id": cid, "credential": assertion }),
+            login_a,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(replay_login, StatusCode::UNAUTHORIZED);
+
+    // 3. Wrong origin rejected.
+    let (cid, chal) = start_login(login_a).await;
+    authenticator.sign_count = 7;
+    authenticator.origin = "http://localhost:9999".to_owned();
+    let bad_origin = authenticator.assertion_response_json(&chal, None);
+    authenticator.origin = "http://localhost:5173".to_owned();
+    let (st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login/v2/passkey/finish",
+            json!({ "challenge_id": cid, "credential": bad_origin }),
+            login_a,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 4. UP = 0 rejected.
+    let (cid, chal) = start_login(login_a).await;
+    authenticator.user_present = false;
+    let up_zero = authenticator.assertion_response_json(&chal, None);
+    authenticator.user_present = true;
+    let (st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login/v2/passkey/finish",
+            json!({ "challenge_id": cid, "credential": up_zero }),
+            login_a,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 5. sign_count downgrade (stored=6; asserted=6, 4, or a reset to 0)
+    //    is rejected.
+    for bad_count in [6u32, 4u32, 0u32] {
+        let (cid, chal) = start_login(login_a).await;
+        authenticator.sign_count = bad_count;
+        let bad_counter = authenticator.assertion_response_json(&chal, None);
+        let (st, _, _) = send_json(
+            app.clone(),
+            v2_request(
+                "POST",
+                "/login/v2/passkey/finish",
+                json!({ "challenge_id": cid, "credential": bad_counter }),
+                login_a,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+
+    // 6. backup_eligible change (false -> true) rejected.
+    let (cid, chal) = start_login(login_a).await;
+    authenticator.sign_count = 8;
+    authenticator.backup_eligible = true;
+    let flipped_be = authenticator.assertion_response_json(&chal, None);
+    authenticator.backup_eligible = false;
+    let (st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login/v2/passkey/finish",
+            json!({ "challenge_id": cid, "credential": flipped_be }),
+            login_a,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 7. Corrupted password_passkey AEAD ciphertext rejects login BEFORE
+    // updating sign_count (remains 6, not 9).
+    {
+        let conn = &mut app_state.db.get_pool().get().unwrap();
+        let wraps = app_state
+            .db
+            .get_user_seed_wrappings_for_user_and_kind(
+                user.uuid,
+                CredentialKind::PasswordPasskey.as_str(),
+            )
+            .unwrap();
+        let mut corrupted = wraps[0].seed_enc.clone();
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0xFF;
+        diesel::update(user_seed_wrappings::table.find(wraps[0].id))
+            .set(user_seed_wrappings::seed_enc.eq(corrupted))
+            .execute(conn)
+            .unwrap();
+    }
+    let (cid, chal) = start_login(login_a).await;
+    authenticator.sign_count = 9;
+    let valid_assertion = authenticator.assertion_response_json(&chal, None);
+    let (tampered_st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login/v2/passkey/finish",
+            json!({ "challenge_id": cid, "credential": valid_assertion }),
+            login_a,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(tampered_st, StatusCode::UNAUTHORIZED);
+    let after = app_state
+        .db
+        .get_user_passkey_by_id(user.uuid, passkey_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after.sign_count, 6,
+        "sign_count must not advance when AEAD seed-wrap verification fails"
+    );
+
+    let _ = app_state.db.delete_user(&user);
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_mixed_state_fails_closed_on_login_and_login_v2() {
+    let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+
+    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let project = first_active_project(&app_state);
+    let app = crate::application_routes(app_state.clone());
+    let marker = Uuid::new_v4();
+    let email = format!("passkey-mixed-{marker}@example.com");
+    let password = test_credential("passkey-mixed");
+
+    let user = app_state
+        .register_user(RegisterCredentials {
+            name: Some("Mixed State Tester".to_owned()),
+            email: Some(email.clone()),
+            password: password.to_owned(),
+            client_id: project.client_id,
+        })
+        .await
+        .unwrap();
+    let original_password_wrap = app_state
+        .db
+        .get_user_seed_wrappings_for_user_and_kind(user.uuid, CredentialKind::Password.as_str())
+        .unwrap()
+        .pop()
+        .unwrap();
+    let auth = app_state
+        .authenticate_user(Some(email.clone()), None, password.to_owned(), project.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let token = NewToken::new_with_auth_context(
+        &user,
+        crate::jwt::TokenType::TransportV2Access,
+        &app_state,
+        &auth.auth_context,
+    )
+    .unwrap()
+    .token;
+
+    let authenticator =
+        SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+    enroll_first_passkey(
+        &app,
+        &token,
+        password,
+        "Mixed Key",
+        SessionId::from_bytes([0x41; 16]),
+        &authenticator,
+    )
+    .await;
+
+    // Re-inject the deleted standalone password wrap (DB attacker replay).
+    app_state
+        .db
+        .create_user_seed_wrapping(NewUserSeedWrapping::new(
+            user.uuid,
+            CredentialKind::Password.as_str(),
+            original_password_wrap.credential_lookup_hash,
+            original_password_wrap.wrapping_version,
+            original_password_wrap.seed_enc,
+        ))
+        .unwrap();
+
+    // Wrong password still returns 401 (parity preserved).
+    for path in ["/login", "/login/v2"] {
+        let (st, _, _) = send_json(
+            app.clone(),
+            v2_request(
+                "POST",
+                path,
+                json!({
+                    "email": email,
+                    "password": "wrong-password",
+                    "client_id": project.client_id,
+                }),
+                SessionId::from_bytes([0x42; 16]),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "{path} wrong password");
+    }
+
+    // Correct password fails closed on both /login and /login/v2.
+    for path in ["/login", "/login/v2"] {
+        let (st, _, _) = send_json(
+            app.clone(),
+            v2_request(
+                "POST",
+                path,
+                json!({
+                    "email": email,
+                    "password": password,
+                    "client_id": project.client_id,
+                }),
+                SessionId::from_bytes([0x43; 16]),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{path} must fail closed on mixed state"
+        );
+    }
+
+    let _ = app_state.db.delete_user(&user);
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_enrollment_rejects_oauth_guest_second_passkey_and_managed_host_tokens() {
+    let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+
+    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let project = first_active_project(&app_state);
+    let app = crate::application_routes(app_state.clone());
+    let marker = Uuid::new_v4();
+
+    // 1. OAuth-only account is rejected.
+    let oauth_user = create_oauth_wrapped_user(
+        &app_state,
+        project.id,
+        format!("passkey-oauth-only-{marker}@example.com"),
+        "google",
+        format!("google-sub-pk-{marker}"),
+    )
+    .await;
+    let oauth_ctx = app_state
+        .oauth_auth_context_for_user(&oauth_user, "google", &format!("google-sub-pk-{marker}"))
+        .unwrap();
+    let oauth_token = NewToken::new_with_auth_context(
+        &oauth_user,
+        crate::jwt::TokenType::TransportV2Access,
+        &app_state,
+        &oauth_ctx,
+    )
+    .unwrap()
+    .token;
+    let (oauth_st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/register/start",
+            json!({ "current_password": "irrelevant", "label": "Key" }),
+            SessionId::from_bytes([0x51; 16]),
+            Some(&oauth_token),
+        ),
+    )
+    .await;
+    assert_eq!(oauth_st, StatusCode::BAD_REQUEST);
+
+    // 2. Hybrid account (password user with a user_oauth_connections row) is rejected.
+    let hybrid_email = format!("passkey-hybrid-{marker}@example.com");
+    let hybrid_pw = test_credential("passkey-hybrid");
+    let hybrid_user = app_state
+        .register_user(RegisterCredentials {
+            name: Some("Hybrid".to_owned()),
+            email: Some(hybrid_email.clone()),
+            password: hybrid_pw.to_owned(),
+            client_id: project.client_id,
+        })
+        .await
+        .unwrap();
+    let google = app_state
+        .db
+        .get_oauth_provider_by_name("google")
+        .unwrap()
+        .unwrap();
+    app_state
+        .db
+        .create_user_oauth_connection(NewUserOAuthConnection {
+            user_id: hybrid_user.uuid,
+            provider_id: google.id,
+            provider_user_id: format!("hybrid-sub-{marker}"),
+            access_token_enc: Vec::new(),
+            refresh_token_enc: None,
+            expires_at: None,
+        })
+        .unwrap();
+    let hybrid_auth = app_state
+        .authenticate_user(Some(hybrid_email), None, hybrid_pw.to_owned(), project.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let hybrid_token = NewToken::new_with_auth_context(
+        &hybrid_user,
+        crate::jwt::TokenType::TransportV2Access,
+        &app_state,
+        &hybrid_auth.auth_context,
+    )
+    .unwrap()
+    .token;
+    let (hybrid_st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/register/start",
+            json!({ "current_password": hybrid_pw, "label": "Key" }),
+            SessionId::from_bytes([0x52; 16]),
+            Some(&hybrid_token),
+        ),
+    )
+    .await;
+    assert_eq!(hybrid_st, StatusCode::BAD_REQUEST);
+
+    // 3. Guest account is rejected.
+    let guest_pw = test_credential("passkey-guest");
+    let guest_user = app_state
+        .register_user(RegisterCredentials {
+            name: None,
+            email: None,
+            password: guest_pw.to_owned(),
+            client_id: project.client_id,
+        })
+        .await
+        .unwrap();
+    let guest_auth = app_state
+        .authenticate_user(None, Some(guest_user.uuid), guest_pw.to_owned(), project.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let guest_token = NewToken::new_with_auth_context(
+        &guest_user,
+        crate::jwt::TokenType::TransportV2Access,
+        &app_state,
+        &guest_auth.auth_context,
+    )
+    .unwrap()
+    .token;
+    let (guest_st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/register/start",
+            json!({ "current_password": guest_pw, "label": "Key" }),
+            SessionId::from_bytes([0x53; 16]),
+            Some(&guest_token),
+        ),
+    )
+    .await;
+    assert_eq!(guest_st, StatusCode::BAD_REQUEST);
+
+    // 4. Managed work host token is rejected by user-only validate_jwt
+    // (never mounted in host_safe_router).
+    let host_pub_hex = hex::encode(
+        ed25519_dalek::SigningKey::from_bytes(&[0x77u8; 32])
+            .verifying_key()
+            .as_bytes(),
+    );
+    let host_token = NewToken::new_for_managed_host(
+        &hybrid_user,
+        TRANSPORT_V2_MANAGED_HOST_ACCESS,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        HostProofAlgorithm::Ed25519,
+        &host_pub_hex,
+        Utc::now() + chrono::Duration::minutes(10),
+        &app_state,
+    )
+    .unwrap()
+    .token;
+    let (host_st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/register/start",
+            json!({ "current_password": hybrid_pw, "label": "Key" }),
+            SessionId::from_bytes([0x54; 16]),
+            Some(&host_token),
+        ),
+    )
+    .await;
+    assert_eq!(host_st, StatusCode::UNAUTHORIZED);
+
+    // 5. Account that already has a passkey is rejected from 1st-passkey
+    // enrollment until ticket 004 adds step-up.
+    let enrolled_email = format!("passkey-second-{marker}@example.com");
+    let enrolled_pw = test_credential("passkey-second");
+    let enrolled_user = app_state
+        .register_user(RegisterCredentials {
+            name: Some("Second Passkey".to_owned()),
+            email: Some(enrolled_email.clone()),
+            password: enrolled_pw.to_owned(),
+            client_id: project.client_id,
+        })
+        .await
+        .unwrap();
+    let enrolled_auth = app_state
+        .authenticate_user(
+            Some(enrolled_email),
+            None,
+            enrolled_pw.to_owned(),
+            project.id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let enrolled_token = NewToken::new_with_auth_context(
+        &enrolled_user,
+        crate::jwt::TokenType::TransportV2Access,
+        &app_state,
+        &enrolled_auth.auth_context,
+    )
+    .unwrap()
+    .token;
+    let second_auth =
+        SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+    let enrolled_resp = enroll_first_passkey(
+        &app,
+        &enrolled_token,
+        enrolled_pw,
+        "First Key",
+        SessionId::from_bytes([0x55; 16]),
+        &second_auth,
+    )
+    .await;
+    let passkey_token = enrolled_resp["access_token"].as_str().unwrap();
+    let (second_st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/register/start",
+            json!({ "current_password": enrolled_pw, "label": "Second Key" }),
+            SessionId::from_bytes([0x56; 16]),
+            Some(passkey_token),
+        ),
+    )
+    .await;
+    assert_eq!(second_st, StatusCode::BAD_REQUEST);
+
+    let _ = app_state.db.delete_user(&oauth_user);
+    let _ = app_state.db.delete_user(&hybrid_user);
+    let _ = app_state.db.delete_user(&guest_user);
+    let _ = app_state.db.delete_user(&enrolled_user);
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_001_down_migration_guard_refuses_rollback_with_passkey_or_wrap() {
+    let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+
+    let app_state = build_local_test_app_state(database_url).await;
+    let project = first_active_project(&app_state);
+    let down_sql = include_str!("../../migrations/2026-12-21-120000_passkey_2fa_core/down.sql");
+    let user = app_state
+        .db
+        .create_user(NewUser::new(
+            Some(format!("down-guard-{}@example.com", Uuid::new_v4())),
+            None,
+            project.id,
+        ))
+        .unwrap();
+
+    let conn = &mut app_state.db.get_pool().get().unwrap();
+
+    // Roll back inside an outer transaction so the test database schema is
+    // never altered even if the guard ever broke.
+    let _: Result<(), diesel::result::Error> = conn.transaction(|conn| {
+        diesel::insert_into(user_passkeys::table)
+            .values(new_test_passkey(user.uuid, project.id, "down-guard-row"))
+            .execute(conn)?;
+
+        let err = conn
+            .transaction::<(), diesel::result::Error, _>(|sp| {
+                sp.batch_execute(down_sql)?;
+                Ok(())
+            })
+            .expect_err("down.sql must refuse rollback when user_passkeys has rows");
+        assert!(
+            err.to_string().contains("user_passkeys contains rows"),
+            "unexpected down.sql error: {err}"
+        );
+
+        diesel::delete(user_passkeys::table.filter(user_passkeys::user_id.eq(user.uuid)))
+            .execute(conn)?;
+
+        diesel::insert_into(user_seed_wrappings::table)
+            .values(NewUserSeedWrapping::new(
+                user.uuid,
+                CredentialKind::PasswordPasskey.as_str(),
+                vec![0x99; 32],
+                SEED_WRAP_VERSION_V1,
+                vec![0xAA; 64],
+            ))
+            .execute(conn)?;
+
+        let err = conn
+            .transaction::<(), diesel::result::Error, _>(|sp| {
+                sp.batch_execute(down_sql)?;
+                Ok(())
+            })
+            .expect_err("down.sql must refuse rollback when password_passkey wraps exist");
+        assert!(
+            err.to_string()
+                .contains("password_passkey seed wraps exist"),
+            "unexpected down.sql error: {err}"
+        );
+
+        Err(diesel::result::Error::RollbackTransaction)
+    });
+
+    let _ = app_state.db.delete_user(&user);
+}
+
+async fn complete_passkey_step_up(
+    app: &axum::Router,
+    access_token: &str,
+    password: &str,
+    action: &str,
+    session_id: SessionId,
+    user_id: Uuid,
+    authenticator: &mut SoftwareAuthenticator,
+) -> Value {
+    let (start_status, _, start_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/step-up/start",
+            json!({
+                "action": action,
+                "current_password": password,
+            }),
+            session_id,
+            Some(access_token),
+        ),
+    )
+    .await;
+    assert_eq!(
+        start_status,
+        StatusCode::OK,
+        "step-up start response: {start_body}"
+    );
+
+    let challenge_id = start_body["challenge_id"].as_str().unwrap();
+    let challenge_b64 = start_body["public_key_options"]["challenge"]
+        .as_str()
+        .unwrap();
+    authenticator.sign_count += 1;
+    let assertion_json =
+        authenticator.assertion_response_json(challenge_b64, Some(user_id.as_bytes()));
+
+    let (finish_status, _, finish_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/step-up/finish",
+            json!({
+                "challenge_id": challenge_id,
+                "credential": assertion_json,
+            }),
+            session_id,
+            Some(access_token),
+        ),
+    )
+    .await;
+    assert_eq!(
+        finish_status,
+        StatusCode::OK,
+        "step-up finish response: {finish_body}"
+    );
+    finish_body
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enroll_additional_passkey(
+    app: &axum::Router,
+    access_token: &str,
+    password: &str,
+    label: &str,
+    session_id: SessionId,
+    user_id: Uuid,
+    step_up_authenticator: &mut SoftwareAuthenticator,
+    new_authenticator: &SoftwareAuthenticator,
+) -> Value {
+    let step_up = complete_passkey_step_up(
+        app,
+        access_token,
+        password,
+        "register_passkey",
+        session_id,
+        user_id,
+        step_up_authenticator,
+    )
+    .await;
+    let (start_status, _, start_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/register/start",
+            json!({
+                "step_up_token": step_up["step_up_token"].as_str().unwrap(),
+                "label": label,
+            }),
+            session_id,
+            Some(access_token),
+        ),
+    )
+    .await;
+    assert_eq!(
+        start_status,
+        StatusCode::OK,
+        "additional register start: {start_body}"
+    );
+    let reg_cred = new_authenticator.registration_response_json(
+        start_body["public_key_options"]["challenge"]
+            .as_str()
+            .unwrap(),
+    );
+    let (finish_status, _, finish_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/register/finish",
+            json!({
+                "challenge_id": start_body["challenge_id"].as_str().unwrap(),
+                "credential": reg_cred,
+            }),
+            session_id,
+            Some(access_token),
+        ),
+    )
+    .await;
+    assert_eq!(
+        finish_status,
+        StatusCode::OK,
+        "additional register finish: {finish_body}"
+    );
+    finish_body
+}
+
+async fn login_with_passkey(
+    app: &axum::Router,
+    email: &str,
+    password: &str,
+    client_id: Uuid,
+    session_id: SessionId,
+    user_id: Uuid,
+    authenticator: &mut SoftwareAuthenticator,
+) -> Value {
+    let (step1_status, _, step1_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login/v2",
+            json!({
+                "email": email,
+                "password": password,
+                "client_id": client_id,
+            }),
+            session_id,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(step1_status, StatusCode::OK, "login/v2: {step1_body}");
+    assert_eq!(step1_body["status"], "passkey_required");
+
+    authenticator.sign_count += 1;
+    let assertion = authenticator.assertion_response_json(
+        step1_body["public_key_options"]["challenge"]
+            .as_str()
+            .unwrap(),
+        Some(user_id.as_bytes()),
+    );
+    let (step2_status, _, step2_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login/v2/passkey/finish",
+            json!({
+                "challenge_id": step1_body["challenge_id"].as_str().unwrap(),
+                "credential": assertion,
+            }),
+            session_id,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(
+        step2_status,
+        StatusCode::OK,
+        "login/v2/passkey/finish: {step2_body}"
+    );
+    step2_body
+}
+
+fn insert_test_managed_host_session(app_state: &AppState, user: &User, seed_byte: u8) -> Uuid {
+    let host_sid = Uuid::new_v4();
+    let host_key_hex = hex::encode(
+        ed25519_dalek::SigningKey::from_bytes(&[seed_byte; 32])
+            .verifying_key()
+            .as_bytes(),
+    );
+    let now = Utc::now().timestamp();
+    let host_record = new_managed_host_session_record(
+        host_sid,
+        user.uuid,
+        user.project_id,
+        app_state.app_mode.to_string(),
+        HostProofAlgorithm::Ed25519,
+        host_key_hex,
+        Uuid::new_v4(),
+        Some("Work Host".to_owned()),
+        now,
+    );
+    let host_binding = SessionBinding {
+        session_id: host_sid,
+        user_id: user.uuid,
+        project_id: user.project_id,
+        deployment: &app_state.app_mode.to_string(),
+        category: SessionCategory::ManagedWorkHost,
+    };
+    let host_ct = host_binding
+        .seal(&app_state.enclave_key, &host_record)
+        .unwrap();
+    let host_row = NewAuthSessionRow::from_sealed(&host_record, host_ct).unwrap();
+    let conn = &mut app_state.db.get_pool().get().unwrap();
+    diesel::insert_into(crate::models::schema::auth_sessions::table)
+        .values(&host_row)
+        .execute(conn)
+        .unwrap();
+    host_sid
+}
+
+fn read_session_record(
+    app_state: &AppState,
+    user: &User,
+    session_id: Uuid,
+    category: SessionCategory,
+) -> crate::auth_sessions::AuthSessionRecord {
+    let deployment = app_state.app_mode.to_string();
+    let conn = &mut app_state.db.get_pool().get().unwrap();
+    let row = AuthSessionRow::get(conn, session_id).unwrap().unwrap();
+    let binding = SessionBinding {
+        session_id,
+        user_id: user.uuid,
+        project_id: user.project_id,
+        deployment: &deployment,
+        category,
+    };
+    binding
+        .open(&app_state.enclave_key, &row.ciphertext)
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_step_up_token_rejects_replay_wrong_action_wrong_session_wrong_user_and_password_change(
+) {
+    let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+
+    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let project = first_active_project(&app_state);
+    let app = crate::application_routes(app_state.clone());
+    let marker = Uuid::new_v4();
+
+    // Register Alice and enroll her first passkey.
+    let alice_email = format!("stepup-alice-{marker}@example.com");
+    let alice_pw = test_credential("stepup-alice");
+    let alice = app_state
+        .register_user(RegisterCredentials {
+            name: Some("Alice".to_owned()),
+            email: Some(alice_email.clone()),
+            password: alice_pw.to_owned(),
+            client_id: project.client_id,
+        })
+        .await
+        .unwrap();
+    let alice_auth = app_state
+        .authenticate_user(Some(alice_email), None, alice_pw.to_owned(), project.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let alice_initial_token = NewToken::new_with_auth_context(
+        &alice,
+        crate::jwt::TokenType::TransportV2Access,
+        &app_state,
+        &alice_auth.auth_context,
+    )
+    .unwrap()
+    .token;
+
+    let mut alice_key =
+        SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+    let alice_enrolled = enroll_first_passkey(
+        &app,
+        &alice_initial_token,
+        alice_pw,
+        "Alice Key",
+        SessionId::from_bytes([0x61; 16]),
+        &alice_key,
+    )
+    .await;
+    let alice_pk_id = Uuid::parse_str(alice_enrolled["passkey"]["id"].as_str().unwrap()).unwrap();
+    let alice_token = alice_enrolled["access_token"].as_str().unwrap().to_owned();
+
+    // Register Bob and enroll his first passkey for cross-user binding checks.
+    let bob_email = format!("stepup-bob-{marker}@example.com");
+    let bob_pw = test_credential("stepup-bob");
+    let bob = app_state
+        .register_user(RegisterCredentials {
+            name: Some("Bob".to_owned()),
+            email: Some(bob_email.clone()),
+            password: bob_pw.to_owned(),
+            client_id: project.client_id,
+        })
+        .await
+        .unwrap();
+    let bob_auth = app_state
+        .authenticate_user(Some(bob_email), None, bob_pw.to_owned(), project.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let bob_initial_token = NewToken::new_with_auth_context(
+        &bob,
+        crate::jwt::TokenType::TransportV2Access,
+        &app_state,
+        &bob_auth.auth_context,
+    )
+    .unwrap()
+    .token;
+    let bob_key =
+        SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+    let bob_enrolled = enroll_first_passkey(
+        &app,
+        &bob_initial_token,
+        bob_pw,
+        "Bob Key",
+        SessionId::from_bytes([0x62; 16]),
+        &bob_key,
+    )
+    .await;
+    let bob_token = bob_enrolled["access_token"].as_str().unwrap().to_owned();
+
+    // Wrong password on step-up start returns 401.
+    let session_a = SessionId::from_bytes([0x63; 16]);
+    let session_b = SessionId::from_bytes([0x64; 16]);
+    let (wrong_pw_st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/step-up/start",
+            json!({ "action": "register_passkey", "current_password": "wrong-password" }),
+            session_a,
+            Some(&alice_token),
+        ),
+    )
+    .await;
+    assert_eq!(wrong_pw_st, StatusCode::UNAUTHORIZED);
+
+    // Start step-up on session A; wrong session B on finish is rejected without
+    // consuming the challenge.
+    let (start_st, _, start_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/step-up/start",
+            json!({ "action": "register_passkey", "current_password": alice_pw }),
+            session_a,
+            Some(&alice_token),
+        ),
+    )
+    .await;
+    assert_eq!(start_st, StatusCode::OK);
+    let challenge_id = start_body["challenge_id"].as_str().unwrap().to_owned();
+    let challenge_b64 = start_body["public_key_options"]["challenge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    alice_key.sign_count = 4;
+    alice_key.backup_state = true;
+    let assertion = alice_key.assertion_response_json(&challenge_b64, Some(alice.uuid.as_bytes()));
+
+    let (wrong_sess_finish_st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/step-up/finish",
+            json!({ "challenge_id": challenge_id, "credential": assertion }),
+            session_b,
+            Some(&alice_token),
+        ),
+    )
+    .await;
+    assert_eq!(wrong_sess_finish_st, StatusCode::BAD_REQUEST);
+
+    // Finish succeeds on session A and updates passkey metadata.
+    let (finish_st, _, finish_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/step-up/finish",
+            json!({ "challenge_id": challenge_id, "credential": assertion }),
+            session_a,
+            Some(&alice_token),
+        ),
+    )
+    .await;
+    assert_eq!(finish_st, StatusCode::OK, "finish: {finish_body}");
+    assert_eq!(finish_body["action"], "register_passkey");
+    assert_eq!(finish_body["passkey_id"], alice_pk_id.to_string());
+    assert_eq!(finish_body["expires_in_seconds"], 120);
+    let step_up_token = finish_body["step_up_token"].as_str().unwrap().to_owned();
+
+    let updated_pk = app_state
+        .db
+        .get_user_passkey_by_id(alice.uuid, alice_pk_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated_pk.sign_count, 4);
+    assert!(updated_pk.backup_state);
+    assert!(updated_pk.last_used_at.is_some());
+
+    // Wrong action: using register_passkey token on DELETE fails with 401.
+    let (wrong_action_st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "DELETE",
+            &format!("/protected/passkeys/{alice_pk_id}"),
+            json!({ "step_up_token": step_up_token }),
+            session_a,
+            Some(&alice_token),
+        ),
+    )
+    .await;
+    assert_eq!(wrong_action_st, StatusCode::UNAUTHORIZED);
+
+    // Wrong TransportSession: fails with 401.
+    let (wrong_sess_use_st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/register/start",
+            json!({ "step_up_token": step_up_token, "label": "Second Key" }),
+            session_b,
+            Some(&alice_token),
+        ),
+    )
+    .await;
+    assert_eq!(wrong_sess_use_st, StatusCode::UNAUTHORIZED);
+
+    // Wrong user (Bob presenting Alice's token on the same session): fails with 401.
+    let (wrong_user_use_st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/register/start",
+            json!({ "step_up_token": step_up_token, "label": "Stolen Token" }),
+            session_a,
+            Some(&bob_token),
+        ),
+    )
+    .await;
+    assert_eq!(wrong_user_use_st, StatusCode::UNAUTHORIZED);
+
+    // Valid owner consumes the single-use token; replay is rejected.
+    let (valid_use_st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/register/start",
+            json!({ "step_up_token": step_up_token, "label": "Second Key" }),
+            session_a,
+            Some(&alice_token),
+        ),
+    )
+    .await;
+    assert_eq!(valid_use_st, StatusCode::OK);
+
+    let (replay_use_st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/register/start",
+            json!({ "step_up_token": step_up_token, "label": "Replay Key" }),
+            session_a,
+            Some(&alice_token),
+        ),
+    )
+    .await;
+    assert_eq!(replay_use_st, StatusCode::UNAUTHORIZED);
+
+    // Managed work host tokens are rejected on every passkey CRUD / step-up route.
+    let host_pub_hex = hex::encode(
+        ed25519_dalek::SigningKey::from_bytes(&[0x78u8; 32])
+            .verifying_key()
+            .as_bytes(),
+    );
+    let host_token = NewToken::new_for_managed_host(
+        &alice,
+        TRANSPORT_V2_MANAGED_HOST_ACCESS,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        HostProofAlgorithm::Ed25519,
+        &host_pub_hex,
+        Utc::now() + chrono::Duration::minutes(10),
+        &app_state,
+    )
+    .unwrap()
+    .token;
+    for (method, path, body) in [
+        ("GET", "/protected/passkeys".to_owned(), json!({})),
+        (
+            "POST",
+            "/protected/passkeys/step-up/start".to_owned(),
+            json!({ "action": "delete_passkey", "current_password": alice_pw }),
+        ),
+        (
+            "PATCH",
+            format!("/protected/passkeys/{alice_pk_id}"),
+            json!({ "label": "Host Rename" }),
+        ),
+        (
+            "DELETE",
+            format!("/protected/passkeys/{alice_pk_id}"),
+            json!({ "step_up_token": "anything" }),
+        ),
+    ] {
+        let (host_st, _, _) = send_json(
+            app.clone(),
+            v2_request(method, &path, body, session_b, Some(&host_token)),
+        )
+        .await;
+        assert_eq!(
+            host_st,
+            StatusCode::UNAUTHORIZED,
+            "managed_work_host must be rejected on {method} {path}"
+        );
+    }
+
+    // CAS rejection after users.password_enc changes.
+    let delete_step_up = complete_passkey_step_up(
+        &app,
+        &alice_token,
+        alice_pw,
+        "delete_passkey",
+        session_a,
+        alice.uuid,
+        &mut alice_key,
+    )
+    .await;
+    let delete_token = delete_step_up["step_up_token"].as_str().unwrap();
+
+    {
+        use crate::models::schema::users;
+        let conn = &mut app_state.db.get_pool().get().unwrap();
+        let mut mutated_pw_enc = alice.password_enc.clone().unwrap();
+        mutated_pw_enc[0] ^= 0xFF;
+        diesel::update(users::table.filter(users::uuid.eq(alice.uuid)))
+            .set(users::password_enc.eq(Some(mutated_pw_enc)))
+            .execute(conn)
+            .unwrap();
+    }
+
+    let (cas_st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "DELETE",
+            &format!("/protected/passkeys/{alice_pk_id}"),
+            json!({ "step_up_token": delete_token }),
+            session_a,
+            Some(&alice_token),
+        ),
+    )
+    .await;
+    assert_eq!(cas_st, StatusCode::CONFLICT);
+    assert_eq!(
+        app_state
+            .db
+            .count_user_passkeys_for_user(alice.uuid)
+            .unwrap(),
+        1
+    );
+
+    let _ = app_state.db.delete_user(&alice);
+    let _ = app_state.db.delete_user(&bob);
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_additional_enrollment_excludes_existing_keeps_sessions_and_caps_at_16() {
+    let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+
+    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let project = first_active_project(&app_state);
+    let app = crate::application_routes(app_state.clone());
+    let marker = Uuid::new_v4();
+    let email = format!("passkey-multi-{marker}@example.com");
+    let password = test_credential("passkey-multi");
+
+    let user = app_state
+        .register_user(RegisterCredentials {
+            name: Some("Multi Key Tester".to_owned()),
+            email: Some(email.clone()),
+            password: password.to_owned(),
+            client_id: project.client_id,
+        })
+        .await
+        .unwrap();
+    let initial_auth = app_state
+        .authenticate_user(Some(email.clone()), None, password.to_owned(), project.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let original_seed = app_state
+        .decrypt_seed_for_auth_context(&user, &initial_auth.auth_context)
+        .unwrap();
+    let initial_token = NewToken::new_with_auth_context(
+        &user,
+        crate::jwt::TokenType::TransportV2Access,
+        &app_state,
+        &initial_auth.auth_context,
+    )
+    .unwrap()
+    .token;
+
+    let mut key1 =
+        SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+    let first_resp = enroll_first_passkey(
+        &app,
+        &initial_token,
+        password,
+        "Key 1",
+        SessionId::from_bytes([0x71; 16]),
+        &key1,
+    )
+    .await;
+    let passkey_token = first_resp["access_token"].as_str().unwrap().to_owned();
+    let (first_claims, _) =
+        validate_token_with_iat(&passkey_token, &app_state, TRANSPORT_V2_USER_ACCESS).unwrap();
+    let first_sid = Uuid::parse_str(first_claims.session_id.as_deref().unwrap()).unwrap();
+    let host_sid = insert_test_managed_host_session(&app_state, &user, 0x55);
+
+    // Step up and enroll 2nd passkey (ES384).
+    let session2 = SessionId::from_bytes([0x72; 16]);
+    let step_up2 = complete_passkey_step_up(
+        &app,
+        &passkey_token,
+        password,
+        "register_passkey",
+        session2,
+        user.uuid,
+        &mut key1,
+    )
+    .await;
+    let (start2_st, _, start2_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/register/start",
+            json!({
+                "step_up_token": step_up2["step_up_token"].as_str().unwrap(),
+                "label": "Key 2 Backup",
+            }),
+            session2,
+            Some(&passkey_token),
+        ),
+    )
+    .await;
+    assert_eq!(start2_st, StatusCode::OK, "start2: {start2_body}");
+
+    let excluded2: Vec<&str> = start2_body["public_key_options"]["excludeCredentials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(excluded2, vec![URL_SAFE_NO_PAD.encode(&key1.credential_id)]);
+
+    let mut key2 =
+        SoftwareAuthenticator::new(SoftwareCurve::P384, "localhost", "http://localhost:5173");
+    let reg2_cred = key2.registration_response_json(
+        start2_body["public_key_options"]["challenge"]
+            .as_str()
+            .unwrap(),
+    );
+    let (finish2_st, _, finish2_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/register/finish",
+            json!({
+                "challenge_id": start2_body["challenge_id"].as_str().unwrap(),
+                "credential": reg2_cred,
+            }),
+            session2,
+            Some(&passkey_token),
+        ),
+    )
+    .await;
+    assert_eq!(finish2_st, StatusCode::OK, "finish2: {finish2_body}");
+    assert_eq!(finish2_body["passkey"]["label"], "Key 2 Backup");
+    assert_eq!(finish2_body["passkey"]["cose_alg"], "es384");
+    assert!(finish2_body.get("access_token").is_none());
+    assert!(finish2_body.get("refresh_token").is_none());
+
+    // Existing user session and managed_work_host session stay active.
+    assert!(
+        read_session_record(&app_state, &user, first_sid, SessionCategory::User)
+            .revoked_at
+            .is_none()
+    );
+    assert!(read_session_record(
+        &app_state,
+        &user,
+        host_sid,
+        SessionCategory::ManagedWorkHost
+    )
+    .revoked_at
+    .is_none());
+
+    // Both key 1 and key 2 can sign in via /login/v2 and open the exact same seed.
+    let reloaded_user = app_state.db.get_user_by_uuid(user.uuid).unwrap();
+    let login2 = login_with_passkey(
+        &app,
+        &email,
+        password,
+        project.client_id,
+        SessionId::from_bytes([0x73; 16]),
+        user.uuid,
+        &mut key2,
+    )
+    .await;
+    let (login2_claims, _) = validate_token_with_iat(
+        login2["access_token"].as_str().unwrap(),
+        &app_state,
+        TRANSPORT_V2_USER_ACCESS,
+    )
+    .unwrap();
+    let login2_ctx = AuthContext::from_claims(&login2_claims).unwrap();
+    assert_eq!(
+        app_state
+            .decrypt_seed_for_auth_context(&reloaded_user, &login2_ctx)
+            .unwrap(),
+        original_seed
+    );
+
+    // Start a 3rd registration to confirm excludeCredentials lists ALL existing keys.
+    let session3 = SessionId::from_bytes([0x74; 16]);
+    let step_up3 = complete_passkey_step_up(
+        &app,
+        &passkey_token,
+        password,
+        "register_passkey",
+        session3,
+        user.uuid,
+        &mut key2,
+    )
+    .await;
+    let (start3_st, _, start3_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/register/start",
+            json!({
+                "step_up_token": step_up3["step_up_token"].as_str().unwrap(),
+                "label": "Key 3",
+            }),
+            session3,
+            Some(&passkey_token),
+        ),
+    )
+    .await;
+    assert_eq!(start3_st, StatusCode::OK);
+    let excluded3: std::collections::HashSet<&str> = start3_body["public_key_options"]
+        ["excludeCredentials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(excluded3.len(), 2);
+    assert!(excluded3.contains(URL_SAFE_NO_PAD.encode(&key1.credential_id).as_str()));
+    assert!(excluded3.contains(URL_SAFE_NO_PAD.encode(&key2.credential_id).as_str()));
+
+    // Fill remaining slots 3..=16 via the real atomic DB path so we hit the 16-passkey cap.
+    let pw_snapshot = app_state
+        .verify_user_password(&reloaded_user, password.to_owned())
+        .await
+        .unwrap()
+        .unwrap();
+    let (login_identifier_kind, normalized_login_identifier) =
+        AppState::password_login_identifier_for_user(&reloaded_user);
+    for slot in 3..=16 {
+        let synth =
+            SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+        let canonical_pk = canonical_public_key_bytes(&synth.expected_cose_key()).unwrap();
+        let facts = PasswordPasskeyFacts {
+            login_identifier_kind,
+            normalized_login_identifier: &normalized_login_identifier,
+            decrypted_password_verifier: &pw_snapshot.verifier,
+            rp_id: "localhost",
+            credential_id: &synth.credential_id,
+            canonical_public_key: &canonical_pk,
+        };
+        let wrapping = crate::seed_wrapping::new_password_passkey_seed_wrapping(
+            &app_state.enclave_key,
+            &reloaded_user,
+            &facts,
+            &original_seed,
+        )
+        .unwrap();
+        let new_pk = NewUserPasskey {
+            id: Uuid::new_v4(),
+            project_id: reloaded_user.project_id,
+            user_id: reloaded_user.uuid,
+            rp_id: "localhost".to_owned(),
+            credential_id: synth.credential_id,
+            cose_alg: "es256".to_owned(),
+            public_key_data: canonical_pk,
+            sign_count: 0,
+            transports: Vec::new(),
+            backup_eligible: true,
+            backup_state: false,
+            label: format!("Key {slot}"),
+        };
+        app_state
+            .db
+            .enroll_additional_passkey_atomic(
+                reloaded_user.uuid,
+                reloaded_user.project_id,
+                &pw_snapshot.password_enc,
+                new_pk,
+                wrapping,
+                &app_state.enclave_key,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        app_state
+            .db
+            .count_user_passkeys_for_user(user.uuid)
+            .unwrap(),
+        16
+    );
+
+    // Attempting a 17th passkey via HTTP is rejected with 409 Conflict.
+    let session17 = SessionId::from_bytes([0x75; 16]);
+    let step_up17 = complete_passkey_step_up(
+        &app,
+        &passkey_token,
+        password,
+        "register_passkey",
+        session17,
+        user.uuid,
+        &mut key1,
+    )
+    .await;
+    let (start17_st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/passkeys/register/start",
+            json!({
+                "step_up_token": step_up17["step_up_token"].as_str().unwrap(),
+                "label": "Key 17",
+            }),
+            session17,
+            Some(&passkey_token),
+        ),
+    )
+    .await;
+    assert_eq!(start17_st, StatusCode::CONFLICT);
+
+    let _ = app_state.db.delete_user(&user);
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_list_and_rename_enforce_safe_metadata_and_label_bounds() {
+    let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+
+    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let project = first_active_project(&app_state);
+    let app = crate::application_routes(app_state.clone());
+    let marker = Uuid::new_v4();
+    let email = format!("passkey-list-rename-{marker}@example.com");
+    let password = test_credential("passkey-list-rename");
+
+    let user = app_state
+        .register_user(RegisterCredentials {
+            name: Some("List Rename Tester".to_owned()),
+            email: Some(email.clone()),
+            password: password.to_owned(),
+            client_id: project.client_id,
+        })
+        .await
+        .unwrap();
+    let auth = app_state
+        .authenticate_user(Some(email), None, password.to_owned(), project.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let initial_token = NewToken::new_with_auth_context(
+        &user,
+        crate::jwt::TokenType::TransportV2Access,
+        &app_state,
+        &auth.auth_context,
+    )
+    .unwrap()
+    .token;
+
+    let session = SessionId::from_bytes([0x81; 16]);
+
+    // Non-2FA account gets an empty passkeys list.
+    let (empty_st, _, empty_body) = send_json(
+        app.clone(),
+        v2_request(
+            "GET",
+            "/protected/passkeys",
+            json!({}),
+            session,
+            Some(&initial_token),
+        ),
+    )
+    .await;
+    assert_eq!(empty_st, StatusCode::OK);
+    assert_eq!(empty_body["passkeys"].as_array().unwrap().len(), 0);
+
+    let key = SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+    let enrolled = enroll_first_passkey(
+        &app,
+        &initial_token,
+        password,
+        "Initial Label",
+        session,
+        &key,
+    )
+    .await;
+    let passkey_id = Uuid::parse_str(enrolled["passkey"]["id"].as_str().unwrap()).unwrap();
+    let passkey_token = enrolled["access_token"].as_str().unwrap();
+
+    // GET /protected/passkeys returns only the allowlisted safe metadata keys.
+    let (list_st, _, list_body) = send_json(
+        app.clone(),
+        v2_request(
+            "GET",
+            "/protected/passkeys",
+            json!({}),
+            session,
+            Some(passkey_token),
+        ),
+    )
+    .await;
+    assert_eq!(list_st, StatusCode::OK);
+    let items = list_body["passkeys"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    let keys: std::collections::BTreeSet<&str> = items[0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let expected_keys: std::collections::BTreeSet<&str> = [
+        "id",
+        "label",
+        "cose_alg",
+        "created_at",
+        "last_used_at",
+        "backup_eligible",
+        "backup_state",
+        "transports",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(keys, expected_keys);
+
+    // Snapshot user_seed_wrappings before rename attempts.
+    let wraps_before = app_state
+        .db
+        .get_user_seed_wrappings_for_user_and_kind(
+            user.uuid,
+            CredentialKind::PasswordPasskey.as_str(),
+        )
+        .unwrap();
+    assert_eq!(wraps_before.len(), 1);
+
+    // Empty, whitespace-only, and >64-char labels are rejected with 400.
+    for bad_label in ["", "    ", &"x".repeat(65), &"🔑".repeat(65)] {
+        let (bad_st, _, _) = send_json(
+            app.clone(),
+            v2_request(
+                "PATCH",
+                &format!("/protected/passkeys/{passkey_id}"),
+                json!({ "label": bad_label }),
+                session,
+                Some(passkey_token),
+            ),
+        )
+        .await;
+        assert_eq!(bad_st, StatusCode::BAD_REQUEST, "label={bad_label:?}");
+    }
+
+    // Unknown passkey ID returns 404.
+    let (missing_st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "PATCH",
+            &format!("/protected/passkeys/{}", Uuid::new_v4()),
+            json!({ "label": "Valid Name" }),
+            session,
+            Some(passkey_token),
+        ),
+    )
+    .await;
+    assert_eq!(missing_st, StatusCode::NOT_FOUND);
+
+    // Valid rename trims whitespace and preserves user_seed_wrappings unchanged.
+    let sixty_four_chars = "🔑".repeat(64);
+    let (ok_st, _, ok_body) = send_json(
+        app.clone(),
+        v2_request(
+            "PATCH",
+            &format!("/protected/passkeys/{passkey_id}"),
+            json!({ "label": format!("  {sixty_four_chars}  ") }),
+            session,
+            Some(passkey_token),
+        ),
+    )
+    .await;
+    assert_eq!(ok_st, StatusCode::OK, "rename: {ok_body}");
+    assert_eq!(ok_body["passkey"]["label"], sixty_four_chars);
+
+    let wraps_after = app_state
+        .db
+        .get_user_seed_wrappings_for_user_and_kind(
+            user.uuid,
+            CredentialKind::PasswordPasskey.as_str(),
+        )
+        .unwrap();
+    assert_eq!(wraps_after.len(), 1);
+    assert_eq!(wraps_after[0].id, wraps_before[0].id);
+    assert_eq!(wraps_after[0].seed_enc, wraps_before[0].seed_enc);
+    assert_eq!(
+        wraps_after[0].credential_lookup_hash,
+        wraps_before[0].credential_lookup_hash
+    );
+    assert_eq!(wraps_after[0].updated_at, wraps_before[0].updated_at);
+
+    let _ = app_state.db.delete_user(&user);
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_delete_selective_revocation_and_last_passkey_reseal() {
+    let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+
+    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let project = first_active_project(&app_state);
+    let app = crate::application_routes(app_state.clone());
+    let marker = Uuid::new_v4();
+    let email = format!("passkey-delete-{marker}@example.com");
+    let password = test_credential("passkey-delete");
+
+    let user = app_state
+        .register_user(RegisterCredentials {
+            name: Some("Delete Tester".to_owned()),
+            email: Some(email.clone()),
+            password: password.to_owned(),
+            client_id: project.client_id,
+        })
+        .await
+        .unwrap();
+    let initial_auth = app_state
+        .authenticate_user(Some(email.clone()), None, password.to_owned(), project.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let original_seed = app_state
+        .decrypt_seed_for_auth_context(&user, &initial_auth.auth_context)
+        .unwrap();
+    let initial_token = NewToken::new_with_auth_context(
+        &user,
+        crate::jwt::TokenType::TransportV2Access,
+        &app_state,
+        &initial_auth.auth_context,
+    )
+    .unwrap()
+    .token;
+
+    // Enroll key 1 (creates session sid_pk1_a).
+    let mut key1 =
+        SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+    let enroll1 = enroll_first_passkey(
+        &app,
+        &initial_token,
+        password,
+        "Key 1",
+        SessionId::from_bytes([0x91; 16]),
+        &key1,
+    )
+    .await;
+    let pk1_id = Uuid::parse_str(enroll1["passkey"]["id"].as_str().unwrap()).unwrap();
+    let pk1_token_a = enroll1["access_token"].as_str().unwrap().to_owned();
+    let (pk1_claims_a, _) =
+        validate_token_with_iat(&pk1_token_a, &app_state, TRANSPORT_V2_USER_ACCESS).unwrap();
+    let sid_pk1_a = Uuid::parse_str(pk1_claims_a.session_id.as_deref().unwrap()).unwrap();
+
+    // Create a second user session authenticated with key 1 (sid_pk1_b).
+    let login_pk1_b = login_with_passkey(
+        &app,
+        &email,
+        password,
+        project.client_id,
+        SessionId::from_bytes([0x92; 16]),
+        user.uuid,
+        &mut key1,
+    )
+    .await;
+    let (pk1_claims_b, _) = validate_token_with_iat(
+        login_pk1_b["access_token"].as_str().unwrap(),
+        &app_state,
+        TRANSPORT_V2_USER_ACCESS,
+    )
+    .unwrap();
+    let sid_pk1_b = Uuid::parse_str(pk1_claims_b.session_id.as_deref().unwrap()).unwrap();
+
+    // Create a managed_work_host session that must survive passkey deletions.
+    let host_sid = insert_test_managed_host_session(&app_state, &user, 0x66);
+
+    // Enroll key 2 and create a user session authenticated with key 2 (sid_pk2).
+    let mut key2 =
+        SoftwareAuthenticator::new(SoftwareCurve::P384, "localhost", "http://localhost:5173");
+    let reg2_fin = enroll_additional_passkey(
+        &app,
+        &pk1_token_a,
+        password,
+        "Key 2",
+        SessionId::from_bytes([0x93; 16]),
+        user.uuid,
+        &mut key1,
+        &key2,
+    )
+    .await;
+    let pk2_id = Uuid::parse_str(reg2_fin["passkey"]["id"].as_str().unwrap()).unwrap();
+
+    let login_pk2 = login_with_passkey(
+        &app,
+        &email,
+        password,
+        project.client_id,
+        SessionId::from_bytes([0x94; 16]),
+        user.uuid,
+        &mut key2,
+    )
+    .await;
+    let pk2_token = login_pk2["access_token"].as_str().unwrap().to_owned();
+    let (pk2_claims, _) =
+        validate_token_with_iat(&pk2_token, &app_state, TRANSPORT_V2_USER_ACCESS).unwrap();
+    let sid_pk2 = Uuid::parse_str(pk2_claims.session_id.as_deref().unwrap()).unwrap();
+
+    // A. Delete key 1 while authenticated on key 2: revokes only key 1's sessions,
+    // keeps key 2's session and managed_work_host alive.
+    let del1_session = SessionId::from_bytes([0x95; 16]);
+    let del1_step_up = complete_passkey_step_up(
+        &app,
+        &pk2_token,
+        password,
+        "delete_passkey",
+        del1_session,
+        user.uuid,
+        &mut key2,
+    )
+    .await;
+    let (del1_st, _, del1_body) = send_json(
+        app.clone(),
+        v2_request(
+            "DELETE",
+            &format!("/protected/passkeys/{pk1_id}"),
+            json!({ "step_up_token": del1_step_up["step_up_token"].as_str().unwrap() }),
+            del1_session,
+            Some(&pk2_token),
+        ),
+    )
+    .await;
+    assert_eq!(del1_st, StatusCode::OK, "del1: {del1_body}");
+    assert_eq!(del1_body["deleted_id"], pk1_id.to_string());
+    assert_eq!(del1_body["remaining_passkeys"], 1);
+    assert_eq!(del1_body["revoked_sessions"], 2);
+    assert!(del1_body.get("access_token").is_none());
+    assert!(del1_body.get("refresh_token").is_none());
+
+    // Exact passkey row + exact wrap removed; key 2 intact.
+    let remaining = app_state.db.get_user_passkeys_for_user(user.uuid).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, pk2_id);
+    assert_eq!(
+        app_state
+            .db
+            .get_user_seed_wrappings_for_user_and_kind(
+                user.uuid,
+                CredentialKind::PasswordPasskey.as_str(),
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Both key 1 sessions are revoked with PasskeyRemoved; key 2 & host stay active.
+    assert_eq!(
+        read_session_record(&app_state, &user, sid_pk1_a, SessionCategory::User).revocation_reason,
+        Some(RevocationReason::PasskeyRemoved)
+    );
+    assert_eq!(
+        read_session_record(&app_state, &user, sid_pk1_b, SessionCategory::User).revocation_reason,
+        Some(RevocationReason::PasskeyRemoved)
+    );
+    assert!(
+        read_session_record(&app_state, &user, sid_pk2, SessionCategory::User)
+            .revoked_at
+            .is_none()
+    );
+    assert!(read_session_record(
+        &app_state,
+        &user,
+        host_sid,
+        SessionCategory::ManagedWorkHost
+    )
+    .revoked_at
+    .is_none());
+
+    // Key 1's access token is immediately rejected, while key 2's still works.
+    let (pk1_dead_st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "GET",
+            "/protected/passkeys",
+            json!({}),
+            del1_session,
+            Some(&pk1_token_a),
+        ),
+    )
+    .await;
+    assert_eq!(pk1_dead_st, StatusCode::UNAUTHORIZED);
+    let (pk2_alive_st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "GET",
+            "/protected/passkeys",
+            json!({}),
+            del1_session,
+            Some(&pk2_token),
+        ),
+    )
+    .await;
+    assert_eq!(pk2_alive_st, StatusCode::OK);
+
+    // B. Enroll key 3, sign in with key 3, then have caller delete their OWN session's
+    // passkey (key 3): caller is logged out while key 2 and managed_work_host stay alive.
+    let mut key3 =
+        SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+    let reg3_fin = enroll_additional_passkey(
+        &app,
+        &pk2_token,
+        password,
+        "Key 3 Self-Delete",
+        SessionId::from_bytes([0x96; 16]),
+        user.uuid,
+        &mut key2,
+        &key3,
+    )
+    .await;
+    let pk3_id = Uuid::parse_str(reg3_fin["passkey"]["id"].as_str().unwrap()).unwrap();
+
+    let login_pk3 = login_with_passkey(
+        &app,
+        &email,
+        password,
+        project.client_id,
+        SessionId::from_bytes([0x97; 16]),
+        user.uuid,
+        &mut key3,
+    )
+    .await;
+    let pk3_token = login_pk3["access_token"].as_str().unwrap().to_owned();
+    let (pk3_claims, _) =
+        validate_token_with_iat(&pk3_token, &app_state, TRANSPORT_V2_USER_ACCESS).unwrap();
+    let sid_pk3 = Uuid::parse_str(pk3_claims.session_id.as_deref().unwrap()).unwrap();
+
+    let del3_session = SessionId::from_bytes([0x98; 16]);
+    let del3_step_up = complete_passkey_step_up(
+        &app,
+        &pk3_token,
+        password,
+        "delete_passkey",
+        del3_session,
+        user.uuid,
+        &mut key3,
+    )
+    .await;
+    let (del3_st, _, del3_body) = send_json(
+        app.clone(),
+        v2_request(
+            "DELETE",
+            &format!("/protected/passkeys/{pk3_id}"),
+            json!({ "step_up_token": del3_step_up["step_up_token"].as_str().unwrap() }),
+            del3_session,
+            Some(&pk3_token),
+        ),
+    )
+    .await;
+    assert_eq!(del3_st, StatusCode::OK, "del3: {del3_body}");
+    assert_eq!(del3_body["remaining_passkeys"], 1);
+    assert_eq!(del3_body["revoked_sessions"], 1);
+    assert_eq!(
+        read_session_record(&app_state, &user, sid_pk3, SessionCategory::User).revocation_reason,
+        Some(RevocationReason::PasskeyRemoved)
+    );
+    let (pk3_dead_st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "GET",
+            "/protected/passkeys",
+            json!({}),
+            del3_session,
+            Some(&pk3_token),
+        ),
+    )
+    .await;
+    assert_eq!(pk3_dead_st, StatusCode::UNAUTHORIZED);
+    assert!(
+        read_session_record(&app_state, &user, sid_pk2, SessionCategory::User)
+            .revoked_at
+            .is_none()
+    );
+
+    // C. Delete the last remaining passkey (key 2): atomically deletes final wrap,
+    // re-seals standalone password wrap opening the exact original seed, revokes old
+    // PasswordPasskey session, and returns fresh durable Password tokens.
+    let del_last_session = SessionId::from_bytes([0x99; 16]);
+    let del_last_step_up = complete_passkey_step_up(
+        &app,
+        &pk2_token,
+        password,
+        "delete_passkey",
+        del_last_session,
+        user.uuid,
+        &mut key2,
+    )
+    .await;
+    let (del_last_st, _, del_last_body) = send_json(
+        app.clone(),
+        v2_request(
+            "DELETE",
+            &format!("/protected/passkeys/{pk2_id}"),
+            json!({ "step_up_token": del_last_step_up["step_up_token"].as_str().unwrap() }),
+            del_last_session,
+            Some(&pk2_token),
+        ),
+    )
+    .await;
+    assert_eq!(del_last_st, StatusCode::OK, "del_last: {del_last_body}");
+    assert_eq!(del_last_body["deleted_id"], pk2_id.to_string());
+    assert_eq!(del_last_body["remaining_passkeys"], 0);
+    assert_eq!(del_last_body["revoked_sessions"], 1);
+    let fresh_pw_access = del_last_body["access_token"].as_str().unwrap();
+    let fresh_pw_refresh = del_last_body["refresh_token"].as_str().unwrap();
+    assert!(!fresh_pw_refresh.is_empty());
+
+    // Zero passkeys and zero composite wraps remain; 1 standalone password wrap exists.
+    assert!(app_state
+        .db
+        .get_user_passkeys_for_user(user.uuid)
+        .unwrap()
+        .is_empty());
+    assert!(app_state
+        .db
+        .get_user_seed_wrappings_for_user_and_kind(
+            user.uuid,
+            CredentialKind::PasswordPasskey.as_str(),
+        )
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        app_state
+            .db
+            .get_user_seed_wrappings_for_user_and_kind(
+                user.uuid,
+                CredentialKind::Password.as_str(),
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Old PasswordPasskey session is revoked; managed_work_host stays alive.
+    assert_eq!(
+        read_session_record(&app_state, &user, sid_pk2, SessionCategory::User).revocation_reason,
+        Some(RevocationReason::PasskeyRemoved)
+    );
+    assert!(read_session_record(
+        &app_state,
+        &user,
+        host_sid,
+        SessionCategory::ManagedWorkHost
+    )
+    .revoked_at
+    .is_none());
+
+    // Fresh Password token is durable, has AuthMethod::Password, passkey_id=None,
+    // and opens the exact original seed.
+    let (pw_claims, _) =
+        validate_token_with_iat(fresh_pw_access, &app_state, TRANSPORT_V2_USER_ACCESS).unwrap();
+    let pw_ctx = AuthContext::from_claims(&pw_claims).unwrap();
+    assert_eq!(pw_ctx.method, AuthMethod::Password);
+    let reloaded_user = app_state.db.get_user_by_uuid(user.uuid).unwrap();
+    assert_eq!(
+        app_state
+            .decrypt_seed_for_auth_context(&reloaded_user, &pw_ctx)
+            .unwrap(),
+        original_seed
+    );
+    let fresh_pw_sid = Uuid::parse_str(pw_claims.session_id.as_deref().unwrap()).unwrap();
+    let fresh_pw_record =
+        read_session_record(&app_state, &user, fresh_pw_sid, SessionCategory::User);
+    assert!(fresh_pw_record.revoked_at.is_none());
+    assert_eq!(fresh_pw_record.passkey_id, None);
+
+    // /login/v2 now authenticates directly with password again (2FA disabled).
+    let (pw_login_st, _, pw_login_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login/v2",
+            json!({
+                "email": email,
+                "password": password,
+                "client_id": project.client_id,
+            }),
+            SessionId::from_bytes([0x9A; 16]),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(pw_login_st, StatusCode::OK);
+    assert_eq!(pw_login_body["status"], "authenticated");
+
+    let _ = app_state.db.delete_user(&user);
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_delete_verifies_step_up_passkey_is_still_enrolled() {
+    let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+
+    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let project = first_active_project(&app_state);
+    let app = crate::application_routes(app_state.clone());
+    let marker = Uuid::new_v4();
+    let email = format!("passkey-stepup-enrolled-{marker}@example.com");
+    let password = test_credential("passkey-stepup-enrolled");
+
+    let user = app_state
+        .register_user(RegisterCredentials {
+            name: Some("Step-Up Enrolled Tester".to_owned()),
+            email: Some(email.clone()),
+            password: password.to_owned(),
+            client_id: project.client_id,
+        })
+        .await
+        .unwrap();
+    let initial_auth = app_state
+        .authenticate_user(Some(email.clone()), None, password.to_owned(), project.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let original_seed = app_state
+        .decrypt_seed_for_auth_context(&user, &initial_auth.auth_context)
+        .unwrap();
+    let initial_token = NewToken::new_with_auth_context(
+        &user,
+        crate::jwt::TokenType::TransportV2Access,
+        &app_state,
+        &initial_auth.auth_context,
+    )
+    .unwrap()
+    .token;
+
+    // Enroll key A and key B.
+    let mut key_a =
+        SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+    let enroll_a = enroll_first_passkey(
+        &app,
+        &initial_token,
+        password,
+        "Key A",
+        SessionId::from_bytes([0xA1; 16]),
+        &key_a,
+    )
+    .await;
+    let pk_a_id = Uuid::parse_str(enroll_a["passkey"]["id"].as_str().unwrap()).unwrap();
+    let token_a = enroll_a["access_token"].as_str().unwrap().to_owned();
+
+    let key_b =
+        SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+    let enroll_b = enroll_additional_passkey(
+        &app,
+        &token_a,
+        password,
+        "Key B",
+        SessionId::from_bytes([0xA2; 16]),
+        user.uuid,
+        &mut key_a,
+        &key_b,
+    )
+    .await;
+    let pk_b_id = Uuid::parse_str(enroll_b["passkey"]["id"].as_str().unwrap()).unwrap();
+
+    // 1. A step-up token earned with key A deletes key B (cross-key delete succeeds).
+    let del_b_session = SessionId::from_bytes([0xA3; 16]);
+    let del_b_step_up = complete_passkey_step_up(
+        &app,
+        &token_a,
+        password,
+        "delete_passkey",
+        del_b_session,
+        user.uuid,
+        &mut key_a,
+    )
+    .await;
+    assert_eq!(del_b_step_up["passkey_id"], pk_a_id.to_string());
+    let (del_b_st, _, del_b_body) = send_json(
+        app.clone(),
+        v2_request(
+            "DELETE",
+            &format!("/protected/passkeys/{pk_b_id}"),
+            json!({ "step_up_token": del_b_step_up["step_up_token"].as_str().unwrap() }),
+            del_b_session,
+            Some(&token_a),
+        ),
+    )
+    .await;
+    assert_eq!(del_b_st, StatusCode::OK, "cross-key delete: {del_b_body}");
+    assert_eq!(del_b_body["deleted_id"], pk_b_id.to_string());
+    assert_eq!(del_b_body["remaining_passkeys"], 1);
+
+    // Enroll key C and key D so we can test removing the step-up passkey
+    // before both a multi-passkey delete and a last-passkey delete.
+    let mut key_c =
+        SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+    let enroll_c = enroll_additional_passkey(
+        &app,
+        &token_a,
+        password,
+        "Key C",
+        SessionId::from_bytes([0xA4; 16]),
+        user.uuid,
+        &mut key_a,
+        &key_c,
+    )
+    .await;
+    let pk_c_id = Uuid::parse_str(enroll_c["passkey"]["id"].as_str().unwrap()).unwrap();
+
+    let mut key_d =
+        SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+    let enroll_d = enroll_additional_passkey(
+        &app,
+        &token_a,
+        password,
+        "Key D",
+        SessionId::from_bytes([0xA5; 16]),
+        user.uuid,
+        &mut key_a,
+        &key_d,
+    )
+    .await;
+    let pk_d_id = Uuid::parse_str(enroll_d["passkey"]["id"].as_str().unwrap()).unwrap();
+
+    let login_c = login_with_passkey(
+        &app,
+        &email,
+        password,
+        project.client_id,
+        SessionId::from_bytes([0xA6; 16]),
+        user.uuid,
+        &mut key_c,
+    )
+    .await;
+    let token_c = login_c["access_token"].as_str().unwrap().to_owned();
+
+    let login_d = login_with_passkey(
+        &app,
+        &email,
+        password,
+        project.client_id,
+        SessionId::from_bytes([0xA7; 16]),
+        user.uuid,
+        &mut key_d,
+    )
+    .await;
+    let token_d = login_d["access_token"].as_str().unwrap().to_owned();
+
+    // 2. Multi-passkey path: earn a delete_passkey token with key A, then remove
+    // key A using key C. Presenting key A's stale token to delete key D fails
+    // closed with 409 Conflict and deletes nothing.
+    let stale_multi_session = SessionId::from_bytes([0xA8; 16]);
+    let stale_from_a = complete_passkey_step_up(
+        &app,
+        &token_c,
+        password,
+        "delete_passkey",
+        stale_multi_session,
+        user.uuid,
+        &mut key_a,
+    )
+    .await;
+    assert_eq!(stale_from_a["passkey_id"], pk_a_id.to_string());
+
+    let del_a_session = SessionId::from_bytes([0xA9; 16]);
+    let del_a_step_up = complete_passkey_step_up(
+        &app,
+        &token_c,
+        password,
+        "delete_passkey",
+        del_a_session,
+        user.uuid,
+        &mut key_c,
+    )
+    .await;
+    let (del_a_st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "DELETE",
+            &format!("/protected/passkeys/{pk_a_id}"),
+            json!({ "step_up_token": del_a_step_up["step_up_token"].as_str().unwrap() }),
+            del_a_session,
+            Some(&token_c),
+        ),
+    )
+    .await;
+    assert_eq!(del_a_st, StatusCode::OK);
+
+    let (stale_multi_st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "DELETE",
+            &format!("/protected/passkeys/{pk_d_id}"),
+            json!({ "step_up_token": stale_from_a["step_up_token"].as_str().unwrap() }),
+            stale_multi_session,
+            Some(&token_c),
+        ),
+    )
+    .await;
+    assert_eq!(stale_multi_st, StatusCode::CONFLICT);
+    assert_eq!(
+        app_state
+            .db
+            .count_user_passkeys_for_user(user.uuid)
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        app_state
+            .db
+            .get_user_seed_wrappings_for_user_and_kind(
+                user.uuid,
+                CredentialKind::PasswordPasskey.as_str(),
+            )
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Also verify the in-transaction guard directly on delete_passkey_atomic
+    // (simulating a concurrent removal between route pre-check and FOR UPDATE).
+    let reloaded_user = app_state.db.get_user_by_uuid(user.uuid).unwrap();
+    let pw_enc = reloaded_user.password_enc.as_deref().unwrap();
+    let deployment = app_state.app_mode.to_string();
+    let key_d_row = app_state
+        .db
+        .get_user_passkey_by_id(user.uuid, pk_d_id)
+        .unwrap()
+        .unwrap();
+    let key_d_lookup = crate::seed_wrapping::passkey_credential_lookup_hash(
+        &app_state.enclave_key,
+        reloaded_user.project_id,
+        reloaded_user.uuid,
+        &key_d_row.rp_id,
+        &key_d_row.credential_id,
+    )
+    .unwrap();
+    let multi_tx_err = app_state
+        .db
+        .delete_passkey_atomic(
+            reloaded_user.uuid,
+            reloaded_user.project_id,
+            pw_enc,
+            pk_a_id,
+            pk_d_id,
+            key_d_lookup.as_bytes(),
+            &deployment,
+            &app_state.enclave_key,
+            Utc::now().timestamp(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        multi_tx_err,
+        crate::db::DBError::StaleCredentialState
+    ));
+    assert_eq!(
+        app_state
+            .db
+            .count_user_passkeys_for_user(user.uuid)
+            .unwrap(),
+        2
+    );
+
+    // 3. Last-passkey path: earn a delete_passkey token with key C while C and D
+    // exist, then remove key C using key D (leaving only D). Presenting key C's
+    // stale token to delete the last passkey D fails closed and deletes nothing.
+    let stale_last_session = SessionId::from_bytes([0xAA; 16]);
+    let stale_from_c = complete_passkey_step_up(
+        &app,
+        &token_d,
+        password,
+        "delete_passkey",
+        stale_last_session,
+        user.uuid,
+        &mut key_c,
+    )
+    .await;
+    assert_eq!(stale_from_c["passkey_id"], pk_c_id.to_string());
+
+    let del_c_session = SessionId::from_bytes([0xAB; 16]);
+    let del_c_step_up = complete_passkey_step_up(
+        &app,
+        &token_d,
+        password,
+        "delete_passkey",
+        del_c_session,
+        user.uuid,
+        &mut key_d,
+    )
+    .await;
+    let (del_c_st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "DELETE",
+            &format!("/protected/passkeys/{pk_c_id}"),
+            json!({ "step_up_token": del_c_step_up["step_up_token"].as_str().unwrap() }),
+            del_c_session,
+            Some(&token_d),
+        ),
+    )
+    .await;
+    assert_eq!(del_c_st, StatusCode::OK);
+
+    let (stale_last_st, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "DELETE",
+            &format!("/protected/passkeys/{pk_d_id}"),
+            json!({ "step_up_token": stale_from_c["step_up_token"].as_str().unwrap() }),
+            stale_last_session,
+            Some(&token_d),
+        ),
+    )
+    .await;
+    assert_eq!(stale_last_st, StatusCode::CONFLICT);
+    assert_eq!(
+        app_state
+            .db
+            .count_user_passkeys_for_user(user.uuid)
+            .unwrap(),
+        1
+    );
+    assert!(app_state
+        .db
+        .get_user_seed_wrappings_for_user_and_kind(user.uuid, CredentialKind::Password.as_str(),)
+        .unwrap()
+        .is_empty());
+
+    // Also verify the in-transaction guard directly on delete_last_passkey_atomic.
+    let pw_snapshot = app_state
+        .verify_user_password(&reloaded_user, password.to_owned())
+        .await
+        .unwrap()
+        .unwrap();
+    let new_pw_wrap = app_state
+        .new_password_seed_wrapping_for_user(&reloaded_user, &pw_snapshot.verifier, &original_seed)
+        .unwrap();
+    let new_pw_ctx = app_state
+        .password_auth_context_for_user(&reloaded_user, &pw_snapshot.verifier)
+        .unwrap();
+    let prepared_session = crate::jwt::prepare_durable_user_session(
+        &reloaded_user,
+        &new_pw_ctx,
+        &app_state,
+        None,
+        None,
+    )
+    .unwrap();
+    let last_tx_err = app_state
+        .db
+        .delete_last_passkey_atomic(
+            reloaded_user.uuid,
+            reloaded_user.project_id,
+            pw_enc,
+            pk_c_id,
+            pk_d_id,
+            key_d_lookup.as_bytes(),
+            new_pw_wrap,
+            &prepared_session.row,
+            &deployment,
+            &app_state.enclave_key,
+            prepared_session.approved_at,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        last_tx_err,
+        crate::db::DBError::StaleCredentialState
+    ));
+    assert_eq!(
+        app_state
+            .db
+            .count_user_passkeys_for_user(user.uuid)
+            .unwrap(),
+        1
+    );
+    assert!(app_state
+        .db
+        .get_user_seed_wrappings_for_user_and_kind(user.uuid, CredentialKind::Password.as_str(),)
+        .unwrap()
+        .is_empty());
+
+    let _ = app_state.db.delete_user(&user);
+}
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_row_tamper_fails_closed_on_login_without_sign_count_updates() {
+    let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+
+    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let project = first_active_project(&app_state);
+    let app = crate::application_routes(app_state.clone());
+    let marker = Uuid::new_v4();
+    let email = format!("passkey-row-tamper-{marker}@example.com");
+    let password = test_credential("passkey-row-tamper");
+
+    let user = app_state
+        .register_user(RegisterCredentials {
+            name: Some("Row Tamper Tester".to_owned()),
+            email: Some(email.clone()),
+            password: password.to_owned(),
+            client_id: project.client_id,
+        })
+        .await
+        .unwrap();
+    let auth = app_state
+        .authenticate_user(Some(email.clone()), None, password.to_owned(), project.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let token = NewToken::new_with_auth_context(
+        &user,
+        crate::jwt::TokenType::TransportV2Access,
+        &app_state,
+        &auth.auth_context,
+    )
+    .unwrap()
+    .token;
+
+    let mut authenticator =
+        SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+    let enrolled = enroll_first_passkey(
+        &app,
+        &token,
+        password,
+        "Tamper Target",
+        SessionId::from_bytes([0xB1; 16]),
+        &authenticator,
+    )
+    .await;
+    let passkey_id = Uuid::parse_str(enrolled["passkey"]["id"].as_str().unwrap()).unwrap();
+
+    let original = app_state
+        .db
+        .get_user_passkey_by_id(user.uuid, passkey_id)
+        .unwrap()
+        .unwrap();
+    let login_session = SessionId::from_bytes([0xB2; 16]);
+
+    let start_login = |session: SessionId| {
+        let app = app.clone();
+        let email = email.clone();
+        let password = password.to_owned();
+        let client_id = project.client_id;
+        async move {
+            send_json(
+                app,
+                v2_request(
+                    "POST",
+                    "/login/v2",
+                    json!({
+                        "email": email,
+                        "password": password,
+                        "client_id": client_id,
+                    }),
+                    session,
+                    None,
+                ),
+            )
+            .await
+        }
+    };
+
+    // 1. Swap public_key_data for another ES256 authenticator's canonical
+    //    key, then sign the finish assertion with the attacker's matching
+    //    private key over the victim's credential_id and an advanced
+    //    sign_count. The webauthn signature check therefore passes, so only
+    //    the seed unwrap can reject the login: its binding embeds the
+    //    enrolled canonical public key, so the swapped row must fail the
+    //    AEAD unwrap without issuing tokens, advancing sign_count, or
+    //    touching the stored wraps.
+    let mut attacker_key =
+        SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+    let swapped_public_key = canonical_public_key_bytes(&attacker_key.expected_cose_key()).unwrap();
+    {
+        let conn = &mut app_state.db.get_pool().get().unwrap();
+        diesel::update(user_passkeys::table.find(passkey_id))
+            .set(user_passkeys::public_key_data.eq(&swapped_public_key))
+            .execute(conn)
+            .unwrap();
+    }
+    let wraps_before = app_state
+        .db
+        .get_user_seed_wrappings_for_user_and_kind(
+            user.uuid,
+            CredentialKind::PasswordPasskey.as_str(),
+        )
+        .unwrap();
+    let (step1_status, _, step1_body) = start_login(login_session).await;
+    assert_eq!(step1_status, StatusCode::OK, "step1: {step1_body}");
+    attacker_key.credential_id = original.credential_id.clone();
+    attacker_key.sign_count = u32::try_from(original.sign_count).unwrap() + 1;
+    let assertion = attacker_key.assertion_response_json(
+        step1_body["public_key_options"]["challenge"]
+            .as_str()
+            .unwrap(),
+        Some(user.uuid.as_bytes()),
+    );
+    let (finish_status, _, finish_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login/v2/passkey/finish",
+            json!({
+                "challenge_id": step1_body["challenge_id"].as_str().unwrap(),
+                "credential": assertion,
+            }),
+            login_session,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(
+        finish_status,
+        StatusCode::UNAUTHORIZED,
+        "the swapped-key unwrap must fail closed: {finish_body}"
+    );
+    assert!(
+        finish_body.get("access_token").is_none() && finish_body.get("refresh_token").is_none(),
+        "a failed unwrap must not issue any token: {finish_body}"
+    );
+    let after_swap = app_state
+        .db
+        .get_user_passkey_by_id(user.uuid, passkey_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (after_swap.sign_count, after_swap.last_used_at),
+        (original.sign_count, original.last_used_at),
+        "a swapped public key must never advance sign_count"
+    );
+    let wraps_after = app_state
+        .db
+        .get_user_seed_wrappings_for_user_and_kind(
+            user.uuid,
+            CredentialKind::PasswordPasskey.as_str(),
+        )
+        .unwrap();
+    assert_eq!(
+        wraps_after.len(),
+        wraps_before.len(),
+        "a failed unwrap must not add or remove wraps"
+    );
+    for (before, after) in wraps_before.iter().zip(&wraps_after) {
+        assert_eq!(
+            before.seed_enc, after.seed_enc,
+            "a failed unwrap must not rewrite the stored wraps"
+        );
+    }
+
+    // 2. Metadata tamper that breaks step 1 outright: each mutation must
+    //    fail closed before any challenge is issued. Every case starts
+    //    from the restored original row.
+    let restore_original_row = |conn: &mut diesel::PgConnection| {
+        diesel::update(user_passkeys::table.find(passkey_id))
+            .set((
+                user_passkeys::public_key_data.eq(&original.public_key_data),
+                user_passkeys::cose_alg.eq(&original.cose_alg),
+                user_passkeys::credential_id.eq(&original.credential_id),
+                user_passkeys::project_id.eq(original.project_id),
+                user_passkeys::rp_id.eq(&original.rp_id),
+            ))
+            .execute(conn)
+            .unwrap();
+    };
+
+    {
+        let conn = &mut app_state.db.get_pool().get().unwrap();
+        restore_original_row(conn);
+        diesel::update(user_passkeys::table.find(passkey_id))
+            .set(user_passkeys::cose_alg.eq("ES256"))
+            .execute(conn)
+            .unwrap();
+    }
+    let (status, _, body) = start_login(login_session).await;
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "uppercase cose_alg must be rejected by the stored-credential parser: {body}"
+    );
+
+    {
+        let mut tampered_credential_id = original.credential_id.clone();
+        tampered_credential_id.push(0x00);
+        let conn = &mut app_state.db.get_pool().get().unwrap();
+        restore_original_row(conn);
+        diesel::update(user_passkeys::table.find(passkey_id))
+            .set(user_passkeys::credential_id.eq(&tampered_credential_id))
+            .execute(conn)
+            .unwrap();
+    }
+    let (status, _, body) = start_login(login_session).await;
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "a mutated credential_id must break the wrap bijection: {body}"
+    );
+
+    {
+        let conn = &mut app_state.db.get_pool().get().unwrap();
+        restore_original_row(conn);
+        diesel::update(user_passkeys::table.find(passkey_id))
+            .set(user_passkeys::project_id.eq(original.project_id + 1))
+            .execute(conn)
+            .unwrap();
+    }
+    let (status, _, body) = start_login(login_session).await;
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "a passkey row from another project must break the wrap bijection: {body}"
+    );
+
+    {
+        let conn = &mut app_state.db.get_pool().get().unwrap();
+        restore_original_row(conn);
+        diesel::update(user_passkeys::table.find(passkey_id))
+            .set(user_passkeys::rp_id.eq("evil.example"))
+            .execute(conn)
+            .unwrap();
+    }
+    let (status, _, body) = start_login(login_session).await;
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "a passkey row for another rp_id must fail the stored-credential parser: {body}"
+    );
+
+    // Restore the original row and prove the account still signs in, so the
+    // failures above came from the tamper and not a broken fixture.
+    {
+        let conn = &mut app_state.db.get_pool().get().unwrap();
+        restore_original_row(conn);
+    }
+    authenticator.sign_count = u32::try_from(original.sign_count).unwrap() + 1;
+    let login = login_with_passkey(
+        &app,
+        &email,
+        password,
+        project.client_id,
+        SessionId::from_bytes([0xB3; 16]),
+        user.uuid,
+        &mut authenticator,
+    )
+    .await;
+    assert!(login["access_token"].is_string());
+
+    let _ = app_state.db.delete_user(&user);
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_cross_user_passkey_wrap_copy_fails_aead_and_orphan_wrap_fails_closed() {
+    let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+
+    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let project = first_active_project(&app_state);
+    let app = crate::application_routes(app_state.clone());
+    let marker = Uuid::new_v4();
+
+    let passkey_wrap_for = |user: &User, passkey: &UserPasskey| {
+        let lookup = crate::seed_wrapping::passkey_credential_lookup_hash(
+            &app_state.enclave_key,
+            user.project_id,
+            user.uuid,
+            &passkey.rp_id,
+            &passkey.credential_id,
+        )
+        .unwrap();
+        app_state
+            .db
+            .get_user_seed_wrapping_by_credential(
+                user.uuid,
+                CredentialKind::PasswordPasskey.as_str(),
+                lookup.as_bytes(),
+                crate::seed_wrapping::SEED_WRAP_VERSION_V1,
+            )
+            .unwrap()
+            .unwrap()
+    };
+
+    // Alice and Bob each enroll exactly one passkey.
+    let mut enrolled_users = Vec::new();
+    for (name, session_byte) in [("alice", 0xC1u8), ("bob", 0xC2)] {
+        let email = format!("passkey-copy-{name}-{marker}@example.com");
+        let password = test_credential(&format!("passkey-copy-{name}"));
+        let user = app_state
+            .register_user(RegisterCredentials {
+                name: Some(name.to_owned()),
+                email: Some(email.clone()),
+                password: password.to_owned(),
+                client_id: project.client_id,
+            })
+            .await
+            .unwrap();
+        let auth = app_state
+            .authenticate_user(Some(email.clone()), None, password.to_owned(), project.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let token = NewToken::new_with_auth_context(
+            &user,
+            crate::jwt::TokenType::TransportV2Access,
+            &app_state,
+            &auth.auth_context,
+        )
+        .unwrap()
+        .token;
+        let authenticator =
+            SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+        let enrolled = enroll_first_passkey(
+            &app,
+            &token,
+            password,
+            &format!("{name} key"),
+            SessionId::from_bytes([session_byte; 16]),
+            &authenticator,
+        )
+        .await;
+        let passkey_id = Uuid::parse_str(enrolled["passkey"]["id"].as_str().unwrap()).unwrap();
+        let passkey = app_state
+            .db
+            .get_user_passkey_by_id(user.uuid, passkey_id)
+            .unwrap()
+            .unwrap();
+        enrolled_users.push((user, email, password, authenticator, passkey));
+    }
+    let (bob, bob_email, bob_password, mut bob_key, bob_passkey) = enrolled_users
+        .pop()
+        .expect("bob should be the last enrolled user");
+    let (alice, alice_email, alice_password, mut alice_key, alice_passkey) = enrolled_users
+        .pop()
+        .expect("alice should be the remaining enrolled user");
+
+    let alice_wrap = passkey_wrap_for(&alice, &alice_passkey);
+    let bob_wrap = passkey_wrap_for(&bob, &bob_passkey);
+
+    // 1. Copy Alice's wrap ciphertext into Bob's wrap row. The bijection still
+    //    holds, so Bob's step 1 issues a challenge, but Alice's ciphertext is
+    //    AEAD-bound to Alice's auth binding: the finish must fail closed and
+    //    never advance Bob's sign_count.
+    {
+        let conn = &mut app_state.db.get_pool().get().unwrap();
+        diesel::update(user_seed_wrappings::table.find(bob_wrap.id))
+            .set(user_seed_wrappings::seed_enc.eq(&alice_wrap.seed_enc))
+            .execute(conn)
+            .unwrap();
+    }
+    let bob_login_session = SessionId::from_bytes([0xC3; 16]);
+    let (step1_status, _, step1_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login/v2",
+            json!({
+                "email": bob_email,
+                "password": bob_password,
+                "client_id": project.client_id,
+            }),
+            bob_login_session,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(step1_status, StatusCode::OK, "step1: {step1_body}");
+    bob_key.sign_count += 1;
+    let assertion = bob_key.assertion_response_json(
+        step1_body["public_key_options"]["challenge"]
+            .as_str()
+            .unwrap(),
+        Some(bob.uuid.as_bytes()),
+    );
+    let (finish_status, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login/v2/passkey/finish",
+            json!({
+                "challenge_id": step1_body["challenge_id"].as_str().unwrap(),
+                "credential": assertion,
+            }),
+            bob_login_session,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(finish_status, StatusCode::UNAUTHORIZED);
+    let bob_passkey_after = app_state
+        .db
+        .get_user_passkey_by_id(bob.uuid, bob_passkey.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (bob_passkey_after.sign_count, bob_passkey_after.last_used_at),
+        (bob_passkey.sign_count, bob_passkey.last_used_at),
+        "a copied wrap ciphertext must never advance sign_count"
+    );
+
+    // Alice is unaffected by the ciphertext swap: her own login still works.
+    let alice_login = login_with_passkey(
+        &app,
+        &alice_email,
+        alice_password,
+        project.client_id,
+        SessionId::from_bytes([0xC4; 16]),
+        alice.uuid,
+        &mut alice_key,
+    )
+    .await;
+    assert!(alice_login["access_token"].is_string());
+
+    // 2. Restore Bob's ciphertext and insert a full copy of Alice's wrap under
+    //    Bob's user id instead: an orphan wrap. Bob's step 1 must fail closed
+    //    on the bijection, while Alice still signs in.
+    {
+        let conn = &mut app_state.db.get_pool().get().unwrap();
+        diesel::update(user_seed_wrappings::table.find(bob_wrap.id))
+            .set(user_seed_wrappings::seed_enc.eq(&bob_wrap.seed_enc))
+            .execute(conn)
+            .unwrap();
+        NewUserSeedWrapping::new(
+            bob.uuid,
+            CredentialKind::PasswordPasskey.as_str(),
+            alice_wrap.credential_lookup_hash,
+            crate::seed_wrapping::SEED_WRAP_VERSION_V1,
+            alice_wrap.seed_enc,
+        )
+        .insert(conn)
+        .unwrap();
+    }
+    let (status, _, body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login/v2",
+            json!({
+                "email": bob_email,
+                "password": bob_password,
+                "client_id": project.client_id,
+            }),
+            SessionId::from_bytes([0xC5; 16]),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "an orphan password_passkey wrap must fail login closed: {body}"
+    );
+    let alice_login = login_with_passkey(
+        &app,
+        &alice_email,
+        alice_password,
+        project.client_id,
+        SessionId::from_bytes([0xC6; 16]),
+        alice.uuid,
+        &mut alice_key,
+    )
+    .await;
+    assert!(alice_login["access_token"].is_string());
+
+    let _ = app_state.db.delete_user(&alice);
+    let _ = app_state.db.delete_user(&bob);
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_api_keys_survive_passkey_lifecycle_and_stay_full_user_only() {
+    let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+
+    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let project = first_active_project(&app_state);
+    let app = crate::application_routes(app_state.clone());
+    let marker = Uuid::new_v4();
+    let email = format!("passkey-api-keys-{marker}@example.com");
+    let password = test_credential("passkey-api-keys");
+
+    let user = app_state
+        .register_user(RegisterCredentials {
+            name: Some("API Key Tester".to_owned()),
+            email: Some(email.clone()),
+            password: password.to_owned(),
+            client_id: project.client_id,
+        })
+        .await
+        .unwrap();
+    // API-key creation is gated on a verified email for spending accounts.
+    {
+        let conn = &mut app_state.db.get_pool().get().unwrap();
+        crate::models::email_verification::NewEmailVerification::new(user.uuid, 24, true)
+            .insert(conn)
+            .unwrap();
+    }
+    let auth = app_state
+        .authenticate_user(Some(email.clone()), None, password.to_owned(), project.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let password_token = NewToken::new_with_auth_context(
+        &user,
+        crate::jwt::TokenType::TransportV2Access,
+        &app_state,
+        &auth.auth_context,
+    )
+    .unwrap()
+    .token;
+
+    let session = SessionId::from_bytes([0xD1; 16]);
+    let create_key = |app: &axum::Router, token: &str, name: &str, session: SessionId| {
+        let app = app.clone();
+        let token = token.to_owned();
+        let name = name.to_owned();
+        async move {
+            send_json(
+                app,
+                v2_request(
+                    "POST",
+                    "/protected/api-keys",
+                    json!({ "name": name }),
+                    session,
+                    Some(&token),
+                ),
+            )
+            .await
+        }
+    };
+
+    // A password session creates an API key before 2FA exists.
+    let (status, _, body) =
+        create_key(&app, &password_token, &format!("pre-key-{marker}"), session).await;
+    assert_eq!(status, StatusCode::OK, "create before enrollment: {body}");
+    let pre_enrollment_key = app_state
+        .db
+        .get_all_user_api_keys_for_user(user.uuid)
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    // Enroll the first passkey: every password session is revoked, but the
+    // stored API key must survive untouched.
+    let mut authenticator =
+        SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+    let enrolled = enroll_first_passkey(
+        &app,
+        &password_token,
+        password,
+        "API Key",
+        SessionId::from_bytes([0xD2; 16]),
+        &authenticator,
+    )
+    .await;
+    let passkey_id = Uuid::parse_str(enrolled["passkey"]["id"].as_str().unwrap()).unwrap();
+    let passkey_token = enrolled["access_token"].as_str().unwrap().to_owned();
+    let stored_key = app_state
+        .db
+        .get_all_user_api_keys_for_user(user.uuid)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(stored_key.id, pre_enrollment_key.id);
+    assert_eq!(stored_key.key_hash, pre_enrollment_key.key_hash);
+    assert!(stored_key.revoked_at.is_none());
+
+    // A full 2FA PasswordPasskey session creates API keys without any
+    // passkey step-up.
+    let (status, _, body) = create_key(
+        &app,
+        &passkey_token,
+        &format!("twofa-key-{marker}"),
+        session,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create on 2FA session: {body}");
+    assert_eq!(
+        app_state
+            .db
+            .get_all_user_api_keys_for_user(user.uuid)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // A managed_work_host token is rejected by the user-only JWT middleware.
+    let host_pub_hex = hex::encode(
+        ed25519_dalek::SigningKey::from_bytes(&[0x9Du8; 32])
+            .verifying_key()
+            .as_bytes(),
+    );
+    let host_token = NewToken::new_for_managed_host(
+        &user,
+        TRANSPORT_V2_MANAGED_HOST_ACCESS,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        HostProofAlgorithm::Ed25519,
+        &host_pub_hex,
+        Utc::now() + chrono::Duration::minutes(10),
+        &app_state,
+    )
+    .unwrap()
+    .token;
+    let (status, _, _) =
+        create_key(&app, &host_token, &format!("host-key-{marker}"), session).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Removing the last passkey reseals the standalone password wrap and
+    // returns fresh Password tokens; both API keys survive that transition too.
+    let delete_session = SessionId::from_bytes([0xD3; 16]);
+    let step_up = complete_passkey_step_up(
+        &app,
+        &passkey_token,
+        password,
+        "delete_passkey",
+        delete_session,
+        user.uuid,
+        &mut authenticator,
+    )
+    .await;
+    let (status, _, body) = send_json(
+        app.clone(),
+        v2_request(
+            "DELETE",
+            &format!("/protected/passkeys/{passkey_id}"),
+            json!({ "step_up_token": step_up["step_up_token"].as_str().unwrap() }),
+            delete_session,
+            Some(&passkey_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "delete last passkey: {body}");
+    let api_keys_after_removal = app_state
+        .db
+        .get_all_user_api_keys_for_user(user.uuid)
+        .unwrap();
+    assert_eq!(api_keys_after_removal.len(), 2);
+    assert!(api_keys_after_removal
+        .iter()
+        .all(|key| key.revoked_at.is_none() && key.key_hash.is_some()));
+
+    let _ = app_state.db.delete_user(&user);
+}
