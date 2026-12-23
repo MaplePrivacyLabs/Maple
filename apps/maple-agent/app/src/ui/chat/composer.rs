@@ -306,13 +306,7 @@ impl ChatScreen {
                 ),
         )
         .child(div().flex_1())
-        .when_some(snow_control, |row, toggle| {
-            row.child(
-                toggle
-                    .tab_index(10)
-                    .on_key_down(Self::sidebar_button_key_down),
-            )
-        })
+        .when_some(snow_control, |row, toggle| row.child(toggle.tab_index(10)))
         .when_some(self.host_reconnect_status(), |row, status| {
             row.child(
                 // The padding is hover room: the tooltip is how to find out
@@ -892,6 +886,20 @@ impl ChatScreen {
             theme::SendShape::Round => (px(32.), px(32.)),
             theme::SendShape::Key { width, height, .. } => (px(width), px(height)),
         };
+        // Keep the interactive wrapper and overlay stationary so pressing
+        // the top 1 px edge never shifts the hitbox out from under the pointer.
+        let visual = div()
+            .id("composer-primary-visual")
+            .absolute()
+            .inset_0()
+            .map(|el| send_outline(el, shape))
+            .when(sinks, |el| {
+                el.group_active(PRIMARY_GROUP, move |style| style.top(travel))
+            })
+            .children(faces)
+            .child(shade)
+            .children(glyphs)
+            .children(busy);
         let button = div()
             .id("composer-primary")
             .group(PRIMARY_GROUP)
@@ -900,11 +908,7 @@ impl ChatScreen {
             .h(key_height)
             .w(key_width + (queue_pill_width - key_width) * queue)
             .map(|el| send_outline(el, shape))
-            .when(sinks, |el| el.active(move |style| style.top(travel)))
-            .children(faces)
-            .child(shade)
-            .children(glyphs)
-            .children(busy)
+            .child(visual)
             .child(overlay);
         vim_mark(
             div().child(button),
@@ -2591,19 +2595,13 @@ fn chip_surface(control: gpui::Stateful<Div>, active: bool) -> crate::ui::motion
             let theme::WornKeys {
                 rest: relief,
                 pressed,
-                travel,
                 ..
             } = keys;
             control
                 .relative()
                 .bg(resting)
                 .shadow(relief)
-                .active(move |style| {
-                    style
-                        .bg(gpui::rgb(pressed_fill))
-                        .top(travel)
-                        .shadow(pressed.clone())
-                })
+                .active(move |style| style.bg(gpui::rgb(pressed_fill)).shadow(pressed.clone()))
                 .hover_bg(gpui::rgb(hover))
         }
         None => control

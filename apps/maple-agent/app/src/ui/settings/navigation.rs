@@ -2021,6 +2021,7 @@ mod tests {
     fn appearance_saved_in_system_mode_restores_both_palettes(cx: &mut TestAppContext) {
         use crate::ui::theme::{Appearance, Mode, Preference, Selection};
         let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
         let root = tempfile::tempdir().unwrap();
         let paths = maple_agent::store::StorePaths::new(root.path());
         let store = std::sync::Arc::new(maple_agent::store::Store::open(paths.clone()).unwrap());
@@ -2584,6 +2585,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
         crate::settings::install_test_settings(crate::settings::AppSettings::default());
         let (settings, cx) = dropdown_window(cx, true);
         cx.update(|_, app| app.set_reduce_motion(true));

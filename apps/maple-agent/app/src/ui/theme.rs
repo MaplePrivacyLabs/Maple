@@ -541,13 +541,18 @@ impl Drop for TestThemeGuard {
 /// (traffic lights, native menus, scrollbars), and repaint every window.
 /// `System` hands window appearance control back to the OS.
 pub fn apply_preference(selection: impl Into<Selection>, cx: &mut gpui::App) {
-    let selection = selection.into();
+    apply_preference_inner(selection.into(), true, cx);
+}
+
+fn apply_preference_inner(selection: Selection, publish_now: bool, cx: &mut gpui::App) {
     SELECTION.set(selection);
     FADE.set(None);
     // Clear the override before querying the OS when returning to System.
     cx.set_window_appearance(selection.mode.forced().map(Appearance::window_appearance));
     resolve(cx.window_appearance());
-    publish(cx);
+    if publish_now {
+        publish(cx);
+    }
     cx.refresh_windows();
 }
 
@@ -563,19 +568,18 @@ pub fn transition_to(preference: impl Into<Selection>, cx: &mut gpui::App) {
     let material_on_screen = material().map(|worn| (worn.material, worn.amount));
     let before = active_palette_id();
     let running = FADE.take();
-    apply_preference(preference, cx);
-    if cx.reduce_motion() {
-        return;
-    }
-    if active_palette_id() == before {
-        FADE.set(running);
-    } else {
-        FADE.set(Some(Fade {
-            from: on_screen,
-            from_material: material_on_screen,
-            started: motion::now(),
-            frame: None,
-        }));
+    apply_preference_inner(preference.into(), false, cx);
+    if !cx.reduce_motion() {
+        if active_palette_id() == before {
+            FADE.set(running);
+        } else {
+            FADE.set(Some(Fade {
+                from: on_screen,
+                from_material: material_on_screen,
+                started: motion::now(),
+                frame: None,
+            }));
+        }
     }
     publish(cx);
 }
@@ -692,6 +696,10 @@ fn publish(cx: &mut gpui::App) {
         active: Arc::new(active),
         preference: preference(),
     });
+}
+
+pub fn current_selection() -> Selection {
+    SELECTION.get()
 }
 
 pub fn preference() -> Preference {

@@ -482,6 +482,17 @@ impl AgentBackend {
         self.remote_host.as_deref()
     }
 
+    /// Monotonic host-connection generation; increments whenever the local
+    /// IPC socket disconnects so stale prefetched snapshots are invalidated.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    pub fn connection_generation(&self) -> u64 {
+        match &self.client {
+            BackendClient::Host(client) => client.connection_generation(),
+            #[cfg(test)]
+            BackendClient::InProcess(_) => 0,
+        }
+    }
+
     /// Summarize a tool call from its input as it starts. A remote host
     /// must advertise the optional capability; otherwise the caller keeps
     /// the output-based `summarize_tool_call` once the call completes.

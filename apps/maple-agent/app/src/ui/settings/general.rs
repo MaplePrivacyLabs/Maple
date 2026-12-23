@@ -388,8 +388,24 @@ impl SettingsScreen {
                 toggle,
             ));
 
+        let settings = cx.entity();
+        div()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(crate::ui::motion::unfold_lazy(
+                "appearance-theme-gallery",
+                open,
+                move |_, cx| {
+                    settings.update(cx, |this, cx| this.theme_gallery(cx).into_any_element())
+                },
+            ))
+    }
+
+    fn theme_gallery(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let selected = self.themes.selected(self.appearance);
         let count = self.appearance.choices().len();
-        let gallery = div()
+        div()
             .id("setting-value-appearance")
             .role(gpui::Role::RadioGroup)
             .aria_label(tr("settings-appearance"))
@@ -506,16 +522,6 @@ impl SettingsScreen {
                     // Keep the last row aligned without creating extra radio buttons.
                     line.children((row.len()..COLUMNS).map(|_| div().flex_1().min_w_0()))
                 },
-            ));
-
-        div()
-            .flex()
-            .flex_col()
-            .child(header)
-            .child(crate::ui::motion::unfold(
-                "appearance-theme-gallery",
-                open,
-                gallery,
             ))
     }
 

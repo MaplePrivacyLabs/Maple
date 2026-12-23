@@ -66,18 +66,10 @@ fn press_depth(style: StyleRefinement) -> StyleRefinement {
 fn pill_surface(pill: Stateful<Div>, pressed_fill: u32) -> Stateful<Div> {
     match theme::pill_keys() {
         Some(keys) => {
-            let theme::WornKeys {
-                rest,
-                pressed,
-                travel,
-                ..
-            } = keys;
-            pill.relative().shadow(rest).active(move |style| {
-                style
-                    .bg(gpui::rgb(pressed_fill))
-                    .top(travel)
-                    .shadow(pressed.clone())
-            })
+            let theme::WornKeys { rest, pressed, .. } = keys;
+            pill.relative()
+                .shadow(rest)
+                .active(move |style| style.bg(gpui::rgb(pressed_fill)).shadow(pressed.clone()))
         }
         None => pill.active(move |style| press_depth(style.bg(gpui::rgb(pressed_fill)))),
     }

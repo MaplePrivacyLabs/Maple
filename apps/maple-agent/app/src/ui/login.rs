@@ -1219,4 +1219,48 @@ mod tests {
             "screen disposal must abort, rather than detach, its backend work"
         );
     }
+
+    #[gpui::test]
+    fn christmas_snow_toggle_tabs_back_into_login_form(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = theme::TestThemeGuard::acquire();
+        cx.executor().allow_parking();
+        let backend = Arc::new(
+            AgentBackend::for_test("http://127.0.0.1:9".to_string(), String::new()).unwrap(),
+        );
+        let screen = cx.new(|cx| LoginScreen::new(backend, cx));
+        let (_host, cx) = cx.add_window_view(|_window, cx| {
+            cx.set_reduce_motion(false);
+            theme::apply_preference(theme::Preference::Christmas, cx);
+            LoginHost {
+                screen: screen.clone(),
+            }
+        });
+        cx.simulate_resize(size(px(900.), px(700.)));
+        assert!(cx.debug_bounds("pause-snow").is_some());
+        cx.update(|window, app| {
+            let email = screen.read(app).email_input.read(app);
+            window.focus(&email.focus_handle(app), app);
+        });
+        let mut saw_snow = false;
+        let mut returned_to_form = false;
+        for _ in 0..8 {
+            cx.simulate_keystrokes("tab");
+            let focused_tab = cx.update(|window, app| window.focused(app).map(|f| f.tab_index));
+            if focused_tab == Some(2) {
+                saw_snow = true;
+            } else if saw_snow && matches!(focused_tab, Some(0 | 1)) {
+                returned_to_form = true;
+                break;
+            }
+        }
+        assert!(
+            saw_snow,
+            "Tab should reach the snow toggle on Christmas login"
+        );
+        assert!(
+            returned_to_form,
+            "Tab from the snow toggle must cycle back into the login form"
+        );
+    }
 }

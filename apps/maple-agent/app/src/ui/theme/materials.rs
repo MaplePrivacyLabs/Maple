@@ -278,9 +278,13 @@ pub struct WornInlay {
 
 impl WornInlay {
     /// The metal's image, stretched over the box it is placed in and fading
-    /// with the material.
-    fn image(&self) -> gpui::Img {
+    /// with the material. Decode failures fall back to a solid mid-tone at the
+    /// exact same opacity so fade contrast math (`over(tone, under, a)`) stays
+    /// single-layer rather than stacking to `2a - a^2`.
+    fn image(&self, radius: Pixels) -> gpui::Img {
         use gpui::prelude::*;
+        let (dark, light) = self.inlay.tones;
+        let mid = over(light, dark, 0.5);
         gpui::img(self.inlay.image)
             .absolute()
             .top_0()
@@ -288,6 +292,30 @@ impl WornInlay {
             .size_full()
             .object_fit(gpui::ObjectFit::Fill)
             .opacity(self.amount)
+            .with_fallback(move || {
+                plate(gpui::div().size_full().bg(gpui::rgb(mid)), radius).into_any_element()
+            })
+    }
+
+    /// Solid fallback tone painted behind the settled inlay (`amount >= 1.0`)
+    /// so text keeps full contrast on frame 1 before async PNG decode finishes.
+    /// Omitted mid-fade (`amount < 1.0`) so two semi-transparent layers never
+    /// compound to `2a - a^2`.
+    fn settled_backing(&self) -> Option<gpui::Div> {
+        use gpui::prelude::*;
+        if self.amount < 1. {
+            return None;
+        }
+        let (dark, light) = self.inlay.tones;
+        let mid = over(light, dark, 0.5);
+        Some(
+            gpui::div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(gpui::rgb(mid)),
+        )
     }
 
     /// The metal's bevel over its image: drawn as a layer of its own, since
@@ -322,7 +350,8 @@ impl WornInlay {
             .top_0()
             .left_0()
             .size_full()
-            .child(plate(self.image(), radius))
+            .children(self.settled_backing().map(|bg| plate(bg, radius)))
+            .child(plate(self.image(radius), radius))
             .child(plate(self.bevel(), radius))
     }
 
@@ -345,7 +374,8 @@ impl WornInlay {
                     .bottom_0()
                     .right(-inset)
                     .w(width)
-                    .child(plate(self.image(), radius))
+                    .children(self.settled_backing().map(|bg| plate(bg, radius)))
+                    .child(plate(self.image(radius), radius))
                     .child(plate(self.bevel(), radius)),
             )
     }

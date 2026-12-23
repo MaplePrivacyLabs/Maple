@@ -429,7 +429,7 @@ const THROTTLED_FPS: u32 = 6;
 /// gpui's inactive-window frame cap does not cover timer-driven repaints,
 /// so this gate is what keeps a backgrounded Maple idle.
 pub fn loops_paused(window: &Window, cx: &App) -> bool {
-    cx.reduce_motion() || !window.is_window_active()
+    cx.reduce_motion() || !window.is_window_active() || !window.is_visible()
 }
 
 /// Ask for one repaint of the view being rendered after a loop interval,
@@ -909,14 +909,44 @@ pub fn unfold(id: impl Into<ElementId>, open: bool, content: impl IntoElement) -
     Unfold {
         id: id.into(),
         open,
-        content: Some(content.into_any_element()),
+        content: Some(UnfoldContent::Ready(content.into_any_element())),
+    }
+}
+
+/// Like [`unfold`], but builds `content` only when open or mid-transition,
+/// avoiding element-tree construction while folded shut.
+pub fn unfold_lazy(
+    id: impl Into<ElementId>,
+    open: bool,
+    build: impl FnOnce(&mut Window, &mut App) -> AnyElement + 'static,
+) -> Unfold {
+    Unfold {
+        id: id.into(),
+        open,
+        content: Some(UnfoldContent::Lazy(Box::new(build))),
+    }
+}
+
+type UnfoldBuilder = Box<dyn FnOnce(&mut Window, &mut App) -> AnyElement>;
+
+enum UnfoldContent {
+    Ready(AnyElement),
+    Lazy(UnfoldBuilder),
+}
+
+impl UnfoldContent {
+    fn into_element(self, window: &mut Window, cx: &mut App) -> AnyElement {
+        match self {
+            Self::Ready(el) => el,
+            Self::Lazy(build) => build(window, cx),
+        }
     }
 }
 
 pub struct Unfold {
     id: ElementId,
     open: bool,
-    content: Option<AnyElement>,
+    content: Option<UnfoldContent>,
 }
 
 // How far open the content is, and its height when last laid out.
@@ -966,9 +996,10 @@ impl Element for Unfold {
             .take()
             .expect("unfolding content is laid out once");
         let mut element = if shown <= 0. && !moving {
-            // Folded: nothing to draw or measure.
+            // Folded: nothing to draw, measure, or construct.
             gpui::div().into_any_element()
         } else {
+            let content = content.into_element(window, cx);
             let measured = natural.clone();
             let frame = gpui::div()
                 .relative()
