@@ -9689,7 +9689,7 @@ mod tests {
             start_mock_provider(model_dispatching_quick_mock(Arc::clone(&continuum_sends))).await;
         let provider_client = ProviderClient::for_test(tinfoil_url.clone())
             .expect("test provider client")
-            .with_test_maple(MapleInstanceId::I02, maple_url)
+            .with_test_maple(MapleInstanceId::I04, maple_url)
             .expect("test maple client");
         let proxy_router = ProxyRouter::new(continuum_url, None, tinfoil_url)
             .with_maple_api_key(Some("test-key".to_string()))
@@ -9704,7 +9704,7 @@ mod tests {
         for (index, (expected_model, expected_provider)) in [
             (
                 DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                ProviderId::Maple(MapleInstanceId::I02),
+                ProviderId::Maple(MapleInstanceId::I04),
             ),
             (DEEPSEEK_V4_1_FLASH_MODEL_ID, ProviderId::Tinfoil),
             (GLM_5_3_FLASH_MODEL_ID, ProviderId::Continuum),

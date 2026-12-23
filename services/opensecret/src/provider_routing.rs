@@ -989,13 +989,12 @@ mod tests {
                 "{}",
                 case.name
             );
-            let expected_bucket = if case.expected_public_model == DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
-                || (case.expected_public_model == GLM_5_3_MODEL_ID && case.continuum_available)
-            {
-                Some(case.bucket)
-            } else {
-                None
-            };
+            let expected_bucket =
+                if case.expected_public_model == GLM_5_3_MODEL_ID && case.continuum_available {
+                    Some(case.bucket)
+                } else {
+                    None
+                };
             assert_eq!(selected.bucket, expected_bucket, "{}", case.name);
         }
     }
@@ -1733,7 +1732,7 @@ mod tests {
     }
 
     #[test]
-    fn resolved_free_auto_quick_splits_50_50_between_i02_and_i04_cross_host_ha() {
+    fn resolved_free_auto_quick_routes_100_percent_to_i04_while_i02_is_drained() {
         let router = ProviderRouter::default();
         let proxy_router = proxy_router_with_maple();
 
@@ -1760,23 +1759,22 @@ mod tests {
             selected.response_model_id,
             DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
         );
-        assert_eq!(selected.bucket, Some(50));
+        assert_eq!(selected.bucket, None);
         assert_eq!(selected.selection_source, RouteSelectionSource::StaticSplit);
 
-        // 50/50 split: buckets 0..50 -> i02 (titanium-7), 50..100 -> i04 (titanium-5).
+        // 100% of buckets route to i04 (titanium-5) while i02 drains for R&D.
         for bucket in 0..100u8 {
             let mut req = request.clone();
             req.account_uuid = uuid_for_bucket(bucket);
             let route = router
                 .select_active_completion_route(&proxy_router, &req)
                 .expect("1214 route");
-            let expected = if bucket < 50 {
-                ProviderId::Maple(MapleInstanceId::I02)
-            } else {
-                ProviderId::Maple(MapleInstanceId::I04)
-            };
-            assert_eq!(route.provider, expected, "bucket {bucket}");
-            assert_eq!(route.bucket, Some(bucket), "bucket {bucket}");
+            assert_eq!(
+                route.provider,
+                ProviderId::Maple(MapleInstanceId::I04),
+                "bucket {bucket}"
+            );
+            assert_eq!(route.bucket, None, "bucket {bucket}");
             assert_eq!(
                 route.selection_source,
                 RouteSelectionSource::StaticSplit,
@@ -2698,16 +2696,16 @@ mod tests {
                 (
                     AUTO_QUICK_MODEL_ID,
                     DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                    MapleInstanceId::I03,
+                    MapleInstanceId::I02,
                     ProviderId::Maple(MapleInstanceId::I04),
-                    2,
+                    1,
                 ),
                 (
                     DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                     DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                    MapleInstanceId::I03,
+                    MapleInstanceId::I02,
                     ProviderId::Maple(MapleInstanceId::I04),
-                    2,
+                    1,
                 ),
                 (
                     crate::model_config::INKLING_2_SMALL_UNCENSORED_MODEL_ID,
