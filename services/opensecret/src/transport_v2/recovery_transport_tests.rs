@@ -113,6 +113,7 @@ async fn db_recovery_flow_completes_only_through_the_gateway() {
             email: Some(email.clone()),
             password: password.to_string(),
             client_id: project.client_id,
+            turnstile_token: None,
         })
         .await
         .unwrap();

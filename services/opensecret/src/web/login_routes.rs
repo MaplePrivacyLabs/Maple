@@ -135,6 +135,20 @@ pub struct RegisterCredentials {
     pub email: Option<String>,
     pub password: String,
     pub client_id: Uuid,
+    #[serde(default)]
+    pub turnstile_token: Option<String>,
+}
+
+impl std::fmt::Debug for RegisterCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisterCredentials")
+            .field("name", &self.name)
+            .field("email", &self.email)
+            .field("password", &"[redacted]")
+            .field("client_id", &self.client_id)
+            .field("turnstile_token", &"[redacted]")
+            .finish()
+    }
 }
 
 pub fn router(app_state: Arc<AppState>) -> Router<()> {
@@ -564,6 +578,19 @@ pub async fn register(
                 project.id, email,
             ))?;
     }
+
+    let route = if creds.email.is_some() {
+        "register_email"
+    } else {
+        "register_guest"
+    };
+    data.turnstile
+        .verify_and_enforce(
+            route,
+            creds.turnstile_token.as_deref(),
+            crate::turnstile::ACTION_REGISTER,
+        )
+        .await?;
 
     let user = match data.register_user(creds.clone()).await {
         Ok(user) => user,
@@ -1200,5 +1227,32 @@ mod tests {
                 "`recovery_code` present as {value} must stay observable"
             );
         }
+    }
+
+    #[test]
+    fn register_credentials_deserialize_with_and_without_turnstile_token_and_redact_debug() {
+        let client_id = Uuid::new_v4();
+        let without_token: RegisterCredentials = serde_json::from_value(json!({
+            "email": "user@example.com",
+            "password": "super-secret-password",
+            "client_id": client_id,
+        }))
+        .expect("RegisterCredentials without turnstile_token should deserialize");
+        assert!(without_token.turnstile_token.is_none());
+
+        let token = "turnstile-one-time-token-98765";
+        let with_token: RegisterCredentials = serde_json::from_value(json!({
+            "email": "user@example.com",
+            "password": "super-secret-password",
+            "client_id": client_id,
+            "turnstile_token": token,
+        }))
+        .expect("RegisterCredentials with turnstile_token should deserialize");
+        assert_eq!(with_token.turnstile_token.as_deref(), Some(token));
+
+        let debug = format!("{with_token:?}");
+        assert!(!debug.contains(token));
+        assert!(!debug.contains("super-secret-password"));
+        assert!(debug.contains("[redacted]"));
     }
 }

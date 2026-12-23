@@ -1,0 +1,129 @@
+# Signup verification
+
+OpenSecret can verify a Cloudflare Turnstile token before creating an account
+on `POST /register` (email and guest signup) and on the web OAuth callbacks.
+Sign-in to an existing account, password reset, and API-key use are not
+checked. Native Apple sign-in (`/auth/apple/native`) is exempt.
+
+## Wire contract
+
+The decrypted JSON body of `POST /register` and the OAuth callback routes
+accepts two optional fields:
+
+```json
+{
+  "turnstile_token": "<one-time widget token>",
+  "turnstile_client_status": "ok"
+}
+```
+
+- `turnstile_token` is the one-time token produced by the Cloudflare Turnstile
+  widget. Existing clients omit it and remain wire-compatible.
+- `turnstile_client_status` is the client's self-reported widget status for
+  diagnostics (`ok`, `not_configured`, `native_webview`, `script_error`,
+  `widget_error`, `unsupported`, or `timeout`; any other non-empty value is
+  recorded as `other`). It never changes the verification outcome.
+
+Two errors can be returned in `block` mode when a request would create a new
+account. The machine-readable error code is returned in the
+`x-opensecret-error-code` response header:
+
+| HTTP status | `message` | `x-opensecret-error-code` | Meaning |
+| --- | --- | --- | --- |
+| `403` | `Signup verification failed` | `signup_verification_failed` | Token missing, malformed, oversized, rejected by Cloudflare, or issued for another hostname or action. |
+| `503` | `Signup verification unavailable` | `signup_verification_unavailable` | Cloudflare could not be reached, returned a server/configuration error or unexpected payload, or the concurrency limit timed out. |
+
+## Modes and settings
+
+Settings are read once at startup:
+
+- In `Dev` and `Prod`, OpenSecret reads encrypted rows `turnstile_secret_key`
+  and `turnstile_mode` from `enclave_secrets`.
+- In `Local`, OpenSecret reads `TURNSTILE_SECRET_KEY` and `TURNSTILE_MODE`
+  from the environment, plus optional `TURNSTILE_HOSTNAMES`.
+
+Values are trimmed before use, and the mode is matched case-insensitively:
+
+- Unset, blank, or `off`: verification is disabled. Storing
+  `turnstile_secret_key` alone has no effect until `turnstile_mode` is set.
+- `watch`: runs verification and records/logs the outcome, and always allows
+  account creation.
+- `block`: runs verification and refuses account creation unless the outcome
+  is `passed` or `exempt`.
+- Unrecognized mode, `watch`/`block` with a missing or blank secret key, or a
+  setting read failure: logs one `ERROR` naming the setting at fault (never
+  its value) and starts with verification `off`. Startup never fails because
+  of these settings.
+
+Every startup logs the effective mode on one `INFO` line
+(`Turnstile signup verification mode resolved` with `mode=off|watch|block`).
+
+## Verification check and outcomes
+
+When enabled, the backend sends one `POST` request to
+`https://challenges.cloudflare.com/turnstile/v0/siteverify` with `secret` and
+`response` (no `remoteip`, no retries, no redirects, no ambient proxy, 5 s
+connect timeout, 10 s total timeout, 16 KiB response body cap). At most 16
+`siteverify` calls run concurrently; a request that cannot acquire a permit
+within 2 seconds resolves as `unavailable` without making a request.
+
+| Outcome | Condition |
+| --- | --- |
+| `passed` | `success: true` with an allowed `hostname` and the expected `action`. |
+| `failed` | `success: false` with only token error codes (`invalid-input-response`, `missing-input-response`, `timeout-or-duplicate`); or `success: true` with a disallowed `hostname` or unexpected `action`; or a token longer than 2048 characters (not sent to Cloudflare). |
+| `missing` | No token or an empty token (not sent to Cloudflare). |
+| `unavailable` | Transport error, timeout, non-2xx HTTP status, non-JSON or oversized (>16 KiB) body, concurrency permit timeout, or `success: false` with any non-token code (`invalid-input-secret`, `missing-input-secret`, `bad-request`, `internal-error`), an unknown code, an empty code list, or a mix of token and other codes. |
+| `exempt` | Native Apple sign-in (not sent to Cloudflare). |
+
+Mode handling:
+
+| Outcome | `watch` | `block` |
+| --- | --- | --- |
+| `passed`, `exempt` | Create account | Create account |
+| `failed`, `missing` | Create account | `403` (`signup_verification_failed`) |
+| `unavailable` | Create account | `503` (`signup_verification_unavailable`) |
+
+### Hostname and action rules
+
+The client labels each widget with an `action`: `register` on the signup form
+and `oauth_callback` on OAuth callback pages.
+
+| Environment | Allowed `hostname` values | `action` requirement |
+| --- | --- | --- |
+| `Prod` | `app.maple.ai`, `auth.maple.ai` (compiled in) | Must equal the route's expected action |
+| `Dev` | `app-dev.maple.ai`, `auth-dev.maple.ai` (compiled in) | Must equal the route's expected action |
+| `Local` | `TURNSTILE_HOSTNAMES` (comma-separated, trimmed, lowercased); defaults to `localhost` and `example.com` | Must match when present; an omitted or empty `action` is accepted so Cloudflare's test keys pass |
+
+### Check log line
+
+Each check in `watch` or `block` emits one structured log line
+(`Turnstile signup verification check completed`) containing:
+
+- `route` (`register_email`, `register_guest`, `oauth_github`, `oauth_google`,
+  `oauth_apple`, or `apple_native`)
+- `mode` (`watch` or `block`)
+- `outcome` (`passed`, `failed`, `missing`, `unavailable`, or `exempt`)
+- `error_codes` (comma-separated Cloudflare error codes filtered to the
+  documented set: `missing-input-secret`, `invalid-input-secret`,
+  `missing-input-response`, `invalid-input-response`, `bad-request`,
+  `timeout-or-duplicate`, `internal-error`)
+
+`unavailable` is logged at `WARN`; other outcomes are logged at `INFO`. Tokens,
+emails, secrets, and account identifiers are never logged.
+
+## Turning verification on
+
+1. Create one Turnstile widget per environment in Cloudflare, configured with
+   that environment's hostnames (`app-dev.maple.ai` and `auth-dev.maple.ai`
+   for `Dev`; `app.maple.ai` and `auth.maple.ai` for `Prod`).
+2. Add `challenges.cloudflare.com:443` to `/etc/nitro_enclaves/vsock-proxy.yaml`
+   and start `vsock-turnstile-proxy.service` on the parent host as documented
+   in [Nitro deployment](nitro-deploy.md#vsock-cloudflare-turnstile-proxy).
+3. Encrypt and store `turnstile_secret_key` and `turnstile_mode` (starting
+   with `watch`) in `enclave_secrets`, as described in
+   [Nitro deployment](nitro-deploy.md#turnstile-signup-verification-optional).
+4. Restart the enclave and confirm the startup log line reports the expected
+   effective mode (`mode=watch`) with no `ERROR` line for `turnstile_mode` or
+   `turnstile_secret_key`.
+5. Review outcomes in `watch` mode before updating `turnstile_mode` to `block`
+   and restarting.
