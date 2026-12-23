@@ -194,6 +194,7 @@ impl ChatScreen {
     pub(super) fn render_header(
         &self,
         sidebar_expansion: f32,
+        snow_control: Option<motion::HoverBackground>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
@@ -223,8 +224,7 @@ impl ChatScreen {
                 .h(titlebar::TITLE_BAR_HEIGHT)
                 .flex_none()
                 .pl(inset)
-                .pr_3()
-                .bg(gpui::rgb(theme::bg_app())),
+                .pr_3(),
         )
         .child(
             div()
@@ -306,6 +306,13 @@ impl ChatScreen {
                 ),
         )
         .child(div().flex_1())
+        .when_some(snow_control, |row, toggle| {
+            row.child(
+                toggle
+                    .tab_index(10)
+                    .on_key_down(Self::sidebar_button_key_down),
+            )
+        })
         .when_some(self.host_reconnect_status(), |row, status| {
             row.child(
                 // The padding is hover room: the tooltip is how to find out

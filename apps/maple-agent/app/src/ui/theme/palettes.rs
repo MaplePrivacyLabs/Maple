@@ -2,9 +2,9 @@
 //!
 //! `GRAPHITE` and `CLOUD` preserve the exact brand-kit dark and light palettes
 //! (`docs/brand.md`) so existing Standard Maple (`Auto`, `Cloud`, `Graphite`)
-//! users see zero visual regression. The nine Maple finishes (`Mecha`,
+//! users see zero visual regression. The ten Maple finishes (`Mecha`,
 //! `Carbon`, `Titanium`, `Dracula`, `Patina`, `Steel`, `Olive`, `Enamel`,
-//! `Gilded`) list every role and meet every floor in
+//! `Gilded`, `Christmas`) list every role and meet every floor in
 //! `ui::theme::contrast_tests` without exemptions. Carbon, Titanium and Steel
 //! wear Maple orange; the others carry an accent of their own. A finish's
 //! chart keeps the validated light or dark series with its own gridlines.
@@ -876,6 +876,57 @@ pub(super) const GILDED: Theme = Theme {
         slider_thumb: 0xf1e6cc,
     },
 };
+
+// A Maple Christmas keeps the brand controls and chart series. The
+// winter sky, snow and tree sit behind the task, never behind chat text.
+const CHRISTMAS: Theme = Theme {
+    id: "christmas",
+    colors: ThemeColors {
+        bg_sidebar: 0x1f2026,
+        bg_sidebar_chrome: 0x1f2026,
+        bg_sidebar_row_hover: 0x32333d,
+        text_primary: 0xe8e8ed,
+        text_sidebar: 0xccced7,
+        text_secondary: 0xccced7,
+        text_muted: 0xa5a8b6,
+        display_text: 0xe8e8ed,
+        border: 0x3a3b45,
+        on_accent: 0x201711,
+        ..GRAPHITE.colors
+    },
+    ..GRAPHITE
+};
+
+const CHRISTMAS_LIGHT: Theme = Theme {
+    id: "christmas-light",
+    colors: ThemeColors {
+        bg_app: 0xfcfdff,
+        bg_sidebar: 0xedf3f6,
+        bg_sidebar_chrome: 0xedf3f6,
+        bg_sidebar_row_hover: 0xe0ebf1,
+        bg_tool_card: 0xf2f6f9,
+        bg_user_bubble: 0xf2f6f9,
+        text_primary: 0x242c33,
+        text_heading: 0x242c33,
+        text_sidebar: 0x394851,
+        text_secondary: 0x394851,
+        text_muted: 0x50616e,
+        display_text: 0x242c33,
+        border: 0xd8e2e8,
+        bg_elevated: 0xffffff,
+        bg_input: 0xffffff,
+        bg_sidebar_card: 0xf2f6f9,
+        bg_sidebar_pill: 0xe0ebf1,
+        bg_sidebar_row_selected: 0xd8e2e8,
+        bg_sidebar_row_selected_hover: 0xcedde6,
+        bg_composer_tray: 0xf2f6f9,
+        composer_frame_border: 0xd8e2e8,
+        // Use the high-contrast coral controls without the metal finish.
+        ..TITANIUM.colors
+    },
+    ..CLOUD
+};
+
 pub(super) fn lookup(id: PaletteId) -> &'static Theme {
     match id {
         PaletteId::Dark => &GRAPHITE,
@@ -883,6 +934,8 @@ pub(super) fn lookup(id: PaletteId) -> &'static Theme {
         PaletteId::Mecha => &MECHA,
         PaletteId::Carbon => &CARBON,
         PaletteId::Titanium => &TITANIUM,
+        PaletteId::Christmas => &CHRISTMAS,
+        PaletteId::ChristmasLight => &CHRISTMAS_LIGHT,
         PaletteId::Dracula => &DRACULA,
         PaletteId::Patina => &PATINA,
         PaletteId::Steel => &STEEL,

@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 use super::i18n::{MessageCache, UiText, tr};
 use crate::backend::{AgentBackend, AuthSession, OAuthProvider};
-use crate::ui::icons::wordmark;
+use crate::ui::christmas::wordmark;
 use crate::ui::secret_input::{SecretInput, SecretInputSubmitted};
 use crate::ui::text_input::TextInput;
 use crate::ui::theme;
@@ -393,7 +393,10 @@ impl Drop for LoginScreen {
 impl EventEmitter<LoginSucceeded> for LoginScreen {}
 
 impl Render for LoginScreen {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (sky, snow_control) = super::christmas::scene(true, window, cx)
+            .map(|scene| (scene.backdrop, scene.control))
+            .unzip();
         let busy = self.busy;
         let mut card = div()
             .flex()
@@ -621,8 +624,12 @@ impl Render for LoginScreen {
             .justify_center()
             .items_center()
             .bg(gpui::rgb(theme::bg_app()))
+            .children(sky)
             .child(crate::ui::titlebar::drag_strip())
             .child(card)
+            .when_some(snow_control.flatten(), |root, toggle| {
+                root.child(toggle.absolute().top_2().right_3().tab_index(2))
+            })
     }
 }
 

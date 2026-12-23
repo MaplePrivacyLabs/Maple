@@ -588,6 +588,18 @@ fn maple_mark(mark: Mark, phase: f32) -> Div {
         [true; 5],
         [true; 5],
     ];
+    const BELL: [[bool; 5]; 5] = [
+        [false, false, true, false, false],
+        [false, true, true, true, false],
+        [false, true, true, true, false],
+        [true; 5],
+        [false, false, true, false, false],
+    ];
+    let shape = if crate::ui::christmas::active() {
+        BELL
+    } else {
+        SHAPE
+    };
     const CELL: gpui::Pixels = px(3.);
     let resting: gpui::Hsla = gpui::rgb(theme::status_running()).into();
     let coral: gpui::Hsla = gpui::rgb(theme::accent_ink()).into();
@@ -597,7 +609,7 @@ fn maple_mark(mark: Mark, phase: f32) -> Div {
         .flex()
         .flex_col()
         .gap(px(1.));
-    for (row, cells) in SHAPE.iter().enumerate() {
+    for (row, cells) in shape.iter().enumerate() {
         let mut line = div().flex().gap(px(1.));
         for (column, on) in cells.iter().enumerate() {
             // The box keeps its size so a shrinking block moves nothing.

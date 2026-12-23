@@ -651,6 +651,8 @@ fn wall(preference: Preference) -> &'static str {
         Preference::Mecha => "themes/mecha.png",
         Preference::Carbon => "themes/carbon.png",
         Preference::Titanium => "themes/titanium.png",
+        Preference::ChristmasLight => "themes/christmas-light.png",
+        Preference::Christmas => "themes/christmas.png",
         Preference::Dracula => "themes/dracula.png",
         Preference::Patina => "themes/patina.png",
         Preference::Steel => "themes/steel.png",

@@ -2690,9 +2690,9 @@ mod tests {
             settings.update(app, |this, cx| {
                 this.application_vim.region = SettingsRegion::Pane;
                 this.application_vim.target = Some(SettingsTarget::Appearance(
-                    AppearanceTarget::Theme(Preference::Gilded),
+                    AppearanceTarget::Theme(Preference::Christmas),
                 ));
-                window.focus(&this.theme_card_focus[7], cx);
+                window.focus(&this.theme_card_focus[8], cx);
                 this.choose_mode(Mode::Light, cx);
             })
         });
@@ -2708,7 +2708,7 @@ mod tests {
                     !this
                         .visible_application_targets()
                         .contains(&SettingsTarget::Appearance(AppearanceTarget::Theme(
-                            Preference::Gilded
+                            Preference::Christmas
                         )))
                 );
             })
@@ -2791,6 +2791,11 @@ mod tests {
         let light = cx
             .debug_bounds("setting-appearance-light")
             .expect("Cloud theme card renders");
+        let christmas = cx
+            .debug_bounds("setting-appearance-christmas-light")
+            .expect("Christmas occupies one column on the final row");
+        assert_eq!(christmas.size.width, light.size.width);
+        assert_eq!(christmas.left(), light.left());
         cx.simulate_click(light.center(), gpui::Modifiers::default());
         cx.simulate_keystrokes("tab");
         press_and_release("space", cx);
