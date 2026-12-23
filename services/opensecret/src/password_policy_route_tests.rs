@@ -184,6 +184,7 @@ async fn db_register_rejects_empty_and_short_passwords_without_creating_a_user()
             password: "12345678".to_string(),
             client_id: project.client_id,
             turnstile_token: None,
+            turnstile_client_status: None,
         })
         .await
         .expect("an exactly-minimum password must still register");
@@ -211,6 +212,7 @@ async fn db_change_password_rejects_short_new_password_without_touching_the_cred
             password: current_password.to_string(),
             client_id: project.client_id,
             turnstile_token: None,
+            turnstile_client_status: None,
         })
         .await
         .expect("test password user should register");

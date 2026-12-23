@@ -1,10 +1,14 @@
 //! Cloudflare Turnstile siteverify client and signup verification policy.
 
+use crate::client_app::ClientApp;
+use crate::db::{DBConnection, DBError};
 use crate::http_client::{client_builder, read_body_limited};
+use crate::models::signup_checks::{NewSignupCheck, SignupCheckError};
 use crate::ApiError;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{fmt, str::FromStr, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 pub(crate) const DEFAULT_SITEVERIFY_URL: &str =
@@ -102,9 +106,73 @@ impl fmt::Display for TurnstileOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TurnstileVerification {
     pub(crate) outcome: TurnstileOutcome,
-    #[allow(dead_code)] // Returned for callers that record Cloudflare's reported hostname.
     pub(crate) hostname: Option<String>,
     pub(crate) error_codes: Vec<&'static str>,
+}
+
+/// Self-reported client widget status, normalized once into a closed set
+/// before logging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClientStatus {
+    Ok,
+    NotConfigured,
+    NativeWebview,
+    ScriptError,
+    WidgetError,
+    Unsupported,
+    Timeout,
+    Other,
+}
+
+impl ClientStatus {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::NotConfigured => "not_configured",
+            Self::NativeWebview => "native_webview",
+            Self::ScriptError => "script_error",
+            Self::WidgetError => "widget_error",
+            Self::Unsupported => "unsupported",
+            Self::Timeout => "timeout",
+            Self::Other => "other",
+        }
+    }
+
+    /// Normalizes a client-reported widget status once before logging.
+    /// Recognized values keep their variant, unknown non-empty values map to
+    /// `Other`, and absent or empty values map to `None`.
+    pub(crate) fn normalize(raw: Option<&str>) -> Option<Self> {
+        let value = raw?;
+        if value.is_empty() {
+            return None;
+        }
+        Some(match value {
+            "ok" => Self::Ok,
+            "not_configured" => Self::NotConfigured,
+            "native_webview" => Self::NativeWebview,
+            "script_error" => Self::ScriptError,
+            "widget_error" => Self::WidgetError,
+            "unsupported" => Self::Unsupported,
+            "timeout" => Self::Timeout,
+            _ => Self::Other,
+        })
+    }
+}
+
+/// Safe, normalized request context logged alongside a verification check.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TurnstileCheckContext {
+    pub(crate) client_status: Option<ClientStatus>,
+    pub(crate) client_app: Option<ClientApp>,
+}
+
+impl TurnstileCheckContext {
+    pub(crate) fn new(raw_client_status: Option<&str>, client_app: Option<ClientApp>) -> Self {
+        Self {
+            client_status: ClientStatus::normalize(raw_client_status),
+            client_app,
+        }
+    }
 }
 
 impl TurnstileVerification {
@@ -510,27 +578,79 @@ impl TurnstileCheck {
         route: &str,
         token: Option<&str>,
         expected_action: &str,
-    ) -> Result<(), ApiError> {
+        context: TurnstileCheckContext,
+    ) -> Result<Option<TurnstileOutcome>, ApiError> {
         if self.mode == TurnstileMode::Off {
-            return Ok(());
+            return Ok(None);
         }
         let Some(verifier) = &self.verifier else {
-            return Ok(());
+            return Ok(None);
         };
 
         let verification = verifier.verify(token, expected_action).await;
-        log_check(route, self.mode, &verification, None);
-        enforce_outcome(self.mode, verification.outcome)
+        log_check(route, self.mode, &verification, context, None);
+        enforce_outcome(self.mode, verification.outcome)?;
+        Ok(Some(verification.outcome))
     }
 
     /// Records a signup on a route that is exempt from the check, such as
     /// native Apple sign-in, without calling Cloudflare.
-    pub(crate) fn record_exempt(&self, route: &str, apple_real_user_status: Option<i32>) {
+    pub(crate) fn record_exempt(
+        &self,
+        route: &str,
+        client_app: Option<ClientApp>,
+        apple_real_user_status: Option<i32>,
+    ) -> Option<TurnstileOutcome> {
         if self.mode == TurnstileMode::Off {
-            return;
+            return None;
         }
         let verification = TurnstileVerification::without_response(TurnstileOutcome::Exempt);
-        log_check(route, self.mode, &verification, apple_real_user_status);
+        let context = TurnstileCheckContext::new(None, client_app);
+        log_check(
+            route,
+            self.mode,
+            &verification,
+            context,
+            apple_real_user_status,
+        );
+        Some(TurnstileOutcome::Exempt)
+    }
+}
+
+/// Saves the verification outcome for a newly created account. Failures are
+/// logged without account identifiers so a missing migration or transient
+/// database error never blocks signup.
+pub(crate) fn save_signup_check_best_effort(
+    db: &dyn DBConnection,
+    user_id: Uuid,
+    outcome: Option<TurnstileOutcome>,
+) {
+    let Some(outcome) = outcome else {
+        return;
+    };
+    let row = NewSignupCheck::new(user_id, outcome.as_str());
+    if let Err(err) = db.create_signup_check(row) {
+        tracing::error!(
+            outcome = %outcome,
+            reason = signup_check_insert_error_reason(&err),
+            "Failed to save signup verification outcome"
+        );
+    }
+}
+
+fn signup_check_insert_error_reason(err: &DBError) -> &'static str {
+    match err {
+        DBError::ConnectionError => "connection_error",
+        DBError::SignupCheckError(SignupCheckError::DatabaseError(
+            diesel::result::Error::DatabaseError(kind, _),
+        )) => match kind {
+            diesel::result::DatabaseErrorKind::UniqueViolation => "unique_violation",
+            diesel::result::DatabaseErrorKind::ForeignKeyViolation => "foreign_key_violation",
+            diesel::result::DatabaseErrorKind::CheckViolation => "check_violation",
+            diesel::result::DatabaseErrorKind::NotNullViolation => "not_null_violation",
+            _ => "database_error",
+        },
+        _ => "database_error",
     }
 }
 
@@ -541,15 +661,24 @@ fn log_check(
     route: &str,
     mode: TurnstileMode,
     verification: &TurnstileVerification,
+    context: TurnstileCheckContext,
     apple_real_user_status: Option<i32>,
 ) {
     let error_codes = verification.error_codes.join(",");
+    let hostname = verification.hostname.as_deref();
+    let client_status = context.client_status.map(ClientStatus::as_str);
+    let client_app = context.client_app.map(ClientApp::as_str);
+    // Only `unavailable` usually means OpenSecret could not reach Cloudflare,
+    // so it is the one outcome logged at WARN.
     if verification.outcome == TurnstileOutcome::Unavailable {
         tracing::warn!(
             route,
             mode = %mode,
             outcome = %verification.outcome,
+            hostname,
             error_codes = %error_codes,
+            client_status,
+            client_app,
             apple_real_user_status,
             "Turnstile signup verification check completed"
         );
@@ -558,7 +687,10 @@ fn log_check(
             route,
             mode = %mode,
             outcome = %verification.outcome,
+            hostname,
             error_codes = %error_codes,
+            client_status,
+            client_app,
             apple_real_user_status,
             "Turnstile signup verification check completed"
         );
@@ -721,6 +853,42 @@ pub(crate) mod test_support {
             },
         )
     }
+
+    /// Reads one `signup_checks` row directly for test assertions.
+    pub(crate) fn signup_check_by_user_id(
+        app_state: &crate::AppState,
+        user_id: uuid::Uuid,
+    ) -> Option<crate::models::signup_checks::SignupCheck> {
+        use crate::models::schema::signup_checks;
+        use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, RunQueryDsl};
+
+        let conn = &mut app_state
+            .db
+            .get_pool()
+            .get()
+            .expect("test database connection should be available");
+        signup_checks::table
+            .filter(signup_checks::user_id.eq(user_id))
+            .first::<crate::models::signup_checks::SignupCheck>(conn)
+            .optional()
+            .expect("signup_checks lookup should succeed")
+    }
+
+    /// Counts rows currently in `signup_checks` for test assertions.
+    pub(crate) fn signup_checks_row_count(app_state: &crate::AppState) -> i64 {
+        use crate::models::schema::signup_checks;
+        use diesel::{QueryDsl, RunQueryDsl};
+
+        let conn = &mut app_state
+            .db
+            .get_pool()
+            .get()
+            .expect("test database connection should be available");
+        signup_checks::table
+            .count()
+            .get_result::<i64>(conn)
+            .expect("signup_checks count should succeed")
+    }
 }
 
 #[cfg(test)]
@@ -876,10 +1044,16 @@ mod tests {
             },
         );
         assert_eq!(check.mode(), TurnstileMode::Watch);
-        check
-            .verify_and_enforce("register_email", Some("tok"), ACTION_REGISTER)
+        let outcome = check
+            .verify_and_enforce(
+                "register_email",
+                Some("tok"),
+                ACTION_REGISTER,
+                TurnstileCheckContext::default(),
+            )
             .await
             .unwrap();
+        assert_eq!(outcome, Some(TurnstileOutcome::Passed));
         assert_eq!(seen_secret.lock().await.as_deref(), Some("key"));
         server.abort();
 
@@ -1210,55 +1384,202 @@ mod tests {
         }
     }
 
+    #[test]
+    fn signup_check_client_status_normalization() {
+        for (raw, expected) in [
+            ("ok", ClientStatus::Ok),
+            ("not_configured", ClientStatus::NotConfigured),
+            ("native_webview", ClientStatus::NativeWebview),
+            ("script_error", ClientStatus::ScriptError),
+            ("widget_error", ClientStatus::WidgetError),
+            ("unsupported", ClientStatus::Unsupported),
+            ("timeout", ClientStatus::Timeout),
+        ] {
+            let normalized = ClientStatus::normalize(Some(raw));
+            assert_eq!(normalized, Some(expected), "recognized={raw}");
+            assert_eq!(expected.as_str(), raw);
+        }
+
+        for unknown in ["something-else", "OK", " ok ", "email@example.com"] {
+            let normalized = ClientStatus::normalize(Some(unknown));
+            assert_eq!(normalized, Some(ClientStatus::Other), "unknown={unknown:?}");
+            assert_eq!(ClientStatus::Other.as_str(), "other");
+        }
+
+        assert_eq!(ClientStatus::normalize(None), None);
+        assert_eq!(ClientStatus::normalize(Some("")), None);
+    }
+
     #[tokio::test]
-    async fn check_log_lines_name_route_mode_and_outcome_but_never_the_token() {
+    async fn signup_check_log_line_includes_full_context_and_never_logs_secrets() {
         let (logs, _guard) = test_support::capture_info_logs();
 
         let token = "turnstile-token-that-must-not-be-logged";
-        let stub = test_support::SiteverifyStub::answering(json!({
+        let raw_unknown_status = "unexpected-status-with-user@example.com";
+
+        let pass_stub = test_support::SiteverifyStub::answering(json!({
             "success": true,
             "hostname": "localhost",
-            "action": ACTION_OAUTH_CALLBACK,
+            "action": ACTION_REGISTER,
             "error-codes": []
         }))
         .await;
-        let check = test_support::local_check("block", stub.url.clone());
-        check
-            .verify_and_enforce("oauth_google", Some(token), ACTION_OAUTH_CALLBACK)
+        let watch_pass = test_support::local_check("watch", pass_stub.url.clone());
+        let passed = watch_pass
+            .verify_and_enforce(
+                "register_email",
+                Some(token),
+                ACTION_REGISTER,
+                TurnstileCheckContext::new(Some("ok"), Some(ClientApp::Chat)),
+            )
             .await
-            .expect("a passing token should be allowed");
-        check.record_exempt("apple_native", Some(2));
-        test_support::local_check("off", stub.url.clone()).record_exempt("apple_native", None);
+            .expect("watch mode must allow passing signups");
+        assert_eq!(passed, Some(TurnstileOutcome::Passed));
+
+        let fail_stub = test_support::SiteverifyStub::answering(json!({
+            "success": false,
+            "error-codes": ["invalid-input-response"]
+        }))
+        .await;
+        let watch_fail = test_support::local_check("watch", fail_stub.url.clone());
+        let failed = watch_fail
+            .verify_and_enforce(
+                "oauth_google",
+                Some(token),
+                ACTION_OAUTH_CALLBACK,
+                TurnstileCheckContext::new(Some(raw_unknown_status), Some(ClientApp::Work)),
+            )
+            .await
+            .expect("watch mode must allow failed signups");
+        assert_eq!(failed, Some(TurnstileOutcome::Failed));
+
+        let watch_unavailable =
+            test_support::local_check("watch", test_support::unreachable_siteverify_url().await);
+        let unavailable = watch_unavailable
+            .verify_and_enforce(
+                "register_guest",
+                Some(token),
+                ACTION_REGISTER,
+                TurnstileCheckContext::new(None, None),
+            )
+            .await
+            .expect("watch mode must allow unavailable signups");
+        assert_eq!(unavailable, Some(TurnstileOutcome::Unavailable));
+
+        let block_check = test_support::local_check("block", pass_stub.url.clone());
+        let exempt = block_check.record_exempt("apple_native", Some(ClientApp::Chat), Some(2));
+        assert_eq!(exempt, Some(TurnstileOutcome::Exempt));
+
+        let off_check = test_support::local_check("off", pass_stub.url.clone());
+        assert_eq!(
+            off_check
+                .verify_and_enforce(
+                    "register_email",
+                    Some(token),
+                    ACTION_REGISTER,
+                    TurnstileCheckContext::new(Some("ok"), Some(ClientApp::Chat)),
+                )
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            off_check.record_exempt("apple_native", Some(ClientApp::Chat), Some(2)),
+            None
+        );
 
         let logged = logs.text();
         let lines: Vec<&str> = logged
             .lines()
             .filter(|line| line.contains("Turnstile signup verification check completed"))
             .collect();
-        assert_eq!(lines.len(), 2, "off mode must not log a check: {logged}");
-        for expected in ["route=\"oauth_google\"", "mode=block", "outcome=passed"] {
+        assert_eq!(lines.len(), 4, "off mode must not log a check: {logged}");
+
+        for expected in [
+            "INFO",
+            "route=\"register_email\"",
+            "mode=watch",
+            "outcome=passed",
+            "hostname=\"localhost\"",
+            "error_codes=",
+            "client_status=\"ok\"",
+            "client_app=\"chat\"",
+        ] {
             assert!(
                 lines[0].contains(expected),
-                "missing {expected}: {}",
+                "passed line missing {expected}: {}",
                 lines[0]
             );
         }
+        assert!(
+            !lines[0].contains("apple_real_user_status"),
+            "non-apple_native line must omit apple_real_user_status: {}",
+            lines[0]
+        );
+
         for expected in [
-            "route=\"apple_native\"",
-            "mode=block",
-            "outcome=exempt",
-            "apple_real_user_status=2",
+            "INFO",
+            "route=\"oauth_google\"",
+            "mode=watch",
+            "outcome=failed",
+            "error_codes=invalid-input-response",
+            "client_status=\"other\"",
+            "client_app=\"work\"",
         ] {
             assert!(
                 lines[1].contains(expected),
-                "missing {expected}: {}",
+                "failed line missing {expected}: {}",
                 lines[1]
             );
         }
+        assert!(
+            !lines[1].contains("hostname="),
+            "absent hostname must be omitted: {}",
+            lines[1]
+        );
+
+        for expected in [
+            "WARN",
+            "route=\"register_guest\"",
+            "mode=watch",
+            "outcome=unavailable",
+            "error_codes=",
+        ] {
+            assert!(
+                lines[2].contains(expected),
+                "unavailable line missing {expected}: {}",
+                lines[2]
+            );
+        }
+        assert!(!lines[2].contains("client_status="), "{}", lines[2]);
+        assert!(!lines[2].contains("client_app="), "{}", lines[2]);
+
+        for expected in [
+            "INFO",
+            "route=\"apple_native\"",
+            "mode=block",
+            "outcome=exempt",
+            "error_codes=",
+            "client_app=\"chat\"",
+            "apple_real_user_status=2",
+        ] {
+            assert!(
+                lines[3].contains(expected),
+                "exempt line missing {expected}: {}",
+                lines[3]
+            );
+        }
+        assert!(!lines[3].contains("hostname="), "{}", lines[3]);
+        assert!(!lines[3].contains("client_status="), "{}", lines[3]);
+
         assert!(!logged.contains(token), "token leaked into logs: {logged}");
         assert!(
             !logged.contains("test-secret"),
             "secret leaked into logs: {logged}"
+        );
+        assert!(
+            !logged.contains(raw_unknown_status),
+            "unrecognized client status leaked into logs: {logged}"
         );
     }
 

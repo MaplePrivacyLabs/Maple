@@ -23,7 +23,9 @@ accepts two optional fields:
 - `turnstile_client_status` is the client's self-reported widget status for
   diagnostics (`ok`, `not_configured`, `native_webview`, `script_error`,
   `widget_error`, `unsupported`, or `timeout`; any other non-empty value is
-  recorded as `other`). It never changes the verification outcome.
+  normalized to `other`, and an absent or empty value is omitted). It is logged
+  only, never saved with the account, and never changes the verification
+  outcome.
 
 Two errors can be returned in `block` mode when a request would create a new
 account. The machine-readable error code is returned in the
@@ -47,8 +49,8 @@ Values are trimmed before use, and the mode is matched case-insensitively:
 
 - Unset, blank, or `off`: verification is disabled. Storing
   `turnstile_secret_key` alone has no effect until `turnstile_mode` is set.
-- `watch`: runs verification and records/logs the outcome, and always allows
-  account creation.
+- `watch`: runs verification, logs the check, saves the outcome with the new
+  account, and always allows account creation.
 - `block`: runs verification and refuses account creation unless the outcome
   is `passed` or `exempt`.
 - Unrecognized mode, `watch`/`block` with a missing or blank secret key, or a
@@ -121,38 +123,69 @@ error and the OAuth callbacks rerun the lookup once and answer with what it
 finds: a sign-in when the provider subject is now connected,
 `UserExistsNotLinked` otherwise.
 
+### Saved outcome
+
+In `watch` and `block`, each newly created account gets one row in
+`signup_checks`:
+
+| Column | Type / constraint | Value |
+| --- | --- | --- |
+| `user_id` | `UUID PRIMARY KEY REFERENCES users(uuid) ON DELETE CASCADE` | The new account. Deleted automatically when the account is deleted. |
+| `outcome` | `TEXT NOT NULL CHECK (outcome IN ('passed', 'failed', 'missing', 'unavailable', 'exempt'))` | The verification outcome for the signup. |
+
+Only the outcome is saved against the account: no route, mode, hostname, error
+codes, client status, client app, Apple claim, timestamp, token, or email is
+stored in the table. No row is written when the mode is `off`, for a sign-in
+to an existing account, or for a signup refused in `block` (which creates no
+account).
+
+Apply the `signup_checks` Diesel migration before turning verification on so
+outcomes are saved from the first check. The insert is best effort: if it
+fails for any reason (including a missing table before the migration is
+applied), OpenSecret logs an `ERROR` without the user ID, email, or token and
+lets the signup succeed.
+
 ### Check log line
 
 Each check in `watch` or `block` emits one structured log line
-(`Turnstile signup verification check completed`) containing:
+(`Turnstile signup verification check completed`) with stable field names:
 
-- `route` (`register_email`, `register_guest`, `oauth_github`, `oauth_google`,
-  `oauth_apple`, or `apple_native`)
-- `mode` (`watch` or `block`)
-- `outcome` (`passed`, `failed`, `missing`, `unavailable`, or `exempt`)
-- `error_codes` (comma-separated Cloudflare error codes filtered to the
-  documented set: `missing-input-secret`, `invalid-input-secret`,
+- `route`: `register_email`, `register_guest`, `oauth_github`, `oauth_google`,
+  `oauth_apple`, or `apple_native`
+- `mode`: `watch` or `block`
+- `outcome`: `passed`, `failed`, `missing`, `unavailable`, or `exempt`
+- `hostname`: Cloudflare's reported hostname when present; omitted otherwise
+- `error_codes`: comma-separated Cloudflare error codes filtered to the
+  documented set (`missing-input-secret`, `invalid-input-secret`,
   `missing-input-response`, `invalid-input-response`, `bad-request`,
-  `timeout-or-duplicate`, `internal-error`)
-- `apple_real_user_status`, Apple's `real_user_status` claim on `apple_native`
-  lines when the identity token carried it (`null` on the other routes)
+  `timeout-or-duplicate`, `internal-error`); empty when there were none
+- `client_status`: normalized `turnstile_client_status` value when the request
+  carried a non-empty value; omitted otherwise
+- `client_app`: canonical `x-maple-client-app` header value (`chat`, `proxy`,
+  or `work`) when present; omitted otherwise (self-reported)
+- `apple_real_user_status`: Apple's `real_user_status` claim on `apple_native`
+  lines when the identity token carried it; omitted on the other routes or
+  when absent
 
-`unavailable` is logged at `WARN`; other outcomes are logged at `INFO`. Tokens,
-emails, secrets, and account identifiers are never logged.
+`unavailable` is logged at `WARN`; other outcomes are logged at `INFO`. The
+line carries nothing that identifies the account: tokens, emails, secrets, and
+user IDs are never logged.
 
 ## Turning verification on
 
-1. Create one Turnstile widget per environment in Cloudflare, configured with
+1. Apply the `signup_checks` Diesel migration (`diesel migration run`) to the
+   target database before enabling verification.
+2. Create one Turnstile widget per environment in Cloudflare, configured with
    that environment's hostnames (`app-dev.maple.ai` and `auth-dev.maple.ai`
    for `Dev`; `app.maple.ai` and `auth.maple.ai` for `Prod`).
-2. Add `challenges.cloudflare.com:443` to `/etc/nitro_enclaves/vsock-proxy.yaml`
+3. Add `challenges.cloudflare.com:443` to `/etc/nitro_enclaves/vsock-proxy.yaml`
    and start `vsock-turnstile-proxy.service` on the parent host as documented
    in [Nitro deployment](nitro-deploy.md#vsock-cloudflare-turnstile-proxy).
-3. Encrypt and store `turnstile_secret_key` and `turnstile_mode` (starting
+4. Encrypt and store `turnstile_secret_key` and `turnstile_mode` (starting
    with `watch`) in `enclave_secrets`, as described in
    [Nitro deployment](nitro-deploy.md#turnstile-signup-verification-optional).
-4. Restart the enclave and confirm the startup log line reports the expected
+5. Restart the enclave and confirm the startup log line reports the expected
    effective mode (`mode=watch`) with no `ERROR` line for `turnstile_mode` or
    `turnstile_secret_key`.
-5. Review outcomes in `watch` mode before updating `turnstile_mode` to `block`
+6. Review outcomes in `watch` mode before updating `turnstile_mode` to `block`
    and restarting.
