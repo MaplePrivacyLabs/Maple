@@ -1245,6 +1245,43 @@ pub(crate) fn verify_durable_user_session(
     Ok(Some(DurableUserSession { session_id }))
 }
 
+/// The passkey that authenticated durable session `session_id`, if any. The
+/// native-handoff redemption path uses this so a handoff child session carries
+/// the same passkey binding as the issuing session; the issuance guard
+/// re-validates the issuing session under lock before the child is persisted.
+/// Returns `None` for password-only sessions.
+pub(crate) fn durable_session_passkey_id(
+    data: &AppState,
+    user: &User,
+    session_id: Uuid,
+) -> Result<Option<Uuid>, ApiError> {
+    let Some(row) = data
+        .db
+        .get_auth_session(session_id)
+        .map_err(|_| ApiError::ServiceUnavailable)?
+    else {
+        return Err(ApiError::InvalidJwt);
+    };
+    if row.user_id != user.uuid
+        || row.project_id != user.project_id
+        || row.category != SessionCategory::User.as_str()
+    {
+        return Err(ApiError::InvalidJwt);
+    }
+    let deployment = data.app_mode.to_string();
+    let binding = SessionBinding {
+        session_id,
+        user_id: user.uuid,
+        project_id: user.project_id,
+        deployment: &deployment,
+        category: SessionCategory::User,
+    };
+    let record = binding
+        .open(&data.enclave_key, &row.ciphertext)
+        .map_err(|_| ApiError::InvalidJwt)?;
+    Ok(record.passkey_id)
+}
+
 pub(crate) async fn authenticate_user_access_token(
     data: &AppState,
     token: &str,

@@ -202,7 +202,8 @@ pub enum RecoveryResetWrapping<'a> {
 
 /// How a 2FA account's stored passkey state diverged from the strict 1:1
 /// bijection between `user_passkeys` rows and v1 `password_passkey` wraps
-/// (decisions D-001 and D-002). Every variant fails closed.
+/// (the composite wrap commits to the password verifier and the passkey
+/// public key, so the two stores must agree). Every variant fails closed.
 #[derive(Debug)]
 pub(crate) enum PasskeyStateDivergence {
     /// A standalone `password` wrap survived alongside passkey 2FA state.

@@ -305,9 +305,8 @@ pub fn verify_recovery_seed_wrapping(
     Ok(())
 }
 
-/// Verified facts a composite `password_passkey` wrap commits to (decision
-/// D-001): the step-1 password snapshot plus the step-2 verified passkey
-/// public key.
+/// Verified facts a composite `password_passkey` wrap commits to:
+/// the step-1 password snapshot plus the step-2 verified passkey public key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PasswordPasskeyFacts<'a> {
     pub login_identifier_kind: PasswordLoginIdentifierKind,

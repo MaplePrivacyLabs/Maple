@@ -11,7 +11,10 @@ use crate::models::auth_sessions::{AuthSessionRow, NewAuthSessionRow, UserSessio
 use crate::models::schema::{user_passkeys, user_seed_wrappings};
 use crate::passkeys::test_authenticator::{SoftwareAuthenticator, SoftwareCurve};
 use crate::passkeys::{canonical_public_key_bytes, cose_key_from_canonical_public_key};
-use crate::transport_v2::{crypto::SessionId, envelope::Credential};
+use crate::transport_v2::{
+    crypto::SessionId,
+    envelope::{Credential, RequestId},
+};
 use crate::web::encryption_middleware::TransportSession;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -50,6 +53,19 @@ fn v2_request(
         );
     }
     Request::from_parts(parts, body)
+}
+
+fn v2_request_with_request_id(
+    method: &'static str,
+    uri: &str,
+    body_json: Value,
+    session_id: SessionId,
+    bearer_token: Option<&str>,
+    request_id: RequestId,
+) -> Request<Body> {
+    let mut request = v2_request(method, uri, body_json, session_id, bearer_token);
+    request.extensions_mut().insert(request_id);
+    request
 }
 
 async fn send_json(
@@ -398,7 +414,7 @@ async fn db_passkey_register_and_login_v2_round_trip_es256_and_es384() {
 
         authenticator.sign_count = 3;
         authenticator.backup_state = true;
-        authenticator.user_verified = false; // D-007: UP=1, UV=0 works under preferred
+        authenticator.user_verified = false; // UP=1, UV=0 still verifies under UV=preferred
         let assertion_json = authenticator.assertion_response_json(
             step1_body["public_key_options"]["challenge"]
                 .as_str()
@@ -1196,8 +1212,9 @@ async fn db_passkey_enrollment_rejects_oauth_guest_second_passkey_and_managed_ho
     .await;
     assert_eq!(host_st, StatusCode::UNAUTHORIZED);
 
-    // 5. Account that already has a passkey is rejected from 1st-passkey
-    // enrollment until ticket 004 adds step-up.
+    // 5. An account that already has a passkey is rejected from the
+    // first-passkey enrollment path; additional passkeys enroll through the
+    // step-up-protected route instead.
     let enrolled_email = format!("passkey-second-{marker}@example.com");
     let enrolled_pw = test_credential("passkey-second");
     let enrolled_user = app_state
@@ -3830,6 +3847,257 @@ async fn db_api_keys_survive_passkey_lifecycle_and_stay_full_user_only() {
     assert!(api_keys_after_removal
         .iter()
         .all(|key| key.revoked_at.is_none() && key.key_hash.is_some()));
+
+    let _ = app_state.db.delete_user(&user);
+}
+
+async fn redeem_handoff(
+    app: &axum::Router,
+    issuing_access_token: &str,
+    target_session: [u8; 16],
+    request_id: [u8; 16],
+) -> Value {
+    let target_session = SessionId::from_bytes(target_session);
+    let request_id = RequestId::from_bytes(request_id);
+    let (grant_status, _, grant_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/auth/native-handoff/grant",
+            json!({
+                "native_session_id": target_session.to_string(),
+                "native_request_id": request_id.to_string(),
+            }),
+            SessionId::from_bytes([0xA0; 16]),
+            Some(issuing_access_token),
+        ),
+    )
+    .await;
+    assert_eq!(
+        grant_status,
+        StatusCode::OK,
+        "native handoff grant: {grant_body}"
+    );
+    let (redeem_status, _, redeem_body) = send_json(
+        app.clone(),
+        v2_request_with_request_id(
+            "POST",
+            "/auth/native-handoff/redeem",
+            json!({ "grant": grant_body["grant"].as_str().unwrap() }),
+            target_session,
+            None,
+            request_id,
+        ),
+    )
+    .await;
+    assert_eq!(
+        redeem_status,
+        StatusCode::OK,
+        "native handoff redeem: {redeem_body}"
+    );
+    redeem_body
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_handoff_child_inherits_issuing_passkey_and_drops_with_it() {
+    let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+
+    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let project = first_active_project(&app_state);
+    // application_routes does not carry the native-handoff routes; they are
+    // merged alongside it in the Transport V2 application.
+    let app = crate::application_routes(app_state.clone())
+        .merge(crate::web::native_handoff_routes(app_state.clone()));
+    let marker = Uuid::new_v4();
+    let email = format!("passkey-handoff-{marker}@example.com");
+    let password = test_credential("passkey-handoff");
+
+    let user = app_state
+        .register_user(RegisterCredentials {
+            name: Some("Handoff Tester".to_owned()),
+            email: Some(email.clone()),
+            password: password.to_owned(),
+            client_id: project.client_id,
+        })
+        .await
+        .unwrap();
+
+    // Password-only sign-in; this is also the last moment a password-only
+    // durable session can exist, since enrollment deletes the password wrap.
+    let login_session = SessionId::from_bytes([0xA0; 16]);
+    let (login_status, _, login_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login",
+            json!({
+                "email": email,
+                "password": password,
+                "client_id": project.client_id,
+            }),
+            login_session,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(login_status, StatusCode::OK, "login: {login_body}");
+    let password_token = login_body["access_token"].as_str().unwrap().to_owned();
+
+    // A handoff from the password-only session mints a child with no passkey
+    // binding. Password-only sessions cannot survive first-passkey enrollment
+    // (the wrap is replaced and every other session is revoked), so this is
+    // the only point at which this child can be created.
+    let password_child = redeem_handoff(&app, &password_token, [0xA2; 16], [0xA3; 16]).await;
+    let (password_child_claims, _) = validate_token_with_iat(
+        password_child["access_token"].as_str().unwrap(),
+        &app_state,
+        TRANSPORT_V2_USER_ACCESS,
+    )
+    .unwrap();
+    let sid_password_child =
+        Uuid::parse_str(password_child_claims.session_id.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        read_session_record(&app_state, &user, sid_password_child, SessionCategory::User)
+            .passkey_id,
+        None,
+        "handoff child of a password-only session must not carry a passkey id"
+    );
+
+    // Enroll the first passkey from the password session; this revokes the
+    // password session and the password-only child with PasskeyEnrolled.
+    let mut key1 =
+        SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+    let enroll1 = enroll_first_passkey(
+        &app,
+        &password_token,
+        password,
+        "Key 1",
+        SessionId::from_bytes([0xA1; 16]),
+        &key1,
+    )
+    .await;
+    let pk1_id = Uuid::parse_str(enroll1["passkey"]["id"].as_str().unwrap()).unwrap();
+    let pk1_token = enroll1["access_token"].as_str().unwrap().to_owned();
+    let (pk1_claims, _) =
+        validate_token_with_iat(&pk1_token, &app_state, TRANSPORT_V2_USER_ACCESS).unwrap();
+    let sid_pk1 = Uuid::parse_str(pk1_claims.session_id.as_deref().unwrap()).unwrap();
+    let password_child_at_enrollment =
+        read_session_record(&app_state, &user, sid_password_child, SessionCategory::User);
+    assert_eq!(
+        password_child_at_enrollment.revocation_reason,
+        Some(RevocationReason::PasskeyEnrolled)
+    );
+
+    // A child minted by a handoff from the passkey-bound session inherits the
+    // issuing session's passkey binding.
+    let passkey_child = redeem_handoff(&app, &pk1_token, [0xA4; 16], [0xA5; 16]).await;
+    let child_access = passkey_child["access_token"].as_str().unwrap().to_owned();
+    let (child_claims, _) =
+        validate_token_with_iat(&child_access, &app_state, TRANSPORT_V2_USER_ACCESS).unwrap();
+    let sid_child = Uuid::parse_str(child_claims.session_id.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        read_session_record(&app_state, &user, sid_child, SessionCategory::User).passkey_id,
+        Some(pk1_id),
+        "handoff child of a passkey-bound session must carry the issuing passkey id"
+    );
+
+    // Enroll a second passkey so key 1 can be deleted while another remains.
+    let mut key2 =
+        SoftwareAuthenticator::new(SoftwareCurve::P384, "localhost", "http://localhost:5173");
+    let _ = enroll_additional_passkey(
+        &app,
+        &pk1_token,
+        password,
+        "Key 2",
+        SessionId::from_bytes([0xA6; 16]),
+        user.uuid,
+        &mut key1,
+        &key2,
+    )
+    .await;
+    let pk2_login = login_with_passkey(
+        &app,
+        &email,
+        password,
+        project.client_id,
+        SessionId::from_bytes([0xA7; 16]),
+        user.uuid,
+        &mut key2,
+    )
+    .await;
+    let pk2_token = pk2_login["access_token"].as_str().unwrap().to_owned();
+
+    // Delete key 1 while key 2 remains: the passkey-bound handoff child dies
+    // with the same revocation reason as any other key-1 session, while the
+    // password-only child is untouched.
+    let delete_session = SessionId::from_bytes([0xA8; 16]);
+    let step_up = complete_passkey_step_up(
+        &app,
+        &pk2_token,
+        password,
+        "delete_passkey",
+        delete_session,
+        user.uuid,
+        &mut key2,
+    )
+    .await;
+    let (delete_status, _, delete_body) = send_json(
+        app.clone(),
+        v2_request(
+            "DELETE",
+            &format!("/protected/passkeys/{pk1_id}"),
+            json!({ "step_up_token": step_up["step_up_token"].as_str().unwrap() }),
+            delete_session,
+            Some(&pk2_token),
+        ),
+    )
+    .await;
+    assert_eq!(delete_status, StatusCode::OK, "delete key 1: {delete_body}");
+    // Exactly the two key-1-bound sessions: the issuing session and its handoff
+    // child. The password-only child is not counted.
+    assert_eq!(delete_body["revoked_sessions"], 2);
+
+    let child_record = read_session_record(&app_state, &user, sid_child, SessionCategory::User);
+    assert!(child_record.revoked_at.is_some());
+    assert_eq!(
+        child_record.revocation_reason,
+        Some(RevocationReason::PasskeyRemoved)
+    );
+    let (child_status, _, _) = send_json(
+        app.clone(),
+        v2_request(
+            "GET",
+            "/protected/passkeys",
+            json!({}),
+            SessionId::from_bytes([0xA9; 16]),
+            Some(&child_access),
+        ),
+    )
+    .await;
+    assert_eq!(child_status, StatusCode::UNAUTHORIZED);
+
+    // The password-only child is untouched by the passkey deletion: its
+    // revocation state is exactly what enrollment left behind.
+    let password_child_after =
+        read_session_record(&app_state, &user, sid_password_child, SessionCategory::User);
+    assert_eq!(
+        password_child_after.revoked_at, password_child_at_enrollment.revoked_at,
+        "passkey deletion must not re-revoke the password-only handoff child"
+    );
+    assert_eq!(
+        password_child_after.revocation_reason,
+        Some(RevocationReason::PasskeyEnrolled)
+    );
+
+    // The issuing passkey-bound session is revoked the same way.
+    assert_eq!(
+        read_session_record(&app_state, &user, sid_pk1, SessionCategory::User).revocation_reason,
+        Some(RevocationReason::PasskeyRemoved)
+    );
 
     let _ = app_state.db.delete_user(&user);
 }
