@@ -1116,10 +1116,12 @@ impl ChatScreen {
         {
             return None;
         }
-        Some(tr(if self.host_recovery.events.is_some() {
-            "chat-host-refreshing"
-        } else {
+        Some(tr(if self.host_recovery.events.is_none() {
             "chat-host-reconnecting-detail"
+        } else if self.recovery.reload_requested() {
+            "chat-host-reloading"
+        } else {
+            "chat-host-refreshing"
         }))
     }
 
@@ -7785,7 +7787,7 @@ impl ChatScreen {
     /// Running tasks, the selection and the composer stay as they are, and
     /// the transcript returns to its latest page. Returns whether it started.
     pub(crate) fn reload(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.reload_would_interrupt(cx) {
+        if self.reload_would_interrupt() {
             return false;
         }
         let actions = self.recovery.on_reload_requested(std::time::Instant::now());
@@ -7798,25 +7800,25 @@ impl ChatScreen {
     }
 
     /// Whether [`Self::reload`] would start now, for asking before it does.
-    pub(crate) fn can_reload(&self, cx: &gpui::App) -> bool {
-        !self.reload_would_interrupt(cx) && self.recovery.can_reload(std::time::Instant::now())
+    pub(crate) fn can_reload(&self) -> bool {
+        !self.reload_would_interrupt() && self.recovery.can_reload(std::time::Instant::now())
     }
 
-    pub(crate) fn running_task_count(&self) -> usize {
-        self.active_runs.len()
-    }
-
-    /// The snapshot supersedes navigation in flight and restarts the question
-    /// card, so a reload waits for a task or folder being opened, a message
-    /// being admitted, and an answer the user has begun.
-    fn reload_would_interrupt(&self, cx: &gpui::App) -> bool {
-        let answering = self.current_question().is_some()
+    /// The snapshot restarts the question card, so a reload asks before it
+    /// clears an answer the user has begun.
+    pub(crate) fn has_begun_answer(&self, cx: &gpui::App) -> bool {
+        self.current_question().is_some()
             && (self.question_step > 0
                 || !self.question_selected.is_empty()
                 || self
                     .pending_question_input
                     .as_ref()
-                    .is_some_and(|input| !input.read(cx).text_ref().is_empty()));
+                    .is_some_and(|input| !input.read(cx).text_ref().is_empty()))
+    }
+
+    /// The snapshot supersedes navigation in flight, so a reload waits for a
+    /// task or folder being opened and a message being admitted.
+    fn reload_would_interrupt(&self) -> bool {
         // An open a newer navigation outranked is not in flight any more.
         let opening =
             self.loading_session.is_some() && self.loading_generation == self.selection_generation;
@@ -7827,7 +7829,6 @@ impl ChatScreen {
             || self.root_picker_open
             || self.project_folder_dialog.is_some()
             || self.queue_busy
-            || answering
     }
 
     /// Rebuild presentation from the owner, preserving the composer and

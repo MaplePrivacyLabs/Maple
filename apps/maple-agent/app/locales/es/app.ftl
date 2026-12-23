@@ -1353,9 +1353,10 @@ native-quit-activity = { $count ->
 }
 # The $api clause of native-quit-activity.
 native-quit-api-clause = , incluida la API local,
-# The Reload prompt's body: $tasks is the running-task phrase from
-# native-quit-item-tasks.
-native-reload-activity = { $tasks }. Recargar no detiene el trabajo en ejecución. El envío y el cambio de tareas se pausan mientras Maple vuelve a leer sus tareas.
+native-reload-discard-title = ¿Descartar tu respuesta?
+native-reload-discard-detail = Al recargar se borra la respuesta que empezaste en una pregunta. Las tareas en ejecución siguen en ejecución.
+native-reload-keep-editing = Seguir editando
+native-reload-discard = Descartar y recargar
 # $version is the app version; $status is the localized updater status.
 native-about-details = Versión { $version }
     { $status }
@@ -2423,7 +2424,8 @@ runtime-persistence-disk-full = El disco está lleno. No se pudieron guardar los
 runtime-persistence-save-failed = No se pudieron guardar los cambios recientes. Mantén Maple abierto y vuelve a intentar guardar antes de salir.
 
 # Connection and modal-editing notices.
-chat-host-refreshing = Se está actualizando el historial de tareas. El envío y el cambio de tareas están en pausa.
+chat-host-refreshing = Se restableció la conexión. Se está actualizando el historial de tareas. El envío y el cambio de tareas están en pausa.
+chat-host-reloading = Recargando. Las tareas siguen en ejecución. El envío y el cambio de tareas están en pausa.
 chat-host-reconnecting-detail = Se está restableciendo la conexión con el host de Maple. El envío y el cambio de tareas están en pausa.
 chat-vim-notice-1 = Comando de Vim no válido
 chat-vim-notice-2 = El conteo de Vim se limitó a 999999

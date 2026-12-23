@@ -1644,8 +1644,8 @@ impl MapleApp {
         });
     }
 
-    /// Reload asks first while tasks are running, as Quit does, and says
-    /// what it does to them. With nothing running it reloads at once.
+    /// Reload stops nothing, so it asks only before the one thing it would
+    /// lose: an answer begun on a question card.
     fn request_reload(&mut self, cx: &mut Context<Self>) {
         // One prompt at a time: Quit's and the update restart's come first.
         if self.reload_prompt_pending
@@ -1656,19 +1656,17 @@ impl MapleApp {
         {
             return;
         }
-        let running = self
+        let discards_answer = self
             .computer_chats()
             .filter(|chat| !self.awaits_navigation(chat, cx))
             .map(|chat| chat.read(cx))
-            .filter(|chat| chat.can_reload(cx))
-            .map(ChatScreen::running_task_count)
-            .sum::<usize>();
-        if running == 0 {
+            .any(|chat| chat.can_reload() && chat.has_begun_answer(cx));
+        if !discards_answer {
             self.reload(cx);
             return;
         }
         self.reload_prompt_pending = true;
-        let (headline, body, buttons) = reload_prompt(running, &self.native_messages);
+        let (headline, body, buttons) = reload_prompt();
         let answer = show_native_dialog(headline, body, buttons, 300., cx);
         let bridge = cx.spawn(async move |this, cx| {
             let confirmed = answer.await == Ok(1);
@@ -4822,26 +4820,18 @@ fn show_update_about(cx: &mut App) {
     }
 }
 
-/// The Reload confirmation: Quit's headline, the running tasks, and what
-/// reloading does with them.
-fn reload_prompt(
-    running: usize,
-    messages: &ui::i18n::MessageCache,
-) -> (
+/// What Reload asks before it clears an answer begun on a question card.
+fn reload_prompt() -> (
     gpui::SharedString,
     gpui::SharedString,
     Vec<NativeDialogButton>,
 ) {
-    let tasks = messages.get("native-quit-item-tasks", [("count", running.into())]);
     (
-        tr("native-stop-title"),
-        tr_args(
-            "native-reload-activity",
-            [("tasks", tasks.to_string().into())],
-        ),
+        tr("native-reload-discard-title"),
+        tr("native-reload-discard-detail"),
         vec![
-            NativeDialogButton::calm("reload-cancel", tr("native-cancel")),
-            NativeDialogButton::accent("reload-confirm", tr("native-reload")),
+            NativeDialogButton::calm("reload-keep-editing", tr("native-reload-keep-editing")),
+            NativeDialogButton::accent("reload-discard", tr("native-reload-discard")),
         ],
     )
 }
@@ -7222,26 +7212,8 @@ mod tests {
                 chat.update(cx, |chat, _| chat.mark_navigation_ready_for_test());
                 assert!(chat.read(cx).project_names_available());
             }
-            app.request_reload(cx);
-            // A host being read again holds its project names until it answers.
-            for chat in &chats {
-                assert!(!chat.read(cx).project_names_available());
-            }
-        });
-        assert!(cx.windows().is_empty(), "nothing was running to ask about");
-    }
-
-    #[gpui::test]
-    fn reload_asks_first_while_a_task_is_running(cx: &mut gpui::TestAppContext) {
-        fn reloading(app: &MapleApp, cx: &App) -> usize {
-            app.computer_chats()
-                .filter(|chat| !chat.read(cx).can_reload(cx))
-                .count()
-        }
-        let app = project_shell(cx);
-        app.update(cx, |app, cx| {
-            let east = app.remote_computers["east"].chat.clone().unwrap();
-            east.update(cx, |chat, cx| {
+            // A running task is no reason to ask: reloading does not stop it.
+            chats[1].update(cx, |chat, cx| {
                 chat.handle_service_events(
                     vec![maple_agent::agent::AgentServiceEvent::Run {
                         session_id: "task".into(),
@@ -7252,6 +7224,30 @@ mod tests {
                 )
             });
             app.request_reload(cx);
+            // A host being read again holds its project names until it answers.
+            for chat in &chats {
+                assert!(!chat.read(cx).project_names_available());
+            }
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.windows().is_empty(),
+            "nothing would be lost to ask about"
+        );
+    }
+
+    #[gpui::test]
+    fn reload_asks_before_clearing_a_begun_answer(cx: &mut gpui::TestAppContext) {
+        fn reloading(app: &MapleApp, cx: &App) -> usize {
+            app.computer_chats()
+                .filter(|chat| !chat.read(cx).can_reload())
+                .count()
+        }
+        let app = project_shell(cx);
+        app.update(cx, |app, cx| {
+            let east = app.remote_computers["east"].chat.clone().unwrap();
+            east.update(cx, |chat, cx| chat.begin_answer_for_test(cx));
+            app.request_reload(cx);
             // A held key repeats the request; one prompt answers them all.
             app.request_reload(cx);
             assert_eq!(reloading(app, cx), 0);
@@ -7261,9 +7257,7 @@ mod tests {
         let mut dialog = native_dialog_window(cx);
         dialog.update(|window, cx| {
             let dialog = window.root::<NativeDialog>().flatten().unwrap();
-            let dialog = dialog.read(cx);
-            assert_eq!(dialog.headline.as_ref(), "Still working…");
-            assert!(dialog.body.as_ref().starts_with("1 running task. "));
+            assert_eq!(dialog.read(cx).headline.as_ref(), "Discard your answer?");
         });
         // Escape answers the calm pill: nothing is read again.
         dialog.simulate_keystrokes("escape");

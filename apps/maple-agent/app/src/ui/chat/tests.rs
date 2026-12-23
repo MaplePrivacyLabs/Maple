@@ -2616,8 +2616,21 @@ mod state_tests {
             // The fixture selects its task without opening it.
             this.switch_composer_draft(this.active_draft_target(), cx);
             this.fill_empty_composer("an unsent draft", cx);
+            // A reload takes down the notice a failed runtime start left; the
+            // snapshot then finds no runtime and starts one again.
+            this.runtime_error = Some(UiText::context(
+                "chat-runtime-start-failed",
+                "message",
+                UiText::Raw("Maple API authentication is not initialized".into()),
+            ));
             assert!(this.reload(cx));
-            assert!(this.host_reconnect_status().unwrap().contains("Refreshing"));
+            assert!(this.runtime_error.is_none());
+            // The host never went away, so the status says its tasks ran on.
+            assert!(
+                this.host_reconnect_status()
+                    .unwrap()
+                    .contains("Tasks keep running")
+            );
             // A held key repeats the request; one snapshot answers them all.
             let epoch = this.host_recovery.epoch;
             assert!(!this.reload(cx));
@@ -2681,15 +2694,14 @@ mod state_tests {
             assert!(!this.reload(cx));
             this.loading_session = None;
 
-            // The snapshot restarts the question card, dropping a begun answer.
+            // The snapshot restarts the question card. Only a begun answer is
+            // worth asking about; an untouched card has nothing to lose.
             this.handle_service_event(one_question("color", "Favorite color?"), cx);
+            assert!(!this.has_begun_answer(cx));
             let answer = this.pending_question_input.clone().expect("answer field");
             answer.update(cx, |input, cx| input.set_text("teal", cx));
-            assert!(!this.reload(cx));
-            assert_eq!(this.host_reconnect_status(), None);
-
-            // An untouched card has nothing to lose.
-            answer.update(cx, |input, cx| input.clear(cx));
+            assert!(this.has_begun_answer(cx));
+            // The desktop asked, and the user chose to discard it.
             assert!(this.reload(cx));
         });
     }

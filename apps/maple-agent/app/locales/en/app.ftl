@@ -1454,9 +1454,10 @@ native-quit-activity = { $count ->
 }
 # The $api clause of native-quit-activity.
 native-quit-api-clause = , including the local API,
-# The Reload prompt's body: $tasks is the running-task phrase from
-# native-quit-item-tasks.
-native-reload-activity = { $tasks }. Reloading does not stop running work. Sending and switching tasks pause while Maple reads its tasks again.
+native-reload-discard-title = Discard your answer?
+native-reload-discard-detail = Reloading clears the answer you started on a question. Running tasks keep running.
+native-reload-keep-editing = Keep editing
+native-reload-discard = Discard and reload
 # $version is the app version; $status is the localized updater status.
 native-about-details = Version { $version }
     { $status }
@@ -2624,7 +2625,8 @@ runtime-persistence-disk-full = The disk is full. Recent changes could not be sa
 runtime-persistence-save-failed = Recent changes could not be saved. Keep Maple open and retry saving before quitting.
 
 # Connection and modal-editing notices.
-chat-host-refreshing = Refreshing task history. Sending and switching tasks are paused.
+chat-host-refreshing = Reconnected. Refreshing task history. Sending and switching tasks are paused.
+chat-host-reloading = Reloading. Tasks keep running. Sending and switching tasks are paused.
 chat-host-reconnecting-detail = Reconnecting to the Maple host. Sending and switching tasks are paused.
 chat-vim-notice-1 = invalid Vim command
 chat-vim-notice-2 = Vim count capped at 999999

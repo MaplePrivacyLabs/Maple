@@ -57,6 +57,8 @@ pub(super) struct RecoverySupervisor {
     next_retry_at: Option<Instant>,
     next_navigation_refresh_at: Instant,
     last_reload_at: Option<Instant>,
+    /// The snapshot in flight answers a reload, not a reconnect.
+    reload_requested: bool,
     peer_seed: u64,
 }
 
@@ -71,6 +73,7 @@ impl RecoverySupervisor {
             next_retry_at: None,
             next_navigation_refresh_at: now + NAVIGATION_REFRESH_INTERVAL,
             last_reload_at: None,
+            reload_requested: false,
             peer_seed,
         }
     }
@@ -94,7 +97,14 @@ impl RecoverySupervisor {
             self.epoch = self.epoch.wrapping_add(1);
             self.recovery_in_flight = false;
             self.next_retry_at = None;
+            self.reload_requested = false;
         }
+    }
+
+    /// Whether the snapshot in flight was asked for by the user, with the
+    /// host connected throughout, so its tasks never stopped.
+    pub(super) fn reload_requested(&self) -> bool {
+        self.reload_requested
     }
 
     pub(super) fn is_terminal_ended(&self) -> bool {
@@ -151,6 +161,7 @@ impl RecoverySupervisor {
         self.state = ConnectionState::Reconnecting;
         self.recovery_in_flight = false;
         self.next_retry_at = None;
+        self.reload_requested = false;
     }
 
     /// Non-terminal outage notice emitted after the quiet reconnect grace
@@ -164,6 +175,7 @@ impl RecoverySupervisor {
         self.state = ConnectionState::UnavailableWaiting;
         self.recovery_in_flight = false;
         self.next_retry_at = None;
+        self.reload_requested = false;
     }
 
     pub(super) fn on_remote_access_ended(&mut self, reason: String) {
@@ -171,6 +183,7 @@ impl RecoverySupervisor {
         self.state = ConnectionState::TerminalEnded(reason);
         self.recovery_in_flight = false;
         self.next_retry_at = None;
+        self.reload_requested = false;
     }
 
     pub(super) fn on_host_reconnected(&mut self) -> Vec<RecoveryAction> {
@@ -190,6 +203,7 @@ impl RecoverySupervisor {
             return Vec::new();
         }
         self.last_reload_at = Some(now);
+        self.reload_requested = true;
         vec![RecoveryAction::StartRecoverySnapshot]
     }
 
@@ -226,6 +240,7 @@ impl RecoverySupervisor {
         }
         self.state = ConnectionState::Connected;
         self.recovery_in_flight = false;
+        self.reload_requested = false;
         self.retry_attempt = 0;
         self.next_retry_at = None;
         self.next_navigation_refresh_at = now + NAVIGATION_REFRESH_INTERVAL;
@@ -435,10 +450,12 @@ mod tests {
             vec![RecoveryAction::StartRecoverySnapshot]
         );
         let epoch = sup.begin_recovery_snapshot();
+        assert!(sup.reload_requested());
         // A held key repeats the request. The snapshot in flight answers it,
         // and once that lands the next repeat does not start another at once.
         assert!(sup.on_reload_requested(t0 + RELOAD_INTERVAL).is_empty());
         sup.on_recovery_succeeded(epoch, t0);
+        assert!(!sup.reload_requested());
         assert!(sup.on_reload_requested(t0 + RELOAD_INTERVAL / 2).is_empty());
         let t1 = t0 + RELOAD_INTERVAL;
         assert_eq!(
@@ -466,9 +483,13 @@ mod tests {
         let t0 = Instant::now();
         let mut sup = RecoverySupervisor::new(t0, 42);
 
+        // A connection lost mid-reload comes back as a reconnect.
+        sup.on_reload_requested(t0);
+        sup.begin_recovery_snapshot();
         // No socket to ask: the transport's own reconnect starts the snapshot.
         sup.on_host_reconnecting();
-        assert!(sup.on_reload_requested(t0).is_empty());
+        assert!(!sup.reload_requested());
+        assert!(sup.on_reload_requested(t0 + RELOAD_INTERVAL).is_empty());
         sup.on_host_disconnected();
         assert!(sup.on_reload_requested(t0).is_empty());
         assert_eq!(sup.state(), &ConnectionState::UnavailableWaiting);

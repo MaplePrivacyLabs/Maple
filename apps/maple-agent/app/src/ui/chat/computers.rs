@@ -277,6 +277,28 @@ impl ChatScreen {
     }
 
     #[cfg(test)]
+    pub(crate) fn begin_answer_for_test(&mut self, cx: &mut Context<Self>) {
+        self.selected_session = Some("task".into());
+        self.handle_service_events(
+            vec![maple_agent::agent::AgentServiceEvent::Question {
+                session_id: "task".into(),
+                request_id: "request".into(),
+                questions: vec![maple_agent::agent::AgentQuestion {
+                    multi_select: false,
+                    id: "color".into(),
+                    header: "Question".into(),
+                    question: "Favorite color?".into(),
+                    options: Vec::new(),
+                    permission: None,
+                }],
+            }],
+            cx,
+        );
+        let answer = self.pending_question_input.clone().expect("answer field");
+        answer.update(cx, |input, cx| input.set_text("teal", cx));
+    }
+
+    #[cfg(test)]
     pub(crate) fn seed_projects_for_test(
         &mut self,
         roots: Vec<RecentProjectRoot>,

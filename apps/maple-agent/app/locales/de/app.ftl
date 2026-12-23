@@ -1453,9 +1453,10 @@ native-quit-activity = { $count ->
 }
 # The $api clause of native-quit-activity.
 native-quit-api-clause = , einschließlich der lokalen API,
-# The Reload prompt's body: $tasks is the running-task phrase from
-# native-quit-item-tasks.
-native-reload-activity = { $tasks }. Neu laden stoppt keine laufende Arbeit. Senden und Aufgabenwechsel sind pausiert, während Maple seine Aufgaben erneut liest.
+native-reload-discard-title = Antwort verwerfen?
+native-reload-discard-detail = Beim Neuladen wird die Antwort gelöscht, die du bei einer Frage begonnen hast. Laufende Aufgaben laufen weiter.
+native-reload-keep-editing = Weiter bearbeiten
+native-reload-discard = Verwerfen und neu laden
 # $version is the app version; $status is the localized updater status.
 native-about-details = Version { $version }
     { $status }
@@ -2606,7 +2607,8 @@ runtime-persistence-disk-full = Der Datenträger ist voll. Letzte Änderungen ko
 runtime-persistence-save-failed = Letzte Änderungen konnten nicht gespeichert werden. Lass Maple geöffnet und versuche erneut zu speichern, bevor du es beendest.
 
 # Connection and modal-editing notices.
-chat-host-refreshing = Aufgabenverlauf wird aktualisiert. Senden und Aufgabenwechsel sind pausiert.
+chat-host-refreshing = Wieder verbunden. Aufgabenverlauf wird aktualisiert. Senden und Aufgabenwechsel sind pausiert.
+chat-host-reloading = Wird neu geladen. Aufgaben laufen weiter. Senden und Aufgabenwechsel sind pausiert.
 chat-host-reconnecting-detail = Verbindung zum Maple-Host wird wiederhergestellt. Senden und Aufgabenwechsel sind pausiert.
 chat-vim-notice-1 = ungültiger Vim-Befehl
 chat-vim-notice-2 = Vim-Zähler auf 999999 begrenzt
