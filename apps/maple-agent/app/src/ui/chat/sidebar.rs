@@ -4651,8 +4651,6 @@ impl Render for Sidebar {
             .when(!self.selected_tasks.is_empty(), |sidebar| {
                 sidebar.child(self.render_selection_bar(cx))
             })
-            // Settings stays opaque outside this cached, fading subtree.
-            .child(div().h(px(54.)).flex_none())
     }
 }
 

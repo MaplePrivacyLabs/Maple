@@ -10498,18 +10498,23 @@ mod state_tests {
             cx.update(|window, app| window.focus(&composer_focus, app));
             cx.run_until_parked();
             // Walk the real tab order rather than depending on hidden controls.
-            for _ in 0..8 {
+            let mut footer = Vec::new();
+            for _ in 0..12 {
                 cx.simulate_keystrokes("tab");
-                if cx.update(|window, app| {
-                    window
-                        .focused(app)
-                        .is_some_and(|focus| focus.tab_index == 6)
-                }) {
+                let index = cx.update(|window, app| window.focused(app).unwrap().tab_index);
+                if index >= 6 {
+                    footer.push(index);
+                }
+                if index == 8 {
                     break;
                 }
             }
+            if cx.debug_bounds("try-christmas").is_some() {
+                assert_eq!(footer, [6, 7, 8]);
+            } else {
+                assert_eq!(footer, [8]);
+            }
             let settings_focus = cx.update(|window, app| window.focused(app).unwrap());
-            assert_eq!(settings_focus.tab_index, 6);
             cx.simulate_keystrokes("enter");
             cx.update(|window, app| {
                 window.dispatch_event(
@@ -16527,6 +16532,25 @@ mod state_tests {
     }
 
     #[gpui::test]
+    fn holiday_invitation_yields_to_updates_and_bootstrap(cx: &mut TestAppContext) {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let (chat, cx) = chat_window(cx, |chat, _| {
+            chat.invitation = holiday::Invitation::read(&crate::settings::AppSettings::default());
+        });
+        chat.update(cx, |chat, cx| {
+            assert!(chat.holiday_notice(today, cx).is_some());
+            chat.booting = true;
+            assert!(chat.holiday_notice(today, cx).is_none());
+            chat.booting = false;
+            chat.update.state = crate::update::State::Ready;
+            chat.update.show_banner = true;
+            assert!(chat.holiday_notice(today, cx).is_none());
+            chat.update.show_banner = false;
+            assert!(chat.holiday_notice(today, cx).is_some());
+        });
+    }
+
+    #[gpui::test]
     fn update_controls_route_by_state_without_opening_settings(cx: &mut TestAppContext) {
         use std::cell::RefCell;
         use std::rc::Rc;
@@ -16662,7 +16686,7 @@ mod state_tests {
             for key in ["enter", "space"] {
                 composer.update(cx, |input, cx| input.set_text("Unsent draft", cx));
                 cx.update(|window, app| window.focus(&composer_focus, app));
-                let update_tab_index = if collapsed { 6 } else { 7 };
+                let update_tab_index = if collapsed { 8 } else { 9 };
                 for _ in 0..12 {
                     cx.simulate_keystrokes("tab");
                     if cx.update(|window, app| {

@@ -234,6 +234,10 @@ All themes are available year-round on every plan. A Maple Christmas turns
 Maple’s square dots into snow, a tree on New Task and a bell in conversations.
 Its day and night palettes can be selected independently.
 
+In December the expanded sidebar offers Christmas if neither palette is
+selected and no update needs attention. Trying it changes just the active
+appearance. Dismissing or accepting it silences the invitation for that year.
+
 Settings has no accent choice; each finish comes with its own. Carbon and
 Steel draw Maple orange bright with an ink label (`#F67D57`), and Titanium's
 light metal a deeper step of it with a white label (`#D2522A`, filled

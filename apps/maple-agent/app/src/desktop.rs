@@ -2317,6 +2317,34 @@ impl MapleApp {
 
     /// Wire per-chat events: sign-out and the settings gear.
     fn subscribe_chat(&mut self, chat: &Entity<ChatScreen>, cx: &mut Context<Self>) {
+        cx.subscribe(
+            chat,
+            |app, source, response: &ui::chat::HolidayResponse, cx| {
+                use chrono::Datelike;
+                if !matches!(&app.screen, Screen::Chat(active) if active == &source) {
+                    return;
+                }
+                let year = chrono::Local::now().year();
+                let selection = response.apply(year, &mut app.settings);
+                crate::settings::update_settings_in_background(move |settings| {
+                    settings.holiday_notice_year = Some(year);
+                    if let Some(selection) = selection {
+                        selection.write(settings);
+                    }
+                });
+                for chat in app.local_chat.iter().chain(
+                    app.remote_computers
+                        .values()
+                        .filter_map(|computer| computer.chat.as_ref()),
+                ) {
+                    chat.update(cx, |chat, cx| chat.sync_invitation(&app.settings, cx));
+                }
+                if let Some(selection) = selection {
+                    ui::theme::transition_to(selection, cx);
+                }
+            },
+        )
+        .detach();
         cx.subscribe(chat, |_, _, event: &crate::update::UpdateRequested, cx| {
             let action = event.0;
             cx.defer(move |cx| dispatch_update_action(action, cx));

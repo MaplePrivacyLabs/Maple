@@ -246,6 +246,9 @@ pub struct AppSettings {
     pub light_theme: Option<String>,
     #[serde(default, deserialize_with = "view_preference_or_default")]
     pub dark_theme: Option<String>,
+    /// Last December the user tried or dismissed the Christmas invitation.
+    #[serde(default, deserialize_with = "view_preference_or_default")]
+    pub holiday_notice_year: Option<i32>,
     /// Chat reading face: "system", "manrope", "geist", or "serif".
     /// Retired `"sf-pro"` values parse as `"system"`.
     #[serde(default = "default_chat_font_family")]
@@ -418,6 +421,7 @@ impl Default for AppSettings {
             theme: default_theme(),
             light_theme: None,
             dark_theme: None,
+            holiday_notice_year: None,
             chat_font_family: default_chat_font_family(),
             chat_font_size: default_chat_font_size(),
             tts_voice: default_tts_voice(),

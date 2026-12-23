@@ -528,8 +528,10 @@ chat-wait-upload 813b8d574ce74756
 chat-waiting-response 28aad7e819dbe273
 chat-waiting-response-progress fb45dda5b74cdca3
 chat-you 4fbc5041ab48743d
+christmas-invite ec208fe7786ad998
 christmas-pause f973717d668e7d39
 christmas-resume e4ff645c7c00de65
+christmas-try c14dabd0ddecc359
 common-copied 2debccd90271eaae
 common-copy d94e835beea03810
 file-dialog-open-files 4e6d8edf490ceaab
