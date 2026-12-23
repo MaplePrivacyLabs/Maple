@@ -217,8 +217,8 @@ function OAuthCallback() {
       !isTauri() &&
       Boolean(window.location.search);
     if (shouldStripQuery) {
-      // Remove code and state from the URL before Cloudflare's script can
-      // load and read them.
+      // Remove code and state from the address bar before Cloudflare's
+      // script loads.
       urlStrippedRef.current = true;
       const cleanUrl = `${window.location.pathname}${window.location.hash}`;
       window.history.replaceState(window.history.state, "", cleanUrl);

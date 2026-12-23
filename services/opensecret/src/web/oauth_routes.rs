@@ -183,7 +183,8 @@ enum OAuthSignupCheck<'a> {
         token: Option<&'a str>,
         context: TurnstileCheckContext,
     },
-    /// Native Apple sign-in has no page to run the widget in (D-005).
+    /// Native Apple sign-in has no page to run the widget in, and already
+    /// requires an Apple-signed identity token, so it is exempt.
     AppleNativeExempt {
         real_user_status: Option<i32>,
         client_app: Option<ClientApp>,
