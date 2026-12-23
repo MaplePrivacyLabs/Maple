@@ -36,7 +36,8 @@ use crate::agent::AgentIntegrationPermissions;
 use crate::agent::integrations::CUA_NAME;
 
 use super::projection::{
-    CatalogTool, bound_arguments_with_defaults, parse_catalog, parse_result, result_for_model,
+    CatalogTool, bound_arguments_with_defaults, cdp_screenshot_mime_type, parse_catalog,
+    parse_result, promote_cdp_screenshot, result_for_model,
 };
 use super::{TOOL_PREFIX, missing_permission_message};
 
@@ -779,6 +780,7 @@ impl AgentTool for CuaTool {
             Value::Object(arguments) => arguments,
             _ => Map::new(),
         };
+        let cdp_screenshot_mime = cdp_screenshot_mime_type(&self.name, &arguments);
         let default_foreground = self.supports_delivery_mode && super::managed_x11_desktop();
         let raw = match self
             .binding
@@ -793,10 +795,13 @@ impl AgentTool for CuaTool {
             Ok(raw) => raw,
             Err(error) => return Ok(AgentToolResult::error(error)),
         };
-        let result = match parse_result(&raw) {
+        let mut result = match parse_result(&raw) {
             Ok(result) => result,
             Err(error) => return Ok(AgentToolResult::error(error)),
         };
+        if let Some(mime_type) = cdp_screenshot_mime {
+            promote_cdp_screenshot(&mut result, mime_type);
+        }
         let describe = |screenshot: super::projection::Screenshot| {
             let models = self.models.clone();
             let session_id = self.session_id.clone();
