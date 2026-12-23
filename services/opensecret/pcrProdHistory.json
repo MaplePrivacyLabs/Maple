@@ -1412,5 +1412,12 @@
     "PCR0": "7beea84fe700dced719ed7fdadfad28376e2cec62860a17b1bee7ee62dfab7414ea6833a4f7bc1986d0ad9ec3cad97b2",
     "timestamp": 1797972104,
     "signature": "cO2HgYPZZ9ZMYGYK5nYVoLnTr9BJI0nid42enEZxn5gpYrPKVygaJP9TdxeDY5wWcVSOYIKIsz9q3HZkChqq1uH6aIZ4mLiNMSOASZKefNLavjSjTbbAceeiTUamXbGW"
+  },
+  {
+    "PCR2": "b3faee8a6f7468502f69fbbc83a9dfe09dd3377e932b20d77eebc8e975f908c6eb15b4dfb776c468cb3739c951db8b21",
+    "PCR0": "68bbc8d7b120d9b2dd803c0aacc64a9da5c4638eaae57289e6eb89a91bda8301729dab4ae45d619c6eacbec7d469b05a",
+    "PCR1": "bc67af8ae9cb82a9d9e39f939e39294d7a3f03a4bc8d3b5a5ea3efa47e9ee23f35fa5a1d4f865bda8b5e0f64d1828ceb",
+    "timestamp": 1798014773,
+    "signature": "EZKzwjcdo7I41Pz99Df7wz3oa7Niu/Ac6FirNglOGQYyqQJvSK1vxVzQwqbGWbjeoqGulesdjOoUlcCtJ4Hp6UyvM4x/lft+FDdvcIDEkn7xLMvdcKHNnW6HKyy+xNM1"
   }
 ]
