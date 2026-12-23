@@ -1257,6 +1257,10 @@ mod tests {
                     ("secondary text and icons", p.text_secondary, 4.5),
                     ("focus ring and Vim marker", p.accent_ink, 3.),
                     ("pin", p.accent_ink_strong, 3.),
+                    ("running dot", p.sidebar_running, 3.),
+                    ("needs-you mark", p.status_warning, 3.),
+                    ("failed mark", p.sidebar_failed, 3.),
+                    ("finished dot", p.sidebar_finished, 3.),
                 ] {
                     let ratio = contrast(fg, color);
                     if ratio < floor {
