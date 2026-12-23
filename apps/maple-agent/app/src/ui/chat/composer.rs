@@ -1704,19 +1704,14 @@ impl ChatScreen {
                     .min_w_0()
                     .flex()
                     .flex_col()
+                    .gap(widgets::TITLE_GAP)
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(gpui::rgb(theme::text_heading()))
-                            .child(gpui::text!(tr("chat-usage-limit-title"))),
+                        widgets::card_title(gpui::text!(tr("chat-usage-limit-title")))
+                            .text_color(gpui::rgb(theme::text_heading())),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(gpui::rgb(theme::text_muted()))
-                            .child(gpui::text!(tr("chat-usage-limit-body"))),
-                    ),
+                    .child(widgets::card_description(gpui::text!(tr(
+                        "chat-usage-limit-body"
+                    )))),
             )
             .child(
                 widgets::default_button("composer-open-billing")
