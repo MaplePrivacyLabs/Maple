@@ -491,7 +491,11 @@ impl SettingsScreen {
                                 .flex_col()
                                 .gap_1()
                                 .text_color(gpui::rgb(theme::text_primary()))
-                                .child(speaker(tr("settings-preview-you")))
+                                // Muted text falls short on the bubble.
+                                .child(
+                                    speaker(tr("settings-preview-you"))
+                                        .text_color(gpui::rgb(theme::text_secondary())),
+                                )
                                 .child(tr("settings-preview-reply")),
                         ),
                     ),

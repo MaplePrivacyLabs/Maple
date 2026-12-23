@@ -1124,7 +1124,7 @@ impl RemoteScreen {
                     div()
                         .text_xs()
                         .text_color(gpui::rgb(if provider_busy_label.is_some() {
-                            theme::accent()
+                            theme::accent_ink()
                         } else {
                             theme::status_success()
                         }))
@@ -1439,7 +1439,7 @@ impl RemoteScreen {
                 flow.child(
                     div()
                         .text_xs()
-                        .text_color(gpui::rgb(theme::accent()))
+                        .text_color(gpui::rgb(theme::accent_ink()))
                         .child(tr("settings-sandbox-connecting")),
                 )
             })
@@ -1726,7 +1726,7 @@ impl RemoteScreen {
                     div()
                         .text_xs()
                         .text_color(gpui::rgb(if provider_busy_label.is_some() {
-                            theme::accent()
+                            theme::accent_ink()
                         } else {
                             theme::status_success()
                         }))
@@ -2310,7 +2310,7 @@ impl RemoteScreen {
                             )
                             .child(widgets::status_badge(
                                 tr("settings-sandbox-in-progress"),
-                                theme::accent(),
+                                theme::accent_ink_strong(),
                             )),
                     )
                     .child(
@@ -2388,42 +2388,42 @@ impl RemoteScreen {
                 match action {
                     SandboxAction::Start => (
                         tr("settings-sandbox-badge-starting"),
-                        theme::accent(),
+                        theme::accent_ink_strong(),
                         tr("settings-sandbox-starting").to_string(),
                     ),
                     SandboxAction::Stop => (
                         tr("settings-sandbox-badge-stopping"),
-                        theme::accent(),
+                        theme::accent_ink_strong(),
                         tr("settings-sandbox-stopping").to_string(),
                     ),
                     SandboxAction::Unlock => (
                         tr("settings-sandbox-badge-unlocking"),
-                        theme::accent(),
+                        theme::accent_ink_strong(),
                         tr("settings-sandbox-unlocking").to_string(),
                     ),
                     SandboxAction::Pause => (
                         tr("settings-sandbox-badge-pausing"),
-                        theme::accent(),
+                        theme::accent_ink_strong(),
                         tr("settings-sandbox-pausing").to_string(),
                     ),
                     SandboxAction::Resume => (
                         tr("settings-sandbox-badge-resuming"),
-                        theme::accent(),
+                        theme::accent_ink_strong(),
                         tr("settings-sandbox-resuming").to_string(),
                     ),
                     SandboxAction::Restart => (
                         tr("settings-sandbox-badge-restarting"),
-                        theme::accent(),
+                        theme::accent_ink_strong(),
                         tr("settings-sandbox-restarting").to_string(),
                     ),
                     SandboxAction::Upgrade => (
                         tr("settings-sandbox-badge-upgrading"),
-                        theme::accent(),
+                        theme::accent_ink_strong(),
                         tr("settings-sandbox-upgrading").to_string(),
                     ),
                     SandboxAction::Reauthorize => (
                         tr("settings-sandbox-badge-authorizing"),
-                        theme::accent(),
+                        theme::accent_ink_strong(),
                         tr("settings-sandbox-reauthorizing").to_string(),
                     ),
                     SandboxAction::Delete => (
@@ -2470,7 +2470,7 @@ impl RemoteScreen {
                     ),
                     ProviderPowerState::Provisioning => (
                         tr("settings-sandbox-power-provisioning"),
-                        theme::accent(),
+                        theme::accent_ink_strong(),
                         location_line,
                     ),
                     ProviderPowerState::WaitingForUnlock => (
