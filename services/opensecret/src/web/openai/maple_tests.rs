@@ -158,7 +158,6 @@ fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_fam
     let kimi = crate::model_config::KIMI_K3_1_PRO_MODEL_ID;
     assert_eq!(kimi, "kimi-k3-1-pro");
     let i01 = ProviderId::Maple(MapleInstanceId::I01);
-    let i02 = ProviderId::Maple(MapleInstanceId::I02);
     let i03 = ProviderId::Maple(MapleInstanceId::I03);
     let i04 = ProviderId::Maple(MapleInstanceId::I04);
     let proxies = ProxyRouter::new(
@@ -187,7 +186,7 @@ fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_fam
             i03,
             1.0,
         ),
-        (deepseek_1017, deepseek_1214, Uuid::from_u128(17), i02, 1.0),
+        (deepseek_1017, deepseek_1214, Uuid::from_u128(17), i04, 1.0),
         (
             inkling_uncensored,
             inkling_uncensored,
@@ -195,7 +194,7 @@ fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_fam
             i01,
             1.0,
         ),
-        (deepseek_1214, deepseek_1214, Uuid::from_u128(17), i02, 1.0),
+        (deepseek_1214, deepseek_1214, Uuid::from_u128(17), i04, 1.0),
         (deepseek_1214, deepseek_1214, Uuid::from_u128(75), i04, 1.0),
         (kimi, kimi, Uuid::from_u128(17), ProviderId::Tinfoil, 0.95),
     ] {

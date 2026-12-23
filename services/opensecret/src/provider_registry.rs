@@ -12,7 +12,7 @@ use crate::model_config::{
 };
 
 pub(crate) const SHADOW_ROUTING_POLICY_VERSION: &str = "routing-v2-weighted-v8";
-pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v23";
+pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v24";
 
 /// A backend-owned dedicated inference deployment. Its identity is internal to
 /// routing; customer pricing and accounting continue to use the Maple family.
@@ -256,27 +256,18 @@ const DEEPSEEK_V4_1_FLASH_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
     enabled: true,
 }];
 
-// DeepSeek V4.1 Flash 1214 splits 50/50 across dedicated hardened Gen-2 4x B300
-// DEP4 cross-host HA replicas i02 (`titanium-7`, `v0.3.0`) and i04
-// (`titanium-5`, `v0.3.0`). Shared Tinfoil serves the 1017 checkpoint, so
+// DeepSeek V4.1 Flash 1214 routes 100% to dedicated hardened Gen-2 4x B300
+// DEP4 guest i04 (`titanium-5`, `v0.3.0`) while i02 (`titanium-7`) drains for
+// low-latency Fast-tier R&D. Shared Tinfoil serves the 1017 checkpoint, so
 // cross-checkpoint fallback happens at the Auto tier (`auto:quick`,
 // `auto:utility`, `auto:vision`) rather than mixing checkpoints under one ID.
-const DEEPSEEK_V4_1_FLASH_1214_ROUTES: &[ModelRouteSpec] = &[
-    ModelRouteSpec {
-        provider: ProviderId::Maple(MapleInstanceId::I02),
-        provider_model_id: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-        response_model_id: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-        weight: 100,
-        enabled: true,
-    },
-    ModelRouteSpec {
-        provider: ProviderId::Maple(MapleInstanceId::I04),
-        provider_model_id: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-        response_model_id: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-        weight: 100,
-        enabled: true,
-    },
-];
+const DEEPSEEK_V4_1_FLASH_1214_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
+    provider: ProviderId::Maple(MapleInstanceId::I04),
+    provider_model_id: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+    response_model_id: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+    weight: 100,
+    enabled: true,
+}];
 
 // Preserve coverage of the equal 50/50 dedicated HA split (i03 + i04) while i04
 // is drained from production rotation.
@@ -507,7 +498,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn retired_1017_uncensored_has_no_route_and_fleet_isolates_inkling_i01_uncensored_i03_and_1214_ha_i02_i04(
+    fn retired_1017_uncensored_has_no_route_and_i02_is_drained_while_i01_i03_i04_serve_distinct_models(
     ) {
         assert!(PROVIDER_REGISTRY
             .completion_model(DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID)
@@ -517,6 +508,11 @@ mod tests {
         let i03 = ProviderId::Maple(MapleInstanceId::I03);
         let i04 = ProviderId::Maple(MapleInstanceId::I04);
         for model in PROVIDER_REGISTRY.completion_models() {
+            assert!(
+                model.routes.iter().all(|route| route.provider != i02),
+                "drained i02 must not receive routes for {}",
+                model.public_model_id
+            );
             if model.public_model_id != INKLING_2_SMALL_UNCENSORED_MODEL_ID {
                 assert!(
                     model.routes.iter().all(|route| route.provider != i01),
@@ -525,11 +521,6 @@ mod tests {
                 );
             }
             if model.public_model_id != DEEPSEEK_V4_1_FLASH_1214_MODEL_ID {
-                assert!(
-                    model.routes.iter().all(|route| route.provider != i02),
-                    "i02 must serve only deepseek-v4-1-flash-1214, not {}",
-                    model.public_model_id
-                );
                 assert!(
                     model.routes.iter().all(|route| route.provider != i04),
                     "i04 must serve only deepseek-v4-1-flash-1214, not {}",
@@ -544,6 +535,7 @@ mod tests {
                 );
             }
         }
+        assert!(PROVIDER_REGISTRY.provider(i02).is_some());
         assert!(PROVIDER_REGISTRY.provider(i04).is_some());
         let inkling = PROVIDER_REGISTRY
             .completion_model(INKLING_2_SMALL_UNCENSORED_MODEL_ID)
@@ -570,9 +562,8 @@ mod tests {
     }
 
     #[test]
-    fn retired_ergo_has_no_route_i02_i04_serve_1214_ha_i03_serves_1214_uncensored_and_kimi_uses_shared_tinfoil(
+    fn retired_ergo_has_no_route_i04_serves_1214_while_i02_drains_i03_serves_1214_uncensored_and_kimi_uses_shared_tinfoil(
     ) {
-        let i02 = ProviderId::Maple(MapleInstanceId::I02);
         let i03 = ProviderId::Maple(MapleInstanceId::I03);
         let i04 = ProviderId::Maple(MapleInstanceId::I04);
         assert!(PROVIDER_REGISTRY.completion_model("ergo").is_none());
@@ -605,24 +596,15 @@ mod tests {
                     route.enabled,
                 ))
                 .collect::<Vec<_>>(),
-            vec![
-                (
-                    i02,
-                    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                    100,
-                    true,
-                ),
-                (
-                    i04,
-                    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                    100,
-                    true,
-                ),
-            ]
+            vec![(
+                i04,
+                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+                100,
+                true,
+            )]
         );
-        // i02 and i04 serve only stock DeepSeek V4.1 Flash 1214 (50/50 cross-host HA),
+        // i04 serves 100% of stock DeepSeek V4.1 Flash 1214 while i02 drains for R&D,
         // and i03 serves only Ben's DeepSeek V4.1 Flash 1214 Uncensored (`v0.1.1`).
         let ds1214_uncensored = PROVIDER_REGISTRY
             .completion_model(DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID)
@@ -656,11 +638,6 @@ mod tests {
                 );
             }
             if model.public_model_id != DEEPSEEK_V4_1_FLASH_1214_MODEL_ID {
-                assert!(
-                    model.routes.iter().all(|route| route.provider != i02),
-                    "{}",
-                    model.public_model_id
-                );
                 assert!(
                     model.routes.iter().all(|route| route.provider != i04),
                     "{}",
@@ -858,12 +835,6 @@ mod tests {
                     ProviderId::Continuum,
                     "glm-5.3-flash",
                     GLM_5_3_FLASH_MODEL_ID
-                ),
-                (
-                    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                    ProviderId::Maple(MapleInstanceId::I02),
-                    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
                 ),
                 (
                     DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
