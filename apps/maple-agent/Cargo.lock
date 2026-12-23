@@ -381,17 +381,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "apple-native-keyring-store"
-version = "1.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b350bfd03649e07aa05c0a81b3e15934374e585c98204a57e20b9d49f49bb9a"
-dependencies = [
- "keyring-core",
- "log",
- "security-framework",
-]
-
-[[package]]
 name = "ar_archive_writer"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1853,16 +1842,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "coset"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1eb98d5e9155e2cf7cd942c8b3033097d4563b6fb0a00b9caecb74669555c058"
-dependencies = [
- "ciborium",
- "ciborium-io",
-]
-
-[[package]]
 name = "cosmic-text"
 version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2129,16 +2108,16 @@ dependencies = [
 
 [[package]]
 name = "cua-cursor-motion"
-version = "0.81.1"
-source = "git+https://github.com/trycua/cua.git?rev=feb50f0db82006a4253d083696acafbe4ed3af5b#feb50f0db82006a4253d083696acafbe4ed3af5b"
+version = "0.85.0"
+source = "git+https://github.com/trycua/cua.git?rev=202c54051f97dd5f1533a4377aa9bb3860662232#202c54051f97dd5f1533a4377aa9bb3860662232"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "cua-driver-contract"
-version = "0.81.1"
-source = "git+https://github.com/trycua/cua.git?rev=feb50f0db82006a4253d083696acafbe4ed3af5b#feb50f0db82006a4253d083696acafbe4ed3af5b"
+version = "0.85.0"
+source = "git+https://github.com/trycua/cua.git?rev=202c54051f97dd5f1533a4377aa9bb3860662232#202c54051f97dd5f1533a4377aa9bb3860662232"
 dependencies = [
  "schemars 1.2.2",
  "serde",
@@ -2148,26 +2127,19 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-core"
-version = "0.81.1"
-source = "git+https://github.com/trycua/cua.git?rev=feb50f0db82006a4253d083696acafbe4ed3af5b#feb50f0db82006a4253d083696acafbe4ed3af5b"
+version = "0.85.0"
+source = "git+https://github.com/trycua/cua.git?rev=202c54051f97dd5f1533a4377aa9bb3860662232#202c54051f97dd5f1533a4377aa9bb3860662232"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
- "chacha20poly1305",
- "ciborium",
- "coset",
  "cua-driver-contract",
  "fs2",
  "futures-util",
- "getrandom 0.4.3",
- "hkdf 0.12.4",
- "hmac 0.12.1",
  "icu_normalizer",
  "image",
  "indexmap 2.14.0",
  "jsonschema 0.46.10",
- "keyring",
  "libc",
  "memmap2",
  "regex",
@@ -2187,14 +2159,13 @@ dependencies = [
  "url",
  "uuid",
  "windows 0.61.3",
- "zeroize",
  "zune-core",
 ]
 
 [[package]]
 name = "cua-driver-sdk"
-version = "0.81.1"
-source = "git+https://github.com/trycua/cua.git?rev=feb50f0db82006a4253d083696acafbe4ed3af5b#feb50f0db82006a4253d083696acafbe4ed3af5b"
+version = "0.85.0"
+source = "git+https://github.com/trycua/cua.git?rev=202c54051f97dd5f1533a4377aa9bb3860662232#202c54051f97dd5f1533a4377aa9bb3860662232"
 dependencies = [
  "async-trait",
  "core-foundation 0.10.0",
@@ -2216,8 +2187,8 @@ dependencies = [
 
 [[package]]
 name = "cursor-overlay"
-version = "0.81.1"
-source = "git+https://github.com/trycua/cua.git?rev=feb50f0db82006a4253d083696acafbe4ed3af5b#feb50f0db82006a4253d083696acafbe4ed3af5b"
+version = "0.85.0"
+source = "git+https://github.com/trycua/cua.git?rev=202c54051f97dd5f1533a4377aa9bb3860662232#202c54051f97dd5f1533a4377aa9bb3860662232"
 dependencies = [
  "anyhow",
  "cua-cursor-motion",
@@ -2342,7 +2313,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 2.0.119",
+ "syn 3.0.4",
 ]
 
 [[package]]
@@ -2927,7 +2898,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3588,7 +3559,7 @@ dependencies = [
  "libc",
  "log",
  "rustversion",
- "windows-link 0.1.3",
+ "windows-link 0.2.1",
  "windows-result 0.4.1",
 ]
 
@@ -5483,27 +5454,6 @@ checksum = "0fbe853b403ae61a04233030ae8a79d94975281ed9770a1f9e246732b534b28d"
 dependencies = [
  "bitflags 2.13.2",
  "serde",
-]
-
-[[package]]
-name = "keyring"
-version = "4.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2270074a3d26bcac93c1dc5d2845eb4c089e8d761ccf6e0ea266a16004640627"
-dependencies = [
- "apple-native-keyring-store",
- "keyring-core",
- "windows-native-keyring-store",
- "zbus-secret-service-keyring-store",
-]
-
-[[package]]
-name = "keyring-core"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb1e621458ca9c51aa110bd0339d4751a056b9576bf1253aee1aa560dda0fc9d"
-dependencies = [
- "log",
 ]
 
 [[package]]
@@ -7522,7 +7472,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.45.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8039,8 +7989,8 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "platform-linux"
-version = "0.81.1"
-source = "git+https://github.com/trycua/cua.git?rev=feb50f0db82006a4253d083696acafbe4ed3af5b#feb50f0db82006a4253d083696acafbe4ed3af5b"
+version = "0.85.0"
+source = "git+https://github.com/trycua/cua.git?rev=202c54051f97dd5f1533a4377aa9bb3860662232#202c54051f97dd5f1533a4377aa9bb3860662232"
 dependencies = [
  "anyhow",
  "ashpd 0.13.13",
@@ -8088,8 +8038,8 @@ dependencies = [
 
 [[package]]
 name = "platform-macos"
-version = "0.81.1"
-source = "git+https://github.com/trycua/cua.git?rev=feb50f0db82006a4253d083696acafbe4ed3af5b#feb50f0db82006a4253d083696acafbe4ed3af5b"
+version = "0.85.0"
+source = "git+https://github.com/trycua/cua.git?rev=202c54051f97dd5f1533a4377aa9bb3860662232#202c54051f97dd5f1533a4377aa9bb3860662232"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8103,7 +8053,6 @@ dependencies = [
  "cursor-overlay",
  "foreign-types 0.5.0",
  "futures-util",
- "getrandom 0.4.3",
  "image",
  "libc",
  "objc2 0.5.2",
@@ -8122,13 +8071,12 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "uuid",
- "zeroize",
 ]
 
 [[package]]
 name = "platform-windows"
-version = "0.81.1"
-source = "git+https://github.com/trycua/cua.git?rev=feb50f0db82006a4253d083696acafbe4ed3af5b#feb50f0db82006a4253d083696acafbe4ed3af5b"
+version = "0.85.0"
+source = "git+https://github.com/trycua/cua.git?rev=202c54051f97dd5f1533a4377aa9bb3860662232#202c54051f97dd5f1533a4377aa9bb3860662232"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8137,7 +8085,6 @@ dependencies = [
  "cua-driver-contract",
  "cua-driver-core",
  "cursor-overlay",
- "getrandom 0.4.3",
  "image",
  "serde",
  "serde_json",
@@ -8146,7 +8093,6 @@ dependencies = [
  "tokio",
  "tracing",
  "windows 0.61.3",
- "zeroize",
 ]
 
 [[package]]
@@ -8405,7 +8351,7 @@ version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
 dependencies = [
- "toml_edit 0.25.13+spec-1.1.0",
+ "toml_edit",
 ]
 
 [[package]]
@@ -8625,7 +8571,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9451,7 +9397,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9509,7 +9455,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9693,25 +9639,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "secret-service"
-version = "5.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5107b24b91445dd2aa449a258a1807b63240942157292354dc5bfdbeb8bc6db8"
-dependencies = [
- "aes 0.9.3",
- "cbc",
- "futures-util",
- "getrandom 0.4.3",
- "hkdf 0.13.0",
- "hybrid-array",
- "num",
- "once_cell",
- "serde",
- "sha2 0.11.0",
- "zbus 5.19.0",
-]
-
-[[package]]
 name = "security-framework"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9859,15 +9786,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.4",
-]
-
-[[package]]
-name = "serde_spanned"
-version = "0.6.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3"
-dependencies = [
- "serde",
 ]
 
 [[package]]
@@ -10840,10 +10758,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -11209,25 +11127,13 @@ dependencies = [
 
 [[package]]
 name = "toml"
-version = "0.8.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
-dependencies = [
- "serde",
- "serde_spanned 0.6.9",
- "toml_datetime 0.6.11",
- "toml_edit 0.22.27",
-]
-
-[[package]]
-name = "toml"
 version = "0.9.12+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf92845e79fc2e2def6a5d828f0801e29a2f8acc037becc5ab08595c7d5e9863"
 dependencies = [
  "indexmap 2.14.0",
  "serde_core",
- "serde_spanned 1.1.1",
+ "serde_spanned",
  "toml_datetime 0.7.5+spec-1.1.0",
  "toml_parser",
  "toml_writer",
@@ -11242,20 +11148,11 @@ checksum = "3aace63f4bbcdfc2c965b059de67119c89c4017a70d633be6c104910f67056f5"
 dependencies = [
  "indexmap 2.14.0",
  "serde_core",
- "serde_spanned 1.1.1",
+ "serde_spanned",
  "toml_datetime 1.1.1+spec-1.1.0",
  "toml_parser",
  "toml_writer",
  "winnow 1.0.4",
-]
-
-[[package]]
-name = "toml_datetime"
-version = "0.6.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22cddaf88f4fbc13c51aebbf5f8eceb5c7c5a9da2ac40a13519eb5b0a0e8f11c"
-dependencies = [
- "serde",
 ]
 
 [[package]]
@@ -11278,20 +11175,6 @@ dependencies = [
 
 [[package]]
 name = "toml_edit"
-version = "0.22.27"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
-dependencies = [
- "indexmap 2.14.0",
- "serde",
- "serde_spanned 0.6.9",
- "toml_datetime 0.6.11",
- "toml_write",
- "winnow 0.7.15",
-]
-
-[[package]]
-name = "toml_edit"
 version = "0.25.13+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6975367e4d2ef766d86af01ffad14b622fecc8d4357a998fbc4deb6e9bacaf9b"
@@ -11310,12 +11193,6 @@ checksum = "1d38ac1cf9b95face32296c0a3ede1fdc270627c9d9c02a7274dd6d960dc4d56"
 dependencies = [
  "winnow 1.0.4",
 ]
-
-[[package]]
-name = "toml_write"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 
 [[package]]
 name = "toml_writer"
@@ -11655,7 +11532,7 @@ dependencies = [
  "serde",
  "tempfile",
  "textwrap",
- "toml 0.8.23",
+ "toml 0.9.12+spec-1.1.0",
  "uniffi_internal_macros",
  "uniffi_meta",
  "uniffi_pipeline",
@@ -11701,7 +11578,7 @@ dependencies = [
  "quote",
  "serde",
  "syn 2.0.119",
- "toml 0.8.23",
+ "toml 0.9.12+spec-1.1.0",
  "uniffi_meta",
 ]
 
@@ -12457,7 +12334,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -12624,19 +12501,6 @@ name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
-
-[[package]]
-name = "windows-native-keyring-store"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "063426e76fdec7438d56bb777f67e318a84a25c707b07e575cb8b78e10c028f8"
-dependencies = [
- "byteorder",
- "keyring-core",
- "regex",
- "windows-sys 0.61.2",
- "zeroize",
-]
 
 [[package]]
 name = "windows-numerics"
@@ -13415,17 +13279,6 @@ dependencies = [
  "zbus-lockstep",
  "zbus_xml",
  "zvariant",
-]
-
-[[package]]
-name = "zbus-secret-service-keyring-store"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74801d001b9e7729adb4f1825b67b398185fed424749aa3d8bacf70417137d9a"
-dependencies = [
- "keyring-core",
- "secret-service",
- "zbus 5.19.0",
 ]
 
 [[package]]

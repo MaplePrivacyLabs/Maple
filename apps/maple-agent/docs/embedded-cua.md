@@ -3,7 +3,7 @@
 Maple can give a desktop task the Cua Driver tool catalog without launching a
 Cua Driver daemon or an MCP child process. The macOS, Linux and
 Windows builds pin Cua's `cua-driver-sdk` source at a trycua/cua main commit
-(cua-driver 0.81.1 or later), which includes Xcode 26.5 linker compatibility,
+(cua-driver 0.85.0 or later), which includes Xcode 26.5 linker compatibility,
 self-process window restoration on the AppKit main queue, and the ashpd
 `async-io` backend (`trycua/cua#3687`), and create the native runtime inside
 the Maple process. Self-process restoration avoids an `invoke_menu` crash that only exists when CUA is embedded inside the

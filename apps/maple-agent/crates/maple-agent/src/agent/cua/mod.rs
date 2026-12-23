@@ -27,7 +27,7 @@ pub(in crate::agent) use task::{choice_for_new_task, session_row, set_task_choic
 use super::AgentIntegrationPermissions;
 
 /// The version of the SDK Maple embeds.
-pub(in crate::agent) const CUA_VERSION: &str = "0.81.1";
+pub(in crate::agent) const CUA_VERSION: &str = "0.85.0";
 /// How the model names the tools.
 const TOOL_PREFIX: &str = "cua-driver__";
 /// The prompt section that tells the model how to use them.
