@@ -10,6 +10,7 @@ use zeroize::Zeroizing;
 pub(crate) const DEFAULT_SITEVERIFY_URL: &str =
     "https://challenges.cloudflare.com/turnstile/v0/siteverify";
 pub(crate) const ACTION_REGISTER: &str = "register";
+pub(crate) const ACTION_OAUTH_CALLBACK: &str = "oauth_callback";
 pub(crate) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 16;
@@ -77,7 +78,6 @@ pub(crate) enum TurnstileOutcome {
     Failed,
     Missing,
     Unavailable,
-    #[allow(dead_code)] // Used by native Apple sign-in and enforced in `enforce_outcome`.
     Exempt,
 }
 
@@ -519,26 +519,207 @@ impl TurnstileCheck {
         };
 
         let verification = verifier.verify(token, expected_action).await;
-        let error_codes = verification.error_codes.join(",");
-        if verification.outcome == TurnstileOutcome::Unavailable {
-            tracing::warn!(
-                route,
-                mode = %self.mode,
-                outcome = %verification.outcome,
-                error_codes = %error_codes,
-                "Turnstile signup verification check completed"
-            );
-        } else {
-            tracing::info!(
-                route,
-                mode = %self.mode,
-                outcome = %verification.outcome,
-                error_codes = %error_codes,
-                "Turnstile signup verification check completed"
-            );
+        log_check(route, self.mode, &verification, None);
+        enforce_outcome(self.mode, verification.outcome)
+    }
+
+    /// Records a signup on a route that is exempt from the check, such as
+    /// native Apple sign-in, without calling Cloudflare.
+    pub(crate) fn record_exempt(&self, route: &str, apple_real_user_status: Option<i32>) {
+        if self.mode == TurnstileMode::Off {
+            return;
+        }
+        let verification = TurnstileVerification::without_response(TurnstileOutcome::Exempt);
+        log_check(route, self.mode, &verification, apple_real_user_status);
+    }
+}
+
+/// The one log line per check. It carries no token, email or account
+/// identifier, because it is the only record of a signup refused in `block`
+/// and has to be safe to keep.
+fn log_check(
+    route: &str,
+    mode: TurnstileMode,
+    verification: &TurnstileVerification,
+    apple_real_user_status: Option<i32>,
+) {
+    let error_codes = verification.error_codes.join(",");
+    if verification.outcome == TurnstileOutcome::Unavailable {
+        tracing::warn!(
+            route,
+            mode = %mode,
+            outcome = %verification.outcome,
+            error_codes = %error_codes,
+            apple_real_user_status,
+            "Turnstile signup verification check completed"
+        );
+    } else {
+        tracing::info!(
+            route,
+            mode = %mode,
+            outcome = %verification.outcome,
+            error_codes = %error_codes,
+            apple_real_user_status,
+            "Turnstile signup verification check completed"
+        );
+    }
+}
+
+/// Local stand-ins for Cloudflare's siteverify endpoint, shared by the route
+/// tests that run the check end to end.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::{TurnstileCheck, TurnstileClientOptions, TurnstilePolicy, LOCAL_ENV_SETTINGS};
+    use axum::{extract::State, routing::post, Json, Router};
+    use serde_json::Value;
+    use std::sync::{Arc, Mutex};
+    use tokio::{net::TcpListener, sync::Notify, task::JoinHandle};
+
+    /// Holds a siteverify request open until the test releases it, so a test
+    /// can act while a signup is waiting on Cloudflare.
+    #[derive(Default)]
+    pub(crate) struct SiteverifyGate {
+        arrived: Notify,
+        release: Notify,
+    }
+
+    impl SiteverifyGate {
+        pub(crate) async fn wait_for_request(&self) {
+            self.arrived.notified().await;
         }
 
-        enforce_outcome(self.mode, verification.outcome)
+        pub(crate) fn release(&self) {
+            self.release.notify_one();
+        }
+    }
+
+    #[derive(Clone)]
+    struct StubState {
+        answer: Value,
+        tokens: Arc<Mutex<Vec<String>>>,
+        gate: Option<Arc<SiteverifyGate>>,
+    }
+
+    /// Answers every request with one JSON body and records each token sent.
+    pub(crate) struct SiteverifyStub {
+        pub(crate) url: String,
+        tokens: Arc<Mutex<Vec<String>>>,
+        server: JoinHandle<()>,
+    }
+
+    impl SiteverifyStub {
+        pub(crate) async fn answering(answer: Value) -> Self {
+            Self::spawn(answer, None).await
+        }
+
+        pub(crate) async fn gated(answer: Value) -> (Self, Arc<SiteverifyGate>) {
+            let gate = Arc::new(SiteverifyGate::default());
+            (Self::spawn(answer, Some(gate.clone())).await, gate)
+        }
+
+        async fn spawn(answer: Value, gate: Option<Arc<SiteverifyGate>>) -> Self {
+            let tokens = Arc::new(Mutex::new(Vec::new()));
+            let state = StubState {
+                answer,
+                tokens: tokens.clone(),
+                gate,
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let app = Router::new()
+                .route("/turnstile/v0/siteverify", post(answer_siteverify))
+                .with_state(state);
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            Self {
+                url: format!("http://{address}/turnstile/v0/siteverify"),
+                tokens,
+                server,
+            }
+        }
+
+        pub(crate) fn received_tokens(&self) -> Vec<String> {
+            self.tokens.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for SiteverifyStub {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    async fn answer_siteverify(
+        State(state): State<StubState>,
+        Json(request): Json<Value>,
+    ) -> Json<Value> {
+        let token = request["response"].as_str().unwrap_or_default().to_owned();
+        state.tokens.lock().unwrap().push(token);
+        if let Some(gate) = &state.gate {
+            gate.arrived.notify_one();
+            gate.release.notified().await;
+        }
+        Json(state.answer)
+    }
+
+    /// Log output collected by [`capture_info_logs`].
+    #[derive(Clone, Default)]
+    pub(crate) struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+    impl CapturedLogs {
+        pub(crate) fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Collects `INFO` and above on this thread until the guard drops.
+    pub(crate) fn capture_info_logs() -> (CapturedLogs, tracing::subscriber::DefaultGuard) {
+        let logs = CapturedLogs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// A loopback URL with nothing listening on it.
+    pub(crate) async fn unreachable_siteverify_url() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        format!("http://{address}/turnstile/v0/siteverify")
+    }
+
+    /// A check configured the way `Local` reads it, pointed at `siteverify_url`.
+    pub(crate) fn local_check(mode: &str, siteverify_url: String) -> TurnstileCheck {
+        TurnstileCheck::from_settings(
+            Some(mode.to_owned()),
+            Some("test-secret".to_owned()),
+            LOCAL_ENV_SETTINGS,
+            TurnstilePolicy {
+                allowed_hostnames: vec!["localhost".to_owned(), "example.com".to_owned()],
+                allow_missing_action: true,
+            },
+            TurnstileClientOptions {
+                siteverify_url,
+                ..TurnstileClientOptions::default()
+            },
+        )
     }
 }
 
@@ -999,6 +1180,86 @@ mod tests {
         let result = local_verifier.verify(Some("tok"), ACTION_REGISTER).await;
         assert_eq!(result.outcome, TurnstileOutcome::Failed);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn oauth_callback_requires_its_own_action() {
+        for (policy_name, policy) in [("hosted", hosted_policy()), ("local", local_policy())] {
+            for (answer_action, expected) in [
+                (ACTION_OAUTH_CALLBACK, TurnstileOutcome::Passed),
+                (ACTION_REGISTER, TurnstileOutcome::Failed),
+            ] {
+                let state = StubState::json(json!({
+                    "success": true,
+                    "hostname": "auth.maple.ai",
+                    "action": answer_action,
+                    "error-codes": []
+                }));
+                let (url, server) =
+                    spawn_siteverify_server(state, post(static_siteverify_handler)).await;
+                let mut policy = policy.clone();
+                policy.allowed_hostnames.push("auth.maple.ai".to_owned());
+                let verifier = verifier_for_url(url, "test-secret", policy);
+                let result = verifier.verify(Some("tok"), ACTION_OAUTH_CALLBACK).await;
+                assert_eq!(
+                    result.outcome, expected,
+                    "policy={policy_name} answer_action={answer_action}"
+                );
+                server.abort();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn check_log_lines_name_route_mode_and_outcome_but_never_the_token() {
+        let (logs, _guard) = test_support::capture_info_logs();
+
+        let token = "turnstile-token-that-must-not-be-logged";
+        let stub = test_support::SiteverifyStub::answering(json!({
+            "success": true,
+            "hostname": "localhost",
+            "action": ACTION_OAUTH_CALLBACK,
+            "error-codes": []
+        }))
+        .await;
+        let check = test_support::local_check("block", stub.url.clone());
+        check
+            .verify_and_enforce("oauth_google", Some(token), ACTION_OAUTH_CALLBACK)
+            .await
+            .expect("a passing token should be allowed");
+        check.record_exempt("apple_native", Some(2));
+        test_support::local_check("off", stub.url.clone()).record_exempt("apple_native", None);
+
+        let logged = logs.text();
+        let lines: Vec<&str> = logged
+            .lines()
+            .filter(|line| line.contains("Turnstile signup verification check completed"))
+            .collect();
+        assert_eq!(lines.len(), 2, "off mode must not log a check: {logged}");
+        for expected in ["route=\"oauth_google\"", "mode=block", "outcome=passed"] {
+            assert!(
+                lines[0].contains(expected),
+                "missing {expected}: {}",
+                lines[0]
+            );
+        }
+        for expected in [
+            "route=\"apple_native\"",
+            "mode=block",
+            "outcome=exempt",
+            "apple_real_user_status=2",
+        ] {
+            assert!(
+                lines[1].contains(expected),
+                "missing {expected}: {}",
+                lines[1]
+            );
+        }
+        assert!(!logged.contains(token), "token leaked into logs: {logged}");
+        assert!(
+            !logged.contains("test-secret"),
+            "secret leaked into logs: {logged}"
+        );
     }
 
     #[tokio::test]

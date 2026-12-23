@@ -1,7 +1,8 @@
 # Signup verification
 
 OpenSecret can verify a Cloudflare Turnstile token before creating an account
-on `POST /register` (email and guest signup) and on the web OAuth callbacks.
+on `POST /register` (email and guest signup) and on the web OAuth callbacks
+(`/auth/github/callback`, `/auth/google/callback`, `/auth/apple/callback`).
 Sign-in to an existing account, password reset, and API-key use are not
 checked. Native Apple sign-in (`/auth/apple/native`) is exempt.
 
@@ -94,6 +95,32 @@ and `oauth_callback` on OAuth callback pages.
 | `Dev` | `app-dev.maple.ai`, `auth-dev.maple.ai` (compiled in) | Must equal the route's expected action |
 | `Local` | `TURNSTILE_HOSTNAMES` (comma-separated, trimmed, lowercased); defaults to `localhost` and `example.com` | Must match when present; an omitted or empty `action` is accepted so Cloudflare's test keys pass |
 
+### Where the check runs
+
+- `POST /register`: after the password, email, project and request-limit
+  checks and before the password is hashed or anything is written. Expected
+  action: `register`.
+- OAuth callbacks: after the provider code is exchanged and the provider
+  identity is looked up, and only when no account exists for it yet: no
+  connection for the provider subject, and no account with the provider's
+  verified email. Expected action: `oauth_callback`. A subject that is already
+  connected signs in, and an email that belongs to an unlinked account gets
+  the existing `UserExistsNotLinked` error; neither calls Cloudflare, and a
+  token sent with them is ignored. A refused OAuth signup has already spent
+  its provider code, so the client starts the sign-in again.
+- Native Apple sign-in (`/auth/apple/native`) runs no check. It has no browser
+  page to run the widget in and already requires an Apple-signed identity
+  token for one of the project's bundle IDs. In `watch` and `block` a new
+  account there is logged as `exempt`, with Apple's `real_user_status` claim
+  when the identity token carries one.
+
+Because the check sits between the account lookup and the insert, two
+signups for the same new email can overlap. When the insert hits the unique
+email constraint, `/register` returns the existing `Email already registered`
+error and the OAuth callbacks rerun the lookup once and answer with what it
+finds: a sign-in when the provider subject is now connected,
+`UserExistsNotLinked` otherwise.
+
 ### Check log line
 
 Each check in `watch` or `block` emits one structured log line
@@ -107,6 +134,8 @@ Each check in `watch` or `block` emits one structured log line
   documented set: `missing-input-secret`, `invalid-input-secret`,
   `missing-input-response`, `invalid-input-response`, `bad-request`,
   `timeout-or-duplicate`, `internal-error`)
+- `apple_real_user_status`, Apple's `real_user_status` claim on `apple_native`
+  lines when the identity token carried it (`null` on the other routes)
 
 `unavailable` is logged at `WARN`; other outcomes are logged at `INFO`. Tokens,
 emails, secrets, and account identifiers are never logged.

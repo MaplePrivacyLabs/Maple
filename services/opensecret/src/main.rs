@@ -2100,7 +2100,13 @@ impl AppState {
             .map_err(|_| Error::DatabaseError(DBError::ConnectionError))?;
 
         conn.transaction::<_, CreateUserSeedWrapTransactionError, _>(|conn| {
-            let user = new_user.insert(conn)?;
+            let user = new_user.insert(conn).map_err(|err| {
+                if is_user_email_unique_violation(&err) {
+                    CreateUserSeedWrapTransactionError::App(Error::UserAlreadyExists)
+                } else {
+                    CreateUserSeedWrapTransactionError::User(err)
+                }
+            })?;
 
             let new_connection = NewUserOAuthConnection {
                 user_id: user.uuid,
