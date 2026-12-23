@@ -642,6 +642,8 @@ settings-shortcut-previous-task = Previous task
 settings-shortcut-next-task = Next task
 settings-shortcut-hide-maple = Hide Maple
 settings-shortcut-hide-others = Hide Others
+settings-shortcut-reload = Reload
+settings-shortcut-reload-with-f5 = Reload with F5
 settings-shortcut-copy-transcript-selection = Copy transcript selection
 settings-shortcut-select-all-transcript-text = Select all transcript text
 settings-shortcut-previous-menu-item = Previous menu item
@@ -1324,6 +1326,7 @@ native-choose-project = Choose Project…
 native-view = View
 native-toggle-sidebar = Toggle Sidebar
 native-show-archived = Show Archived Tasks
+native-reload = Reload
 native-help = Help
 native-show-diagnostic-log = Show Diagnostic Log
 native-check-updates = Check for Updates…
@@ -1440,6 +1443,9 @@ native-quit-activity = { $count ->
 }
 # The $api clause of native-quit-activity.
 native-quit-api-clause = , including the local API,
+# The Reload prompt's body: $tasks is the running-task phrase from
+# native-quit-item-tasks.
+native-reload-activity = { $tasks }. Reloading does not stop running work. Sending and switching tasks pause while Maple reads its tasks again.
 # $version is the app version; $status is the localized updater status.
 native-about-details = Version { $version }
     { $status }
@@ -2604,7 +2610,7 @@ runtime-persistence-disk-full = The disk is full. Recent changes could not be sa
 runtime-persistence-save-failed = Recent changes could not be saved. Keep Maple open and retry saving before quitting.
 
 # Connection and modal-editing notices.
-chat-host-refreshing = Reconnected. Refreshing task history. Sending and switching tasks are paused.
+chat-host-refreshing = Refreshing task history. Sending and switching tasks are paused.
 chat-host-reconnecting-detail = Reconnecting to the Maple host. Sending and switching tasks are paused.
 chat-vim-notice-1 = invalid Vim command
 chat-vim-notice-2 = Vim count capped at 999999

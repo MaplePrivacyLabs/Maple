@@ -7771,6 +7771,55 @@ impl ChatScreen {
         self.recover_host(cx);
     }
 
+    /// Read this computer's host again on request, as after a reconnect.
+    /// Running tasks, the selection and the composer stay as they are, and
+    /// the transcript returns to its latest page. Returns whether it started.
+    pub(crate) fn reload(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.reload_would_interrupt(cx) {
+            return false;
+        }
+        let actions = self.recovery.on_reload_requested(std::time::Instant::now());
+        if actions.is_empty() {
+            return false;
+        }
+        self.execute_recovery_actions(actions, cx);
+        cx.notify();
+        true
+    }
+
+    /// Whether [`Self::reload`] would start now, for asking before it does.
+    pub(crate) fn can_reload(&self, cx: &gpui::App) -> bool {
+        !self.reload_would_interrupt(cx) && self.recovery.can_reload(std::time::Instant::now())
+    }
+
+    pub(crate) fn running_task_count(&self) -> usize {
+        self.active_runs.len()
+    }
+
+    /// The snapshot supersedes navigation in flight and restarts the question
+    /// card, so a reload waits for a task or folder being opened, a message
+    /// being admitted, and an answer the user has begun.
+    fn reload_would_interrupt(&self, cx: &gpui::App) -> bool {
+        let answering = self.current_question().is_some()
+            && (self.question_step > 0
+                || !self.question_selected.is_empty()
+                || self
+                    .pending_question_input
+                    .as_ref()
+                    .is_some_and(|input| !input.read(cx).text_ref().is_empty()));
+        // An open a newer navigation outranked is not in flight any more.
+        let opening =
+            self.loading_session.is_some() && self.loading_generation == self.selection_generation;
+        self.pending_first_send.is_some()
+            || opening
+            || self.pending_navigation.is_some()
+            || self.root_selecting
+            || self.root_picker_open
+            || self.project_folder_dialog.is_some()
+            || self.queue_busy
+            || answering
+    }
+
     /// Rebuild presentation from the owner, preserving the composer and
     /// selection. Buffer a bounded stream while loading, then apply it after
     /// the snapshot. Overflow asks for another snapshot, never a bigger queue.

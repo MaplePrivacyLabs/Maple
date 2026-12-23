@@ -9,7 +9,7 @@ use gpui::{
     actions, div, point, prelude::*, px, size,
 };
 
-actions!(maple_app, [QuitApp, Hide, HideOthers, ShowAll]);
+actions!(maple_app, [QuitApp, Hide, HideOthers, ShowAll, Reload]);
 
 use crate::backend::AgentBackend;
 use crate::ui;
@@ -237,6 +237,7 @@ struct MapleApp {
     settings: crate::settings::AppSettings,
     updater: crate::update::Controller,
     restart_prompt_pending: bool,
+    reload_prompt_pending: bool,
     /// The complete live shortcut map. Settings mutations prepare a full
     /// replacement before this runtime clears GPUI's process-wide bindings.
     shortcuts: crate::shortcuts::ShortcutRuntime,
@@ -1584,6 +1585,77 @@ impl MapleApp {
                 });
             }
         });
+    }
+
+    /// Reload asks first while tasks are running, as Quit does, and says
+    /// what it does to them. With nothing running it reloads at once.
+    fn request_reload(&mut self, cx: &mut Context<Self>) {
+        // One prompt at a time: Quit's and the update restart's come first.
+        if self.reload_prompt_pending
+            || self.restart_prompt_pending
+            || cx
+                .try_global::<DesktopLifecycle>()
+                .is_some_and(|state| state.closing.get())
+        {
+            return;
+        }
+        let running = self
+            .computer_chats()
+            .filter(|chat| !self.awaits_navigation(chat, cx))
+            .map(|chat| chat.read(cx))
+            .filter(|chat| chat.can_reload(cx))
+            .map(ChatScreen::running_task_count)
+            .sum::<usize>();
+        if running == 0 {
+            self.reload(cx);
+            return;
+        }
+        self.reload_prompt_pending = true;
+        let (headline, body, buttons) = reload_prompt(running, &self.native_messages);
+        let answer = show_native_dialog(headline, body, buttons, 300., cx);
+        let bridge = cx.spawn(async move |this, cx| {
+            let confirmed = answer.await == Ok(1);
+            let _ = this.update(cx, |this, cx| {
+                this.reload_prompt_pending = false;
+                if confirmed {
+                    this.reload(cx);
+                }
+            });
+        });
+        ui::task::retain(&self.remote_bridges, bridge);
+    }
+
+    /// Reload reads what Maple shows again from its owners: every connected
+    /// computer's host, and the billing service for the plan. Nothing is
+    /// stopped or restarted.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let mut started = false;
+        for chat in self.computer_chats() {
+            if !self.awaits_navigation(chat, cx) {
+                started |= chat.update(cx, |chat, cx| chat.reload(cx));
+            }
+        }
+        if started {
+            self.check_plan(false, cx);
+        }
+    }
+
+    /// A click on a computer still connecting is kept for the screen it came
+    /// from; reading that screen again would drop it.
+    fn awaits_navigation(&self, chat: &Entity<ChatScreen>, cx: &App) -> bool {
+        self.requested_navigation
+            .as_ref()
+            .and_then(|pending| pending.source)
+            == Some((chat.entity_id(), chat.read(cx).navigation_generation()))
+    }
+
+    /// This computer's chat and each connected computer's.
+    fn computer_chats(&self) -> impl Iterator<Item = &Entity<ChatScreen>> {
+        self.local_chat.iter().chain(
+            self.remote_computers
+                .values()
+                .filter_map(|computer| computer.chat.as_ref()),
+        )
     }
 
     /// Nicknames and remote pins belong to this desktop's signed-in account,
@@ -3618,6 +3690,7 @@ fn show_native_dialog_fixture(kind: &str, cx: &mut App) {
                 NativeDialogButton::accent("native-keep-open-quit", tr("native-quit-maple")),
             ],
         ),
+        "reload" => reload_prompt(2, &ui::i18n::MessageCache::default()),
         _ => return,
     };
     drop(show_native_dialog(headline, body, buttons, 300., cx));
@@ -4638,6 +4711,40 @@ fn show_update_about(cx: &mut App) {
     }
 }
 
+/// The Reload confirmation: Quit's headline, the running tasks, and what
+/// reloading does with them.
+fn reload_prompt(
+    running: usize,
+    messages: &ui::i18n::MessageCache,
+) -> (
+    gpui::SharedString,
+    gpui::SharedString,
+    Vec<NativeDialogButton>,
+) {
+    let tasks = messages.get("native-quit-item-tasks", [("count", running.into())]);
+    (
+        tr("native-stop-title"),
+        tr_args(
+            "native-reload-activity",
+            [("tasks", tasks.to_string().into())],
+        ),
+        vec![
+            NativeDialogButton::calm("reload-cancel", tr("native-cancel")),
+            NativeDialogButton::accent("reload-confirm", tr("native-reload")),
+        ],
+    )
+}
+
+fn reload_app(cx: &mut App) {
+    for window in cx.windows() {
+        let _ = window.update(cx, |root, _window, cx| {
+            if let Ok(app) = root.downcast::<MapleApp>() {
+                app.update(cx, |app, cx| app.request_reload(cx));
+            }
+        });
+    }
+}
+
 fn show_diagnostic_log(cx: &mut App) {
     let (store_paths, log_display) = crate::diagnostics::log_display_for_current_profile();
     reveal_diagnostic_log_for(store_paths, log_display, cx);
@@ -4728,6 +4835,7 @@ pub fn run() {
                     dispatch_update_action(crate::update::UpdateAction::Check, cx);
                 });
             });
+            cx.on_action(|_: &Reload, cx| cx.defer(reload_app));
             #[cfg(target_os = "macos")]
             {
                 cx.on_action(|_: &Hide, cx| cx.hide());
@@ -4948,6 +5056,7 @@ pub fn run() {
                         settings: root_settings,
                         updater: root_updater,
                         restart_prompt_pending: false,
+                        reload_prompt_pending: false,
                         shortcuts: shortcut_runtime,
                         titlebar: cx.new(|_| TitleBar::new(ui::titlebar::WINDOW_TITLE)),
                         plan_check: PlanCheck::default(),
@@ -6482,6 +6591,7 @@ mod tests {
                 settings,
                 updater: crate::update::Controller::new(true),
                 restart_prompt_pending: false,
+                reload_prompt_pending: false,
                 shortcuts,
                 titlebar: cx.new(|_| TitleBar::new(ui::titlebar::WINDOW_TITLE)),
                 plan_check: PlanCheck::default(),
@@ -6627,6 +6737,75 @@ mod tests {
                 assert_chat_notification_policy(app, !password_mode || opt_in, cx);
             });
         }
+    }
+
+    #[gpui::test]
+    fn reload_reads_every_connected_computer_not_only_the_one_in_view(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let app = project_shell(cx);
+        app.update(cx, |app, cx| {
+            let chats = app.computer_chats().cloned().collect::<Vec<_>>();
+            assert_eq!(chats.len(), 3);
+            for chat in &chats {
+                chat.update(cx, |chat, _| chat.mark_navigation_ready_for_test());
+                assert!(chat.read(cx).project_names_available());
+            }
+            app.request_reload(cx);
+            // A host being read again holds its project names until it answers.
+            for chat in &chats {
+                assert!(!chat.read(cx).project_names_available());
+            }
+        });
+        assert!(cx.windows().is_empty(), "nothing was running to ask about");
+    }
+
+    #[gpui::test]
+    fn reload_asks_first_while_a_task_is_running(cx: &mut gpui::TestAppContext) {
+        fn reloading(app: &MapleApp, cx: &App) -> usize {
+            app.computer_chats()
+                .filter(|chat| !chat.read(cx).can_reload(cx))
+                .count()
+        }
+        let app = project_shell(cx);
+        app.update(cx, |app, cx| {
+            let east = app.remote_computers["east"].chat.clone().unwrap();
+            east.update(cx, |chat, cx| {
+                chat.handle_service_events(
+                    vec![maple_agent::agent::AgentServiceEvent::Run {
+                        session_id: "task".into(),
+                        run_id: "run".into(),
+                        event: maple_agent::agent::AgentRunEvent::Started,
+                    }],
+                    cx,
+                )
+            });
+            app.request_reload(cx);
+            // A held key repeats the request; one prompt answers them all.
+            app.request_reload(cx);
+            assert_eq!(reloading(app, cx), 0);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        let mut dialog = native_dialog_window(cx);
+        dialog.update(|window, cx| {
+            let dialog = window.root::<NativeDialog>().flatten().unwrap();
+            let dialog = dialog.read(cx);
+            assert_eq!(dialog.headline.as_ref(), "Still working…");
+            assert!(dialog.body.as_ref().starts_with("1 running task. "));
+        });
+        // Escape answers the calm pill: nothing is read again.
+        dialog.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        app.update(cx, |app, cx| {
+            assert_eq!(reloading(app, cx), 0);
+            app.request_reload(cx);
+        });
+        cx.run_until_parked();
+        let mut dialog = native_dialog_window(cx);
+        dialog.simulate_keystrokes("tab enter");
+        cx.run_until_parked();
+        app.update(cx, |app, cx| assert_eq!(reloading(app, cx), 3));
     }
 
     #[gpui::test]

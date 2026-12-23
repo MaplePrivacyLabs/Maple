@@ -642,6 +642,8 @@ settings-shortcut-previous-task = Vorherige Aufgabe
 settings-shortcut-next-task = Nächste Aufgabe
 settings-shortcut-hide-maple = Maple ausblenden
 settings-shortcut-hide-others = Andere ausblenden
+settings-shortcut-reload = Neu laden
+settings-shortcut-reload-with-f5 = Mit F5 neu laden
 settings-shortcut-copy-transcript-selection = Auswahl im Gesprächsverlauf kopieren
 settings-shortcut-select-all-transcript-text = Gesamten Gesprächsverlauf auswählen
 settings-shortcut-previous-menu-item = Vorheriger Menüeintrag
@@ -1323,6 +1325,7 @@ native-choose-project = Projekt wählen…
 native-view = Ansicht
 native-toggle-sidebar = Seitenleiste umschalten
 native-show-archived = Archivierte Aufgaben anzeigen
+native-reload = Neu laden
 native-help = Hilfe
 native-show-diagnostic-log = Diagnoseprotokoll anzeigen
 native-check-updates = Nach Updates suchen…
@@ -1439,6 +1442,9 @@ native-quit-activity = { $count ->
 }
 # The $api clause of native-quit-activity.
 native-quit-api-clause = , einschließlich der lokalen API,
+# The Reload prompt's body: $tasks is the running-task phrase from
+# native-quit-item-tasks.
+native-reload-activity = { $tasks }. Neu laden stoppt keine laufende Arbeit. Senden und Aufgabenwechsel sind pausiert, während Maple seine Aufgaben erneut liest.
 # $version is the app version; $status is the localized updater status.
 native-about-details = Version { $version }
     { $status }
@@ -2586,7 +2592,7 @@ runtime-persistence-disk-full = Der Datenträger ist voll. Letzte Änderungen ko
 runtime-persistence-save-failed = Letzte Änderungen konnten nicht gespeichert werden. Lass Maple geöffnet und versuche erneut zu speichern, bevor du es beendest.
 
 # Connection and modal-editing notices.
-chat-host-refreshing = Wieder verbunden. Aufgabenverlauf wird aktualisiert. Senden und Aufgabenwechsel sind pausiert.
+chat-host-refreshing = Aufgabenverlauf wird aktualisiert. Senden und Aufgabenwechsel sind pausiert.
 chat-host-reconnecting-detail = Verbindung zum Maple-Host wird wiederhergestellt. Senden und Aufgabenwechsel sind pausiert.
 chat-vim-notice-1 = ungültiger Vim-Befehl
 chat-vim-notice-2 = Vim-Zähler auf 999999 begrenzt

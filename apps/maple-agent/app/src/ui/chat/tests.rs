@@ -2548,6 +2548,93 @@ mod state_tests {
     }
 
     #[gpui::test]
+    fn reload_reads_the_host_again_and_keeps_the_draft_and_selection(cx: &mut TestAppContext) {
+        let (screen, cx) = chat_window(cx, |this, _| {
+            this.booting = false;
+        });
+        screen.update(cx, |this, cx| {
+            // The fixture selects its task without opening it.
+            this.switch_composer_draft(this.active_draft_target(), cx);
+            this.fill_empty_composer("an unsent draft", cx);
+            assert!(this.reload(cx));
+            assert!(this.host_reconnect_status().unwrap().contains("Refreshing"));
+            // A held key repeats the request; one snapshot answers them all.
+            let epoch = this.host_recovery.epoch;
+            assert!(!this.reload(cx));
+            assert_eq!(this.host_recovery.epoch, epoch);
+
+            let selected = summary("s1", "Reloaded title");
+            this.apply_recovery_snapshot(
+                crate::backend::RecoverySnapshot {
+                    bootstrap: crate::backend::LocalBootstrap {
+                        project_root: None,
+                        recent_roots: Vec::new(),
+                        latest: None,
+                        sessions: vec![selected.clone()],
+                        questions: Vec::new(),
+                    },
+                    status: maple_agent::agent::AgentRuntimeStatus {
+                        running: true,
+                        project_root: None,
+                        model: None,
+                        active_runs: HashMap::new(),
+                        compacting_sessions: Vec::new(),
+                    },
+                    selected: Some(maple_agent::agent::AgentSessionDetail {
+                        timeline_revision: 1,
+                        session: selected,
+                        timeline: vec![item("reply", "message", Some("read again"))],
+                        mcp_errors: Vec::new(),
+                        queue: maple_agent::agent::AgentDesktopQueueSnapshot {
+                            revision: 1,
+                            items: Vec::new(),
+                        },
+                    }),
+                },
+                this.selection_generation,
+                cx,
+            );
+            assert_eq!(this.composer_text(cx).as_deref(), Some("an unsent draft"));
+            assert_eq!(this.selected_session.as_deref(), Some("s1"));
+            assert_eq!(this.sessions[0].title, "Reloaded title");
+            assert_eq!(this.timeline[0].text.as_deref(), Some("read again"));
+        });
+    }
+
+    #[gpui::test]
+    fn reload_holds_off_rather_than_discard_work_in_progress(cx: &mut TestAppContext) {
+        let (screen, cx) = chat_window(cx, |this, _| {
+            this.booting = false;
+        });
+        screen.update(cx, |this, cx| {
+            // Superseding the create would hand the message back as abandoned.
+            this.pending_first_send = Some(FirstSend::Message {
+                text: "still being sent".into(),
+                steer: false,
+            });
+            assert!(!this.reload(cx));
+            this.pending_first_send = None;
+
+            // Superseding an open would leave its "Opening task…" up for good.
+            this.loading_session = Some("s2".into());
+            this.loading_generation = this.selection_generation;
+            assert!(!this.reload(cx));
+            this.loading_session = None;
+
+            // The snapshot restarts the question card, dropping a begun answer.
+            this.handle_service_event(one_question("color", "Favorite color?"), cx);
+            let answer = this.pending_question_input.clone().expect("answer field");
+            answer.update(cx, |input, cx| input.set_text("teal", cx));
+            assert!(!this.reload(cx));
+            assert_eq!(this.host_reconnect_status(), None);
+
+            // An untouched card has nothing to lose.
+            answer.update(cx, |input, cx| input.clear(cx));
+            assert!(this.reload(cx));
+        });
+    }
+
+    #[gpui::test]
     fn test_question_event_sets_pending_card(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let screen = screen(cx);

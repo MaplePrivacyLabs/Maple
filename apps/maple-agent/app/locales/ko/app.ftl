@@ -639,6 +639,8 @@ settings-shortcut-previous-task = 이전 작업
 settings-shortcut-next-task = 다음 작업
 settings-shortcut-hide-maple = Maple 가리기
 settings-shortcut-hide-others = 기타 가리기
+settings-shortcut-reload = 다시 불러오기
+settings-shortcut-reload-with-f5 = F5로 다시 불러오기
 settings-shortcut-copy-transcript-selection = 대화 기록 선택 영역 복사
 settings-shortcut-select-all-transcript-text = 대화 기록 텍스트 모두 선택
 settings-shortcut-previous-menu-item = 이전 메뉴 항목
@@ -1287,6 +1289,7 @@ native-choose-project = 프로젝트 선택…
 native-view = 보기
 native-toggle-sidebar = 사이드바 켜기/끄기
 native-show-archived = 보관된 작업 보기
+native-reload = 다시 불러오기
 native-help = 도움말
 native-show-diagnostic-log = 진단 로그 보기
 native-check-updates = 업데이트 확인…
@@ -1388,6 +1391,9 @@ native-quit-activity = { $count ->
 }
 # The $api clause of native-quit-activity.
 native-quit-api-clause = (로컬 API 포함)
+# The Reload prompt's body: $tasks is the running-task phrase from
+# native-quit-item-tasks.
+native-reload-activity = { $tasks }. 다시 불러와도 실행 중인 작업은 중지되지 않아요. Maple이 작업을 다시 읽는 동안 전송과 작업 전환이 일시 중지돼요.
 # $version is the app version; $status is the localized updater status.
 native-about-details = 버전 { $version }
     { $status }
@@ -2508,7 +2514,7 @@ runtime-persistence-disk-full = 디스크가 가득 찼어요. 최근 변경 사
 runtime-persistence-save-failed = 최근 변경 사항을 저장하지 못했어요. Maple을 열어 두고 종료하기 전에 다시 저장해 보세요.
 
 # Connection and modal-editing notices.
-chat-host-refreshing = 다시 연결됐어요. 작업 기록을 새로 고치는 중이에요. 전송과 작업 전환이 일시 중지됐어요.
+chat-host-refreshing = 작업 기록을 새로 고치는 중이에요. 전송과 작업 전환이 일시 중지됐어요.
 chat-host-reconnecting-detail = Maple 호스트에 다시 연결하는 중이에요. 전송과 작업 전환이 일시 중지됐어요.
 chat-vim-notice-1 = 유효하지 않은 Vim 명령
 chat-vim-notice-2 = Vim 횟수가 999999로 제한됨
