@@ -186,6 +186,7 @@ struct StoreAttention {
 struct StartupBootstrap {
     status: DesktopStoreStatus,
     settings: crate::settings::AppSettings,
+    generation: u64,
 }
 
 impl StartupBootstrap {
@@ -920,11 +921,20 @@ impl MapleApp {
         if let Some(boot) = self.prefetched_bootstrap.take()
             && boot.status.state == maple_agent::store::StoreState::Open
             && self.backend.store_state() == maple_agent::store::StoreState::Open
+            && self.backend.connection_generation() == boot.generation
         {
             // Defer one tick so `apply_open_store_snapshot` never re-enters an
             // already-borrowed window during `show_store_state`.
             cx.spawn(async move |this, cx| {
                 let _ = this.update(cx, |this, cx| {
+                    if this.backend.connection_generation() != boot.generation {
+                        if this.store_load_epoch == epoch
+                            && this.backend.store_state() == maple_agent::store::StoreState::Open
+                        {
+                            this.load_open_store(cx);
+                        }
+                        return;
+                    }
                     this.apply_open_store_snapshot(epoch, boot.settings, boot.status, cx);
                 });
             })
@@ -2367,18 +2377,22 @@ impl MapleApp {
                     return;
                 }
                 let year = chrono::Local::now().year();
-                // Sync theme slots from the live settings cache in case
-                // Settings was left via notification or sign-out without
-                // closing through `close_settings`.
-                let live = crate::settings::load_settings();
-                app.settings.theme = live.theme;
-                app.settings.light_theme = live.light_theme;
-                app.settings.dark_theme = live.dark_theme;
-                let selection = response.apply(year, &mut app.settings);
+                // Derive from the live in-memory selection (which stays intact
+                // even when reconnect temporarily clears the settings cache)
+                // and persist only the affected slot plus the notice year.
+                let mut selection = ui::theme::current_selection();
+                let changed = response.apply_to(year, &mut selection, &mut app.settings);
                 crate::settings::update_settings_in_background(move |settings| {
                     settings.holiday_notice_year = Some(year);
-                    if let Some(selection) = selection {
-                        selection.write(settings);
+                    if let Some((appearance, choice)) = changed {
+                        match appearance {
+                            ui::theme::Appearance::Light => {
+                                settings.light_theme = Some(choice.as_str().into());
+                            }
+                            ui::theme::Appearance::Dark => {
+                                settings.dark_theme = Some(choice.as_str().into());
+                            }
+                        }
                     }
                 });
                 for chat in app.local_chat.iter().chain(
@@ -2388,7 +2402,7 @@ impl MapleApp {
                 ) {
                     chat.update(cx, |chat, cx| chat.sync_invitation(&app.settings, cx));
                 }
-                if let Some(selection) = selection {
+                if changed.is_some() {
                     ui::theme::transition_to(selection, cx);
                 }
             },
@@ -5065,8 +5079,12 @@ pub fn run() {
             let store = backend.clone();
             cx.spawn(async move |cx| {
                 let bootstrap = saved_bootstrap.await.ok().flatten();
-                let store_open =
-                    move || store.store_state() == maple_agent::store::StoreState::Open;
+                let expected_gen = bootstrap.as_ref().map(|boot| boot.generation);
+                let store_open = move || {
+                    store.store_state() == maple_agent::store::StoreState::Open
+                        && expected_gen
+                            .is_none_or(|generation| store.connection_generation() == generation)
+                };
                 let open_main = finish_startup(bootstrap, store_open, open_main, cx).await;
                 let window = open_main
                     .await
@@ -5336,12 +5354,15 @@ fn startup_bootstrap(
 ) -> tokio::task::JoinHandle<Option<StartupBootstrap>> {
     let status_backend = backend.clone();
     let settings_backend = backend.clone();
+    let check_backend = backend.clone();
     backend.spawn(async move {
         if status_backend.store_state() != maple_agent::store::StoreState::Open {
             return None;
         }
-        saved_bootstrap_within(
+        let generation = status_backend.connection_generation();
+        let boot = saved_bootstrap_within(
             STARTUP_THEME_DEADLINE,
+            generation,
             async move {
                 status_backend
                     .local_control::<DesktopStoreStatus>("store_status", ())
@@ -5349,12 +5370,14 @@ fn startup_bootstrap(
             },
             || async move { settings_backend.get_ui_settings().await },
         )
-        .await
+        .await?;
+        (check_backend.connection_generation() == generation).then_some(boot)
     })
 }
 
 async fn saved_bootstrap_within<S, F, T>(
     deadline: std::time::Duration,
+    generation: u64,
     status: S,
     settings: F,
 ) -> Option<StartupBootstrap>
@@ -5369,7 +5392,11 @@ where
             return None;
         }
         let settings = settings().await.ok()?;
-        Some(StartupBootstrap { status, settings })
+        Some(StartupBootstrap {
+            status,
+            settings,
+            generation,
+        })
     })
     .await
     .ok()
@@ -5404,6 +5431,7 @@ mod startup_theme_tests {
         StartupBootstrap {
             status: status(StoreState::Open).expect("open status"),
             settings: dark_settings(),
+            generation: 0,
         }
     }
 
@@ -5411,6 +5439,7 @@ mod startup_theme_tests {
     async fn an_open_store_supplies_its_saved_theme() {
         let boot = saved_bootstrap_within(
             STARTUP_THEME_DEADLINE,
+            0,
             async { status(StoreState::Open) },
             || async { Ok(dark_settings()) },
         )
@@ -5430,6 +5459,7 @@ mod startup_theme_tests {
         ] {
             let boot = saved_bootstrap_within(
                 STARTUP_THEME_DEADLINE,
+                0,
                 async { status(state.clone()) },
                 || async { panic!("settings read before unlock") },
             )
@@ -5442,6 +5472,7 @@ mod startup_theme_tests {
     async fn host_errors_open_in_the_standard_theme() {
         let boot = saved_bootstrap_within(
             STARTUP_THEME_DEADLINE,
+            0,
             async { Err("host unavailable".to_string()) },
             || async { Ok(dark_settings()) },
         )
@@ -5449,6 +5480,7 @@ mod startup_theme_tests {
         assert!(boot.is_none());
         let boot = saved_bootstrap_within(
             STARTUP_THEME_DEADLINE,
+            0,
             async { status(StoreState::Open) },
             || async { Err("Could not read UI settings".to_string()) },
         )
@@ -5462,6 +5494,7 @@ mod startup_theme_tests {
     async fn a_slow_host_is_bounded_by_the_deadline() {
         let slow_status = saved_bootstrap_within(
             STARTUP_THEME_DEADLINE,
+            0,
             async {
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 status(StoreState::Open)
@@ -5474,6 +5507,7 @@ mod startup_theme_tests {
 
         let slow_settings = saved_bootstrap_within(
             STARTUP_THEME_DEADLINE,
+            0,
             async { status(StoreState::Open) },
             || async {
                 tokio::time::sleep(Duration::from_secs(30)).await;

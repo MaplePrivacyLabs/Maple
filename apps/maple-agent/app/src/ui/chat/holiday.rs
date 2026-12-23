@@ -13,21 +13,38 @@ pub(crate) enum HolidayResponse {
 impl EventEmitter<HolidayResponse> for ChatScreen {}
 
 impl HolidayResponse {
-    pub(crate) fn apply(self, year: i32, settings: &mut AppSettings) -> Option<theme::Selection> {
+    pub(crate) fn apply_to(
+        self,
+        year: i32,
+        selection: &mut theme::Selection,
+        settings: &mut AppSettings,
+    ) -> Option<(theme::Appearance, theme::Preference)> {
         settings.holiday_notice_year = Some(year);
         let Self::Try(appearance) = self else {
             return None;
         };
+        let choice = match appearance {
+            theme::Appearance::Light => theme::Preference::ChristmasLight,
+            theme::Appearance::Dark => theme::Preference::Christmas,
+        };
+        selection.choose(appearance, choice);
+        match appearance {
+            theme::Appearance::Light => settings.light_theme = Some(choice.as_str().into()),
+            theme::Appearance::Dark => settings.dark_theme = Some(choice.as_str().into()),
+        }
+        Some((appearance, choice))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply(self, year: i32, settings: &mut AppSettings) -> Option<theme::Selection> {
         let mut selection = theme::Selection::read(settings);
-        selection.choose(
-            appearance,
-            match appearance {
-                theme::Appearance::Light => theme::Preference::ChristmasLight,
-                theme::Appearance::Dark => theme::Preference::Christmas,
-            },
-        );
-        selection.write(settings);
-        Some(selection)
+        let changed = self.apply_to(year, &mut selection, settings);
+        if changed.is_some() {
+            selection.write(settings);
+            Some(selection)
+        } else {
+            None
+        }
     }
 }
 

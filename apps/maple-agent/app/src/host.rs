@@ -232,6 +232,11 @@ impl RemoteClient {
     }
 
     #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    pub fn connection_generation(&self) -> u64 {
+        self.state.generation.load(Ordering::Acquire)
+    }
+
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub async fn take_events(&self) -> Option<mpsc::Receiver<AgentServiceEvent>> {
         self.events.lock().await.take()
     }
