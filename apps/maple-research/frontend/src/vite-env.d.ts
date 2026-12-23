@@ -15,6 +15,7 @@ interface ImportMetaEnv {
   readonly VITE_DEV_MODEL_OVERRIDE?: string;
   readonly VITE_APP_ORIGIN?: string;
   readonly VITE_MARKETING_ORIGIN?: string;
+  readonly VITE_TURNSTILE_SITE_KEY?: string;
 }
 
 interface ImportMeta {

@@ -1,7 +1,7 @@
 import { webOAuthCallbackUrl } from "@/utils/webOAuth";
 import { createFileRoute, Link, useLocation, useNavigate, useRouter } from "@tanstack/react-router";
-import { useOpenSecret, type LoginResponse } from "@mapleai/sdk";
-import { useEffect, useState } from "react";
+import { useOpenSecret, type LoginResponse, type SignupVerificationOptions } from "@mapleai/sdk";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -28,6 +28,7 @@ import { shouldRedirectAuthenticatedSignup } from "@/utils/signupRedirect";
 import { startNativeOAuth } from "@/services/nativeOAuthAttempt";
 import { useOAuthProviderPending } from "@/services/useOAuthProviderPending";
 import { clearDesktopOAuthTransport } from "@/services/desktopOAuthTransport";
+import { createTurnstileLoader, type TurnstileHandle } from "@/services/turnstile";
 
 type SignupSearchParams = {
   next?: string;
@@ -46,6 +47,42 @@ export const Route = createFileRoute("/signup")({
 
 type SignUpMethod = "email" | "github" | "google" | "apple" | "guest" | null;
 const signupCanonicalUrl = appUrl("/signup");
+
+/**
+ * Run the widget and turn its answer into the signup options. Only the one
+ * status that means this build carries no site key keeps the request body
+ * exactly as it was before the bot check existed; every other status —
+ * including the native webview, where no widget can run — travels with the
+ * signup so the backend can record why a token is missing. A missing token
+ * never stops the submit.
+ */
+async function runSignupVerification(
+  loader: TurnstileHandle | null
+): Promise<SignupVerificationOptions | undefined> {
+  if (!loader) {
+    return undefined;
+  }
+  const result = await loader.run();
+  if (result.status === "not_configured") {
+    return undefined;
+  }
+  return { turnstileToken: result.token, turnstileClientStatus: result.status };
+}
+
+/** The same destination the in-page navigation uses, as a full-load URL. */
+function signupSuccessPath(
+  selectedPlan: string | undefined,
+  next: string | undefined,
+  code: string | undefined
+): string {
+  if (selectedPlan) {
+    return `/pricing?selected_plan=${encodeURIComponent(selectedPlan)}`;
+  }
+  if (next === "/redeem" && code) {
+    return `/redeem?code=${encodeURIComponent(code)}`;
+  }
+  return next ?? "/";
+}
 
 function SignupPage() {
   useRouteMeta({
@@ -66,6 +103,27 @@ function SignupPage() {
   const [showGuestWarning, setShowGuestWarning] = useState(false);
   const [showGuestCredentials, setShowGuestCredentials] = useState(false);
   const [guestUuid, setGuestUuid] = useState<string | null>(null);
+  const turnstileContainerRef = useRef<HTMLDivElement | null>(null);
+  const turnstileRef = useRef<TurnstileHandle | null>(null);
+
+  // One widget per visible form. StrictMode mounts, unmounts and remounts
+  // this effect; a fresh loader on the same container still leaves one script
+  // tag on the page and one working widget.
+  useEffect(() => {
+    if (signUpMethod !== "email" && signUpMethod !== "guest") {
+      return;
+    }
+    const container = turnstileContainerRef.current;
+    if (!container) {
+      return;
+    }
+    const loader = createTurnstileLoader(container, { action: "register", execution: "execute" });
+    turnstileRef.current = loader;
+    return () => {
+      turnstileRef.current = null;
+      loader.dispose();
+    };
+  }, [signUpMethod]);
 
   // Use platform detection functions
   const isIOSPlatform = isIOS();
@@ -116,9 +174,11 @@ function SignupPage() {
     const formData = new FormData(e.currentTarget);
     const email = formData.get("email") as string;
     const password = formData.get("password") as string;
+    const turnstile = turnstileRef.current;
 
     try {
-      await os.signUp(email, password, "", "ANON");
+      const verification = await runSignupVerification(turnstile);
+      await os.signUp(email, password, "", "ANON", verification);
       // Clear any existing billing token to prevent session mixing
       try {
         getBillingService().clearToken();
@@ -130,24 +190,30 @@ function SignupPage() {
       } catch (referralsError) {
         console.warn("Failed to clear referrals token:", referralsError);
       }
-      setTimeout(() => {
-        if (selected_plan) {
-          navigate({
-            to: "/pricing",
-            search: { selected_plan }
-          });
-        } else if (next === "/redeem" && code) {
-          navigate({
-            to: "/redeem",
-            search: { code }
-          });
-        } else {
-          if (!navigateToSafeInternalRedirect(router.history, next)) {
-            navigate({ to: "/" });
+      if (turnstile?.addedScript) {
+        // Cloudflare's script must not stay loaded in the signed-in tab, so
+        // leave the page completely instead of navigating within it.
+        window.location.assign(signupSuccessPath(selected_plan, next, code));
+      } else {
+        setTimeout(() => {
+          if (selected_plan) {
+            navigate({
+              to: "/pricing",
+              search: { selected_plan }
+            });
+          } else if (next === "/redeem" && code) {
+            navigate({
+              to: "/redeem",
+              search: { code }
+            });
+          } else {
+            if (!navigateToSafeInternalRedirect(router.history, next)) {
+              navigate({ to: "/" });
+            }
           }
-        }
-        window.scrollTo(0, 0);
-      }, 100);
+          window.scrollTo(0, 0);
+        }, 100);
+      }
     } catch (error) {
       console.error(error);
       if (error instanceof Error) {
@@ -155,6 +221,8 @@ function SignupPage() {
       } else {
         setError("Something went wrong. Please try again.");
       }
+      // The token was spent on the failed attempt; re-arm the widget.
+      turnstile?.reset();
     } finally {
       setIsLoading(false);
     }
@@ -257,9 +325,11 @@ function SignupPage() {
     setError(null);
     const formData = new FormData(e.currentTarget);
     const password = formData.get("password") as string;
+    const turnstile = turnstileRef.current;
 
     try {
-      const response: LoginResponse = await os.signUpGuest(password, "");
+      const verification = await runSignupVerification(turnstile);
+      const response: LoginResponse = await os.signUpGuest(password, "", verification);
       setGuestUuid(response.id);
       // Clear any existing billing token to prevent session mixing
       try {
@@ -281,6 +351,8 @@ function SignupPage() {
       } else {
         setError("Something went wrong. Please try again.");
       }
+      // The token was spent on the failed attempt; re-arm the widget.
+      turnstile?.reset();
     } finally {
       setIsLoading(false);
     }
@@ -288,6 +360,11 @@ function SignupPage() {
 
   const handleGuestCredentialsContinue = () => {
     setShowGuestCredentials(false);
+    if (turnstileRef.current?.addedScript) {
+      // Same reason as email signup: don't keep Cloudflare's script in the tab.
+      window.location.assign("/pricing");
+      return;
+    }
     // Navigate to pricing page (guests need to pay immediately)
     navigate({ to: "/pricing" });
   };
@@ -516,6 +593,8 @@ function SignupPage() {
                 You'll need this password along with your Account ID to sign in. Your Account ID
                 will be shown in the next step.
               </p>
+              {/* Cloudflare draws its checkbox here when it wants one. */}
+              <div ref={turnstileContainerRef} />
             </div>
             <Button type="submit" variant="primary" className="w-full" disabled={isLoading}>
               {isLoading ? (
@@ -575,6 +654,8 @@ function SignupPage() {
             autoComplete="new-password"
           />
         </div>
+        {/* Cloudflare draws its checkbox here when it wants one. */}
+        <div ref={turnstileContainerRef} />
         <Button type="submit" variant="primary" className="w-full" disabled={isLoading}>
           {isLoading ? (
             <>
