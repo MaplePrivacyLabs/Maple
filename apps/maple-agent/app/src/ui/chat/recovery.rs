@@ -199,23 +199,21 @@ impl RecoverySupervisor {
     /// reload waiting out its backoff retries now. A snapshot in flight
     /// already answers the request, and a lost transport reconnects by itself.
     pub(super) fn on_reload_requested(&mut self, now: Instant) -> Vec<RecoveryAction> {
-        if !self.can_reload(now) {
-            return Vec::new();
-        }
-        self.last_reload_at = Some(now);
-        self.reload_requested = true;
-        vec![RecoveryAction::StartRecoverySnapshot]
-    }
-
-    /// Whether a reload requested now would start a snapshot.
-    fn can_reload(&self, now: Instant) -> bool {
-        !(self.is_terminal_ended()
+        let connected = matches!(self.state, ConnectionState::Connected);
+        if self.is_terminal_ended()
             || self.store_maintenance
             || self.recovery_in_flight
             || self
                 .last_reload_at
-                .is_some_and(|at| now.saturating_duration_since(at) < RELOAD_INTERVAL))
-            && (matches!(self.state, ConnectionState::Connected) || self.next_retry_at.is_some())
+                .is_some_and(|at| now.saturating_duration_since(at) < RELOAD_INTERVAL)
+            || !(connected || self.next_retry_at.is_some())
+        {
+            return Vec::new();
+        }
+        self.last_reload_at = Some(now);
+        // A retry after a reconnect may be reading a host that restarted.
+        self.reload_requested |= connected;
+        vec![RecoveryAction::StartRecoverySnapshot]
     }
 
     /// Mark the start of a `recover_host` snapshot load and return its epoch.
@@ -493,6 +491,19 @@ mod tests {
         sup.on_host_disconnected();
         assert!(sup.on_reload_requested(t0).is_empty());
         assert_eq!(sup.state(), &ConnectionState::UnavailableWaiting);
+
+        // Cutting short the retry of a reconnect's own failed read is still
+        // a reconnect: that host may have restarted and stopped its tasks.
+        let mut sup = RecoverySupervisor::new(t0, 42);
+        sup.on_host_reconnecting();
+        sup.on_host_reconnected();
+        let epoch = sup.begin_recovery_snapshot();
+        sup.on_recovery_failed(epoch, t0);
+        assert_eq!(
+            sup.on_reload_requested(t0),
+            vec![RecoveryAction::StartRecoverySnapshot]
+        );
+        assert!(!sup.reload_requested());
 
         let mut sup = RecoverySupervisor::new(t0, 42);
         sup.set_store_maintenance(true);

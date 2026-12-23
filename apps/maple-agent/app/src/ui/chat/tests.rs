@@ -2827,6 +2827,34 @@ mod state_tests {
     }
 
     #[gpui::test]
+    fn a_snapshot_leaves_the_cursor_in_the_answer_being_typed(cx: &mut TestAppContext) {
+        let (screen, cx) = chat_window(cx, |this, _| {
+            this.booting = false;
+        });
+        let answer = screen.update(cx, |this, cx| {
+            this.handle_service_event(one_question("color", "Favorite color?"), cx);
+            let answer = this.pending_question_input.clone().expect("answer field");
+            answer.update(cx, |input, cx| input.set_text("tea", cx));
+            answer
+        });
+        cx.run_until_parked();
+        let answer_focus = cx.update(|_, app| answer.read(app).focus_handle(app));
+        cx.update(|window, cx| window.focus(&answer_focus, cx));
+        cx.run_until_parked();
+        screen.update(cx, |this, cx| {
+            this.apply_recovery_snapshot(
+                s1_snapshot(vec![one_question("color", "Favorite color?")]),
+                this.selection_generation,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        // Typing carries on where it was: same field, still focused.
+        assert!(cx.update(|window, _| answer_focus.is_focused(window)));
+        assert_eq!(cx.update(|_, app| answer.read(app).text()), "tea");
+    }
+
+    #[gpui::test]
     fn a_snapshot_starts_the_card_over_when_its_question_is_gone_or_replaced(
         cx: &mut TestAppContext,
     ) {
@@ -2919,17 +2947,29 @@ mod state_tests {
         screen.update(cx, |this, cx| {
             let answer = begin_second_answer(this, "req-a", cx);
             this.handle_service_event(one_question("b", "Another question"), cx);
+            let mut elsewhere = one_question("y", "Another task's question");
+            if let AgentServiceEvent::Question { session_id, .. } = &mut elsewhere {
+                *session_id = "s2".into();
+            }
+            this.handle_service_event(elsewhere.clone(), cx);
             // The host lists what is pending in no particular order.
             this.apply_recovery_snapshot(
                 s1_snapshot(vec![
                     one_question("b", "Another question"),
+                    elsewhere,
                     question_batch("req-a", &["first", "second"]),
                 ]),
                 this.selection_generation,
                 cx,
             );
-            assert_eq!(this.pending_questions.len(), 2);
+            assert_eq!(this.pending_questions.len(), 3);
             assert_second_answer_kept(this, "req-a", &answer, cx);
+            // Another task's question between them still waits for that task.
+            assert!(
+                this.pending_questions
+                    .iter()
+                    .any(|question| question.session_id == "s2" && question.request_id == "req-y")
+            );
 
             // Answered elsewhere: the card moves on to the one still waiting.
             this.apply_recovery_snapshot(
