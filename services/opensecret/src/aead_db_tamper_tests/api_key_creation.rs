@@ -69,6 +69,8 @@ async fn db_create_api_key_requires_paid_plan() {
             name: None,
             password: password.into(),
             client_id: project.client_id,
+            turnstile_token: None,
+            turnstile_client_status: None,
         })
         .await
         .unwrap();
