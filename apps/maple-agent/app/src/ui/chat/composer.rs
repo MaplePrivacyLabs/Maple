@@ -748,9 +748,11 @@ impl ChatScreen {
         // away from the glyph's lightness, so the glyph keeps its contrast:
         // fading the whole button faded the glyph with it.
         let (face, ink) = match action {
-            PrimaryAction::Send | PrimaryAction::Steer => (theme::send_top(), theme::on_accent()),
+            PrimaryAction::Send | PrimaryAction::Steer => {
+                (theme::send_top(), theme::on_accent_mark())
+            }
             PrimaryAction::Stop => (theme::bg_default_button(), theme::text_on_default_button()),
-            PrimaryAction::Recording => (theme::status_error(), theme::on_accent()),
+            PrimaryAction::Recording => (theme::status_error(), theme::on_accent_mark()),
             _ => (neutral_face, theme::text_primary()),
         };
         let shade = div()
@@ -780,9 +782,12 @@ impl ChatScreen {
                 matches!(action, PrimaryAction::Send | PrimaryAction::Steer) && !launched,
                 move |on| {
                     let lift = if launched { 1. - on } else { 0. };
-                    motion::shifted(glyph(on, scaled_icon("arrow-up", theme::on_accent(), on)))
-                        .offset(gpui::point(px(0.), px(-7. * lift)))
-                        .into_any_element()
+                    motion::shifted(glyph(
+                        on,
+                        scaled_icon("arrow-up", theme::on_accent_mark(), on),
+                    ))
+                    .offset(gpui::point(px(0.), px(-7. * lift)))
+                    .into_any_element()
                 },
             ),
             // Nothing to send and no dictation: Send, waiting for a draft.
@@ -802,7 +807,7 @@ impl ChatScreen {
             primary_layer(
                 "composer-primary-recording-square",
                 action == PrimaryAction::Recording,
-                |on| glyph(on, square(theme::on_accent())),
+                |on| glyph(on, square(theme::on_accent_mark())),
             ),
             primary_layer(
                 "composer-primary-queue",

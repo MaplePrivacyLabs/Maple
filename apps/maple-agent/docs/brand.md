@@ -194,7 +194,8 @@ the dark background.
 | `text_muted` | `#a3a3a3` Neutral 400 | `#9c9dab` Pebble 400 | AA on well and elevated |
 | `accent` | `#ff9771` Maple 500 | same | primary |
 | `accent_hover` | `#f67d57` Maple 600 | `#ffa88a` Maple 400 | |
-| `on_accent` | `#27272e` Ink | same | on primary: labels and marks on the coral, never white. 7.0:1 at rest, 5.6:1 or better hovered |
+| `on_accent` | `#27272e` Ink | same | on primary: a label on the coral, never white. 7.0:1 at rest, 5.6:1 or better hovered |
+| `on_accent_mark` | `#f7f7f9` | same | marks on the coral and on the status fills: the Send arrow, a checkbox's check, an on switch's knob, the effort slider's stops, a finished step's check and the recording square. They stay light; 1.98:1 on Maple 500 |
 | `accent_container`, `permission_fill` | `#ffe8e0` Maple 100 | `#3a2118` / `#2a1a14` | primary container |
 | `accent_ink` | `#d04926` Maple 800 | `#ff9771` Maple 500 | coral icon on a primary container, 3:1 or better |
 | `bg_composer_tray` | `#f7f7f9` Pebble 50 | `#222228` | panel docked inside the composer; the frame around it |
