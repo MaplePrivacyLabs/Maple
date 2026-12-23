@@ -627,7 +627,9 @@ impl Render for LoginScreen {
             .children(sky)
             .child(crate::ui::titlebar::drag_strip())
             .child(card)
-            .children(snow_control.flatten())
+            .when_some(snow_control.flatten(), |root, toggle| {
+                root.child(toggle.absolute().top_2().right_3().tab_index(2))
+            })
     }
 }
 

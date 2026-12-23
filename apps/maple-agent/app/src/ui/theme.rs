@@ -1544,13 +1544,18 @@ mod contrast_tests {
                 ));
             }
             // All new non-brand-locked themes keep >= 4.5:1 on accent fills
-            // under a label (the accent button, pressed on send_bottom), and
+            // under a label in all three button states, and
             // 3:1 for the marks on the bare accent (a checkbox's check, an
             // on switch's knob).
             if !matches!(id, PaletteId::Dark | PaletteId::Light) {
                 for (label, bg, floor) in [
                     ("accent_fill", palette.accent_fill, 4.5),
                     ("accent_fill_hover", palette.accent_fill_hover, 4.5),
+                    (
+                        "accent_fill_pressed",
+                        shaded(palette.accent_fill, palette.on_accent, true),
+                        4.5,
+                    ),
                     ("send_bottom", palette.send_bottom, 4.5),
                     ("accent", palette.accent, 3.),
                 ] {

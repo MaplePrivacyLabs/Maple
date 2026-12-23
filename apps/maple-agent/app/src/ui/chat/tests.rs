@@ -2455,6 +2455,42 @@ mod state_tests {
     }
 
     #[gpui::test]
+    fn snow_control_leaves_reconnect_visible_and_respects_reduced_motion(cx: &mut TestAppContext) {
+        let _theme = theme::TestThemeGuard::acquire();
+        let (screen, cx) = chat_window(cx, |this, cx| {
+            cx.set_reduce_motion(false);
+            theme::apply_preference(theme::Preference::Christmas, cx);
+            this.handle_service_event(AgentServiceEvent::HostReconnecting, cx);
+        });
+        let spinner = cx.debug_bounds("host-reconnecting").unwrap();
+        let pause = cx.debug_bounds("pause-snow").unwrap();
+        assert!(pause.right() <= spinner.left());
+        press(cx, "pause-snow");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("resume-snow").is_some());
+        cx.simulate_keystrokes("shift-tab tab enter");
+        cx.update(|window, app| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                }),
+                app,
+            );
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("pause-snow").is_some());
+
+        screen.update(cx, |_, cx| {
+            cx.set_reduce_motion(true);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("pause-snow").is_none());
+        assert!(cx.debug_bounds("resume-snow").is_none());
+        assert!(cx.debug_bounds("host-reconnecting").is_some());
+    }
+
+    #[gpui::test]
     fn reconnecting_shows_only_the_header_spinner(cx: &mut TestAppContext) {
         let (screen, cx) = chat_window(cx, |this, _| {
             this.booting = false;

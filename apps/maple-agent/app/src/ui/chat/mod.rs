@@ -8958,8 +8958,13 @@ impl Render for ChatScreen {
                             .child(
                                 // The header is the window's title bar; a wheel
                                 // over it scrolls nothing.
-                                self.render_header(sidebar_expansion, window, cx)
-                                    .on_scroll(|_, _, cx| cx.stop_propagation()),
+                                self.render_header(
+                                    sidebar_expansion,
+                                    snow_control.flatten(),
+                                    window,
+                                    cx,
+                                )
+                                .on_scroll(|_, _, cx| cx.stop_propagation()),
                             )
                             .child(
                                 div()
@@ -8969,8 +8974,7 @@ impl Render for ChatScreen {
                                     .flex_1()
                                     .min_h_0()
                                     .child(main),
-                            )
-                            .children(snow_control.flatten()),
+                            ),
                     ),
             )
             .when_some(self.lightbox.clone(), |root, image| {

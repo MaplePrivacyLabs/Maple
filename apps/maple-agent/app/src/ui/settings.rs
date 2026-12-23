@@ -304,6 +304,7 @@ pub struct SettingsScreen {
     /// Whether the inline Appearance theme gallery is unfolded. Collapsed
     /// by default so Settings → Appearance stays compact unless changing themes.
     theme_picker_open: bool,
+    mode_focus: [gpui::FocusHandle; theme::Mode::ALL.len()],
     /// Persistent focus handle for the theme disclosure button so Escape on a
     /// theme card returns keyboard focus to a surviving control.
     theme_toggle_focus: gpui::FocusHandle,
@@ -701,6 +702,9 @@ impl SettingsScreen {
             themes,
             appearance: themes.mode.current(cx.window_appearance()),
             theme_picker_open: false,
+            mode_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_stop(true).tab_index(1 + i as isize)
+            }),
             theme_toggle_focus: cx.focus_handle().tab_stop(true).tab_index(4),
             theme_card_focus: std::array::from_fn(|i| {
                 cx.focus_handle().tab_stop(true).tab_index(5 + i as isize)

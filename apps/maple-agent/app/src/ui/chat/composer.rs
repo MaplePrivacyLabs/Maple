@@ -194,6 +194,7 @@ impl ChatScreen {
     pub(super) fn render_header(
         &self,
         sidebar_expansion: f32,
+        snow_control: Option<motion::HoverBackground>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
@@ -305,6 +306,13 @@ impl ChatScreen {
                 ),
         )
         .child(div().flex_1())
+        .when_some(snow_control, |row, toggle| {
+            row.child(
+                toggle
+                    .tab_index(10)
+                    .on_key_down(Self::sidebar_button_key_down),
+            )
+        })
         .when_some(self.host_reconnect_status(), |row, status| {
             row.child(
                 // The padding is hover room: the tooltip is how to find out
@@ -687,17 +695,6 @@ impl ChatScreen {
                 if on <= 0. {
                     return fill(0., theme::send_top(), shape).into_any_element();
                 }
-                let fade = |shadows: &[gpui::BoxShadow]| {
-                    shadows
-                        .iter()
-                        .map(|shadow| gpui::BoxShadow {
-                            color: shadow.color.opacity(on),
-                            ..shadow.clone()
-                        })
-                        .collect::<Vec<_>>()
-                };
-                // The key's relief at rest and pressed sit on this one
-                // layer, so a press swaps one for the other.
                 fill(on, theme::send_top(), shape)
                     .id("composer-primary-send-face")
                     .bg(gpui::linear_gradient(
@@ -705,12 +702,23 @@ impl ChatScreen {
                         gpui::linear_color_stop(gpui::rgb(theme::send_top()), 0.),
                         gpui::linear_color_stop(gpui::rgb(theme::send_bottom()), 1.),
                     ))
-                    .shadow(fade(&relief))
-                    .when(sinks, |face| {
-                        let sunk = fade(&pressed);
-                        face.group_active(PRIMARY_GROUP, move |style| style.shadow(sunk))
-                    })
+                    .shadow(relief.clone())
                     .children(theme::coin())
+                    .when(sinks, |face| {
+                        // GPUI paints inset shadows before children. Keep the
+                        // rim behind the fill, but press the bevel over the coin.
+                        let (inset, outer): (Vec<_>, Vec<_>) =
+                            pressed.iter().cloned().partition(|shadow| shadow.inset);
+                        face.group_active(PRIMARY_GROUP, move |style| style.shadow(outer))
+                            .child(
+                                div()
+                                    .id("composer-primary-send-bevel")
+                                    .absolute()
+                                    .inset_0()
+                                    .map(|layer| send_outline(layer, shape))
+                                    .group_active(PRIMARY_GROUP, move |style| style.shadow(inset)),
+                            )
+                    })
                     .into_any_element()
             }),
             primary_layer(
@@ -938,7 +946,8 @@ impl ChatScreen {
             .items_center()
             .justify_center()
             .map(|el| theme::plate(el, theme::RADIUS_LG))
-            .opacity(eased);
+            .opacity(eased)
+            .map(|el| chip_surface(el, false));
         let glyph = icon(
             "mic",
             px(16.),
@@ -952,7 +961,6 @@ impl ChatScreen {
                 // It has no fill at rest; the ring's own would cover the glyph.
                 .focus_visible(widgets::focus_ring_on(gpui::rgb(theme::bg_sidebar_pill())))
                 .on_key_down(ChatScreen::sidebar_button_key_down)
-                .map(|el| chip_surface(el, false))
                 .hover(|style| style.cursor_pointer())
                 .tooltip(widgets::tooltip(tr("chat-dictate"), None))
                 .on_click(cx.listener(|this, _event, _window, cx| {
@@ -962,7 +970,7 @@ impl ChatScreen {
                 .into_any_element()
         } else {
             // Folding away: drawn, but no longer a control.
-            frame.child(glyph).into_any_element()
+            frame.highlighted(false).child(glyph).into_any_element()
         };
         vim_mark(
             div()

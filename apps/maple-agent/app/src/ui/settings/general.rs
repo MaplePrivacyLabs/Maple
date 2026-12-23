@@ -249,7 +249,7 @@ impl SettingsScreen {
                     } else {
                         gpui::Toggled::False
                     })
-                    .tab_index(1 + index as isize)
+                    .track_focus(&self.mode_focus[index])
                     .px_2p5()
                     .py_1()
                     .rounded_full()
@@ -273,12 +273,27 @@ impl SettingsScreen {
                     }))
                     .focus_visible(widgets::focus_ring)
                     .on_click(cx.listener(move |this, _, _, cx| this.choose_mode(mode, cx)))
-                    .on_key_down(cx.listener(|_, event: &gpui::KeyDownEvent, _, cx| {
-                        if event.keystroke.key == "space" {
+                    .on_key_down(cx.listener(
+                        move |this, event: &gpui::KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "space" {
+                                cx.stop_propagation();
+                                return;
+                            }
+                            if event.keystroke.modifiers.modified() {
+                                return;
+                            }
+                            let count = Mode::ALL.len();
+                            let next = match event.keystroke.key.as_str() {
+                                "left" => (index + count - 1) % count,
+                                "right" => (index + 1) % count,
+                                _ => return,
+                            };
                             cx.stop_propagation();
-                        }
-                    }))
-                    .child(label);
+                            window.focus(&this.mode_focus[next], cx);
+                            this.choose_mode(Mode::ALL[next], cx);
+                        },
+                    ))
+                    .child(gpui::text!(label));
                 self.application_target(
                     || SettingsTarget::Appearance(AppearanceTarget::Mode(mode)),
                     pill,
@@ -662,6 +677,8 @@ fn theme_preview_card(preference: Preference, active: bool) -> Div {
         .relative()
         .w_full()
         .aspect_ratio(1.6)
+        .rounded(radius)
+        .overflow_hidden()
         .child(
             gpui::img(wall(preference))
                 .absolute()
