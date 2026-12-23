@@ -3675,12 +3675,34 @@ async fn db_cross_user_passkey_wrap_copy_fails_aead_and_orphan_wrap_fails_closed
 #[tokio::test]
 #[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
 async fn db_api_keys_survive_passkey_lifecycle_and_stay_full_user_only() {
+    use axum::{extract::Query, routing::get, Json, Router};
+    use std::collections::HashMap;
+
     let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
         eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let mut app_state = build_local_test_app_state(database_url).await;
+    // API-key creation requires a paid plan from billing; stub a loopback
+    // paid-plan response so this test exercises the passkey lifecycle.
+    let billing_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let billing_url = format!("http://{}", billing_listener.local_addr().unwrap());
+    let billing_router = Router::new().route(
+        "/v1/admin/check-usage",
+        get(|Query(query): Query<HashMap<String, String>>| {
+            assert!(!query.contains_key("api"));
+            async { Json(json!({ "can_use": true, "is_free": false })) }
+        }),
+    );
+    let billing_server = tokio::spawn(async move {
+        axum::serve(billing_listener, billing_router).await.unwrap();
+    });
+    app_state.billing_client = Some(crate::billing::BillingClient::new(
+        "synthetic-key".into(),
+        billing_url,
+    ));
+    let app_state = Arc::new(app_state);
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone());
     let marker = Uuid::new_v4();
@@ -3848,6 +3870,8 @@ async fn db_api_keys_survive_passkey_lifecycle_and_stay_full_user_only() {
         .iter()
         .all(|key| key.revoked_at.is_none() && key.key_hash.is_some()));
 
+    billing_server.abort();
+    let _ = billing_server.await;
     let _ = app_state.db.delete_user(&user);
 }
 
