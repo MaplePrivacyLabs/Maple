@@ -93,6 +93,8 @@ Local workflow and iOS Dev TestFlight profile remain separate.
 - `VITE_OS_FLAGS_BASE_URL` selects an optional feature-flags API.
 - `VITE_MAPLE_BILLING_API_URL` selects an optional billing API.
 - `VITE_FORCE_FEATURE_FLAGS` is a local preview override, not authorization.
+- `VITE_TURNSTILE_SITE_KEY` adds Cloudflare's Turnstile bot check to signup.
+  It is a public site key; leaving it unset keeps signup exactly as it is.
 - Native OAuth also selects a browser auth origin from the app variant and
   `VITE_MAPLE_DEV_AUTH_ORIGIN`; selecting a local API alone does not make OAuth
   local. Follow the [auth/environment contract](../../docs/development-environments.md#hosted-dev-and-intentional-oauth-checks).
