@@ -292,6 +292,39 @@ fn documented_error_code(code: &str) -> Option<&'static str> {
     }
 }
 
+/// A 4xx siteverify answer's body. Only the error codes matter on that
+/// path — the outcome is `unavailable` whatever the body says — so unlike a
+/// 2xx answer's [`SiteverifyResponse`] it does not require `success`.
+#[derive(Deserialize)]
+struct SiteverifyErrorBody {
+    #[serde(
+        default,
+        rename = "error-codes",
+        deserialize_with = "deserialize_null_default"
+    )]
+    error_codes: Vec<String>,
+}
+
+/// Reads a 4xx answer's body and keeps its documented error codes, so an
+/// operator with the wrong secret key sees `invalid-input-secret` in the log
+/// instead of a line that looks like a Cloudflare outage. A body that cannot
+/// be read or parsed yields no codes; the body itself is never logged.
+async fn read_client_error_codes(response: reqwest::Response) -> Vec<&'static str> {
+    let body = match read_body_limited(response, MAX_RESPONSE_BYTES).await {
+        Ok(body) => body,
+        Err(_) => return Vec::new(),
+    };
+    let parsed: SiteverifyErrorBody = match serde_json::from_slice(&body) {
+        Ok(parsed) => parsed,
+        Err(_) => return Vec::new(),
+    };
+    parsed
+        .error_codes
+        .iter()
+        .filter_map(|code| documented_error_code(code))
+        .collect()
+}
+
 impl TurnstileVerifier {
     pub(crate) fn new(
         secret: Zeroizing<String>,
@@ -357,7 +390,21 @@ impl TurnstileVerifier {
         };
 
         if !response.status().is_success() {
-            return TurnstileVerification::without_response(TurnstileOutcome::Unavailable);
+            // Cloudflare answers a bad secret key with a 4xx and the reason
+            // in the body's `error-codes`. Keeping those codes makes a
+            // misconfiguration distinguishable from an outage in the log;
+            // the outcome is `unavailable` either way, and every other
+            // non-2xx status keeps today's no-codes path.
+            let error_codes = if response.status().is_client_error() {
+                read_client_error_codes(response).await
+            } else {
+                Vec::new()
+            };
+            return TurnstileVerification {
+                outcome: TurnstileOutcome::Unavailable,
+                hostname: None,
+                error_codes,
+            };
         }
 
         let body = match read_body_limited(response, MAX_RESPONSE_BYTES).await {
@@ -1755,6 +1802,67 @@ mod tests {
         );
         release.notify_waiters();
         slow_server.abort();
+    }
+
+    #[tokio::test]
+    async fn siteverify_4xx_answer_is_unavailable_and_keeps_its_error_codes() {
+        let cases = [
+            (
+                "Cloudflare's answer to a made-up secret",
+                StubState::raw(
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "success": false,
+                        "error-codes": ["invalid-input-secret"]
+                    })
+                    .to_string(),
+                ),
+                vec!["invalid-input-secret"],
+            ),
+            (
+                "body that is not JSON",
+                StubState::raw(StatusCode::BAD_REQUEST, "not json".to_owned()),
+                Vec::new(),
+            ),
+            (
+                "undocumented codes are dropped",
+                StubState::raw(
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "success": false,
+                        "error-codes": ["unexpected-future-code", "bad-request"]
+                    })
+                    .to_string(),
+                ),
+                vec!["bad-request"],
+            ),
+            (
+                "500 does not read the body",
+                StubState::raw(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({
+                        "success": false,
+                        "error-codes": ["internal-error"]
+                    })
+                    .to_string(),
+                ),
+                Vec::new(),
+            ),
+        ];
+
+        for (label, state, expected_codes) in cases {
+            let (url, server) =
+                spawn_siteverify_server(state, post(static_siteverify_handler)).await;
+            let verifier = verifier_for_url(url, "test-secret", hosted_policy());
+            let result = verifier.verify(Some("tok"), ACTION_REGISTER).await;
+            assert_eq!(
+                result.outcome,
+                TurnstileOutcome::Unavailable,
+                "case={label}"
+            );
+            assert_eq!(result.error_codes, expected_codes, "case={label}");
+            server.abort();
+        }
     }
 
     #[tokio::test]
