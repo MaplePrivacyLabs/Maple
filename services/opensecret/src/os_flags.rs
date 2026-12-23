@@ -18,6 +18,7 @@ const USER_FLAGS_CACHE_MAX_ENTRIES: usize = 10_000;
 const MAX_FLAGS_RESPONSE_BYTES: usize = 64 * 1024;
 
 pub const WEB_SEARCH_V2_RESPONSES_FEATURE_FLAG_KEY: &str = "web_search_v2_responses";
+pub const DEEPSEEK_1214_FAST_FEATURE_FLAG_KEY: &str = "deepseek_1214_fast";
 
 #[derive(Debug, thiserror::Error)]
 pub enum OsFlagsError {

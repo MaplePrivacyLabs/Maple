@@ -515,6 +515,7 @@ pub const INKLING_2_SMALL_MODEL_ID: &str = "inkling-2-small";
 pub const INKLING_2_SMALL_UNCENSORED_MODEL_ID: &str = "inkling-2-small-uncensored";
 pub const KIMI_K3_1_PRO_MODEL_ID: &str = "kimi-k3-1-pro";
 pub const DEEPSEEK_V4_1_FLASH_1214_MODEL_ID: &str = "deepseek-v4-1-flash-1214";
+pub const DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID: &str = "deepseek-v4-1-flash-1214-fast";
 pub const DEEPSEEK_V4_1_FLASH_MODEL_ID: &str = "deepseek-v4-1-flash";
 /// The Quick tier's preferred model on every plan.
 pub const QUICK_MODEL_ID: &str = DEEPSEEK_V4_1_FLASH_1214_MODEL_ID;
@@ -1324,6 +1325,34 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
         Some("552B"),
         Some("16B"),
     )),
+    // Dedicated ultra-low-latency TP4 Fast-tier serving of
+    // `deepseek-ai/DeepSeek-V4.1-Flash-1214` on hardened Gen-2 single-use 4x B300
+    // guest i02 (`titanium-7`). Account-gated behind `deepseek_1214_fast` while
+    // evaluating experimental fast-tier capacity and pricing.
+    ModelConfigEntry::new(
+        DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID,
+        "DeepSeek V4.1 Flash 1214 Fast",
+        "DeepSeek 1214 Fast",
+        "Experimental ultra-low-latency DeepSeek 1214 on dedicated hardware.",
+        ModelAccessTier::Pro,
+        ModelCapabilities::chat(true, true),
+        &["Experimental"],
+        true,
+        true,
+        false,
+        26,
+        1_048_576,
+        DEEPSEEK_V4_1_FLASH_RESPONSES_MODEL_CONFIG,
+    )
+    .with_reasoning(DEEPSEEK_V4_1_FLASH_REASONING)
+    .in_group(ModelGroup::Fast)
+    .with_catalog_provider("maple", DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID)
+    .with_catalog_metadata(ModelCatalogMetadata::new(
+        &["text", "image"],
+        &["text"],
+        Some("552B"),
+        Some("16B"),
+    )),
     // Shared Tinfoil DeepSeek V4.1 Flash is retired from direct public selection
     // (external callers are aliased to dedicated `deepseek-v4-1-flash-1214`),
     // while kept unlisted for internal Auto-tier fallback (`auto:quick`,
@@ -1543,13 +1572,32 @@ pub(crate) fn alias_reasoning(alias: &str, plan: ModelPlan) -> Option<ModelReaso
     Some(reasoning)
 }
 
-/// Listed models remain discoverable on every plan unless marked paid-only.
-/// Their access metadata and completion authorization enforce the existing
-/// Free/Pro boundary.
+/// Experimental Fast-tier discovery requires the same account flag as
+/// execution. Provider readiness remains a routing concern, independent of
+/// account authorization.
+pub(crate) fn model_feature_visible(model: &str, deepseek_1214_fast_enabled: bool) -> bool {
+    model != DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID || deepseek_1214_fast_enabled
+}
+
+/// Listed models remain discoverable on every plan unless marked paid-only or
+/// gated behind an account feature flag. Their access metadata and completion
+/// authorization enforce the existing Free/Pro boundary.
+#[cfg(test)]
 pub(crate) fn model_catalog_response(plan: ModelPlan) -> Value {
+    model_catalog_response_with_flags(plan, false)
+}
+
+pub(crate) fn model_catalog_response_with_flags(
+    plan: ModelPlan,
+    deepseek_1214_fast_enabled: bool,
+) -> Value {
     let data = MODEL_CONFIGS
         .iter()
-        .filter(|entry| entry.listed && (plan.is_paid() || !entry.paid_catalog_only))
+        .filter(|entry| {
+            entry.listed
+                && (plan.is_paid() || !entry.paid_catalog_only)
+                && model_feature_visible(entry.id, deepseek_1214_fast_enabled)
+        })
         .collect::<Vec<_>>();
     // Only the sections this plan's catalog has a model in.
     let groups = ModelGroup::ORDER
@@ -1593,10 +1641,19 @@ pub(crate) fn model_catalog_response(plan: ModelPlan) -> Value {
 
 /// The OpenAI-compatible catalog has the same provider-independent model
 /// identity and listing behavior as Research.
+#[cfg(test)]
 pub fn openai_models_response() -> Value {
+    openai_models_response_with_flags(false)
+}
+
+pub fn openai_models_response_with_flags(deepseek_1214_fast_enabled: bool) -> Value {
     let mut data = MODEL_CONFIGS
         .iter()
-        .filter(|entry| entry.api_listed && entry.enabled)
+        .filter(|entry| {
+            entry.api_listed
+                && entry.enabled
+                && model_feature_visible(entry.id, deepseek_1214_fast_enabled)
+        })
         .map(|entry| entry.openai_model_json())
         .collect::<Vec<_>>();
 
@@ -1764,6 +1821,10 @@ mod tests {
             1_048_576
         );
         assert_eq!(model_context_window("deepseek-v4-1-flash"), 1_048_576);
+        assert_eq!(
+            model_context_window(DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID),
+            1_048_576
+        );
         assert_eq!(model_context_window(AUTO_QUICK_MODEL_ID), 1_048_576);
         assert_eq!(model_context_window(AUTO_POWERFUL_MODEL_ID), 262_144);
     }
@@ -1781,6 +1842,7 @@ mod tests {
             (INKLING_2_SMALL_UNCENSORED_MODEL_ID, 1.0, 1.0, None, None),
             ("deepseek-v4-1-flash", 1.0, 1.0, None, None),
             (DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, 1.0, 1.0, None, None),
+            (DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID, 1.0, 1.0, None, None),
             (
                 DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
                 1.0,
@@ -2552,6 +2614,57 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_1214_fast_catalog_is_account_gated_experimental_and_pro() {
+        let id = DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID;
+        for plan in [ModelPlan::Free, ModelPlan::Paid] {
+            let off = model_catalog_response_with_flags(plan, false);
+            let mut on = model_catalog_response_with_flags(plan, true);
+            assert!(!has_model(&off, id));
+            let fast = catalog_model(&on, id);
+            assert_eq!(fast["provider"], "maple");
+            assert_eq!(fast["provider_id"], id);
+            assert_eq!(fast["display_name"], "DeepSeek V4.1 Flash 1214 Fast");
+            assert_eq!(fast["short_name"], "DeepSeek 1214 Fast");
+            assert_eq!(fast["group"], "fast");
+            assert_eq!(fast["badges"], json!(["Experimental"]));
+            assert_eq!(fast["access"], "pro");
+            assert_eq!(fast["context_window"], 1_048_576);
+            assert_eq!(fast["max_completion_tokens"], MAX_COMPLETION_TOKENS_CEILING);
+            assert_eq!(fast["input_modalities"], json!(["text", "image"]));
+            assert_eq!(fast["output_modalities"], json!(["text"]));
+            assert_eq!(fast["parameter_size"], "552B");
+            assert_eq!(fast["active_parameter_size"], "16B");
+            assert_eq!(fast["available_in_agent"], true);
+            assert_eq!(fast["capabilities"]["vision"], true);
+            assert_eq!(fast["capabilities"]["reasoning"], true);
+            assert_eq!(fast["capabilities"]["tool_use"], true);
+            assert_eq!(
+                model_ids_with_badge(&on, "Experimental"),
+                vec![id.to_string()]
+            );
+            on["data"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|model| model["id"] != id);
+            assert_eq!(on, off);
+        }
+
+        let openai_off = openai_models_response_with_flags(false);
+        let openai_on = openai_models_response_with_flags(true);
+        assert!(!has_model(&openai_off, id));
+        let fast = catalog_model(&openai_on, id);
+        assert_eq!(fast["access"], "pro");
+        assert_eq!(fast["badges"], json!(["Experimental"]));
+        assert_eq!(
+            model_ids_with_badge(&openai_on, "Experimental"),
+            vec![id.to_string()]
+        );
+        assert_eq!(resolve_public_model_id(id), Some(id));
+        assert!(!ModelPlan::Free.allows_model(id));
+        assert!(ModelPlan::Paid.allows_model(id));
+    }
+
+    #[test]
     fn test_catalog_adds_deepseek_v4_1_flash_1214_through_maple_with_native_vision_and_1m_context()
     {
         let catalog = model_catalog_response(ModelPlan::Free);
@@ -2642,7 +2755,7 @@ mod tests {
             Option<&'static [&'static str]>,
             Option<&'static str>,
         );
-        let expected: [Expected; 12] = [
+        let expected: [Expected; 13] = [
             (
                 "gpt-oss-120b",
                 true,
@@ -2708,6 +2821,13 @@ mod tests {
                 Some("high"),
             ),
             (
+                DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID,
+                false,
+                true,
+                Some(&["max", "xhigh", "high", "low"]),
+                Some("high"),
+            ),
+            (
                 DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
                 false,
                 true,
@@ -2717,7 +2837,7 @@ mod tests {
             ("llama3-3-70b", false, false, None, None),
         ];
         assert_eq!(expected.len(), MODEL_CONFIGS.len());
-        let models = openai_models_response();
+        let models = openai_models_response_with_flags(true);
 
         for (model, mandatory, default_enabled, supported, default_effort) in expected {
             let entry = model_entry(model).expect("catalog model");

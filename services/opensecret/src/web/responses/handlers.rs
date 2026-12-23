@@ -3334,6 +3334,15 @@ mod tests {
             resolve_responses_model("kimi-k3-1-pro-v2", "tinfoil", ModelPlan::Paid),
             Err(ApiError::BadRequest)
         ));
+        let fast_1214 = crate::model_config::DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID;
+        assert_eq!(
+            resolve_responses_model(fast_1214, "tinfoil", ModelPlan::Paid).unwrap(),
+            fast_1214
+        );
+        assert!(matches!(
+            resolve_responses_model(fast_1214, "tinfoil", ModelPlan::Free),
+            Err(ApiError::ModelNotAvailableOnPlan)
+        ));
         assert_eq!(
             resolve_responses_model("kimi-k3-1-pro", "tinfoil", ModelPlan::Paid).unwrap(),
             "kimi-k3-1-pro"
@@ -8468,6 +8477,7 @@ async fn create_response_stream_inner(
         );
     }
     body.model = resolved_model;
+    crate::web::openai::ensure_model_feature_access(&state, user.uuid, &body.model).await?;
     // Validate the caller's effort against the tier's own model before any
     // write. An explicit model rejects an unsupported level; an alias is moved
     // to the nearest level its resolved model accepts when the turn is built.
