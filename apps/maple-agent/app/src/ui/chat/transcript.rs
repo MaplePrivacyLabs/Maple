@@ -262,7 +262,7 @@ impl ChatScreen {
                     .when(application_selected, |row| {
                         row.rounded(theme::RADIUS_SM)
                             .border_l_2()
-                            .border_color(gpui::rgb(theme::accent()))
+                            .border_color(gpui::rgb(theme::accent_ink()))
                     })
                     .child(row)
             };

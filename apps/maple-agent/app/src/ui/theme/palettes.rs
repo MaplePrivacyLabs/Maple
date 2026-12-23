@@ -76,6 +76,7 @@ pub(super) const GRAPHITE: Theme = Theme {
         on_accent: 0xf7f7f9,
         accent_container: 0x3a2118,
         accent_ink: 0xff9771,
+        accent_ink_strong: 0xff9771,
         status_running: 0xbabccb,
         status_success: 0x8fa35a,
         status_error: 0xe07052,
@@ -100,6 +101,7 @@ pub(super) const GRAPHITE: Theme = Theme {
         sidebar_running: 0xbabccb,
         sidebar_running_shine: 0xf7f7f9,
         sidebar_finished: 0x4fc298,
+        sidebar_failed: 0xe07052,
         display_text: 0xbabccb,
         send_top: 0xff9771,
         send_bottom: 0xe8633d,
@@ -110,6 +112,7 @@ pub(super) const GRAPHITE: Theme = Theme {
         bg_default_button_hover: 0xf7f7f9,
         bg_default_button_active: 0xd1d2dc,
         text_on_default_button: 0x18181c,
+        switch_knob_off: 0xf0f0f5,
     },
 };
 
@@ -145,6 +148,7 @@ pub(super) const CLOUD: Theme = Theme {
         on_accent: 0xf7f7f9,
         accent_container: 0xffe8e0,
         accent_ink: 0xd04926,
+        accent_ink_strong: 0xa83515,
         status_running: 0xa3a3a3,
         status_success: 0x7b8f4a,
         status_error: 0xd05e41,
@@ -169,6 +173,7 @@ pub(super) const CLOUD: Theme = Theme {
         sidebar_running: 0x8c8d96,
         sidebar_running_shine: 0x171717,
         sidebar_finished: 0x18a44e,
+        sidebar_failed: 0xd05e41,
         display_text: 0x474854,
         send_top: 0xff9771,
         send_bottom: 0xe8633d,
@@ -179,6 +184,7 @@ pub(super) const CLOUD: Theme = Theme {
         bg_default_button_hover: 0x2c2c34,
         bg_default_button_active: 0x404040,
         text_on_default_button: 0xf7f7f9,
+        switch_knob_off: 0xffffff,
     },
 };
 
@@ -218,6 +224,7 @@ pub(super) const DRACULA: Theme = Theme {
         on_accent: 0x1b1c26,
         accent_container: 0x3a2f56,
         accent_ink: 0xd3b6ff,
+        accent_ink_strong: 0xd3b6ff,
         status_running: 0xc9cde2,
         status_success: 0x50fa7b,
         status_error: 0xff6e6e,
@@ -242,6 +249,7 @@ pub(super) const DRACULA: Theme = Theme {
         sidebar_running: 0xc9cde2,
         sidebar_running_shine: 0xffffff,
         sidebar_finished: 0x50fa7b,
+        sidebar_failed: 0xff7676,
         display_text: 0xbd93f9,
         send_top: 0xc8a3ff,
         send_bottom: 0xa97af5,
@@ -252,6 +260,7 @@ pub(super) const DRACULA: Theme = Theme {
         bg_default_button_hover: 0xffffff,
         bg_default_button_active: 0xdadbe8,
         text_on_default_button: 0x1d1e27,
+        switch_knob_off: 0xf0f0f5,
     },
 };
 
@@ -291,6 +300,7 @@ pub(super) const CARBON: Theme = Theme {
         on_accent: 0x160e0b,
         accent_container: 0x331d14,
         accent_ink: 0xff9771,
+        accent_ink_strong: 0xff9771,
         status_running: 0xb2b2ba,
         status_success: 0x8ea658,
         status_error: 0xe87354,
@@ -315,6 +325,7 @@ pub(super) const CARBON: Theme = Theme {
         sidebar_running: 0xb2b2ba,
         sidebar_running_shine: 0xf4f4f6,
         sidebar_finished: 0x4fc298,
+        sidebar_failed: 0xe87354,
         display_text: 0xc8c8d0,
         send_top: 0xff9d7a,
         send_bottom: 0xf07a52,
@@ -325,6 +336,7 @@ pub(super) const CARBON: Theme = Theme {
         bg_default_button_hover: 0xffffff,
         bg_default_button_active: 0xd0d0d8,
         text_on_default_button: 0x0b0b0d,
+        switch_knob_off: 0xf0f0f5,
     },
 };
 
@@ -364,6 +376,7 @@ pub(super) const TITANIUM: Theme = Theme {
         on_accent: 0xffffff,
         accent_container: 0xf5dcd2,
         accent_ink: 0xa63917,
+        accent_ink_strong: 0x963314,
         status_running: 0x6f7686,
         status_success: 0x4f7328,
         status_error: 0xb83e22,
@@ -385,9 +398,10 @@ pub(super) const TITANIUM: Theme = Theme {
         bg_sidebar_row_hover: 0xd5d9e2,
         bg_sidebar_row_selected: 0xc5cbd7,
         bg_sidebar_row_selected_hover: 0xb8bfcd,
-        sidebar_running: 0x666d7c,
+        sidebar_running: 0x5f6674,
         sidebar_running_shine: 0x161920,
-        sidebar_finished: 0x168a42,
+        sidebar_finished: 0x127536,
+        sidebar_failed: 0xb83e22,
         display_text: 0x333947,
         send_top: 0xd4552c,
         send_bottom: 0xb9411b,
@@ -398,6 +412,7 @@ pub(super) const TITANIUM: Theme = Theme {
         bg_default_button_hover: 0x2c323e,
         bg_default_button_active: 0x3b4252,
         text_on_default_button: 0xf5f6f9,
+        switch_knob_off: 0x5f6674,
     },
 };
 
@@ -437,6 +452,7 @@ pub(super) const COPPER: Theme = Theme {
         on_accent: 0x1a120e,
         accent_container: 0x3f251a,
         accent_ink: 0xf09f74,
+        accent_ink_strong: 0xf09f74,
         status_running: 0xc7b6ad,
         status_success: 0x94ad60,
         status_error: 0xeb785b,
@@ -461,6 +477,7 @@ pub(super) const COPPER: Theme = Theme {
         sidebar_running: 0xc7b6ad,
         sidebar_running_shine: 0xf5ece6,
         sidebar_finished: 0x59c79b,
+        sidebar_failed: 0xeb785b,
         display_text: 0xdcb8a2,
         send_top: 0xeb9568,
         send_bottom: 0xd97b4c,
@@ -471,6 +488,7 @@ pub(super) const COPPER: Theme = Theme {
         bg_default_button_hover: 0xfaf2ed,
         bg_default_button_active: 0xd8c8bf,
         text_on_default_button: 0x1a1412,
+        switch_knob_off: 0xf0f0f5,
     },
 };
 
@@ -510,6 +528,7 @@ pub(super) const PATINA: Theme = Theme {
         on_accent: 0x0d1915,
         accent_container: 0x18362c,
         accent_ink: 0x70d4b0,
+        accent_ink_strong: 0x70d4b0,
         status_running: 0xb2c8c0,
         status_success: 0x68c98a,
         status_error: 0xe87b64,
@@ -534,6 +553,7 @@ pub(super) const PATINA: Theme = Theme {
         sidebar_running: 0xb2c8c0,
         sidebar_running_shine: 0xeaf5f1,
         sidebar_finished: 0x56d19f,
+        sidebar_failed: 0xe87b64,
         display_text: 0x93d4bc,
         send_top: 0x5ec7a2,
         send_bottom: 0x45ae89,
@@ -544,6 +564,7 @@ pub(super) const PATINA: Theme = Theme {
         bg_default_button_hover: 0xf4faf7,
         bg_default_button_active: 0xc8dbd3,
         text_on_default_button: 0x0f1815,
+        switch_knob_off: 0xf0f0f5,
     },
 };
 
@@ -583,6 +604,7 @@ pub(super) const STEEL: Theme = Theme {
         on_accent: 0x0f1621,
         accent_container: 0x1b2c45,
         accent_ink: 0x88b6f5,
+        accent_ink_strong: 0x88b6f5,
         status_running: 0xb4bfd2,
         status_success: 0x6fc28f,
         status_error: 0xeb7868,
@@ -607,6 +629,7 @@ pub(super) const STEEL: Theme = Theme {
         sidebar_running: 0xb4bfd2,
         sidebar_running_shine: 0xedf2f8,
         sidebar_finished: 0x55c99f,
+        sidebar_failed: 0xeb7868,
         display_text: 0xa7bddc,
         send_top: 0x79adf0,
         send_bottom: 0x5c93de,
@@ -617,6 +640,7 @@ pub(super) const STEEL: Theme = Theme {
         bg_default_button_hover: 0xf5f8fc,
         bg_default_button_active: 0xcbd5e4,
         text_on_default_button: 0x11151d,
+        switch_knob_off: 0xf0f0f5,
     },
 };
 
@@ -656,6 +680,7 @@ pub(super) const OLIVE: Theme = Theme {
         on_accent: 0x15180d,
         accent_container: 0x2c341a,
         accent_ink: 0xb9cc78,
+        accent_ink_strong: 0xb9cc78,
         status_running: 0xbac2af,
         status_success: 0x8cc267,
         status_error: 0xe87b60,
@@ -680,6 +705,7 @@ pub(super) const OLIVE: Theme = Theme {
         sidebar_running: 0xbac2af,
         sidebar_running_shine: 0xeff3e7,
         sidebar_finished: 0x65c98f,
+        sidebar_failed: 0xe87b60,
         display_text: 0xbcc79d,
         send_top: 0xacc06a,
         send_bottom: 0x91a550,
@@ -690,6 +716,7 @@ pub(super) const OLIVE: Theme = Theme {
         bg_default_button_hover: 0xf6faef,
         bg_default_button_active: 0xcfd7c4,
         text_on_default_button: 0x141711,
+        switch_knob_off: 0xf0f0f5,
     },
 };
 
@@ -729,6 +756,7 @@ pub(super) const BRASS: Theme = Theme {
         on_accent: 0x1a1509,
         accent_container: 0x3c3016,
         accent_ink: 0xe8c26b,
+        accent_ink_strong: 0xe8c26b,
         status_running: 0xc5bda6,
         status_success: 0x91b860,
         status_error: 0xea795c,
@@ -753,6 +781,7 @@ pub(super) const BRASS: Theme = Theme {
         sidebar_running: 0xc5bda6,
         sidebar_running_shine: 0xf5f0e2,
         sidebar_finished: 0x5cc796,
+        sidebar_failed: 0xea795c,
         display_text: 0xdfc689,
         send_top: 0xe1b85c,
         send_bottom: 0xc79d40,
@@ -763,6 +792,7 @@ pub(super) const BRASS: Theme = Theme {
         bg_default_button_hover: 0xfaf6eb,
         bg_default_button_active: 0xd9d1bc,
         text_on_default_button: 0x16140f,
+        switch_knob_off: 0xf0f0f5,
     },
 };
 
@@ -802,6 +832,7 @@ pub(super) const GILDED: Theme = Theme {
         on_accent: 0xfdfaf2,
         accent_container: 0xf4e4c1,
         accent_ink: 0x734c09,
+        accent_ink_strong: 0x734c09,
         status_running: 0x7c705b,
         status_success: 0x4f7126,
         status_error: 0xb53f22,
@@ -823,9 +854,10 @@ pub(super) const GILDED: Theme = Theme {
         bg_sidebar_row_hover: 0xe5dcc8,
         bg_sidebar_row_selected: 0xd8ccb2,
         bg_sidebar_row_selected_hover: 0xcbbfa2,
-        sidebar_running: 0x756953,
+        sidebar_running: 0x716550,
         sidebar_running_shine: 0x241e14,
-        sidebar_finished: 0x178740,
+        sidebar_finished: 0x147839,
+        sidebar_failed: 0xb53f22,
         display_text: 0x574526,
         send_top: 0x9e6e15,
         send_bottom: 0x83590d,
@@ -836,6 +868,7 @@ pub(super) const GILDED: Theme = Theme {
         bg_default_button_hover: 0x382f20,
         bg_default_button_active: 0x4a3f2c,
         text_on_default_button: 0xfcf9f2,
+        switch_knob_off: 0x716550,
     },
 };
 

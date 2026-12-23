@@ -678,7 +678,7 @@ impl ChatScreen {
         let ink = if chip.is_pending || chip.read_only_unsupported {
             theme::text_muted()
         } else if mode == AgentPermissionMode::FullAccess {
-            theme::accent_ink()
+            theme::accent_ink_strong()
         } else {
             theme::text_secondary()
         };
@@ -784,7 +784,7 @@ impl ChatScreen {
                 theme::text_muted()
             } else {
                 match (current, each) {
-                    (true, AgentPermissionMode::FullAccess) => theme::accent_ink(),
+                    (true, AgentPermissionMode::FullAccess) => theme::accent_ink_strong(),
                     (true, _) => theme::text_heading(),
                     (false, _) => theme::text_muted(),
                 }
@@ -888,7 +888,7 @@ impl ChatScreen {
                         cx.emit(OpenSettingsSection(Section::Remote));
                     },
                 )
-                .style(|row| row.text_color(gpui::rgb(theme::accent_ink()))),
+                .style(|row| row.text_color(gpui::rgb(theme::accent_ink_strong()))),
             )
         } else {
             menu
@@ -969,7 +969,7 @@ impl ChatScreen {
                 cx.emit(OpenSettingsSection(Section::Integrations));
             },
         )
-        .style(|row| row.text_color(gpui::rgb(theme::accent_ink())))
+        .style(|row| row.text_color(gpui::rgb(theme::accent_ink_strong())))
     }
 
     /// The task's integrations, each with a switch, in one compact list

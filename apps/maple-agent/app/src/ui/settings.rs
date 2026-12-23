@@ -2162,7 +2162,8 @@ impl SettingsScreen {
                 theme::bg_sidebar()
             }))
             .when(application_selected, |row| {
-                row.border_l_2().border_color(gpui::rgb(theme::accent()))
+                row.border_l_2()
+                    .border_color(gpui::rgb(theme::accent_ink()))
             })
             .hover(|style| style.cursor_pointer())
             .on_click(cx.listener(move |this, _event, _window, cx| {

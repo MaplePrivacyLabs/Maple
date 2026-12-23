@@ -552,14 +552,22 @@ impl ChatScreen {
         let chosen = self.effort_chosen();
         let level = chosen.map(thinking_label);
         // At a model's top level the effort word stays warm, as the
-        // panel's slider does.
-        let detail_color: gpui::Hsla = match (self.thinking.as_ref(), chosen) {
+        // panel's slider does, in an ink that reads on the chip's hover and
+        // open fills too. Pressed, the selected fill is too dark for muted
+        // text, so the word takes secondary text.
+        let top = matches!(
+            (self.thinking.as_ref(), chosen),
             (Some(state), Some(chosen))
-                if state.levels.len() > 1 && state.levels.last() == Some(&chosen) =>
-            {
-                crate::ui::effort_slider::heat_color(super::effort::level_heat(chosen))
-            }
-            _ => gpui::rgb(theme::text_muted()).into(),
+                if state.levels.len() > 1 && state.levels.last() == Some(&chosen)
+        );
+        let detail_color = ChipDetail {
+            rest: gpui::rgb(if top {
+                theme::accent_ink_strong()
+            } else {
+                theme::text_muted()
+            })
+            .into(),
+            pressed: gpui::rgb(theme::text_secondary()).into(),
         };
         let mut button = chip(
             "model-picker",
@@ -655,7 +663,7 @@ impl ChatScreen {
             .composer_view
             .send_launched
             .is_some_and(|at| now.saturating_duration_since(at) < motion::TOGGLE.settle);
-        let layers = [
+        let faces = [
             primary_layer("composer-primary-neutral", neutral, |on| {
                 fill(on, theme::bg_sidebar_pill()).into_any_element()
             }),
@@ -699,6 +707,31 @@ impl ChatScreen {
                     .into_any_element()
                 },
             ),
+        ];
+        // Hovered and pressed, a shade between the faces and the glyphs,
+        // away from the glyph's lightness, so the glyph keeps its contrast:
+        // fading the whole button faded the glyph with it.
+        let pressable = controls.primary_target != PrimaryTargetKey::None;
+        let (face, ink) = match action {
+            PrimaryAction::Send | PrimaryAction::Steer => (theme::send_top(), theme::on_accent()),
+            PrimaryAction::Stop => (theme::bg_default_button(), theme::text_on_default_button()),
+            PrimaryAction::Recording => (theme::status_error(), theme::on_accent()),
+            _ => (theme::bg_sidebar_pill(), theme::text_primary()),
+        };
+        let shade = div()
+            .id("composer-primary-shade")
+            .absolute()
+            .inset_0()
+            .rounded_full()
+            .when(pressable, |el| {
+                el.group_hover(PRIMARY_GROUP, move |style| {
+                    style.bg(theme::shade(face, ink, false))
+                })
+                .group_active(PRIMARY_GROUP, move |style| {
+                    style.bg(theme::shade(face, ink, true))
+                })
+            });
+        let glyphs = [
             primary_layer(
                 "composer-primary-mic",
                 action == PrimaryAction::Dictate,
@@ -763,7 +796,6 @@ impl ChatScreen {
             PrimaryAction::Send | PrimaryAction::Steer | PrimaryAction::Queue
         )
         .then_some("↵");
-        let pressable = controls.primary_target != PrimaryTargetKey::None;
         // Enter sends from the field and Escape stops; dictation has no key
         // of its own, so the button is a tab stop while it dictates.
         let dictation = matches!(action, PrimaryAction::Dictate | PrimaryAction::Recording);
@@ -811,16 +843,15 @@ impl ChatScreen {
             });
         let button = div()
             .id("composer-primary")
+            .group(PRIMARY_GROUP)
             .relative()
             .flex_none()
             .h_8()
             .w(px(32.) + (queue_pill_width - px(32.)) * queue)
             .rounded_full()
-            .when(pressable, |el| {
-                el.hover(|style| style.opacity(0.9))
-                    .active(|style| style.opacity(0.75))
-            })
-            .children(layers)
+            .children(faces)
+            .child(shade)
+            .children(glyphs)
             .children(busy)
             .child(overlay);
         vim_mark(
@@ -1170,7 +1201,7 @@ impl ChatScreen {
                     .child(
                         div()
                             .font_family(crate::assets::FONT_MONO)
-                            .text_color(gpui::rgb(theme::accent()))
+                            .text_color(gpui::rgb(theme::accent_ink_strong()))
                             .child(format!("/{}", entry.name)),
                     )
                     .child(
@@ -1178,7 +1209,12 @@ impl ChatScreen {
                             .min_w_0()
                             .flex_1()
                             .text_xs()
-                            .text_color(gpui::rgb(theme::text_muted()))
+                            // Muted text falls short on the selected fill.
+                            .text_color(gpui::rgb(if is_selected {
+                                theme::text_secondary()
+                            } else {
+                                theme::text_muted()
+                            }))
                             .line_clamp(1)
                             .text_ellipsis()
                             .child(entry.description.clone()),
@@ -2206,6 +2242,14 @@ pub(super) fn slash_entries_for(token: &str, skills: &[AgentSlashCommand]) -> Ve
         .collect()
 }
 
+/// A chip's detail colors: at rest, hovered and open, and while the chip
+/// is pressed, on its darkest fill.
+#[derive(Clone, Copy)]
+struct ChipDetail {
+    rest: gpui::Hsla,
+    pressed: gpui::Hsla,
+}
+
 /// The model chip beside `+` in the composer, with its menu's chevron.
 /// `detail` is a second, quieter value after the label (the model's
 /// effort); with one, the label gives way first when the row runs out of
@@ -2213,7 +2257,7 @@ pub(super) fn slash_entries_for(token: &str, skills: &[AgentSlashCommand]) -> Ve
 fn chip(
     id: &'static str,
     label: impl Into<SharedString>,
-    detail: Option<(SharedString, gpui::Hsla, usize)>,
+    detail: Option<(SharedString, ChipDetail, usize)>,
     active: bool,
 ) -> crate::ui::motion::HoverBackground {
     let label = label.into();
@@ -2228,11 +2272,16 @@ fn chip(
         )
         // The detail morphs from one value to the next (High to Maximum)
         // while `subject` stays the same; another subject's value swaps in.
+        // It paints in the color its box gives it, which a press on the
+        // chip (its group) changes.
         .children(detail.map(|(detail, color, subject)| {
             div()
+                .id("chip-detail")
                 .flex_none()
                 .whitespace_nowrap()
-                .child(crate::ui::morph_text::morph_text((id, subject), detail).color(color))
+                .text_color(color.rest)
+                .group_active(id, move |style| style.text_color(color.pressed))
+                .child(crate::ui::morph_text::morph_text((id, subject), detail))
         }))
         .child(icon("chevron-down", px(14.), chip_color(active)).flex_none())
 }
@@ -2379,6 +2428,9 @@ fn expand_glyphs(expanded: bool, shown: f32) -> Div {
     )
 }
 
+/// The round button's group, which its hover and press shade answers.
+const PRIMARY_GROUP: &str = "composer-primary";
+
 /// The accent bar application Vim draws under the control it has
 /// selected, as on sidebar and transcript rows: along the bottom, without
 /// changing the row's layout.
@@ -2392,7 +2444,7 @@ pub(super) fn vim_mark(element: Div, selected: bool) -> Div {
                 .right_1()
                 .h(px(2.))
                 .rounded_full()
-                .bg(gpui::rgb(theme::accent())),
+                .bg(gpui::rgb(theme::accent_ink())),
         )
     })
 }
@@ -2428,6 +2480,8 @@ fn chip_frame(
     let color = chip_color(active);
     div()
         .id(id)
+        // A group of its own, so what it holds can answer its press.
+        .group(id)
         .debug_selector(|| id.to_string())
         .role(gpui::Role::Button)
         .aria_label(name)

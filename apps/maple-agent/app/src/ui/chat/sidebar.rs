@@ -3571,7 +3571,7 @@ impl Sidebar {
             .when(application_selected, |row| {
                 row.rounded(theme::RADIUS_SM)
                     .border_l_2()
-                    .border_color(gpui::rgb(theme::accent()))
+                    .border_color(gpui::rgb(theme::accent_ink()))
             })
             .child(entry)
             .when_some(insertion, |row, after| {
@@ -4407,7 +4407,9 @@ impl Sidebar {
                         column.child(
                             row_line(row.metadata.clone(), hover_group, row_bg, hover_bg)
                                 .text_xs()
-                                .text_color(gpui::rgb(if is_selected {
+                                // Muted text falls short on the selected
+                                // fill, which a bulk selection wears too.
+                                .text_color(gpui::rgb(if is_selected || bulk_selected {
                                     theme::text_secondary()
                                 } else {
                                     theme::text_muted()
@@ -4437,7 +4439,7 @@ impl Sidebar {
                             cx.stop_propagation();
                             this.toggle_task_pin(&pin_task_id, cx);
                         }))
-                        .child(icon("pin", px(13.), theme::accent())),
+                        .child(icon("pin", px(13.), theme::accent_ink_strong())),
                 )
             })
             .when(
@@ -4713,7 +4715,7 @@ fn activity_indicator(spinner_id: &SharedString, activity: SessionActivity) -> A
             icon("message-square", px(13.), theme::status_warning()).into_any_element()
         }))
         .child(layer("failed", SessionActivity::Failed, || {
-            icon("circle-alert", px(13.), theme::status_error()).into_any_element()
+            icon("circle-alert", px(13.), theme::sidebar_failed()).into_any_element()
         }))
         .child(layer("completed", SessionActivity::CompletedUnread, || {
             div()
