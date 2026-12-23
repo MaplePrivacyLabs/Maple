@@ -354,6 +354,9 @@ pub enum ApiError {
     #[error("Billing cleanup is unavailable. Cancel your subscription manually, then try deleting your account again. Your account has not been deleted.")]
     BillingCleanupUnavailable,
 
+    #[error("Unable to confirm your plan right now. Please try again.")]
+    BillingPlanCheckUnavailable,
+
     #[error("Upstream provider temporarily unavailable")]
     ServiceUnavailable,
 
@@ -462,6 +465,9 @@ pub enum ApiError {
     #[error("A paid plan is required for remote access")]
     RemotePlanRequired,
 
+    #[error("Upgrade to a paid plan to create API keys")]
+    ApiKeyPaidPlanRequired,
+
     #[error("Verify your email before using this feature")]
     EmailVerificationRequired,
 
@@ -501,6 +507,7 @@ impl IntoResponse for ApiError {
             ApiError::InternalServerError => StatusCode::INTERNAL_SERVER_ERROR,
             ApiError::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::BillingCleanupUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::BillingPlanCheckUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::ImageDescriptionUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::InferenceCapacity { status, .. } => *status,
             ApiError::InferenceRateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
@@ -532,9 +539,9 @@ impl IntoResponse for ApiError {
             ApiError::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             ApiError::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
             ApiError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
-            ApiError::RemotePlanRequired | ApiError::InternalAccountRequired => {
-                StatusCode::FORBIDDEN
-            }
+            ApiError::RemotePlanRequired
+            | ApiError::ApiKeyPaidPlanRequired
+            | ApiError::InternalAccountRequired => StatusCode::FORBIDDEN,
             ApiError::EmailVerificationRequired => StatusCode::FORBIDDEN,
         };
         // Preserve the legacy flat fields while making these application
@@ -570,6 +577,8 @@ impl IntoResponse for ApiError {
         };
         let error_code = match &self {
             ApiError::BillingCleanupUnavailable => Some("billing_account_deletion_failed"),
+            ApiError::BillingPlanCheckUnavailable => Some("billing_plan_check_unavailable"),
+            ApiError::ApiKeyPaidPlanRequired => Some("paid_plan_required"),
             ApiError::AccessTokenExpired => Some(ACCESS_TOKEN_EXPIRED_ERROR_CODE),
             ApiError::ImageDescriptionUnavailable => Some(IMAGE_DESCRIPTION_UNAVAILABLE_ERROR_CODE),
             ApiError::InferenceCapacity { .. } => Some(INFERENCE_CAPACITY_ERROR_CODE),

@@ -1219,6 +1219,24 @@ pub async fn confirm_account_deletion(
 
 // API Key Management Handlers
 
+async fn require_api_key_paid_plan(data: &AppState, user_id: Uuid) -> Result<(), ApiError> {
+    let billing = data
+        .billing_client
+        .as_ref()
+        .ok_or(ApiError::BillingPlanCheckUnavailable)?;
+    // Plan identity only — never pass `api=true` so prepaid balances do not qualify.
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        billing.is_user_paid(user_id),
+    )
+    .await
+    {
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => Err(ApiError::ApiKeyPaidPlanRequired),
+        Ok(Err(_)) | Err(_) => Err(ApiError::BillingPlanCheckUnavailable),
+    }
+}
+
 pub async fn create_api_key(
     State(data): State<Arc<AppState>>,
     Extension(user): Extension<User>,
@@ -1236,6 +1254,7 @@ pub async fn create_api_key(
     }
 
     data.rate_limits.api_key_create.check(user.uuid)?;
+    require_api_key_paid_plan(&data, user.uuid).await?;
 
     // Use the name directly (validation ensures no leading/trailing whitespace)
     let name = request.name.clone();

@@ -38,6 +38,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, RwLock};
 use uuid::Uuid;
 
+mod api_key_creation;
 mod hosted_auth;
 mod hosted_platform;
 mod remote_access;
