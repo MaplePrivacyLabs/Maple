@@ -44,6 +44,7 @@ async fn account(state: &AppState, project: &OrgProject, email: Option<String>) 
             name: None,
             password: password.into(),
             client_id: project.client_id,
+            turnstile_token: None,
         })
         .await
         .unwrap();

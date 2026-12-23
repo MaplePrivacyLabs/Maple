@@ -42,6 +42,7 @@ mod api_key_creation;
 mod hosted_auth;
 mod hosted_platform;
 mod remote_access;
+mod turnstile_register;
 
 fn test_credential(label: &str) -> &'static str {
     Box::leak(format!("aead-test-credential-{label}").into_boxed_str())
@@ -186,6 +187,7 @@ async fn db_password_registration_creates_initial_seed_wrap_and_login_works() {
             email: Some(email.clone()),
             password: password.to_string(),
             client_id: project.client_id,
+            turnstile_token: None,
         })
         .await
         .expect("registration should create user and initial seed wrap");

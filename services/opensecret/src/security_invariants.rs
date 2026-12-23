@@ -75,9 +75,11 @@ const REDACTED_DEBUG_TYPES: &[&str] = &[
     "RecoveryCode",
     "RecoveryCodeResponse",
     "RefreshRequest",
+    "RegisterCredentials",
     "RotateRecoveryRequest",
     "SharedSecret",
     "ThirdPartyTokenResponse",
+    "TurnstileVerifier",
     "X25519MlKem768ClientState",
 ];
 

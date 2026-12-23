@@ -139,6 +139,7 @@ mod sqs;
 mod tokens;
 #[allow(dead_code)] // Includes client-side vector helpers shared with the SDK implementation.
 mod transport_v2;
+mod turnstile;
 mod web;
 
 #[cfg(test)]
@@ -169,6 +170,8 @@ const KAGI_API_KEY_NAME: &str = "kagi_api_key";
 const EXA_API_KEY_NAME: &str = "exa_api_key";
 const OS_FLAGS_API_KEY_NAME: &str = "os_flags_api_key";
 const OS_FLAGS_BASE_URL_NAME: &str = "os_flags_base_url";
+const TURNSTILE_SECRET_KEY_NAME: &str = "turnstile_secret_key";
+const TURNSTILE_MODE_NAME: &str = "turnstile_mode";
 const BILLING_ACCESS_TIMEOUT_SECS: u64 = 5;
 
 pub(crate) const ERROR_CONTRACT_HEADER: &str = "x-opensecret-error-contract";
@@ -179,6 +182,8 @@ const SESSION_NOT_FOUND_ERROR_CODE: &str = "session_not_found";
 const ACCESS_TOKEN_EXPIRED_ERROR_CODE: &str = "access_token_expired";
 const IMAGE_DESCRIPTION_UNAVAILABLE_ERROR_CODE: &str = "image_description_unavailable";
 pub(crate) const INFERENCE_CAPACITY_ERROR_CODE: &str = "inference_capacity";
+const SIGNUP_VERIFICATION_FAILED_ERROR_CODE: &str = "signup_verification_failed";
+const SIGNUP_VERIFICATION_UNAVAILABLE_ERROR_CODE: &str = "signup_verification_unavailable";
 const CLIENT_REPLAY_SAFE: &str = "safe";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -312,6 +317,23 @@ enum CreateUserSeedWrapTransactionError {
     EmailVerification(#[from] EmailVerificationError),
     #[error("Application error: {0}")]
     App(#[from] Error),
+}
+
+// Email uniqueness has had three names across the migrations: `users_email_key`
+// (the original column constraint), `users_email_unique` (the guest-user partial
+// index) and `users_email_project_unique` (the per-project index used today).
+// Matching all three keeps this right on a database at any of those versions.
+fn is_user_email_unique_violation(err: &UserError) -> bool {
+    matches!(
+        err,
+        UserError::DatabaseError(diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::UniqueViolation,
+            info,
+        )) if matches!(
+            info.constraint_name(),
+            Some("users_email_project_unique" | "users_email_unique" | "users_email_key")
+        )
+    )
 }
 
 impl From<CreateUserSeedWrapTransactionError> for Error {
@@ -471,6 +493,12 @@ pub enum ApiError {
     #[error("Verify your email before using this feature")]
     EmailVerificationRequired,
 
+    #[error("Signup verification failed")]
+    SignupVerificationFailed,
+
+    #[error("Signup verification unavailable")]
+    SignupVerificationUnavailable,
+
     #[error(
         "Password must be at least {} characters",
         web::password_policy::MIN_PASSWORD_CHARS
@@ -543,6 +571,8 @@ impl IntoResponse for ApiError {
             | ApiError::ApiKeyPaidPlanRequired
             | ApiError::InternalAccountRequired => StatusCode::FORBIDDEN,
             ApiError::EmailVerificationRequired => StatusCode::FORBIDDEN,
+            ApiError::SignupVerificationFailed => StatusCode::FORBIDDEN,
+            ApiError::SignupVerificationUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         };
         // Preserve the legacy flat fields while making these application
         // rejections readable by independently versioned OpenAI clients.
@@ -584,6 +614,10 @@ impl IntoResponse for ApiError {
             ApiError::InferenceCapacity { .. } => Some(INFERENCE_CAPACITY_ERROR_CODE),
             ApiError::RateLimited { .. } => Some("rate_limit_exceeded"),
             ApiError::EmailVerificationRequired => Some("email_verification_required"),
+            ApiError::SignupVerificationFailed => Some(SIGNUP_VERIFICATION_FAILED_ERROR_CODE),
+            ApiError::SignupVerificationUnavailable => {
+                Some(SIGNUP_VERIFICATION_UNAVAILABLE_ERROR_CODE)
+            }
             ApiError::InferenceProvider(error) => Some(error.code()),
             ApiError::SystemOneRequest(error) => Some(error.code()),
             ApiError::Transcription(error) => Some(error.code()),
@@ -861,6 +895,24 @@ mod api_error_contract_tests {
     }
 
     #[tokio::test]
+    async fn signup_verification_errors_carry_expected_status_message_and_code() {
+        assert_error_response(
+            ApiError::SignupVerificationFailed,
+            StatusCode::FORBIDDEN,
+            br#"{"status":403,"message":"Signup verification failed"}"#,
+            Some(SIGNUP_VERIFICATION_FAILED_ERROR_CODE),
+        )
+        .await;
+        assert_error_response(
+            ApiError::SignupVerificationUnavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            br#"{"status":503,"message":"Signup verification unavailable"}"#,
+            Some(SIGNUP_VERIFICATION_UNAVAILABLE_ERROR_CODE),
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn generic_service_unavailable_remains_uncoded() {
         assert_error_response(
             ApiError::ServiceUnavailable,
@@ -1108,6 +1160,7 @@ pub struct AppState {
     kagi_client: Option<Arc<crate::kagi::KagiClient>>,
     exa_client: Option<Arc<crate::exa::ExaClient>>,
     remote_relay_token: Option<zeroize::Zeroizing<String>>,
+    turnstile: turnstile::TurnstileCheck,
 }
 
 #[derive(Clone, Default)]
@@ -1239,6 +1292,7 @@ pub struct AppStateBuilder {
     kagi_api_key: Option<String>,
     exa_api_key: Option<String>,
     remote_relay_token: Option<zeroize::Zeroizing<String>>,
+    turnstile: Option<turnstile::TurnstileCheck>,
 }
 
 impl AppStateBuilder {
@@ -1248,6 +1302,11 @@ impl AppStateBuilder {
     }
     pub fn remote_relay_token(mut self, token: Option<zeroize::Zeroizing<String>>) -> Self {
         self.remote_relay_token = token;
+        self
+    }
+
+    pub(crate) fn turnstile(mut self, turnstile: turnstile::TurnstileCheck) -> Self {
+        self.turnstile = Some(turnstile);
         self
     }
     pub fn app_mode(mut self, app_mode: AppMode) -> Self {
@@ -1601,6 +1660,9 @@ impl AppStateBuilder {
             kagi_client,
             exa_client,
             remote_relay_token: self.remote_relay_token,
+            turnstile: self
+                .turnstile
+                .unwrap_or_else(turnstile::TurnstileCheck::off),
         })
     }
 }
@@ -1930,6 +1992,7 @@ impl AppState {
         decrypted_password_verifier: &str,
         plaintext_seed: &[u8],
     ) -> Result<User, Error> {
+        let has_email = new_user.email.is_some();
         let conn = &mut self
             .db
             .get_pool()
@@ -1937,7 +2000,13 @@ impl AppState {
             .map_err(|_| Error::DatabaseError(DBError::ConnectionError))?;
 
         conn.transaction::<_, CreateUserSeedWrapTransactionError, _>(|conn| {
-            let user = new_user.insert(conn)?;
+            let user = new_user.insert(conn).map_err(|err| {
+                if has_email && is_user_email_unique_violation(&err) {
+                    CreateUserSeedWrapTransactionError::App(Error::UserAlreadyExists)
+                } else {
+                    CreateUserSeedWrapTransactionError::User(err)
+                }
+            })?;
             let new_wrapping = self.new_password_seed_wrapping_for_user(
                 &user,
                 decrypted_password_verifier,
@@ -4014,6 +4083,87 @@ async fn retrieve_exa_api_key(
     }
 }
 
+async fn retrieve_optional_enclave_secret(
+    key_name: &str,
+    aws_credential_manager: Arc<tokio::sync::RwLock<Option<AwsCredentialManager>>>,
+    db: Arc<dyn DBConnection + Send + Sync>,
+) -> Result<Option<String>, Error> {
+    let creds = aws_credential_manager
+        .read()
+        .await
+        .clone()
+        .ok_or(Error::SecretParsingError)?
+        .get_credentials()
+        .await
+        .ok_or(Error::SecretParsingError)?;
+
+    let existing_key = db.get_enclave_secret_by_key(key_name)?;
+
+    if let Some(ref encrypted_key) = existing_key {
+        let base64_encrypted_key = general_purpose::STANDARD.encode(&encrypted_key.value);
+
+        let decrypted_bytes = decrypt_with_kms(
+            &creds.region,
+            &creds.access_key_id,
+            &creds.secret_access_key,
+            &creds.token,
+            &base64_encrypted_key,
+        )
+        .map_err(|e| Error::EncryptionError(e.to_string()))?;
+
+        String::from_utf8(decrypted_bytes)
+            .map_err(|e| Error::EncryptionError(format!("Failed to decode UTF-8: {}", e)))
+            .map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+async fn load_turnstile_check(
+    app_mode: &AppMode,
+    aws_credential_manager: Arc<tokio::sync::RwLock<Option<AwsCredentialManager>>>,
+    db: Arc<dyn DBConnection + Send + Sync>,
+) -> turnstile::TurnstileCheck {
+    let policy = hosted::turnstile_policy(app_mode);
+    let options = turnstile::TurnstileClientOptions::default();
+
+    if *app_mode == AppMode::Local {
+        return turnstile::TurnstileCheck::from_settings(
+            env::var(turnstile::LOCAL_ENV_SETTINGS.mode).ok(),
+            env::var(turnstile::LOCAL_ENV_SETTINGS.secret).ok(),
+            turnstile::LOCAL_ENV_SETTINGS,
+            policy,
+            options,
+        );
+    }
+
+    let raw_mode = retrieve_optional_enclave_secret(
+        TURNSTILE_MODE_NAME,
+        aws_credential_manager.clone(),
+        db.clone(),
+    )
+    .await
+    .map_err(|_| ());
+
+    let raw_secret = match &raw_mode {
+        Ok(Some(mode)) if !mode.trim().is_empty() && !mode.trim().eq_ignore_ascii_case("off") => {
+            retrieve_optional_enclave_secret(TURNSTILE_SECRET_KEY_NAME, aws_credential_manager, db)
+                .await
+                .map(|value| value.map(zeroize::Zeroizing::new))
+                .map_err(|_| ())
+        }
+        _ => Ok(None),
+    };
+
+    turnstile::TurnstileCheck::from_loaded_settings(
+        raw_mode,
+        raw_secret,
+        turnstile::ENCLAVE_SETTINGS,
+        policy,
+        options,
+    )
+}
+
 /// The application routers. They are reachable only inside a Transport V2
 /// envelope: every route parses a body the gateway already decrypted and
 /// authenticates with the credential the envelope carried.
@@ -4406,6 +4556,8 @@ async fn main() -> Result<(), Error> {
     let remote_relay_token =
         web::remote::relay::load_token(&app_mode, aws_credential_manager.clone(), db.clone())
             .await?;
+    let turnstile =
+        load_turnstile_check(&app_mode, aws_credential_manager.clone(), db.clone()).await;
     let mut app_state = AppStateBuilder::default()
         .rate_limits(web::rate_limit::RateLimits::from_env().map_err(Error::BuilderError)?)
         .app_mode(app_mode.clone())
@@ -4426,6 +4578,7 @@ async fn main() -> Result<(), Error> {
         .kagi_api_key(kagi_api_key)
         .exa_api_key(exa_api_key)
         .remote_relay_token(remote_relay_token)
+        .turnstile(turnstile)
         .build()
         .await?;
     tracing::info!("App state created, app_mode: {:?}", app_mode);

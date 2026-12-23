@@ -84,6 +84,7 @@ async fn db_existing_jwt_and_api_key_require_email_verification_for_inference() 
             email: Some(email.clone()),
             password: password.to_string(),
             client_id: project.client_id,
+            turnstile_token: None,
         })
         .await
         .expect("test password account should register");
