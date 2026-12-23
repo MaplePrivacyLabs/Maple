@@ -99,20 +99,31 @@ export type {
   RevokeOtherSessionsResponse
 } from "./api";
 
-// Export passkey sign-in and enrollment
+// Export passkey sign-in, enrollment and management
 export {
   loginV2,
   finishPasskeyLogin,
   startPasskeyRegistration,
   finishPasskeyRegistration,
+  startPasskeyStepUp,
+  finishPasskeyStepUp,
+  listPasskeys,
+  renamePasskey,
+  deletePasskey,
   isPasskey2faRequiredError,
   PASSKEY_2FA_REQUIRED_CODE
 } from "./api";
 export type {
   LoginV2Response,
   PasskeyRegistrationStart,
+  PasskeyRegistrationStepUp,
   PasskeyRegistrationResult,
-  PasskeyMetadata
+  PasskeyMetadata,
+  PasskeyListResponse,
+  PasskeyStepUpAction,
+  PasskeyStepUpStart,
+  PasskeyStepUpResult,
+  PasskeyDeleteResult
 } from "./api";
 export {
   decodePasskeyCreationOptions,

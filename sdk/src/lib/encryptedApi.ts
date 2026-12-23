@@ -15,7 +15,10 @@ import {
 } from "./transportV2/authRuntime";
 import { utf8, type TransportV2Credential, type TransportV2Header } from "./transportV2/protocol";
 import {
+  PASSKEY_STEP_UP_REGISTER_MIN_SESSION_REMAINING_MS,
   TransportV2PasskeyRestartRequired,
+  isPasskeyFinishTarget,
+  isPasskeyStartTarget,
   transportV2LogicalTarget,
   transportV2Runtime,
   type TransportV2OAuthProvider,
@@ -144,6 +147,40 @@ function oauthCallback(
   return { provider, state };
 }
 
+function passkeyMinSessionRemainingMs(target: string, data: unknown): number | undefined {
+  const path = target.split("?", 1)[0];
+  if (typeof data !== "object" || data === null || Array.isArray(data)) {
+    return undefined;
+  }
+  const record = data as Record<string, unknown>;
+  if (path === "/protected/passkeys/step-up/start" && record.action === "register_passkey") {
+    return PASSKEY_STEP_UP_REGISTER_MIN_SESSION_REMAINING_MS;
+  }
+  if (path === "/protected/passkeys/register/start" && typeof record.step_up_token === "string") {
+    // The step-up grant is bound to the current transport session; replacing
+    // it here would invalidate the grant. Step-up already budgeted both prompts.
+    return 0;
+  }
+  return undefined;
+}
+
+function passkeyFinishChallengeId(target: string, data: unknown): string | undefined {
+  if (!isPasskeyFinishTarget(target)) return undefined;
+  if (typeof data !== "object" || data === null || Array.isArray(data)) return undefined;
+  const challengeId = (data as Record<string, unknown>).challenge_id;
+  return typeof challengeId === "string" && challengeId.length > 0 ? challengeId : undefined;
+}
+
+function passkeyStartChallengeId(target: string, value: unknown): string | undefined {
+  const path = target.split("?", 1)[0];
+  if (!isPasskeyStartTarget(path)) return undefined;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  if (path === "/login/v2" && record.status !== "passkey_required") return undefined;
+  const challengeId = record.challenge_id;
+  return typeof challengeId === "string" && challengeId.length > 0 ? challengeId : undefined;
+}
+
 function logicalHeaders(body: Uint8Array | undefined): TransportV2Header[] | undefined {
   return body === undefined ? undefined : [{ name: "content-type", value: "application/json" }];
 }
@@ -243,6 +280,8 @@ async function performTransportV2Call<T, U>(
       apiUrl: resolved.apiUrl,
       pcrConfig: resolved.pcrConfig,
       beforeSend: authority ? () => authority.assertCurrent() : undefined,
+      minSessionRemainingMs: passkeyMinSessionRemainingMs(resolved.target, data),
+      passkeyChallengeId: passkeyFinishChallengeId(resolved.target, data),
       oauthCallback: oauthCallback(resolved.target, data),
       request: {
         credential,
@@ -311,6 +350,10 @@ async function performTransportV2Call<T, U>(
         hasData: false,
         error: "Failed to parse the authenticated response"
       };
+    }
+    const challengeId = passkeyStartChallengeId(resolved.target, value);
+    if (challengeId) {
+      exchange.rememberPasskeyCeremony?.(challengeId);
     }
     const provider = oauthProvider(resolved.target);
     if (
@@ -401,6 +444,15 @@ async function performAuthenticatedApiCall<T, U>(
     }
   };
   assertAccount();
+  if (isPasskeyFinishTarget(resolved.target)) {
+    // Verify the starting transport is still live before auth.authority can
+    // refresh an expiring access token and open a replacement transport.
+    dependencies.runtime.assertPasskeyFinishSession(
+      resolved.apiUrl,
+      resolved.pcrConfig,
+      passkeyFinishChallengeId(resolved.target, data)
+    );
+  }
   const authority =
     resolved.clientApp !== undefined
       ? await dependencies.auth.authority(
@@ -613,6 +665,13 @@ export async function encryptedApiCallWithDependencies<T, U>(
   dependencies: EncryptedApiDependencies
 ): Promise<U> {
   const resolved = endpoint(url, dependencies);
+  if (isPasskeyFinishTarget(resolved.target)) {
+    dependencies.runtime.assertPasskeyFinishSession(
+      resolved.apiUrl,
+      resolved.pcrConfig,
+      passkeyFinishChallengeId(resolved.target, data)
+    );
+  }
   let credential: TransportV2Credential | undefined;
   let authority: TransportV2Authority | undefined;
   if (accessToken !== undefined) {

@@ -10,6 +10,7 @@ import { Pcr0ValidationError, snapshotPcrConfig, type PcrConfig } from "./pcr";
 import { AttestationClockSkewError } from "./attestationClock";
 import {
   clearLegacyTransportV1Credentials,
+  clearTransportV2CredentialsIfCurrent,
   installTransportV2Credentials,
   readTransportV2Credentials,
   snapshotTransportV2Auth,
@@ -91,7 +92,7 @@ type RefreshResponse = {
 };
 
 type CredentialUpdateResponse = {
-  message: string;
+  message?: string;
   access_token?: string;
   refresh_token?: string;
 };
@@ -336,6 +337,8 @@ export async function confirmPasswordReset(
 
 export type PasswordResetOptions = {
   recovery_enrolled: boolean;
+  /** True when the account has at least one passkey enrolled. */
+  passkeys_enrolled: boolean;
   destructive_reset_available: boolean;
 };
 
@@ -343,17 +346,26 @@ export type PasswordResetOptions = {
  * How a V2 password reset completes.
  *
  * - `preserve` opens the enrolled seed with the account's recovery code and
- *   keeps all encrypted data.
+ *   keeps all encrypted data. If the account has passkeys enrolled, they are
+ *   kept as well but no session is issued: the user signs in again with a
+ *   passkey (`passkey_login_required` is set on the response).
+ * - `recover_passkeys` is like `preserve`, but additionally removes the
+ *   enrolled passkeys, leaving a plain password account. No session is issued.
  * - `destructive` replaces the seed and loses all encrypted data; the caller
  *   must acknowledge that explicitly.
  */
 export type PasswordResetCompletion =
-  { mode: "preserve"; recoveryCode: string } | { mode: "destructive"; acknowledgeDataLoss: true };
+  | { mode: "preserve"; recoveryCode: string }
+  | { mode: "recover_passkeys"; recoveryCode: string }
+  | { mode: "destructive"; acknowledgeDataLoss: true };
 
 export type CompletePasswordResetResponse = {
   message: string;
-  access_token: string;
-  refresh_token: string;
+  /** Absent when the reset kept a passkey-protected account, or discarded its passkeys. */
+  access_token?: string;
+  refresh_token?: string;
+  /** True when the account kept its passkeys and must sign in with one again. */
+  passkey_login_required?: boolean;
 };
 
 type PasswordResetProof = {
@@ -364,7 +376,9 @@ type PasswordResetProof = {
 };
 
 type PasswordResetCompletionWire =
-  { preserve: { recovery_code: string } } | { destructive: { acknowledge_data_loss: boolean } };
+  | { preserve: { recovery_code: string } }
+  | { recover_passkeys: { recovery_code: string } }
+  | { destructive: { acknowledge_data_loss: boolean } };
 
 async function passwordResetCompletionWire(
   completion: PasswordResetCompletion
@@ -372,10 +386,18 @@ async function passwordResetCompletionWire(
   switch (completion.mode) {
     case "preserve":
       return { preserve: { recovery_code: await validateRecoveryCode(completion.recoveryCode) } };
+    case "recover_passkeys":
+      return {
+        recover_passkeys: { recovery_code: await validateRecoveryCode(completion.recoveryCode) }
+      };
     case "destructive":
       return { destructive: { acknowledge_data_loss: completion.acknowledgeDataLoss } };
   }
 }
+
+type PasswordResetOptionsWire = Omit<PasswordResetOptions, "passkeys_enrolled"> & {
+  passkeys_enrolled?: boolean;
+};
 
 /**
  * Reports which completions a pending password reset supports.
@@ -398,17 +420,30 @@ export async function fetchPasswordResetOptions(
       client_id
     }
   };
-  return encryptedApiCall<typeof optionsData, PasswordResetOptions>(
+  const response = await encryptedApiCall<typeof optionsData, PasswordResetOptionsWire>(
     `${apiUrl}/password-reset/v2/options`,
     "POST",
     optionsData,
     undefined,
     "Failed to fetch password reset options"
   );
+  // Servers predating passkey 2FA omit `passkeys_enrolled`.
+  return {
+    ...response,
+    passkeys_enrolled: response.passkeys_enrolled ?? false
+  };
 }
 
 /**
- * Completes a password reset and signs the user in with the new password.
+ * Completes a password reset. Signs the user in with the new password when the
+ * reset yields a password-only account; a reset of a passkey-protected
+ * account (`preserve` with passkeys enrolled, or `recover_passkeys`) issues no
+ * tokens and the user must sign in again afterwards.
+ *
+ * The server revokes every session for the reset account. When no tokens are
+ * returned, this function clears the local credentials for the previously
+ * signed-in account so the caller returns to a signed-out state. Password-only
+ * resets install fresh tokens instead.
  *
  * A preserving completion with a wrong recovery code consumes the reset
  * request, so the user must request a new reset email before trying again.
@@ -450,13 +485,17 @@ export async function completePasswordReset(
     undefined,
     "Failed to complete password reset"
   );
-  installTransportV2Credentials(
-    targetApiUrl,
-    "user",
-    response.access_token,
-    response.refresh_token,
-    expected
-  );
+  if (response.access_token || response.refresh_token) {
+    installCredentialUpdate(response, expected, targetApiUrl);
+  } else if (expected.principalId !== null) {
+    // A tokenless reset revoked every session on the server; clear the local
+    // session if the same account is still stored, without clobbering a
+    // concurrent sign-in by another user.
+    const current = snapshotTransportV2Auth(targetApiUrl, "user");
+    if (current.principalId === expected.principalId) {
+      clearTransportV2CredentialsIfCurrent(current);
+    }
+  }
   return response;
 }
 
@@ -490,18 +529,38 @@ export async function fetchRecoveryCodeStatus(
 }
 
 /**
- * Enrolls a recovery code that can preserve encrypted data across a password
- * reset. Only email-and-password accounts can enroll.
+ * Builds the body for credential-change endpoints. A passkey step-up token
+ * authorizes the change without a password (2FA accounts); otherwise the
+ * current password is required.
+ */
+function credentialChangeBody(
+  currentPassword: string | undefined,
+  stepUpToken: string | undefined
+): { current_password?: string; step_up_token?: string } {
+  if (currentPassword === undefined && stepUpToken === undefined) {
+    throw new Error("A current password or a passkey step-up token is required");
+  }
+  return {
+    ...(currentPassword !== undefined ? { current_password: currentPassword } : {}),
+    ...(stepUpToken !== undefined ? { step_up_token: stepUpToken } : {})
+  };
+}
+
+/**
+ * Enrolls a recovery code for the signed-in user.
  *
- * @param currentPassword - The user's current password, required as a step-up
+ * @param currentPassword - The user's current password; pass `undefined` together with `stepUpToken` for a passkey two-factor account.
+ * @param expectedUserId - Fail before sending when the signed-in account changed
+ * @param stepUpToken - Single-use token from `finishPasskeyStepUp("recovery_enroll", ...)`
  * @returns The new recovery code, which the server returns only once
  * @throws An error with status 409 when a recovery code is already enrolled
  */
 export async function enrollRecoveryCode(
-  currentPassword: string,
-  expectedUserId?: string
+  currentPassword: string | undefined,
+  expectedUserId?: string,
+  stepUpToken?: string
 ): Promise<RecoveryCodeResponse> {
-  const enrollData = { current_password: currentPassword };
+  const enrollData = credentialChangeBody(currentPassword, stepUpToken);
   return authenticatedApiCall<typeof enrollData, RecoveryCodeResponse>(
     `${apiUrl}/protected/recovery-code/enroll`,
     "POST",
@@ -514,14 +573,17 @@ export async function enrollRecoveryCode(
 /**
  * Replaces the enrolled recovery code. The previous code stops working.
  *
- * @param currentPassword - The user's current password, required as a step-up
+ * @param currentPassword - The user's current password; pass `undefined` together with `stepUpToken` for a passkey two-factor account.
+ * @param expectedUserId - Fail before sending when the signed-in account changed
+ * @param stepUpToken - Single-use token from `finishPasskeyStepUp("recovery_rotate", ...)`
  * @returns The replacement recovery code, which the server returns only once
  */
 export async function rotateRecoveryCode(
-  currentPassword: string,
-  expectedUserId?: string
+  currentPassword: string | undefined,
+  expectedUserId?: string,
+  stepUpToken?: string
 ): Promise<RecoveryCodeResponse> {
-  const rotateData = { current_password: currentPassword };
+  const rotateData = credentialChangeBody(currentPassword, stepUpToken);
   return authenticatedApiCall<typeof rotateData, RecoveryCodeResponse>(
     `${apiUrl}/protected/recovery-code/rotate`,
     "POST",
@@ -535,13 +597,16 @@ export async function rotateRecoveryCode(
  * Removes the enrolled recovery code. Later password resets are destructive.
  * Succeeds when no code is enrolled.
  *
- * @param currentPassword - The user's current password, required as a step-up
+ * @param currentPassword - The user's current password; pass `undefined` together with `stepUpToken` for a passkey two-factor account.
+ * @param expectedUserId - Fail before sending when the signed-in account changed
+ * @param stepUpToken - Single-use token from `finishPasskeyStepUp("recovery_disable", ...)`
  */
 export async function disableRecoveryCode(
-  currentPassword: string,
-  expectedUserId?: string
+  currentPassword: string | undefined,
+  expectedUserId?: string,
+  stepUpToken?: string
 ): Promise<void> {
-  const disableData = { current_password: currentPassword };
+  const disableData = credentialChangeBody(currentPassword, stepUpToken);
   await authenticatedApiCall<typeof disableData, { message: string }>(
     `${apiUrl}/protected/recovery-code`,
     "DELETE",
@@ -551,11 +616,22 @@ export async function disableRecoveryCode(
   );
 }
 
-export async function changePassword(currentPassword: string, newPassword: string): Promise<void> {
+/**
+ * Changes the signed-in account's password.
+ *
+ * Pass `undefined` for `currentPassword` together with a single-use
+ * `stepUpToken` from `finishPasskeyStepUp("change_password", ...)` for a
+ * passkey two-factor account; the password is then not required.
+ */
+export async function changePassword(
+  currentPassword: string | undefined,
+  newPassword: string,
+  stepUpToken?: string
+): Promise<void> {
   const targetApiUrl = apiUrl;
   const pcrConfig = snapshotPcrConfig(apiPcrConfig);
   const changePasswordData = {
-    current_password: currentPassword,
+    ...credentialChangeBody(currentPassword, stepUpToken),
     new_password: newPassword
   };
   const result = await authenticatedApiCallWithAuthority<
@@ -649,22 +725,54 @@ export type PasskeyMetadata = {
 export type PasskeyRegistrationResult = {
   passkey: PasskeyMetadata;
   user_verified: boolean;
-  access_token: string;
-  refresh_token: string;
+  /** Present only when enrolling the first passkey, which rotates every session. */
+  access_token?: string;
+  refresh_token?: string;
 };
 
-/** Starts enrolling the account's first passkey; the password confirms the signed-in user. */
-export async function startPasskeyRegistration(
+/** Options for enrolling an additional passkey on a passkey two-factor account. */
+export type PasskeyRegistrationStepUp = {
+  /** Single-use token from `finishPasskeyStepUp("register_passkey", ...)`. */
+  step_up_token: string;
+  label: string;
+};
+
+/**
+ * Starts enrolling a passkey.
+ *
+ * - First passkey: `startPasskeyRegistration(currentPassword, label)`; the
+ *   password confirms the signed-in user.
+ * - Additional passkeys on a two-factor account:
+ *   `startPasskeyRegistration({ step_up_token, label })`; the enrollment is
+ *   authorized by a completed step-up ceremony instead of the password.
+ */
+export function startPasskeyRegistration(
   currentPassword: string,
   label: string
+): Promise<PasskeyRegistrationStart>;
+export function startPasskeyRegistration(
+  options: PasskeyRegistrationStepUp
+): Promise<PasskeyRegistrationStart>;
+export async function startPasskeyRegistration(
+  currentPasswordOrOptions: string | PasskeyRegistrationStepUp,
+  label?: string
 ): Promise<PasskeyRegistrationStart> {
-  return authenticatedApiCall<
-    { current_password: string; label: string },
-    PasskeyRegistrationStart
-  >(
+  let body: { current_password: string; label: string } | PasskeyRegistrationStepUp;
+  if (typeof currentPasswordOrOptions === "string") {
+    if (label === undefined) {
+      throw new Error("A passkey label is required");
+    }
+    body = { current_password: currentPasswordOrOptions, label };
+  } else {
+    body = {
+      step_up_token: currentPasswordOrOptions.step_up_token,
+      label: currentPasswordOrOptions.label
+    };
+  }
+  return authenticatedApiCall<typeof body, PasskeyRegistrationStart>(
     `${apiUrl}/protected/passkeys/register/start`,
     "POST",
-    { current_password: currentPassword, label },
+    body,
     "Failed to start passkey registration"
   );
 }
@@ -689,14 +797,146 @@ export async function finishPasskeyRegistration(
     "Failed to finish passkey registration",
     { apiUrl: targetApiUrl, pcrConfig, kind: "user" }
   );
-  installTransportV2Credentials(
-    result.apiUrl,
-    "user",
-    result.data.access_token,
-    result.data.refresh_token,
-    result.authority.snapshot
-  );
+  // The first enrollment returns fresh credentials (all other sessions are
+  // revoked); additional enrollments keep the current session.
+  installCredentialUpdate(result.data, result.authority.snapshot, result.apiUrl);
   return result.data;
+}
+
+export type PasskeyStepUpAction =
+  | "register_passkey"
+  | "delete_passkey"
+  | "change_password"
+  | "recovery_enroll"
+  | "recovery_rotate"
+  | "recovery_disable";
+
+export type PasskeyStepUpStart = {
+  challenge_id: string;
+  public_key_options: PasskeyRequestOptionsJSON;
+};
+
+export type PasskeyStepUpResult = {
+  /** Single-use grant scoped to `action`; expires after `expires_in_seconds`. */
+  step_up_token: string;
+  action: PasskeyStepUpAction;
+  passkey_id: string;
+  expires_in_seconds: number;
+};
+
+/**
+ * Starts a step-up ceremony for a sensitive action on a passkey two-factor
+ * account. The password confirms the signed-in user; the returned challenge
+ * is bound to this transport session and to `action`.
+ *
+ * The action is fixed when the ceremony starts and cannot be changed at the
+ * finish step.
+ */
+export async function startPasskeyStepUp(
+  action: PasskeyStepUpAction,
+  currentPassword: string
+): Promise<PasskeyStepUpStart> {
+  return authenticatedApiCall<
+    { action: PasskeyStepUpAction; current_password: string },
+    PasskeyStepUpStart
+  >(
+    `${apiUrl}/protected/passkeys/step-up/start`,
+    "POST",
+    { action, current_password: currentPassword },
+    "Failed to start passkey step-up"
+  );
+}
+
+/**
+ * Finishes a step-up ceremony with the assertion the authenticator produced;
+ * the challenge only resolves on the transport session that issued it. The
+ * result authorizes exactly one call to the matching action endpoint.
+ */
+export async function finishPasskeyStepUp(
+  challengeId: string,
+  credential: PasskeyAssertionCredentialJSON
+): Promise<PasskeyStepUpResult> {
+  return authenticatedApiCall<
+    { challenge_id: string; credential: PasskeyAssertionCredentialJSON },
+    PasskeyStepUpResult
+  >(
+    `${apiUrl}/protected/passkeys/step-up/finish`,
+    "POST",
+    { challenge_id: challengeId, credential },
+    "Failed to finish passkey step-up"
+  );
+}
+
+export type PasskeyListResponse = {
+  passkeys: PasskeyMetadata[];
+};
+
+/** Lists the passkeys enrolled on the signed-in account. */
+export async function listPasskeys(expectedUserId?: string): Promise<PasskeyListResponse> {
+  return authenticatedApiCall<void, PasskeyListResponse>(
+    `${apiUrl}/protected/passkeys`,
+    "GET",
+    undefined,
+    "Failed to list passkeys",
+    expectedUserId
+  );
+}
+
+/** Renames an enrolled passkey. */
+export async function renamePasskey(
+  passkeyId: string,
+  label: string,
+  expectedUserId?: string
+): Promise<PasskeyMetadata> {
+  const result = await authenticatedApiCall<{ label: string }, { passkey: PasskeyMetadata }>(
+    `${apiUrl}/protected/passkeys/${encodeURIComponent(passkeyId)}`,
+    "PATCH",
+    { label },
+    "Failed to rename passkey",
+    expectedUserId
+  );
+  return result.passkey;
+}
+
+export type PasskeyDeleteResult = {
+  deleted_id: string;
+  remaining_passkeys: number;
+  revoked_sessions: number;
+};
+
+type PasskeyDeleteResponse = PasskeyDeleteResult & {
+  /** Present only when the last passkey was removed, re-issuing a password-only session. */
+  access_token?: string;
+  refresh_token?: string;
+};
+
+/**
+ * Deletes a passkey. Deleting the last passkey turns the account back into a
+ * password-only account; the server re-issues credentials for the calling
+ * session, which this function installs. Requires a step-up token from
+ * `finishPasskeyStepUp("delete_passkey", ...)`.
+ */
+export async function deletePasskey(
+  passkeyId: string,
+  stepUpToken: string
+): Promise<PasskeyDeleteResult> {
+  const targetApiUrl = apiUrl;
+  const pcrConfig = snapshotPcrConfig(apiPcrConfig);
+  const result = await authenticatedApiCallWithAuthority<
+    { step_up_token: string },
+    PasskeyDeleteResponse
+  >(
+    `${targetApiUrl}/protected/passkeys/${encodeURIComponent(passkeyId)}`,
+    "DELETE",
+    { step_up_token: stepUpToken },
+    "Failed to delete passkey",
+    { apiUrl: targetApiUrl, pcrConfig, kind: "user" }
+  );
+  // Removing the last passkey revokes passkey sessions and hands out fresh
+  // password-only credentials; keep them. Otherwise nothing is issued.
+  installCredentialUpdate(result.data, result.authority.snapshot, result.apiUrl);
+  const { access_token: _accessToken, refresh_token: _refreshToken, ...deleted } = result.data;
+  return deleted;
 }
 
 export async function initiateGitHubAuth(
@@ -3519,7 +3759,10 @@ export type RevocationReason =
   | "password_changed"
   | "refresh_reuse_detected"
   | "session_limit_evicted"
-  | "account_deleted";
+  | "account_deleted"
+  | "passkey_enrolled"
+  | "passkey_removed"
+  | "passkey_recovered";
 
 export type SessionSummary = {
   session_id: string;
