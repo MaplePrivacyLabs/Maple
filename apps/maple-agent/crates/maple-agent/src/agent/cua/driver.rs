@@ -329,12 +329,10 @@ fn process_driver() -> Result<Arc<CuaDriver>, String> {
 
 fn driver_options(max_session_ttl: u64, max_idle_ttl: u64) -> ConfiguredDriverOptions {
     ConfiguredDriverOptions {
-        claude_code_compatibility: false,
         authorization: RuntimeAuthorizationOptions {
             allowed_modes: vec![SessionPermissionMode::Standard],
             compatibility_mode: SessionPermissionMode::Standard,
             compatibility_capability_manifest_path: None,
-            compatibility_bounded_manifest_path: None,
             unrestricted_acknowledged: false,
             max_session_ttl_seconds: max_session_ttl,
             max_idle_ttl_seconds: max_idle_ttl,
@@ -709,7 +707,6 @@ fn trusted_session_options(public_session: String, lease: Lease) -> TrustedSessi
         ttl_seconds: lease.ttl_seconds,
         idle_ttl_seconds: lease.idle_ttl_seconds,
         capability_manifest_path: None,
-        bounded_manifest_path: None,
     }
 }
 

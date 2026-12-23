@@ -16,7 +16,7 @@ pub(super) const EXTENSION_UUID: &str = "winrects@cua";
 /// The Cua Driver revision these files were copied from, the SDK's pin. Kept
 /// next to them so a stale vendor is visible in a diff rather than only at
 /// run time.
-pub(super) const UPSTREAM_SOURCE_REVISION: &str = "feb50f0db82006a4253d083696acafbe4ed3af5b";
+pub(super) const UPSTREAM_SOURCE_REVISION: &str = "28c5b9f4aa92bc3195cc85cfcfd1ed844c2def6f";
 
 const METADATA_JSON: &str = include_str!("../../../resources/gnome-helper/metadata.json");
 const EXTENSION_JS: &str = include_str!("../../../resources/gnome-helper/extension.js");
