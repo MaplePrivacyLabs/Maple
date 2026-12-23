@@ -352,6 +352,29 @@ pub fn set_preference(preference: Preference) {
     }
 }
 
+/// Serializes tests that change the process-wide theme, and restores Auto
+/// on a dark OS when the test ends, panics included.
+#[cfg(test)]
+pub(crate) struct TestThemeGuard {
+    _lock: parking_lot::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl TestThemeGuard {
+    pub(crate) fn acquire() -> Self {
+        static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        Self { _lock: LOCK.lock() }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestThemeGuard {
+    fn drop(&mut self) {
+        set_preference(Preference::System);
+        resolve(gpui::WindowAppearance::Dark);
+    }
+}
+
 /// Set the preference, update `GlobalTheme`, restyle native window chrome
 /// (traffic lights, native menus, scrollbars), and repaint every window.
 /// `System` hands window appearance control back to the OS.
