@@ -4,7 +4,7 @@ use crate::http_client::{read_body_limited, BodyReadError};
 use crate::log_redaction::JsonErrorSummary;
 #[cfg(test)]
 use crate::models::oauth::NewUserOAuthConnection;
-use crate::models::oauth::UserOAuthConnection;
+use crate::models::oauth::{OAuthProvider, UserOAuthConnection};
 use crate::oauth::{BasicClient, OAuthCodeBinding, OAuthState};
 use crate::transport_v2::account::{AccountAuth, AccountDiagnostic};
 use crate::web::encryption_middleware::{
@@ -152,6 +152,51 @@ pub struct OAuthAuthRequest {
 pub struct OAuthCallbackRequest {
     pub code: String,
     pub state: String,
+    #[serde(default)]
+    pub turnstile_token: Option<String>,
+}
+
+impl std::fmt::Debug for OAuthCallbackRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthCallbackRequest")
+            .field("code", &"[redacted]")
+            .field("state", &"[redacted]")
+            .field("turnstile_token", &"[redacted]")
+            .finish()
+    }
+}
+
+/// How a new account created from an OAuth identity is checked for bots.
+/// Callers say which applies, so "no token" is never mistaken for "exempt".
+#[derive(Clone, Copy)]
+enum OAuthSignupCheck<'a> {
+    /// A web callback: verify the Turnstile token the page sent, if any.
+    Turnstile(Option<&'a str>),
+    /// Native Apple sign-in has no page to run the widget in (D-005).
+    AppleNativeExempt { real_user_status: Option<i32> },
+}
+
+impl OAuthSignupCheck<'_> {
+    fn route(self, provider_name: &str) -> Result<&'static str, ApiError> {
+        match (self, provider_name) {
+            (Self::AppleNativeExempt { .. }, _) => Ok("apple_native"),
+            (Self::Turnstile(_), "github") => Ok("oauth_github"),
+            (Self::Turnstile(_), "google") => Ok("oauth_google"),
+            (Self::Turnstile(_), "apple") => Ok("oauth_apple"),
+            (Self::Turnstile(_), _) => {
+                error!("Unsupported OAuth provider for signup verification");
+                Err(ApiError::InternalServerError)
+            }
+        }
+    }
+}
+
+/// What the lookup found for a verified provider identity.
+enum OAuthAccountLookup {
+    /// The subject is already connected; this is a sign-in.
+    SignedIn(AuthenticatedOAuthUser),
+    /// No account uses the email yet, so the caller may create one.
+    NoAccount { email: String },
 }
 
 #[derive(Serialize)]
@@ -914,6 +959,7 @@ pub async fn oauth_callback(
                 access_token,
                 github_user.name.clone().or(Some(github_user.login.clone())),
                 project.id,
+                OAuthSignupCheck::Turnstile(callback_request.turnstile_token.as_deref()),
             )
             .await?
         }
@@ -943,6 +989,7 @@ pub async fn oauth_callback(
                 access_token,
                 google_user.name.clone(),
                 project.id,
+                OAuthSignupCheck::Turnstile(callback_request.turnstile_token.as_deref()),
             )
             .await?
         }
@@ -1027,6 +1074,7 @@ pub async fn oauth_callback(
                 token_to_store,
                 apple_user.name.clone(),
                 project.id,
+                OAuthSignupCheck::Turnstile(callback_request.turnstile_token.as_deref()),
             )
             .await?
         }
@@ -1316,6 +1364,7 @@ fn oauth_callback_response(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn find_or_create_user_from_oauth(
     app_state: &AppState,
     email: Option<String>,
@@ -1324,6 +1373,7 @@ async fn find_or_create_user_from_oauth(
     access_token: String,
     user_name: Option<String>,
     project_id: i32,
+    signup_check: OAuthSignupCheck<'_>,
 ) -> Result<AuthenticatedOAuthUser, ApiError> {
     let provider = app_state
         .db
@@ -1337,11 +1387,103 @@ async fn find_or_create_user_from_oauth(
             ApiError::InternalServerError
         })?;
 
+    let lookup = || {
+        lookup_oauth_account(
+            app_state,
+            &provider,
+            email.clone(),
+            &provider_user_id,
+            provider_name,
+            &access_token,
+            project_id,
+        )
+    };
+
+    let email = match lookup().await? {
+        OAuthAccountLookup::SignedIn(user) => return Ok(user),
+        OAuthAccountLookup::NoAccount { email } => email,
+    };
+
+    // Only a request that is about to create an account reaches Cloudflare.
+    let route = signup_check.route(provider_name)?;
+    match signup_check {
+        OAuthSignupCheck::Turnstile(token) => {
+            app_state
+                .turnstile
+                .verify_and_enforce(route, token, crate::turnstile::ACTION_OAUTH_CALLBACK)
+                .await?;
+        }
+        OAuthSignupCheck::AppleNativeExempt { real_user_status } => {
+            app_state.turnstile.record_exempt(route, real_user_status);
+        }
+    }
+
+    // Generate private key for new user
+    let user_seed_words = generate_twelve_word_seed(app_state.aws_credential_manager.clone())
+        .await
+        .map_err(|_e| ApiError::InternalServerError)?
+        .to_string();
+
+    // Create new user
+    let new_user =
+        NewUser::new(Some(email), None, project_id).with_name(user_name.unwrap_or_default());
+
+    let encrypted_access_token = if !access_token.is_empty() {
+        encrypt_access_token(app_state, &access_token).await?
+    } else {
+        Vec::new()
+    };
+
+    let user = match app_state.create_user_with_oauth_seed_wrap(
+        new_user,
+        provider.id,
+        provider_name,
+        &provider_user_id,
+        encrypted_access_token,
+        user_seed_words.as_bytes(),
+    ) {
+        Ok(user) => user,
+        // Another request created an account for this email after the lookup
+        // above, which the signup check's network call makes more likely.
+        // Answer the way the lookup would have if it had run second.
+        Err(crate::Error::UserAlreadyExists) => {
+            return match lookup().await? {
+                OAuthAccountLookup::SignedIn(user) => Ok(user),
+                OAuthAccountLookup::NoAccount { .. } => {
+                    error!("OAuth account email conflicted but no account was found");
+                    Err(ApiError::InternalServerError)
+                }
+            };
+        }
+        Err(_) => {
+            error!("Failed to create new OAuth user and seed wrap");
+            return Err(ApiError::InternalServerError);
+        }
+    };
+
+    // Handle new user registration
+    handle_new_user_registration(app_state, &user, false).await?;
+
+    authenticated_oauth_user(app_state, user, provider_name, &provider_user_id)
+}
+
+/// Signs in an existing provider connection, refuses an email that already
+/// belongs to an unlinked account, and otherwise reports that no account
+/// exists. Writes nothing except the existing connection's refreshed token.
+async fn lookup_oauth_account(
+    app_state: &AppState,
+    provider: &OAuthProvider,
+    email: Option<String>,
+    provider_user_id: &str,
+    provider_name: &str,
+    access_token: &str,
+    project_id: i32,
+) -> Result<OAuthAccountLookup, ApiError> {
     if let Some(existing_connection) = app_state
         .db
         .get_project_user_oauth_connection_by_provider_subject(
             provider.id,
-            &provider_user_id,
+            provider_user_id,
             project_id,
         )
         .map_err(|_| {
@@ -1355,8 +1497,9 @@ async fn find_or_create_user_from_oauth(
             return Err(ApiError::Unauthorized);
         }
 
-        update_provider_connection(app_state, &existing_connection, &access_token).await?;
-        return authenticated_oauth_user(app_state, user, provider_name, &provider_user_id);
+        update_provider_connection(app_state, &existing_connection, access_token).await?;
+        return authenticated_oauth_user(app_state, user, provider_name, provider_user_id)
+            .map(OAuthAccountLookup::SignedIn);
     }
 
     let email = email
@@ -1378,49 +1521,12 @@ async fn find_or_create_user_from_oauth(
 
             if existing_connection.is_some() {
                 error!("Existing OAuth connection does not match the verified subject");
-                Err(ApiError::UserExistsNotLinked)
             } else {
                 error!("Existing user has no connection to this provider");
-                Err(ApiError::UserExistsNotLinked)
             }
+            Err(ApiError::UserExistsNotLinked)
         }
-        Err(DBError::UserNotFound) => {
-            // Generate private key for new user
-            let user_seed_words =
-                generate_twelve_word_seed(app_state.aws_credential_manager.clone())
-                    .await
-                    .map_err(|_e| ApiError::InternalServerError)?
-                    .to_string();
-
-            // Create new user
-            let new_user = NewUser::new(Some(email), None, project_id)
-                .with_name(user_name.unwrap_or_default());
-
-            let encrypted_access_token = if !access_token.is_empty() {
-                encrypt_access_token(app_state, &access_token).await?
-            } else {
-                Vec::new()
-            };
-
-            let user = app_state
-                .create_user_with_oauth_seed_wrap(
-                    new_user,
-                    provider.id,
-                    provider_name,
-                    &provider_user_id,
-                    encrypted_access_token,
-                    user_seed_words.as_bytes(),
-                )
-                .map_err(|_| {
-                    error!("Failed to create new OAuth user and seed wrap");
-                    ApiError::InternalServerError
-                })?;
-
-            // Handle new user registration
-            handle_new_user_registration(app_state, &user, false).await?;
-
-            authenticated_oauth_user(app_state, user, provider_name, &provider_user_id)
-        }
+        Err(DBError::UserNotFound) => Ok(OAuthAccountLookup::NoAccount { email }),
         Err(_) => {
             error!("Database error when fetching user");
             Err(ApiError::InternalServerError)
@@ -1583,6 +1689,9 @@ pub async fn handle_apple_native_signin(
         access_token,
         user_name,
         project.id,
+        OAuthSignupCheck::AppleNativeExempt {
+            real_user_status: claims.real_user_status,
+        },
     )
     .await?;
 
@@ -1670,6 +1779,9 @@ mod tests {
         db::setup_test_db,
         models::{org_projects::OrgProject, schema::org_projects},
         seed_wrapping::CredentialKind,
+        turnstile::test_support::{
+            capture_info_logs, local_check, unreachable_siteverify_url, SiteverifyStub,
+        },
         AppMode, AppStateBuilder,
     };
     use diesel::{ExpressionMethods, QueryDsl, RunQueryDsl};
@@ -1912,6 +2024,7 @@ mod tests {
             "attacker-access-token".to_string(),
             Some("Attacker Name".to_string()),
             project.id,
+            OAuthSignupCheck::Turnstile(None),
         )
         .await;
 
@@ -1971,6 +2084,7 @@ mod tests {
             "".to_string(),
             None,
             project.id,
+            OAuthSignupCheck::Turnstile(None),
         )
         .await
         .expect("existing provider subject should sign in without an email claim");
@@ -1984,6 +2098,7 @@ mod tests {
             "".to_string(),
             None,
             project.id,
+            OAuthSignupCheck::Turnstile(None),
         )
         .await;
         assert!(matches!(unlinked, Err(ApiError::NoEmailFound)));
@@ -2028,6 +2143,7 @@ mod tests {
             "oauth-registration-access-token".to_string(),
             Some("OAuth Registration Test".to_string()),
             project.id,
+            OAuthSignupCheck::Turnstile(None),
         )
         .await
         .expect("new OAuth registration should create user and auth context");
@@ -2082,7 +2198,361 @@ mod tests {
         let _ = app_state.db.delete_user(&authenticated_user.user);
     }
 
+    #[test]
+    fn oauth_callback_request_accepts_an_optional_turnstile_token_and_redacts_debug() {
+        let without_token: OAuthCallbackRequest =
+            serde_json::from_value(serde_json::json!({ "code": "c", "state": "s" })).unwrap();
+        assert!(without_token.turnstile_token.is_none());
+
+        let token = "turnstile-one-time-token-24680";
+        let with_token: OAuthCallbackRequest = serde_json::from_value(serde_json::json!({
+            "code": "provider-code-13579",
+            "state": "s",
+            "turnstile_token": token,
+        }))
+        .unwrap();
+        assert_eq!(with_token.turnstile_token.as_deref(), Some(token));
+
+        let debug = format!("{with_token:?}");
+        assert!(!debug.contains(token), "{debug}");
+        assert!(!debug.contains("provider-code-13579"), "{debug}");
+    }
+
+    fn passing_oauth_answer() -> serde_json::Value {
+        serde_json::json!({
+            "success": true,
+            "hostname": "localhost",
+            "action": crate::turnstile::ACTION_OAUTH_CALLBACK,
+            "error-codes": []
+        })
+    }
+
+    /// A Google identity with no account yet, and the calls that would sign it
+    /// up or in.
+    struct NewGoogleSubject {
+        email: String,
+        subject: String,
+    }
+
+    impl NewGoogleSubject {
+        fn new(label: &str) -> Self {
+            let marker = Uuid::new_v4();
+            Self {
+                email: format!("turnstile-oauth-{label}-{marker}@example.com"),
+                subject: format!("turnstile-google-{label}-{marker}"),
+            }
+        }
+
+        async fn sign_in(
+            &self,
+            app_state: &AppState,
+            project_id: i32,
+            signup_check: OAuthSignupCheck<'_>,
+        ) -> Result<AuthenticatedOAuthUser, ApiError> {
+            find_or_create_user_from_oauth(
+                app_state,
+                Some(self.email.clone()),
+                self.subject.clone(),
+                "google",
+                "".to_string(),
+                None,
+                project_id,
+                signup_check,
+            )
+            .await
+        }
+
+        fn assert_no_account(&self, app_state: &AppState, project_id: i32) {
+            assert!(matches!(
+                app_state
+                    .db
+                    .get_user_by_email(self.email.clone(), project_id),
+                Err(DBError::UserNotFound)
+            ));
+            let provider = app_state
+                .db
+                .get_oauth_provider_by_name("google")
+                .unwrap()
+                .unwrap();
+            assert!(app_state
+                .db
+                .get_project_user_oauth_connection_by_provider_subject(
+                    provider.id,
+                    &self.subject,
+                    project_id,
+                )
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+    async fn db_oauth_turnstile_block_gates_new_accounts_on_the_token() {
+        let database_url = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL")
+            .expect("this test requires disposable migrated Postgres");
+        let stub = SiteverifyStub::answering(passing_oauth_answer()).await;
+        let app_state =
+            build_turnstile_test_app_state(database_url, local_check("block", stub.url.clone()))
+                .await;
+        let project = first_active_project(&app_state);
+
+        let refused = NewGoogleSubject::new("block-missing");
+        let result = refused
+            .sign_in(&app_state, project.id, OAuthSignupCheck::Turnstile(None))
+            .await;
+        assert!(matches!(result, Err(ApiError::SignupVerificationFailed)));
+        refused.assert_no_account(&app_state, project.id);
+        assert!(stub.received_tokens().is_empty());
+
+        let (logs, log_guard) = capture_info_logs();
+        let admitted = NewGoogleSubject::new("block-passed");
+        let user = admitted
+            .sign_in(
+                &app_state,
+                project.id,
+                OAuthSignupCheck::Turnstile(Some("passing-oauth-token")),
+            )
+            .await
+            .expect("a passing token should create the account")
+            .user;
+        drop(log_guard);
+        assert_eq!(user.get_email(), Some(admitted.email.as_str()));
+        assert_eq!(stub.received_tokens(), ["passing-oauth-token"]);
+
+        let logged = logs.text();
+        let line = logged
+            .lines()
+            .find(|line| line.contains("Turnstile signup verification check completed"))
+            .unwrap_or_else(|| panic!("no check line in {logged}"));
+        for expected in ["route=\"oauth_google\"", "mode=block", "outcome=passed"] {
+            assert!(line.contains(expected), "missing {expected}: {line}");
+        }
+        assert!(!logged.contains("passing-oauth-token"), "{logged}");
+        assert!(!logged.contains(&admitted.email), "{logged}");
+
+        let _ = app_state.db.delete_user(&user);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+    async fn db_oauth_turnstile_block_refuses_a_register_token_and_unreachable_cloudflare() {
+        let database_url = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL")
+            .expect("this test requires disposable migrated Postgres");
+        let register_stub = SiteverifyStub::answering(serde_json::json!({
+            "success": true,
+            "hostname": "localhost",
+            "action": crate::turnstile::ACTION_REGISTER,
+            "error-codes": []
+        }))
+        .await;
+        let app_state = build_turnstile_test_app_state(
+            database_url.clone(),
+            local_check("block", register_stub.url.clone()),
+        )
+        .await;
+        let project = first_active_project(&app_state);
+
+        let wrong_action = NewGoogleSubject::new("block-register-action");
+        let result = wrong_action
+            .sign_in(
+                &app_state,
+                project.id,
+                OAuthSignupCheck::Turnstile(Some("register-page-token")),
+            )
+            .await;
+        assert!(matches!(result, Err(ApiError::SignupVerificationFailed)));
+        assert_eq!(register_stub.received_tokens(), ["register-page-token"]);
+        wrong_action.assert_no_account(&app_state, project.id);
+
+        let app_state = build_turnstile_test_app_state(
+            database_url,
+            local_check("block", unreachable_siteverify_url().await),
+        )
+        .await;
+        let unreachable = NewGoogleSubject::new("block-unreachable");
+        let result = unreachable
+            .sign_in(
+                &app_state,
+                project.id,
+                OAuthSignupCheck::Turnstile(Some("any-token")),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(ApiError::SignupVerificationUnavailable)
+        ));
+        unreachable.assert_no_account(&app_state, project.id);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+    async fn db_oauth_turnstile_watch_creates_account_without_token() {
+        let database_url = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL")
+            .expect("this test requires disposable migrated Postgres");
+        let stub = SiteverifyStub::answering(passing_oauth_answer()).await;
+        let app_state =
+            build_turnstile_test_app_state(database_url, local_check("watch", stub.url.clone()))
+                .await;
+        let project = first_active_project(&app_state);
+
+        let subject = NewGoogleSubject::new("watch-missing");
+        let user = subject
+            .sign_in(&app_state, project.id, OAuthSignupCheck::Turnstile(None))
+            .await
+            .expect("watch must create the account without a token")
+            .user;
+        assert!(stub.received_tokens().is_empty());
+
+        let _ = app_state.db.delete_user(&user);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+    async fn db_oauth_turnstile_block_leaves_existing_accounts_off_cloudflare() {
+        let database_url = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL")
+            .expect("this test requires disposable migrated Postgres");
+        let stub = SiteverifyStub::answering(passing_oauth_answer()).await;
+        let app_state =
+            build_turnstile_test_app_state(database_url, local_check("block", stub.url.clone()))
+                .await;
+        let project = first_active_project(&app_state);
+
+        let linked = NewGoogleSubject::new("block-linked");
+        let linked_user = create_oauth_wrapped_user(
+            &app_state,
+            project.id,
+            linked.email.clone(),
+            "google",
+            linked.subject.clone(),
+        )
+        .await;
+        for token in [None, Some("dropped-token")] {
+            let signed_in = linked
+                .sign_in(&app_state, project.id, OAuthSignupCheck::Turnstile(token))
+                .await
+                .expect("an existing connection should sign in in block");
+            assert_eq!(signed_in.user.uuid, linked_user.uuid);
+        }
+
+        let unlinked = NewGoogleSubject {
+            email: linked.email.clone(),
+            subject: format!("{}-other", linked.subject),
+        };
+        for token in [None, Some("dropped-token")] {
+            let result = unlinked
+                .sign_in(&app_state, project.id, OAuthSignupCheck::Turnstile(token))
+                .await;
+            assert!(matches!(result, Err(ApiError::UserExistsNotLinked)));
+        }
+
+        assert!(
+            stub.received_tokens().is_empty(),
+            "sign-in and unlinked-email paths must not call siteverify"
+        );
+        let _ = app_state.db.delete_user(&linked_user);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+    async fn db_oauth_turnstile_block_exempts_native_apple_signup() {
+        let database_url = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL")
+            .expect("this test requires disposable migrated Postgres");
+        let stub = SiteverifyStub::answering(passing_oauth_answer()).await;
+        let app_state =
+            build_turnstile_test_app_state(database_url, local_check("block", stub.url.clone()))
+                .await;
+        let project = first_active_project(&app_state);
+        let marker = Uuid::new_v4();
+
+        let authenticated_user = find_or_create_user_from_oauth(
+            &app_state,
+            Some(format!("turnstile-apple-native-{marker}@example.com")),
+            format!("turnstile-apple-native-{marker}"),
+            "apple",
+            "".to_string(),
+            None,
+            project.id,
+            OAuthSignupCheck::AppleNativeExempt {
+                real_user_status: Some(2),
+            },
+        )
+        .await
+        .expect("native Apple sign-in should create the account in block");
+        assert!(stub.received_tokens().is_empty());
+
+        let _ = app_state.db.delete_user(&authenticated_user.user);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+    async fn db_oauth_signup_email_conflict_returns_the_lookup_result() {
+        let database_url = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL")
+            .expect("this test requires disposable migrated Postgres");
+        let (stub, gate) = SiteverifyStub::gated(passing_oauth_answer()).await;
+        let app_state =
+            build_turnstile_test_app_state(database_url, local_check("block", stub.url.clone()))
+                .await;
+        let project = first_active_project(&app_state);
+
+        // The same identity finishes a second sign-in while the first one
+        // waits on Cloudflare: the first one signs in to that account.
+        let subject = NewGoogleSubject::new("conflict-same-subject");
+        let (result, winner) = tokio::join!(
+            subject.sign_in(
+                &app_state,
+                project.id,
+                OAuthSignupCheck::Turnstile(Some("tok"))
+            ),
+            async {
+                gate.wait_for_request().await;
+                let winner = create_oauth_wrapped_user(
+                    &app_state,
+                    project.id,
+                    subject.email.clone(),
+                    "google",
+                    subject.subject.clone(),
+                )
+                .await;
+                gate.release();
+                winner
+            }
+        );
+        let signed_in = result.expect("a lost creation race should sign in to the winner");
+        assert_eq!(signed_in.user.uuid, winner.uuid);
+
+        // A different account takes the email meanwhile: not linked.
+        let subject = NewGoogleSubject::new("conflict-other-account");
+        let (result, other) = tokio::join!(
+            subject.sign_in(
+                &app_state,
+                project.id,
+                OAuthSignupCheck::Turnstile(Some("tok"))
+            ),
+            async {
+                gate.wait_for_request().await;
+                let other = app_state
+                    .db
+                    .create_user(NewUser::new(Some(subject.email.clone()), None, project.id))
+                    .expect("conflicting user should insert");
+                gate.release();
+                other
+            }
+        );
+        assert!(matches!(result, Err(ApiError::UserExistsNotLinked)));
+
+        let _ = app_state.db.delete_user(&winner);
+        let _ = app_state.db.delete_user(&other);
+    }
+
     async fn build_local_test_app_state(database_url: String) -> AppState {
+        build_turnstile_test_app_state(database_url, crate::turnstile::TurnstileCheck::off()).await
+    }
+
+    async fn build_turnstile_test_app_state(
+        database_url: String,
+        turnstile: crate::turnstile::TurnstileCheck,
+    ) -> AppState {
         let db = setup_test_db(database_url);
         AppStateBuilder::default()
             .app_mode(AppMode::Local)
@@ -2092,6 +2562,7 @@ mod tests {
             .openai_api_base("http://localhost:9".to_string())
             .tinfoil_api_base("http://localhost:9".to_string())
             .jwt_secret([24u8; 32].to_vec())
+            .turnstile(turnstile)
             .build()
             .await
             .expect("local test app state should build")

@@ -6,25 +6,22 @@ use crate::{
     encrypt::encrypt_with_key,
     models::users::NewUser,
     transport_v2::crypto::SessionId,
-    turnstile::{TurnstileCheck, TurnstileClientOptions, TurnstilePolicy, LOCAL_ENV_SETTINGS},
+    turnstile::{
+        test_support::{local_check, SiteverifyStub},
+        TurnstileCheck,
+    },
     web::{encryption_middleware::TransportSession, login_routes::router as login_router},
     AppMode, AppState, AppStateBuilder, Error, ERROR_CODE_HEADER,
 };
 use axum::{
     body::Body,
-    extract::State,
     http::{Request, StatusCode},
-    routing::post,
-    Json, Router,
 };
 use password_auth::generate_hash;
 use secp256k1::SecretKey;
 use serde_json::{json, Value};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
-};
-use tokio::{net::TcpListener, sync::RwLock};
+use std::sync::Arc;
+use tokio::sync::RwLock;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -42,34 +39,14 @@ fn register_request(body: Value) -> Request<Body> {
     Request::from_parts(parts, body)
 }
 
-async fn spawn_counting_siteverify_stub() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)
-{
-    let hits = Arc::new(AtomicUsize::new(0));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let state = hits.clone();
-    let server = tokio::spawn(async move {
-        let app = Router::new()
-            .route(
-                "/turnstile/v0/siteverify",
-                post(|State(hits): State<Arc<AtomicUsize>>| async move {
-                    hits.fetch_add(1, Ordering::SeqCst);
-                    Json(json!({
-                        "success": true,
-                        "hostname": "localhost",
-                        "action": "register",
-                        "error-codes": []
-                    }))
-                }),
-            )
-            .with_state(state);
-        axum::serve(listener, app).await.unwrap();
-    });
-    (
-        format!("http://{address}/turnstile/v0/siteverify"),
-        hits,
-        server,
-    )
+async fn register_siteverify_stub() -> SiteverifyStub {
+    SiteverifyStub::answering(json!({
+        "success": true,
+        "hostname": "localhost",
+        "action": "register",
+        "error-codes": []
+    }))
+    .await
 }
 
 async fn build_turnstile_test_app_state(
@@ -89,22 +66,6 @@ async fn build_turnstile_test_app_state(
         .build()
         .await
         .expect("local test app state should build")
-}
-
-fn stub_turnstile_check(mode: &str, siteverify_url: String) -> TurnstileCheck {
-    TurnstileCheck::from_settings(
-        Some(mode.to_owned()),
-        Some("test-secret".to_owned()),
-        LOCAL_ENV_SETTINGS,
-        TurnstilePolicy {
-            allowed_hostnames: vec!["localhost".to_owned(), "example.com".to_owned()],
-            allow_missing_action: true,
-        },
-        TurnstileClientOptions {
-            siteverify_url,
-            ..TurnstileClientOptions::default()
-        },
-    )
 }
 
 #[tokio::test]
@@ -151,8 +112,8 @@ async fn db_create_user_with_password_seed_wrap_maps_duplicate_email_to_user_alr
 async fn db_turnstile_register_block_refuses_email_and_guest_without_token_or_user() {
     let database_url = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL")
         .expect("this test requires disposable migrated Postgres");
-    let (stub_url, hits, server) = spawn_counting_siteverify_stub().await;
-    let turnstile = stub_turnstile_check("block", stub_url);
+    let stub = register_siteverify_stub().await;
+    let turnstile = local_check("block", stub.url.clone());
     let app_state = Arc::new(build_turnstile_test_app_state(database_url, turnstile).await);
     let project = first_active_project(&app_state);
     let app = login_router(app_state.clone());
@@ -204,11 +165,10 @@ async fn db_turnstile_register_block_refuses_email_and_guest_without_token_or_us
         "refused email and guest signups must not create user rows"
     );
     assert_eq!(
-        hits.load(Ordering::SeqCst),
+        stub.received_tokens().len(),
         0,
         "missing tokens must not call the siteverify stub"
     );
-    server.abort();
 }
 
 #[tokio::test]
@@ -216,8 +176,8 @@ async fn db_turnstile_register_block_refuses_email_and_guest_without_token_or_us
 async fn db_turnstile_register_watch_creates_account_without_token() {
     let database_url = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL")
         .expect("this test requires disposable migrated Postgres");
-    let (stub_url, hits, server) = spawn_counting_siteverify_stub().await;
-    let turnstile = stub_turnstile_check("watch", stub_url);
+    let stub = register_siteverify_stub().await;
+    let turnstile = local_check("watch", stub.url.clone());
     let app_state = Arc::new(build_turnstile_test_app_state(database_url, turnstile).await);
     let project = first_active_project(&app_state);
     let app = login_router(app_state.clone());
@@ -237,13 +197,12 @@ async fn db_turnstile_register_watch_creates_account_without_token() {
         .db
         .get_user_by_email(email, project.id)
         .expect("watch mode must create the account even without a token");
-    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_eq!(stub.received_tokens().len(), 0);
 
     app_state
         .db
         .delete_user(&user)
         .expect("test user should clean up");
-    server.abort();
 }
 
 #[tokio::test]
@@ -251,8 +210,8 @@ async fn db_turnstile_register_watch_creates_account_without_token() {
 async fn db_turnstile_register_off_skips_stub_even_when_token_is_sent() {
     let database_url = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL")
         .expect("this test requires disposable migrated Postgres");
-    let (stub_url, hits, server) = spawn_counting_siteverify_stub().await;
-    let turnstile = stub_turnstile_check("off", stub_url);
+    let stub = register_siteverify_stub().await;
+    let turnstile = local_check("off", stub.url.clone());
     let app_state = Arc::new(build_turnstile_test_app_state(database_url, turnstile).await);
     let project = first_active_project(&app_state);
     let app = login_router(app_state.clone());
@@ -274,7 +233,7 @@ async fn db_turnstile_register_off_skips_stub_even_when_token_is_sent() {
         .get_user_by_email(email, project.id)
         .expect("off mode must create the account");
     assert_eq!(
-        hits.load(Ordering::SeqCst),
+        stub.received_tokens().len(),
         0,
         "off mode must not call the siteverify stub even when a token is sent"
     );
@@ -283,5 +242,4 @@ async fn db_turnstile_register_off_skips_stub_even_when_token_is_sent() {
         .db
         .delete_user(&user)
         .expect("test user should clean up");
-    server.abort();
 }
