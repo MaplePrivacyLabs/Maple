@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 const BASE_RETRY_MS: u64 = 1_000;
 const MAX_RETRY_MS: u64 = 30_000;
 const NAVIGATION_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+/// A held Reload key repeats many times a second; one snapshot answers them.
+const RELOAD_INTERVAL: Duration = Duration::from_secs(1);
 
 /// High-level connectivity phase for one host connection (local or paired peer).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +56,9 @@ pub(super) struct RecoverySupervisor {
     retry_attempt: u32,
     next_retry_at: Option<Instant>,
     next_navigation_refresh_at: Instant,
+    last_reload_at: Option<Instant>,
+    /// The snapshot in flight answers a reload, not a reconnect.
+    reload_requested: bool,
     peer_seed: u64,
 }
 
@@ -67,6 +72,8 @@ impl RecoverySupervisor {
             retry_attempt: 0,
             next_retry_at: None,
             next_navigation_refresh_at: now + NAVIGATION_REFRESH_INTERVAL,
+            last_reload_at: None,
+            reload_requested: false,
             peer_seed,
         }
     }
@@ -90,7 +97,14 @@ impl RecoverySupervisor {
             self.epoch = self.epoch.wrapping_add(1);
             self.recovery_in_flight = false;
             self.next_retry_at = None;
+            self.reload_requested = false;
         }
+    }
+
+    /// Whether the snapshot in flight was asked for by the user, with the
+    /// host connected throughout, so its tasks never stopped.
+    pub(super) fn reload_requested(&self) -> bool {
+        self.reload_requested
     }
 
     pub(super) fn is_terminal_ended(&self) -> bool {
@@ -147,6 +161,7 @@ impl RecoverySupervisor {
         self.state = ConnectionState::Reconnecting;
         self.recovery_in_flight = false;
         self.next_retry_at = None;
+        self.reload_requested = false;
     }
 
     /// Non-terminal outage notice emitted after the quiet reconnect grace
@@ -160,6 +175,7 @@ impl RecoverySupervisor {
         self.state = ConnectionState::UnavailableWaiting;
         self.recovery_in_flight = false;
         self.next_retry_at = None;
+        self.reload_requested = false;
     }
 
     pub(super) fn on_remote_access_ended(&mut self, reason: String) {
@@ -167,6 +183,7 @@ impl RecoverySupervisor {
         self.state = ConnectionState::TerminalEnded(reason);
         self.recovery_in_flight = false;
         self.next_retry_at = None;
+        self.reload_requested = false;
     }
 
     pub(super) fn on_host_reconnected(&mut self) -> Vec<RecoveryAction> {
@@ -175,6 +192,27 @@ impl RecoverySupervisor {
         }
         self.retry_attempt = 0;
         self.next_retry_at = None;
+        vec![RecoveryAction::StartRecoverySnapshot]
+    }
+
+    /// The user asked to reload. A connected host is read again and a failed
+    /// reload waiting out its backoff retries now. A snapshot in flight
+    /// already answers the request, and a lost transport reconnects by itself.
+    pub(super) fn on_reload_requested(&mut self, now: Instant) -> Vec<RecoveryAction> {
+        let connected = matches!(self.state, ConnectionState::Connected);
+        if self.is_terminal_ended()
+            || self.store_maintenance
+            || self.recovery_in_flight
+            || self
+                .last_reload_at
+                .is_some_and(|at| now.saturating_duration_since(at) < RELOAD_INTERVAL)
+            || !(connected || self.next_retry_at.is_some())
+        {
+            return Vec::new();
+        }
+        self.last_reload_at = Some(now);
+        // A retry after a reconnect may be reading a host that restarted.
+        self.reload_requested |= connected;
         vec![RecoveryAction::StartRecoverySnapshot]
     }
 
@@ -200,6 +238,7 @@ impl RecoverySupervisor {
         }
         self.state = ConnectionState::Connected;
         self.recovery_in_flight = false;
+        self.reload_requested = false;
         self.retry_attempt = 0;
         self.next_retry_at = None;
         self.next_navigation_refresh_at = now + NAVIGATION_REFRESH_INTERVAL;
@@ -397,5 +436,82 @@ mod tests {
                 RecoveryAction::CheckUnresolvedSends,
             ]
         );
+    }
+
+    #[test]
+    fn reload_reads_a_connected_host_once_and_cuts_a_backoff_short() {
+        let t0 = Instant::now();
+        let mut sup = RecoverySupervisor::new(t0, 42);
+
+        assert_eq!(
+            sup.on_reload_requested(t0),
+            vec![RecoveryAction::StartRecoverySnapshot]
+        );
+        let epoch = sup.begin_recovery_snapshot();
+        assert!(sup.reload_requested());
+        // A held key repeats the request. The snapshot in flight answers it,
+        // and once that lands the next repeat does not start another at once.
+        assert!(sup.on_reload_requested(t0 + RELOAD_INTERVAL).is_empty());
+        sup.on_recovery_succeeded(epoch, t0);
+        assert!(!sup.reload_requested());
+        assert!(sup.on_reload_requested(t0 + RELOAD_INTERVAL / 2).is_empty());
+        let t1 = t0 + RELOAD_INTERVAL;
+        assert_eq!(
+            sup.on_reload_requested(t1),
+            vec![RecoveryAction::StartRecoverySnapshot]
+        );
+
+        // The failed reload is retried on request, not after its delay.
+        let epoch = sup.begin_recovery_snapshot();
+        assert!(matches!(
+            sup.on_recovery_failed(epoch, t1)[..],
+            [RecoveryAction::ScheduleRetryAfter(_)]
+        ));
+        assert_eq!(
+            sup.on_reload_requested(t1 + RELOAD_INTERVAL),
+            vec![RecoveryAction::StartRecoverySnapshot]
+        );
+        let epoch = sup.begin_recovery_snapshot();
+        sup.on_recovery_succeeded(epoch, t1 + RELOAD_INTERVAL);
+        assert!(!sup.is_unavailable());
+    }
+
+    #[test]
+    fn reload_waits_for_a_lost_transport_and_respects_barriers() {
+        let t0 = Instant::now();
+        let mut sup = RecoverySupervisor::new(t0, 42);
+
+        // A connection lost mid-reload comes back as a reconnect.
+        sup.on_reload_requested(t0);
+        sup.begin_recovery_snapshot();
+        // No socket to ask: the transport's own reconnect starts the snapshot.
+        sup.on_host_reconnecting();
+        assert!(!sup.reload_requested());
+        assert!(sup.on_reload_requested(t0 + RELOAD_INTERVAL).is_empty());
+        sup.on_host_disconnected();
+        assert!(sup.on_reload_requested(t0).is_empty());
+        assert_eq!(sup.state(), &ConnectionState::UnavailableWaiting);
+
+        // Cutting short the retry of a reconnect's own failed read is still
+        // a reconnect: that host may have restarted and stopped its tasks.
+        let mut sup = RecoverySupervisor::new(t0, 42);
+        sup.on_host_reconnecting();
+        sup.on_host_reconnected();
+        let epoch = sup.begin_recovery_snapshot();
+        sup.on_recovery_failed(epoch, t0);
+        assert_eq!(
+            sup.on_reload_requested(t0),
+            vec![RecoveryAction::StartRecoverySnapshot]
+        );
+        assert!(!sup.reload_requested());
+
+        let mut sup = RecoverySupervisor::new(t0, 42);
+        sup.set_store_maintenance(true);
+        assert!(sup.on_reload_requested(t0).is_empty());
+
+        let mut sup = RecoverySupervisor::new(t0, 42);
+        sup.on_remote_access_ended("revoked".into());
+        assert!(sup.on_reload_requested(t0).is_empty());
+        assert_eq!(sup.terminal_reason(), Some("revoked"));
     }
 }

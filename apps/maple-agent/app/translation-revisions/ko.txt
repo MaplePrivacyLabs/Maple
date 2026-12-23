@@ -139,6 +139,7 @@ chat-host-received a8309854280b240e
 chat-host-reconnecting-detail 2a59c5a9aa782dea
 chat-host-refreshing b9b36962bfae375e
 chat-host-reload-failed 09cd44ae17fd0a82
+chat-host-reloading 0d759414d1762c4d
 chat-host-unavailable 4c5923903cb1d312
 chat-image-name-too-large 57eb5b56b80fd19d
 chat-image-plan c74eacff68454ccc
@@ -716,6 +717,7 @@ native-quit-maple b5ff0e18ac2bde8d
 native-quit-not-stopped 5e850a01db579ca3
 native-quit-unknown-title c3c35dcadb997c00
 native-redo fde55386dab4c9e4
+native-reload 7bf1e7a3e886f306
 native-remote-off ea502246dd9c6398
 native-remote-on d6609a53ab45b4ea
 native-remote-update-required b02afcdc041ab5c1
@@ -2136,6 +2138,8 @@ settings-shortcut-previous-task b9f2e46e0405f4ca
 settings-shortcut-quit-maple e3aaed0cb36a8290
 settings-shortcut-recording 653aaca335df69bb
 settings-shortcut-redo c074b09ef9375a51
+settings-shortcut-reload 093b5bdb74f23ec7
+settings-shortcut-reload-with-f5 189c1ddf97fa85a7
 settings-shortcut-repeat-last-find 28fceaa52f6c45bf
 settings-shortcut-repeat-last-find-backward 2ddc8d32aeaca358
 settings-shortcut-replace-with-character c60f0f38fb5b8241

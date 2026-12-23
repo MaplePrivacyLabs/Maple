@@ -611,6 +611,8 @@ settings-shortcut-previous-task = Tarea anterior
 settings-shortcut-next-task = Tarea siguiente
 settings-shortcut-hide-maple = Ocultar Maple
 settings-shortcut-hide-others = Ocultar otras aplicaciones
+settings-shortcut-reload = Recargar
+settings-shortcut-reload-with-f5 = Recargar con F5
 settings-shortcut-copy-transcript-selection = Copiar la selección de la conversación
 settings-shortcut-select-all-transcript-text = Seleccionar todo el texto de la conversación
 settings-shortcut-previous-menu-item = Elemento anterior del menú
@@ -1234,6 +1236,7 @@ native-choose-project = Elegir proyecto…
 native-view = Ver
 native-toggle-sidebar = Mostrar u ocultar barra lateral
 native-show-archived = Mostrar tareas archivadas
+native-reload = Recargar
 native-help = Ayuda
 native-show-diagnostic-log = Mostrar registro de diagnóstico
 native-check-updates = Buscar actualizaciones…
@@ -2418,6 +2421,7 @@ runtime-persistence-save-failed = No se pudieron guardar los cambios recientes. 
 
 # Connection and modal-editing notices.
 chat-host-refreshing = Se restableció la conexión. Se está actualizando el historial de tareas. El envío y el cambio de tareas están en pausa.
+chat-host-reloading = Recargando. Las tareas siguen en ejecución. El envío y el cambio de tareas están en pausa.
 chat-host-reconnecting-detail = Se está restableciendo la conexión con el host de Maple. El envío y el cambio de tareas están en pausa.
 chat-vim-notice-1 = Comando de Vim no válido
 chat-vim-notice-2 = El conteo de Vim se limitó a 999999

@@ -295,6 +295,18 @@ pub(super) struct QuestionSelection {
     picked: BTreeSet<usize>,
 }
 
+/// A question card lifted out while a host snapshot starts the card over.
+struct QuestionCard {
+    session_id: String,
+    request_id: String,
+    step: usize,
+    selected: HashMap<usize, QuestionSelection>,
+    step_answers: HashMap<usize, Vec<String>>,
+    collapsed: bool,
+    input: Option<Entity<TextInput>>,
+    focus_pending: bool,
+}
+
 /// The paired computer a new task would run on, as the project chip shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ProjectComputer {
@@ -1116,10 +1128,12 @@ impl ChatScreen {
         {
             return None;
         }
-        Some(tr(if self.host_recovery.events.is_some() {
-            "chat-host-refreshing"
-        } else {
+        Some(tr(if self.host_recovery.events.is_none() {
             "chat-host-reconnecting-detail"
+        } else if self.recovery.reload_requested() {
+            "chat-host-reloading"
+        } else {
+            "chat-host-refreshing"
         }))
     }
 
@@ -4144,6 +4158,49 @@ impl ChatScreen {
             self.ensure_question_input(cx);
             self.question_focus_pending = true;
         }
+    }
+
+    /// Lift the shown card out before a snapshot, which starts the card over.
+    fn take_question_card(&mut self) -> Option<QuestionCard> {
+        let question = self.current_question()?;
+        Some(QuestionCard {
+            session_id: question.session_id.clone(),
+            request_id: question.request_id.clone(),
+            step: std::mem::take(&mut self.question_step),
+            selected: std::mem::take(&mut self.question_selected),
+            step_answers: std::mem::take(&mut self.question_step_answers),
+            collapsed: std::mem::take(&mut self.question_collapsed),
+            input: self.pending_question_input.take(),
+            focus_pending: self.question_focus_pending,
+        })
+    }
+
+    /// Put a lifted card back as the user left it while its request is still pending.
+    fn restore_question_card(&mut self, card: QuestionCard) {
+        if !self.is_selected(&card.session_id) {
+            return;
+        }
+        let same_task = |question: &PendingQuestion| question.session_id == card.session_id;
+        let Some(first) = self.pending_questions.iter().position(same_task) else {
+            return;
+        };
+        let Some(offset) = self.pending_questions[first..]
+            .iter()
+            .position(|question| same_task(question) && question.request_id == card.request_id)
+        else {
+            return;
+        };
+        // The host lists pending questions in no order; the one being answered stays shown.
+        self.pending_questions[first..=first + offset].rotate_right(1);
+        self.question_step = card.step;
+        self.question_selected = card.selected;
+        self.question_step_answers = card.step_answers;
+        self.question_collapsed = card.collapsed;
+        if card.input.is_some() {
+            self.pending_question_input = card.input;
+        }
+        // The user's focus stays where it was: this card is not a new one.
+        self.question_focus_pending = card.focus_pending;
     }
 
     /// Look up what the catalog says about the selected model once.
@@ -7781,6 +7838,37 @@ impl ChatScreen {
         self.recover_host(cx);
     }
 
+    /// Read this computer's host again on request, as after a reconnect.
+    /// Running tasks, the selection and the composer stay as they are, and
+    /// the transcript returns to its latest page. Returns whether it started.
+    pub(crate) fn reload(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.reload_would_interrupt() {
+            return false;
+        }
+        let actions = self.recovery.on_reload_requested(std::time::Instant::now());
+        if actions.is_empty() {
+            return false;
+        }
+        self.execute_recovery_actions(actions, cx);
+        cx.notify();
+        true
+    }
+
+    /// The snapshot supersedes navigation in flight, so a reload waits for a
+    /// task or folder being opened and a message being admitted.
+    fn reload_would_interrupt(&self) -> bool {
+        // An open a newer navigation outranked is not in flight any more.
+        let opening =
+            self.loading_session.is_some() && self.loading_generation == self.selection_generation;
+        self.pending_first_send.is_some()
+            || opening
+            || self.pending_navigation.is_some()
+            || self.root_selecting
+            || self.root_picker_open
+            || self.project_folder_dialog.is_some()
+            || self.queue_busy
+    }
+
     /// Rebuild presentation from the owner, preserving the composer and
     /// selection. Buffer a bounded stream while loading, then apply it after
     /// the snapshot. Overflow asks for another snapshot, never a bigger queue.
@@ -8017,6 +8105,8 @@ impl ChatScreen {
         self.finished_runs.clear();
         self.active_runs = snapshot.status.active_runs;
         self.reconcile_compacting_sessions(&snapshot.status.compacting_sessions);
+        // An answer begun on a request the snapshot still lists is put back below.
+        let card = self.take_question_card();
         self.pending_questions.clear();
         self.question_selected.clear();
         self.sessions = snapshot.bootstrap.sessions;
@@ -8050,6 +8140,9 @@ impl ChatScreen {
                     self.fill_empty_composer(&text, cx);
                 }
             }
+        }
+        if let Some(card) = card {
+            self.restore_question_card(card);
         }
         self.sync_sidebar(cx);
         if self.draft {

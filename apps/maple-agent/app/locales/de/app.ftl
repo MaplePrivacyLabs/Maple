@@ -653,6 +653,8 @@ settings-shortcut-previous-task = Vorherige Aufgabe
 settings-shortcut-next-task = Nächste Aufgabe
 settings-shortcut-hide-maple = Maple ausblenden
 settings-shortcut-hide-others = Andere ausblenden
+settings-shortcut-reload = Neu laden
+settings-shortcut-reload-with-f5 = Mit F5 neu laden
 settings-shortcut-copy-transcript-selection = Auswahl im Gesprächsverlauf kopieren
 settings-shortcut-select-all-transcript-text = Gesamten Gesprächsverlauf auswählen
 settings-shortcut-previous-menu-item = Vorheriger Menüeintrag
@@ -1334,6 +1336,7 @@ native-choose-project = Projekt wählen…
 native-view = Ansicht
 native-toggle-sidebar = Seitenleiste umschalten
 native-show-archived = Archivierte Aufgaben anzeigen
+native-reload = Neu laden
 native-help = Hilfe
 native-show-diagnostic-log = Diagnoseprotokoll anzeigen
 native-check-updates = Nach Updates suchen…
@@ -2601,6 +2604,7 @@ runtime-persistence-save-failed = Letzte Änderungen konnten nicht gespeichert w
 
 # Connection and modal-editing notices.
 chat-host-refreshing = Wieder verbunden. Aufgabenverlauf wird aktualisiert. Senden und Aufgabenwechsel sind pausiert.
+chat-host-reloading = Wird neu geladen. Aufgaben laufen weiter. Senden und Aufgabenwechsel sind pausiert.
 chat-host-reconnecting-detail = Verbindung zum Maple-Host wird wiederhergestellt. Senden und Aufgabenwechsel sind pausiert.
 chat-vim-notice-1 = ungültiger Vim-Befehl
 chat-vim-notice-2 = Vim-Zähler auf 999999 begrenzt

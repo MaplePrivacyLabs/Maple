@@ -653,6 +653,8 @@ settings-shortcut-previous-task = Previous task
 settings-shortcut-next-task = Next task
 settings-shortcut-hide-maple = Hide Maple
 settings-shortcut-hide-others = Hide Others
+settings-shortcut-reload = Reload
+settings-shortcut-reload-with-f5 = Reload with F5
 settings-shortcut-copy-transcript-selection = Copy transcript selection
 settings-shortcut-select-all-transcript-text = Select all transcript text
 settings-shortcut-previous-menu-item = Previous menu item
@@ -1335,6 +1337,7 @@ native-choose-project = Choose Project…
 native-view = View
 native-toggle-sidebar = Toggle Sidebar
 native-show-archived = Show Archived Tasks
+native-reload = Reload
 native-help = Help
 native-show-diagnostic-log = Show Diagnostic Log
 native-check-updates = Check for Updates…
@@ -2619,6 +2622,7 @@ runtime-persistence-save-failed = Recent changes could not be saved. Keep Maple 
 
 # Connection and modal-editing notices.
 chat-host-refreshing = Reconnected. Refreshing task history. Sending and switching tasks are paused.
+chat-host-reloading = Reloading. Tasks keep running. Sending and switching tasks are paused.
 chat-host-reconnecting-detail = Reconnecting to the Maple host. Sending and switching tasks are paused.
 chat-vim-notice-1 = invalid Vim command
 chat-vim-notice-2 = Vim count capped at 999999

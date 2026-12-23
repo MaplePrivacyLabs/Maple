@@ -116,10 +116,13 @@ updates and keep later ones, rather than appending the same partial text twice.
 The event stream is bounded. A desktop that falls behind or loses its socket
 reconnects for up to fifteen seconds, without starting a replacement host. It shows
 the connection state and blocks new sends until task history, active runs, questions,
-and queues have been refreshed. Unsent composer text stays in place. A snapshot
+and queues have been refreshed. Unsent composer text and an answer begun on a
+question card stay in place. A snapshot
 also resets host-local revisions, so a restarted host cannot leave old partials
 on screen. An account change discovered during recovery switches the screen before
-new events are shown. Failed recovery asks the user to reopen Maple.
+new events are shown. Failed recovery asks the user to reopen Maple. **Reload**
+(Command-R, or Ctrl-R and F5 on Linux and Windows) takes the same snapshot on
+request, from this host and every connected computer, without a reconnect.
 
 Commands are never replayed on reconnection. A host crash does not restart inference.
 Stored history survives; active tools are not promised to survive a host crash.

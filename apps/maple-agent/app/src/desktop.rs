@@ -9,7 +9,7 @@ use gpui::{
     actions, div, point, prelude::*, px, size,
 };
 
-actions!(maple_app, [QuitApp, Hide, HideOthers, ShowAll]);
+actions!(maple_app, [QuitApp, Hide, HideOthers, ShowAll, Reload]);
 
 use crate::backend::AgentBackend;
 use crate::ui;
@@ -1641,6 +1641,39 @@ impl MapleApp {
                 });
             }
         });
+    }
+
+    /// Reload reads what Maple shows again from its owners: every connected
+    /// computer's host, and the billing service for the plan. Nothing is
+    /// stopped or restarted.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let mut started = false;
+        for chat in self.computer_chats() {
+            if !self.awaits_navigation(chat, cx) {
+                started |= chat.update(cx, |chat, cx| chat.reload(cx));
+            }
+        }
+        if started {
+            self.check_plan(false, cx);
+        }
+    }
+
+    /// A click on a computer still connecting is kept for the screen it came
+    /// from; reading that screen again would drop it.
+    fn awaits_navigation(&self, chat: &Entity<ChatScreen>, cx: &App) -> bool {
+        self.requested_navigation
+            .as_ref()
+            .and_then(|pending| pending.source)
+            == Some((chat.entity_id(), chat.read(cx).navigation_generation()))
+    }
+
+    /// This computer's chat and each connected computer's.
+    fn computer_chats(&self) -> impl Iterator<Item = &Entity<ChatScreen>> {
+        self.local_chat.iter().chain(
+            self.remote_computers
+                .values()
+                .filter_map(|computer| computer.chat.as_ref()),
+        )
     }
 
     /// Nicknames and remote pins belong to this desktop's signed-in account,
@@ -4750,6 +4783,16 @@ fn show_update_about(cx: &mut App) {
     }
 }
 
+fn reload_app(cx: &mut App) {
+    for window in cx.windows() {
+        let _ = window.update(cx, |root, _window, cx| {
+            if let Ok(app) = root.downcast::<MapleApp>() {
+                app.update(cx, |app, cx| app.reload(cx));
+            }
+        });
+    }
+}
+
 fn show_diagnostic_log(cx: &mut App) {
     let (store_paths, log_display) = crate::diagnostics::log_display_for_current_profile();
     reveal_diagnostic_log_for(store_paths, log_display, cx);
@@ -4843,6 +4886,7 @@ pub fn run() {
                     dispatch_update_action(crate::update::UpdateAction::Check, cx);
                 });
             });
+            cx.on_action(|_: &Reload, cx| cx.defer(reload_app));
             #[cfg(target_os = "macos")]
             {
                 cx.on_action(|_: &Hide, cx| cx.hide());
@@ -7099,6 +7143,26 @@ mod tests {
                 assert_chat_notification_policy(app, !password_mode || opt_in, cx);
             });
         }
+    }
+
+    #[gpui::test]
+    fn reload_reads_every_connected_computer_not_only_the_one_in_view(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let app = project_shell(cx);
+        app.update(cx, |app, cx| {
+            let chats = app.computer_chats().cloned().collect::<Vec<_>>();
+            assert_eq!(chats.len(), 3);
+            for chat in &chats {
+                chat.update(cx, |chat, _| chat.mark_navigation_ready_for_test());
+                assert!(chat.read(cx).project_names_available());
+            }
+            app.reload(cx);
+            // A host being read again holds its project names until it answers.
+            for chat in &chats {
+                assert!(!chat.read(cx).project_names_available());
+            }
+        });
     }
 
     #[gpui::test]
