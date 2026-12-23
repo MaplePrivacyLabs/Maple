@@ -6,13 +6,14 @@
 
 use crate::model_config::{
     DECISION_LARGE_MODEL_ID, DECISION_MEDIUM_MODEL_ID, DECISION_SMALL_MODEL_ID,
-    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
-    DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID, GLM_5_3_MODEL_ID, GPT_OSS_120B_MODEL_ID,
-    INKLING_2_SMALL_MODEL_ID, INKLING_2_SMALL_UNCENSORED_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID,
+    DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+    DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID,
+    GLM_5_3_FLASH_MODEL_ID, GLM_5_3_MODEL_ID, GPT_OSS_120B_MODEL_ID, INKLING_2_SMALL_MODEL_ID,
+    INKLING_2_SMALL_UNCENSORED_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID,
 };
 
 pub(crate) const SHADOW_ROUTING_POLICY_VERSION: &str = "routing-v2-weighted-v8";
-pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v24";
+pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v25";
 
 /// A backend-owned dedicated inference deployment. Its identity is internal to
 /// routing; customer pricing and accounting continue to use the Maple family.
@@ -257,14 +258,27 @@ const DEEPSEEK_V4_1_FLASH_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
 }];
 
 // DeepSeek V4.1 Flash 1214 routes 100% to dedicated hardened Gen-2 4x B300
-// DEP4 guest i04 (`titanium-5`, `v0.3.0`) while i02 (`titanium-7`) drains for
-// low-latency Fast-tier R&D. Shared Tinfoil serves the 1017 checkpoint, so
-// cross-checkpoint fallback happens at the Auto tier (`auto:quick`,
-// `auto:utility`, `auto:vision`) rather than mixing checkpoints under one ID.
+// DEP4 guest i04 (`titanium-5`, `v0.3.0`) while i02 (`titanium-7`) serves
+// experimental ultra-low-latency Fast-tier `deepseek-v4-1-flash-1214-fast`.
+// Shared Tinfoil serves the 1017 checkpoint, so cross-checkpoint fallback
+// happens at the Auto tier (`auto:quick`, `auto:utility`, `auto:vision`)
+// rather than mixing checkpoints under one ID.
 const DEEPSEEK_V4_1_FLASH_1214_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
     provider: ProviderId::Maple(MapleInstanceId::I04),
     provider_model_id: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
     response_model_id: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+    weight: 100,
+    enabled: true,
+}];
+
+// DeepSeek V4.1 Flash 1214 Fast routes 100% to dedicated hardened Gen-2
+// 4x B300 TP4 guest i02 (`titanium-7`). Upstream vLLM serves the standard
+// `deepseek-v4-1-flash-1214` model ID while responses and billing retain the
+// `deepseek-v4-1-flash-1214-fast` public identity.
+const DEEPSEEK_V4_1_FLASH_1214_FAST_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
+    provider: ProviderId::Maple(MapleInstanceId::I02),
+    provider_model_id: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+    response_model_id: DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID,
     weight: 100,
     enabled: true,
 }];
@@ -441,6 +455,10 @@ const COMPLETION_MODELS: &[CompletionModelSpec] = &[
         DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
         DEEPSEEK_V4_1_FLASH_1214_ROUTES,
     ),
+    completion_model(
+        DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID,
+        DEEPSEEK_V4_1_FLASH_1214_FAST_ROUTES,
+    ),
     completion_model(DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_ROUTES),
     completion_model(
         DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
@@ -498,8 +516,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn retired_1017_uncensored_has_no_route_and_i02_is_drained_while_i01_i03_i04_serve_distinct_models(
-    ) {
+    fn retired_1017_uncensored_has_no_route_and_each_maple_guest_serves_one_distinct_model() {
         assert!(PROVIDER_REGISTRY
             .completion_model(DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID)
             .is_none());
@@ -508,11 +525,13 @@ mod tests {
         let i03 = ProviderId::Maple(MapleInstanceId::I03);
         let i04 = ProviderId::Maple(MapleInstanceId::I04);
         for model in PROVIDER_REGISTRY.completion_models() {
-            assert!(
-                model.routes.iter().all(|route| route.provider != i02),
-                "drained i02 must not receive routes for {}",
-                model.public_model_id
-            );
+            if model.public_model_id != DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID {
+                assert!(
+                    model.routes.iter().all(|route| route.provider != i02),
+                    "i02 must serve only deepseek-v4-1-flash-1214-fast, not {}",
+                    model.public_model_id
+                );
+            }
             if model.public_model_id != INKLING_2_SMALL_UNCENSORED_MODEL_ID {
                 assert!(
                     model.routes.iter().all(|route| route.provider != i01),
@@ -537,6 +556,28 @@ mod tests {
         }
         assert!(PROVIDER_REGISTRY.provider(i02).is_some());
         assert!(PROVIDER_REGISTRY.provider(i04).is_some());
+        let fast = PROVIDER_REGISTRY
+            .completion_model(DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID)
+            .unwrap();
+        assert_eq!(
+            fast.routes
+                .iter()
+                .map(|route| (
+                    route.provider,
+                    route.provider_model_id,
+                    route.response_model_id,
+                    route.weight,
+                    route.enabled,
+                ))
+                .collect::<Vec<_>>(),
+            vec![(
+                i02,
+                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID,
+                100,
+                true,
+            )]
+        );
         let inkling = PROVIDER_REGISTRY
             .completion_model(INKLING_2_SMALL_UNCENSORED_MODEL_ID)
             .unwrap();
@@ -748,6 +789,7 @@ mod tests {
                 GLM_5_3_MODEL_ID,
                 GLM_5_3_FLASH_MODEL_ID,
                 DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID,
                 DEEPSEEK_V4_1_FLASH_MODEL_ID,
                 DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
                 "llama3-3-70b",
@@ -841,6 +883,12 @@ mod tests {
                     ProviderId::Maple(MapleInstanceId::I04),
                     DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                     DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
+                ),
+                (
+                    DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID,
+                    ProviderId::Maple(MapleInstanceId::I02),
+                    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+                    DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID
                 ),
                 (
                     DEEPSEEK_V4_1_FLASH_MODEL_ID,

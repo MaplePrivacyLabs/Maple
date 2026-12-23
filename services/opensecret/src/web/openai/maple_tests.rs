@@ -12,6 +12,112 @@ fn uncensored_completion_access_uses_the_existing_pro_plan_gate() {
         Err(ApiError::ModelNotAvailableOnPlan)
     ));
     assert!(ensure_completion_model_access(model, ModelPlan::Paid).is_ok());
+
+    let fast = crate::model_config::DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID;
+    assert!(matches!(
+        ensure_completion_model_access(fast, ModelPlan::Free),
+        Err(ApiError::ModelNotAvailableOnPlan)
+    ));
+    assert!(ensure_completion_model_access(fast, ModelPlan::Paid).is_ok());
+}
+
+#[tokio::test]
+async fn deepseek_1214_fast_flag_denies_or_allows_only_its_exact_model() {
+    let model = crate::model_config::DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID;
+    assert!(matches!(
+        ensure_model_feature_access_with(model, std::future::ready(false)).await,
+        Err(ApiError::ModelNotAvailable)
+    ));
+    assert!(
+        ensure_model_feature_access_with(model, std::future::ready(true))
+            .await
+            .is_ok()
+    );
+    for ordinary_model in [
+        crate::model_config::DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+        crate::model_config::DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
+        crate::model_config::GLM_5_3_MODEL_ID,
+        crate::model_config::KIMI_K3_1_PRO_MODEL_ID,
+        crate::model_config::AUTO_QUICK_MODEL_ID,
+        crate::model_config::AUTO_POWERFUL_MODEL_ID,
+    ] {
+        assert!(ensure_model_feature_access_with(ordinary_model, async {
+            panic!("unrelated completion must never poll the feature-flag request");
+        })
+        .await
+        .is_ok());
+    }
+}
+
+#[tokio::test]
+async fn deepseek_1214_fast_flag_uses_account_identity_and_fails_closed_on_errors() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let app = Router::new().route(
+        "/v1/users/:user_uuid/flags",
+        get(
+            move |axum::extract::Path(user_uuid): axum::extract::Path<Uuid>,
+                  axum::extract::Query(query): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >| {
+                let observed = Arc::clone(&observed);
+                async move {
+                    let key = crate::os_flags::DEEPSEEK_1214_FAST_FEATURE_FLAG_KEY;
+                    assert_eq!(query.get("keys").map(String::as_str), Some(key));
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    if user_uuid == Uuid::from_u128(3) {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    let flags = match user_uuid.as_u128() {
+                        1 => json!({(key): false}),
+                        2 => json!({}),
+                        _ => json!({(key): true}),
+                    };
+                    axum::Json(json!({"user_uuid": user_uuid, "flags": flags})).into_response()
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let flags = crate::os_flags::OsFlagsClient::new(url, None).unwrap();
+    let model = crate::model_config::DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID;
+    for account in 1..=4 {
+        let checked = async {
+            flags
+                .is_enabled(
+                    Uuid::from_u128(account),
+                    crate::os_flags::DEEPSEEK_1214_FAST_FEATURE_FLAG_KEY,
+                )
+                .await
+                .unwrap_or(false)
+        };
+        let result = ensure_model_feature_access_with(model, checked).await;
+        if account == 4 {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(result, Err(ApiError::ModelNotAvailable)));
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert!(ensure_model_feature_access_with(
+        crate::model_config::DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+        async {
+            flags
+                .is_enabled(
+                    Uuid::from_u128(5),
+                    crate::os_flags::DEEPSEEK_1214_FAST_FEATURE_FLAG_KEY,
+                )
+                .await
+                .unwrap_or(false)
+        },
+    )
+    .await
+    .is_ok());
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    server.abort();
 }
 
 #[test]
@@ -152,12 +258,14 @@ fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_fam
     let deepseek_1017 = crate::model_config::DEEPSEEK_V4_1_FLASH_MODEL_ID;
     let deepseek_1017_uncensored = crate::model_config::DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID;
     let deepseek_1214 = crate::model_config::DEEPSEEK_V4_1_FLASH_1214_MODEL_ID;
+    let deepseek_1214_fast = crate::model_config::DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID;
     let deepseek_1214_uncensored =
         crate::model_config::DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID;
     let inkling_uncensored = crate::model_config::INKLING_2_SMALL_UNCENSORED_MODEL_ID;
     let kimi = crate::model_config::KIMI_K3_1_PRO_MODEL_ID;
     assert_eq!(kimi, "kimi-k3-1-pro");
     let i01 = ProviderId::Maple(MapleInstanceId::I01);
+    let i02 = ProviderId::Maple(MapleInstanceId::I02);
     let i03 = ProviderId::Maple(MapleInstanceId::I03);
     let i04 = ProviderId::Maple(MapleInstanceId::I04);
     let proxies = ProxyRouter::new(
@@ -171,10 +279,18 @@ fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_fam
     ));
 
     let paid_aliases = ModelAliasTargets::for_plan(ModelPlan::Paid);
-    for (requested_model, expected_model, user, expected_provider, top_p) in [
+    for (
+        requested_model,
+        expected_model,
+        expected_provider_model,
+        user,
+        expected_provider,
+        top_p,
+    ) in [
         (
             deepseek_1017_uncensored,
             deepseek_1214_uncensored,
+            deepseek_1214_uncensored,
             Uuid::from_u128(17),
             i03,
             1.0,
@@ -182,21 +298,59 @@ fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_fam
         (
             deepseek_1214_uncensored,
             deepseek_1214_uncensored,
+            deepseek_1214_uncensored,
             Uuid::from_u128(17),
             i03,
             1.0,
         ),
-        (deepseek_1017, deepseek_1214, Uuid::from_u128(17), i04, 1.0),
         (
+            deepseek_1017,
+            deepseek_1214,
+            deepseek_1214,
+            Uuid::from_u128(17),
+            i04,
+            1.0,
+        ),
+        (
+            inkling_uncensored,
             inkling_uncensored,
             inkling_uncensored,
             Uuid::from_u128(17),
             i01,
             1.0,
         ),
-        (deepseek_1214, deepseek_1214, Uuid::from_u128(17), i04, 1.0),
-        (deepseek_1214, deepseek_1214, Uuid::from_u128(75), i04, 1.0),
-        (kimi, kimi, Uuid::from_u128(17), ProviderId::Tinfoil, 0.95),
+        (
+            deepseek_1214,
+            deepseek_1214,
+            deepseek_1214,
+            Uuid::from_u128(17),
+            i04,
+            1.0,
+        ),
+        (
+            deepseek_1214,
+            deepseek_1214,
+            deepseek_1214,
+            Uuid::from_u128(75),
+            i04,
+            1.0,
+        ),
+        (
+            deepseek_1214_fast,
+            deepseek_1214_fast,
+            deepseek_1214,
+            Uuid::from_u128(17),
+            i02,
+            1.0,
+        ),
+        (
+            kimi,
+            kimi,
+            kimi,
+            Uuid::from_u128(17),
+            ProviderId::Tinfoil,
+            0.95,
+        ),
     ] {
         let model = paid_aliases.resolve(requested_model);
         assert_eq!(model, expected_model);
@@ -226,7 +380,7 @@ fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_fam
             assert_eq!(route.provider, expected_provider);
             assert_eq!(route.proxy.provider_name, expected_provider.as_str());
             assert_eq!(route.public_model_id, model);
-            assert_eq!(route.provider_model_id, model);
+            assert_eq!(route.provider_model_id, expected_provider_model);
             assert_eq!(route.response_model_id, model);
 
             // The same rewrite order a send applies: provider model, backend-owned
@@ -259,7 +413,7 @@ fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_fam
                 crate::maple_inference::sanitize_completion_request(&mut body);
             }
 
-            assert_eq!(body["model"], model);
+            assert_eq!(body["model"], expected_provider_model);
             assert_eq!(body["temperature"], 1.0);
             assert_eq!(body["top_p"], top_p);
             assert_eq!(

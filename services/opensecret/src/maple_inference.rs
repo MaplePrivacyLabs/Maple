@@ -77,21 +77,22 @@ const I01_ENDPOINT: MapleEndpoint = MapleEndpoint {
     current_release: Some(&I01_CURRENT_RELEASE),
     staged_releases: &[],
 };
-// i02 is a dedicated hardened Gen-2 single-use 4x B300 DEP4 (`TP1+DP4+EP4`)
-// guest on `titanium-7` serving stock `deepseek-v4-1-flash-1214`
-// (`MaplePrivacyLabs/inference-deepseek@v0.3.0`, `cvm-version: 0.15.9+gpu`,
-// FORMAT_V3 `Trust::EmbeddedConfig`).
+// i02 is a dedicated hardened Gen-2 single-use 4x B300 TP4 (`--max-num-seqs 4`)
+// guest on `titanium-7` serving experimental Fast-tier
+// `deepseek-v4-1-flash-1214-fast` (`MaplePrivacyLabs/inference-deepseek@v0.4.0-fast`,
+// `cvm-version: 0.15.9+gpu`, FORMAT_V3 `Trust::EmbeddedConfig`). `dp_ranks` is
+// `None` because TP4 shares a single KV cache across all 4 GPUs.
 const I02_ENDPOINT: MapleEndpoint = MapleEndpoint {
     instance: MapleInstanceId::I02,
     host: "i02.tfinf.maple.ai",
     base_url: "https://i02.tfinf.maple.ai",
-    dp_ranks: Some(4),
+    dp_ranks: None,
     current_release: Some(&I02_CURRENT_RELEASE),
     staged_releases: &[],
 };
 // i03 (`titanium-5`) serves hardened Gen-2 single-use `deepseek-v4-1-flash-1214-uncensored`
 // (`v0.1.1`) and i04 (`titanium-5`) serves hardened Gen-2 single-use Stock
-// `deepseek-v4-1-flash-1214` (`v0.3.0`) in 50/50 cross-host HA with i02 (`titanium-7`).
+// `deepseek-v4-1-flash-1214` (`v0.3.0`).
 const I03_ENDPOINT: MapleEndpoint = MapleEndpoint {
     instance: MapleInstanceId::I03,
     host: "i03.tfinf.maple.ai",
@@ -524,15 +525,15 @@ const I01_CURRENT_RELEASE: ReleasePin = ReleasePin::EmbeddedConfigV3 {
     snp_launch: "12d98a61423b818fe31df99ebc4b952a235e087e0c0d8bf3febb7a0aaa9b37b722589f7ac060b9d140236963553680a4",
 };
 
-// Hardened Gen-2 single-use 4x B300 DEP4 (`TP1+DP4+EP4`) release serving
-// `deepseek-ai/DeepSeek-V4.1-Flash-1214` as `deepseek-v4-1-flash-1214`
-// (`MaplePrivacyLabs/inference-deepseek@v0.3.0`, `cvm-version: 0.15.9+gpu`).
+// Hardened Gen-2 single-use 4x B300 TP4 (`--max-num-seqs 4`) Fast-tier release
+// on i02 (`titanium-7`) serving `deepseek-ai/DeepSeek-V4.1-Flash-1214`
+// (`MaplePrivacyLabs/inference-deepseek@v0.4.0-fast`, `cvm-version: 0.15.9+gpu`).
 const I02_CURRENT_RELEASE: ReleasePin = ReleasePin::EmbeddedConfigV3 {
-    name: "/mapleprivacylabs/inference-deepseek/v0.3.0",
+    name: "/mapleprivacylabs/inference-deepseek/v0.4.0-fast",
     canonical_config: include_bytes!(
-        "maple_inference_configs/inference-deepseek-v0.3.0.canonical.json"
+        "maple_inference_configs/inference-deepseek-v0.4.0-fast.canonical.json"
     ),
-    config_digest: "238c671f3ec59191e58d90254b0aaff073fe8a0fe0631ee642eade74718482e2",
+    config_digest: "62e9d77b5fba0ec10d2bb7e5fc4abcdb154dbc071d323335289dfc46111b63d7",
     runtime_repo: "tinfoilsh/cvmimage",
     runtime_tag: "v0.15.9",
     runtime_digest: "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
@@ -1235,10 +1236,7 @@ mod tests {
             let endpoint = endpoint(instance);
             assert_eq!(endpoint.instance, instance);
             assert!(hosts.insert(endpoint.host));
-            if matches!(
-                instance,
-                MapleInstanceId::I02 | MapleInstanceId::I03 | MapleInstanceId::I04
-            ) {
+            if matches!(instance, MapleInstanceId::I03 | MapleInstanceId::I04) {
                 assert_eq!(endpoint.dp_ranks, Some(4), "{}", endpoint.host);
             } else {
                 assert_eq!(endpoint.dp_ranks, None, "{}", endpoint.host);
@@ -1367,12 +1365,12 @@ mod tests {
         assert!(!approves(&i01_policy, &I03_CURRENT_RELEASE));
         assert!(!approves(&i01_policy, &I04_CURRENT_RELEASE));
 
-        // i02 (titanium-7) and i04 (titanium-5) are cross-host HA replicas
-        // running the identical signed inference-deepseek@v0.3.0 artifact.
+        // Each guest pins its own signed V3 release independently:
+        // i01=Inkling Uncensored, i02=1214 Fast TP4, i03=1214 Uncensored DEP4, i04=1214 Stock DEP4.
         let i02_policy = policy_for(endpoint(MapleInstanceId::I02));
         assert_eq!(i02_policy.approved.len(), 1);
         assert!(approves(&i02_policy, &I02_CURRENT_RELEASE));
-        assert!(approves(&i02_policy, &I04_CURRENT_RELEASE));
+        assert!(!approves(&i02_policy, &I04_CURRENT_RELEASE));
         assert!(!approves(&i02_policy, &I01_CURRENT_RELEASE));
         assert!(!approves(&i02_policy, &I03_CURRENT_RELEASE));
 
@@ -1386,7 +1384,7 @@ mod tests {
         let i04_policy = policy_for(endpoint(MapleInstanceId::I04));
         assert_eq!(i04_policy.approved.len(), 1);
         assert!(approves(&i04_policy, &I04_CURRENT_RELEASE));
-        assert!(approves(&i04_policy, &I02_CURRENT_RELEASE));
+        assert!(!approves(&i04_policy, &I02_CURRENT_RELEASE));
         assert!(!approves(&i04_policy, &I03_CURRENT_RELEASE));
         assert!(!approves(&i04_policy, &I01_CURRENT_RELEASE));
 
@@ -1697,26 +1695,24 @@ mod tests {
             ]
         });
 
-        // TP-only guest (i01) never receives X-data-parallel-rank.
-        assert_eq!(
-            select_data_parallel_rank(
-                MapleInstanceId::I01,
-                &dp_hmac_key,
-                user_a,
-                InferenceSurface::ChatCompletions,
-                WorkloadClass::Interactive,
-                Some(conv_1),
-                &body_turn1,
-            ),
-            None
-        );
+        // TP-only guests (i01 and i02) never receive X-data-parallel-rank.
+        for tp_instance in [MapleInstanceId::I01, MapleInstanceId::I02] {
+            assert_eq!(
+                select_data_parallel_rank(
+                    tp_instance,
+                    &dp_hmac_key,
+                    user_a,
+                    InferenceSurface::ChatCompletions,
+                    WorkloadClass::Interactive,
+                    Some(conv_1),
+                    &body_turn1,
+                ),
+                None
+            );
+        }
 
-        // DEP4 guests (i02/i03/i04) return deterministic 0..4 ranks for interactive turns.
-        for dep_instance in [
-            MapleInstanceId::I02,
-            MapleInstanceId::I03,
-            MapleInstanceId::I04,
-        ] {
+        // DEP4 guests (i03/i04) return deterministic 0..4 ranks for interactive turns.
+        for dep_instance in [MapleInstanceId::I03, MapleInstanceId::I04] {
             let r1 = select_data_parallel_rank(
                 dep_instance,
                 &dp_hmac_key,
@@ -2096,9 +2092,9 @@ mod tests {
     }
 
     #[test]
-    fn stock_1214_i02_approves_only_its_embedded_v3_release() {
+    fn fast_1214_i02_approves_only_its_embedded_v3_release() {
         let ep = endpoint(MapleInstanceId::I02);
-        assert_eq!(ep.dp_ranks, Some(4));
+        assert_eq!(ep.dp_ranks, None);
         let policy = policy_for(ep);
         assert_eq!(policy.approved.len(), 1);
         let ApprovedRelease::EmbeddedConfigV3 {
@@ -2113,10 +2109,10 @@ mod tests {
         else {
             panic!("i02 uses EmbeddedConfigV3");
         };
-        assert_eq!(*name, "/mapleprivacylabs/inference-deepseek/v0.3.0");
+        assert_eq!(*name, "/mapleprivacylabs/inference-deepseek/v0.4.0-fast");
         assert_eq!(
             *config_digest,
-            "238c671f3ec59191e58d90254b0aaff073fe8a0fe0631ee642eade74718482e2"
+            "62e9d77b5fba0ec10d2bb7e5fc4abcdb154dbc071d323335289dfc46111b63d7"
         );
         assert_eq!(
             hex::encode(Sha256::digest(canonical_config)),
@@ -2135,10 +2131,14 @@ mod tests {
         assert!(policy.repos().is_empty());
         assert!(!approves(&policy, &I01_CURRENT_RELEASE));
         assert!(!approves(&policy, &I03_CURRENT_RELEASE));
-        assert!(approves(&policy, &I04_CURRENT_RELEASE));
+        assert!(!approves(&policy, &I04_CURRENT_RELEASE));
+
         let i04_ep = endpoint(MapleInstanceId::I04);
         assert_eq!(i04_ep.dp_ranks, Some(4));
-        assert_eq!(policy_for(i04_ep), policy);
+        let i04_policy = policy_for(i04_ep);
+        assert_ne!(i04_policy, policy);
+        assert!(approves(&i04_policy, &I04_CURRENT_RELEASE));
+        assert!(!approves(&i04_policy, &I02_CURRENT_RELEASE));
     }
 
     #[test]
