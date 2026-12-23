@@ -33,13 +33,14 @@ use http::{header, HeaderMap as HttpHeaderMap, Request as HttpRequest, Response 
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
+    collections::{HashMap, VecDeque},
     fmt,
     pin::Pin,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, RwLock,
+        Arc, Mutex as StdMutex, RwLock,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -319,6 +320,7 @@ pub struct OpenSecretClient {
     refresh_lock: Mutex<()>,
     session_gate: Mutex<()>,
     transport_session: TransportSessionSlot,
+    passkey_ceremonies: StdMutex<PasskeyCeremonyRegistry>,
     transport_v2: TransportV2Client,
     cache_namespace_root: TransportV2CacheNamespaceRoot,
     client_app: Option<crate::ClientApp>,
@@ -627,9 +629,224 @@ fn sanitize_inference_response_headers(headers: &HttpHeaderMap) -> HttpHeaderMap
     sanitized
 }
 
+/// A passkey ceremony's Step 1 must leave enough session lifetime for the
+/// follow-up authenticator prompt: refresh the Transport V2 session first
+/// when less than this much remains.
+const PASSKEY_START_MIN_SESSION_REMAINING: Duration = Duration::from_secs(6 * 60);
+/// Adding a second passkey chains two prompts on one transport: a 5-minute
+/// step-up ceremony, a 2-minute grant, a 5-minute registration, and margin.
+/// The step-up start therefore budgets both up front, because the grant it
+/// returns is bound to the issuing transport session.
+const PASSKEY_STEP_UP_REGISTER_MIN_SESSION_REMAINING: Duration = Duration::from_secs(14 * 60);
+/// Bound on remembered ceremonies so abandoned challenges cannot accumulate.
+const MAX_TRACKED_PASSKEY_CEREMONIES: usize = 64;
+
+/// In-progress passkey ceremonies. Each challenge is bound to the Transport V2
+/// session that issued it, mirroring the enclave's own `SessionId` binding:
+/// a finish request is only ever sent on the session that started it.
+#[derive(Default)]
+struct PasskeyCeremonyRegistry {
+    challenge_order: VecDeque<String>,
+    sessions: HashMap<String, Uuid>,
+}
+
+impl PasskeyCeremonyRegistry {
+    fn remember(&mut self, challenge_id: String, session_id: Uuid) {
+        if self
+            .sessions
+            .insert(challenge_id.clone(), session_id)
+            .is_none()
+        {
+            self.challenge_order.push_back(challenge_id.clone());
+            if self.challenge_order.len() > MAX_TRACKED_PASSKEY_CEREMONIES {
+                if let Some(evicted) = self.challenge_order.pop_front() {
+                    self.sessions.remove(&evicted);
+                }
+            }
+        } else {
+            // Refresh recency without growing the registry.
+            if let Some(position) = self
+                .challenge_order
+                .iter()
+                .position(|challenge| challenge == &challenge_id)
+            {
+                self.challenge_order.remove(position);
+            }
+            self.challenge_order.push_back(challenge_id);
+        }
+    }
+
+    fn forget(&mut self, challenge_id: &str) {
+        if self.sessions.remove(challenge_id).is_some() {
+            self.challenge_order
+                .retain(|challenge| challenge != challenge_id);
+        }
+    }
+
+    fn session_id_for(&self, challenge_id: &str) -> Option<Uuid> {
+        self.sessions.get(challenge_id).copied()
+    }
+}
+
+fn logical_target_path(target: &str) -> &str {
+    target.split('?').next().unwrap_or(target)
+}
+
+/// Logical targets that start a passkey ceremony and therefore refresh the
+/// transport session near expiry before sending.
+fn is_passkey_start_target(target: &str) -> bool {
+    matches!(
+        logical_target_path(target),
+        "/login/v2" | "/protected/passkeys/register/start" | "/protected/passkeys/step-up/start"
+    )
+}
+
+/// Logical targets whose passkey challenge lives in enclave memory on the
+/// transport session that issued it; they never handshake, refresh, or
+/// recover a session on their own.
+fn is_passkey_finish_target(target: &str) -> bool {
+    matches!(
+        logical_target_path(target),
+        "/login/v2/passkey/finish"
+            | "/protected/passkeys/register/finish"
+            | "/protected/passkeys/step-up/finish"
+    )
+}
+
+/// The fields the transport layer needs from passkey request bodies, without
+/// modeling the whole request.
+#[derive(Deserialize)]
+struct PasskeyRequestHints<'a> {
+    #[serde(borrow, default)]
+    action: Option<&'a str>,
+    #[serde(borrow, default)]
+    step_up_token: Option<&'a str>,
+    #[serde(borrow, default)]
+    challenge_id: Option<&'a str>,
+}
+
+/// Body of the three passkey finish endpoints: the challenge being completed
+/// and the authenticator's credential in the server's WebAuthn JSON shape.
+#[derive(Serialize)]
+struct PasskeyCeremonyFinishRequest<'a> {
+    challenge_id: &'a str,
+    credential: &'a serde_json::Value,
+}
+
+#[derive(Serialize)]
+struct PasskeyRegisterStartRequest<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_password: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step_up_token: Option<&'a str>,
+    label: &'a str,
+}
+
+#[derive(Serialize)]
+struct PasskeyStepUpStartRequest<'a> {
+    action: &'a PasskeyStepUpAction,
+    current_password: &'a str,
+}
+
+#[derive(Serialize)]
+struct PasskeyLabelRequest<'a> {
+    label: &'a str,
+}
+
+#[derive(Serialize)]
+struct PasskeyStepUpTokenRequest<'a> {
+    step_up_token: &'a str,
+}
+
+#[derive(Serialize)]
+struct StepUpChangePasswordRequest<'a> {
+    step_up_token: &'a str,
+    new_password: &'a str,
+}
+
+/// Wire form of the delete response, including the fresh password-only token
+/// pair issued when the last passkey is removed.
+#[derive(Deserialize)]
+struct PasskeyDeleteResponse {
+    deleted_id: Uuid,
+    remaining_passkeys: usize,
+    revoked_sessions: u64,
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+}
+
+/// The minimum transport-session lifetime a passkey Step 1 call requires
+/// before it is sent. The step-up token returned by a `register_passkey`
+/// step-up is bound to the issuing transport session, so the follow-on
+/// registration start must not rotate it; its budget was reserved up front.
+fn passkey_session_floor(target: &str, body: Option<&[u8]>) -> Duration {
+    if !is_passkey_start_target(target) {
+        return Duration::ZERO;
+    }
+    let hints = body.and_then(|body| serde_json::from_slice::<PasskeyRequestHints<'_>>(body).ok());
+    match logical_target_path(target) {
+        "/protected/passkeys/step-up/start"
+            if hints
+                .as_ref()
+                .is_some_and(|hints| hints.action == Some("register_passkey")) =>
+        {
+            PASSKEY_STEP_UP_REGISTER_MIN_SESSION_REMAINING
+        }
+        "/protected/passkeys/register/start"
+            if hints
+                .as_ref()
+                .is_some_and(|hints| hints.step_up_token.is_some()) =>
+        {
+            Duration::ZERO
+        }
+        _ => PASSKEY_START_MIN_SESSION_REMAINING,
+    }
+}
+
+/// The challenge a passkey finish request is completing, from its request
+/// body. `None` on a finish target means the request cannot be bound to a
+/// session and must be refused.
+fn passkey_finish_challenge_id(target: &str, body: Option<&[u8]>) -> Option<String> {
+    if !is_passkey_finish_target(target) {
+        return None;
+    }
+    let hints =
+        body.and_then(|body| serde_json::from_slice::<PasskeyRequestHints<'_>>(body).ok())?;
+    hints
+        .challenge_id
+        .filter(|challenge_id| !challenge_id.is_empty())
+        .map(str::to_owned)
+}
+
+/// The challenge a passkey Step 1 response started, from the response body.
+/// `/login/v2` only binds a ceremony when the account actually requires a
+/// passkey.
+fn passkey_started_challenge_id(target: &str, body: &[u8]) -> Option<String> {
+    if !is_passkey_start_target(target) {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct PasskeyStartResponse<'a> {
+        #[serde(borrow, default)]
+        status: Option<&'a str>,
+        #[serde(borrow, default)]
+        challenge_id: Option<&'a str>,
+    }
+    let response: PasskeyStartResponse<'_> = serde_json::from_slice(body).ok()?;
+    if logical_target_path(target) == "/login/v2" && response.status != Some("passkey_required") {
+        return None;
+    }
+    response
+        .challenge_id
+        .filter(|challenge_id| !challenge_id.is_empty())
+        .map(str::to_owned)
+}
+
 fn permits_session_recovery(target: &str) -> bool {
     !matches!(
-        target.split('?').next().unwrap_or(target),
+        logical_target_path(target),
         "/auth/github/callback"
             | "/auth/google/callback"
             | "/auth/apple/callback"
@@ -637,7 +854,36 @@ fn permits_session_recovery(target: &str) -> bool {
             | "/auth/managed-host/redeem"
             | "/auth/managed-host/refresh"
             | "/auth/managed-host/logout"
+            | "/login/v2/passkey/finish"
+            | "/protected/passkeys/register/finish"
+            | "/protected/passkeys/step-up/finish"
     )
+}
+
+#[derive(Deserialize)]
+struct LegacyLoginRefusal {
+    error: String,
+}
+
+/// Maps the structured `403 passkey_2fa_required` refusal of legacy `/login`
+/// on a passkey two-factor account to [`Error::Passkey2faRequired`]. The
+/// password was correct; the caller must sign in with `login_v2` instead.
+/// Every other failure, including an ordinary `403`, passes through intact.
+fn map_passkey_2fa_required(error: Error) -> Error {
+    let Error::Api {
+        status: 403,
+        message,
+    } = &error
+    else {
+        return error;
+    };
+    let is_passkey_refusal = serde_json::from_str::<LegacyLoginRefusal>(message)
+        .is_ok_and(|refusal| refusal.error == "passkey_2fa_required");
+    if is_passkey_refusal {
+        Error::Passkey2faRequired
+    } else {
+        error
+    }
 }
 
 async fn collect_response_body(mut body: OpenSecretResponseBody) -> Result<Bytes> {
@@ -944,6 +1190,7 @@ impl OpenSecretClient {
             refresh_lock: Mutex::new(()),
             session_gate: Mutex::new(()),
             transport_session: Arc::new(RwLock::new(None)),
+            passkey_ceremonies: StdMutex::new(PasskeyCeremonyRegistry::default()),
             transport_v2,
             cache_namespace_root: TransportV2CacheNamespaceRoot::generate()?,
             client_app: None,
@@ -1449,8 +1696,20 @@ impl OpenSecretClient {
     }
 
     async fn ensure_transport_session(&self) -> Result<Arc<TransportV2Session>> {
+        self.ensure_transport_session_with_floor(Duration::ZERO)
+            .await
+    }
+
+    /// Returns the current transport session when more than `min_remaining`
+    /// of its lifetime is left, and otherwise establishes a fresh one. Passkey
+    /// Step 1 calls use this to keep a biometric prompt from outliving the
+    /// session that issued its challenge.
+    async fn ensure_transport_session_with_floor(
+        &self,
+        min_remaining: Duration,
+    ) -> Result<Arc<TransportV2Session>> {
         if let Some(session) = self.current_transport_session()? {
-            if !session.is_expired() {
+            if session.remaining() > min_remaining {
                 return Ok(session);
             }
             self.clear_transport_session_if(&session)?;
@@ -1458,7 +1717,7 @@ impl OpenSecretClient {
 
         let _gate = self.session_gate.lock().await;
         if let Some(session) = self.current_transport_session()? {
-            if !session.is_expired() {
+            if session.remaining() > min_remaining {
                 return Ok(session);
             }
             self.clear_transport_session_if(&session)?;
@@ -1476,6 +1735,90 @@ impl OpenSecretClient {
             .map_err(|_| Error::Session("Transport V2 session state is unavailable".to_string()))?;
         *current = Some(Arc::clone(&session));
         Ok(session)
+    }
+
+    /// Binds a started passkey challenge to the transport session that issued
+    /// it, mirroring the enclave's own challenge store.
+    fn remember_passkey_ceremony(
+        &self,
+        challenge_id: &str,
+        session: &TransportV2Session,
+    ) -> Result<()> {
+        let mut ceremonies = self
+            .passkey_ceremonies
+            .lock()
+            .map_err(|_| Error::Session("Passkey ceremony state is unavailable".to_string()))?;
+        ceremonies.remember(
+            challenge_id.to_owned(),
+            Uuid::from_bytes(session.id_bytes()),
+        );
+        Ok(())
+    }
+
+    fn forget_passkey_ceremony(&self, challenge_id: &str) -> Result<()> {
+        let mut ceremonies = self
+            .passkey_ceremonies
+            .lock()
+            .map_err(|_| Error::Session("Passkey ceremony state is unavailable".to_string()))?;
+        ceremonies.forget(challenge_id);
+        Ok(())
+    }
+
+    /// The transport session that started a passkey ceremony, without
+    /// handshaking or refreshing anything. A missing challenge, a missing or
+    /// replaced session, or an expired session all mean the enclave-side
+    /// challenge is unrecoverable: the caller must start the ceremony again.
+    fn require_passkey_ceremony_session(
+        &self,
+        challenge_id: Option<&str>,
+    ) -> Result<Arc<TransportV2Session>> {
+        let restart_required = Error::PasskeyRestartRequired;
+        let Some(challenge_id) = challenge_id else {
+            return Err(restart_required);
+        };
+        let Some(session) = self.current_transport_session()? else {
+            self.forget_passkey_ceremony(challenge_id)?;
+            return Err(restart_required);
+        };
+        let bound = self
+            .passkey_ceremonies
+            .lock()
+            .map_err(|_| Error::Session("Passkey ceremony state is unavailable".to_string()))?
+            .session_id_for(challenge_id);
+        if bound == Some(Uuid::from_bytes(session.id_bytes())) && !session.is_expired() {
+            return Ok(session);
+        }
+        self.forget_passkey_ceremony(challenge_id)?;
+        Err(restart_required)
+    }
+
+    /// Verifies up front that the transport session that started a passkey
+    /// ceremony is still current, before an authenticated call can refresh
+    /// an expiring access token and replace the session. The send itself
+    /// re-checks the binding; this keeps the token refresh from being
+    /// wasted on a ceremony that can no longer finish.
+    fn assert_passkey_finish_session(&self, challenge_id: &str) -> Result<()> {
+        self.require_passkey_ceremony_session(Some(challenge_id))
+            .map(|_| ())
+    }
+
+    /// Installs a fresh token pair a protected endpoint issued for the
+    /// calling session, such as first-passkey enrollment or removing the
+    /// last passkey. Endpoints that keep the current session send none.
+    fn install_credential_update(
+        &self,
+        access_token: Option<String>,
+        refresh_token: Option<String>,
+    ) -> Result<()> {
+        if let Some(access_token) = access_token {
+            let refresh_token = match refresh_token {
+                Some(refresh_token) => Some(refresh_token),
+                None => self.session_manager.get_refresh_token()?,
+            };
+            self.session_manager
+                .set_tokens(access_token, refresh_token)?;
+        }
+        Ok(())
     }
 
     fn current_transport_session(&self) -> Result<Option<Arc<TransportV2Session>>> {
@@ -1579,8 +1922,18 @@ impl OpenSecretClient {
         } else {
             Vec::new()
         };
-        let response = self
-            .send_logical_request(method, endpoint.to_string(), headers, body, auth, false)
+        let (response, session) = self
+            .send_logical_request_with_session(
+                method,
+                endpoint.to_string(),
+                headers,
+                body,
+                auth,
+                LogicalRequestOptions {
+                    include_cache_namespace: false,
+                    inference_send_budget: None,
+                },
+            )
             .await?;
         let status = response.status();
         let body = collect_response_body(response.into_body()).await?;
@@ -1589,6 +1942,12 @@ impl OpenSecretClient {
                 status: status.as_u16(),
                 message: String::from_utf8_lossy(&body).into_owned(),
             });
+        }
+        // A passkey Step 1 response binds its challenge to the transport
+        // session that produced it, so the finish step can refuse to run on
+        // any other session.
+        if let Some(challenge_id) = passkey_started_challenge_id(endpoint, &body) {
+            self.remember_passkey_ceremony(&challenge_id, &session)?;
         }
         Ok(serde_json::from_slice(&body)?)
     }
@@ -1620,11 +1979,25 @@ impl OpenSecretClient {
         &self,
         method: http::Method,
         target: String,
-        mut headers: Vec<LogicalHeader>,
+        headers: Vec<LogicalHeader>,
         body: Option<Bytes>,
         auth: ResolvedAuth,
         options: LogicalRequestOptions<'_>,
     ) -> Result<InferenceResponse> {
+        self.send_logical_request_with_session(method, target, headers, body, auth, options)
+            .await
+            .map(|(response, _session)| response)
+    }
+
+    async fn send_logical_request_with_session(
+        &self,
+        method: http::Method,
+        target: String,
+        mut headers: Vec<LogicalHeader>,
+        body: Option<Bytes>,
+        auth: ResolvedAuth,
+        options: LogicalRequestOptions<'_>,
+    ) -> Result<(InferenceResponse, Arc<TransportV2Session>)> {
         headers.retain(|header| {
             !header
                 .name()
@@ -1641,6 +2014,9 @@ impl OpenSecretClient {
             );
         }
         let permits_recovery = permits_session_recovery(&target);
+        let passkey_finish = is_passkey_finish_target(&target);
+        let finish_challenge_id = passkey_finish_challenge_id(&target, body.as_deref());
+        let session_floor = passkey_session_floor(&target, body.as_deref());
         let anonymous_generation = matches!(auth.source, CredentialSource::Anonymous)
             .then(|| self.session_manager.credential_generation())
             .transpose()?;
@@ -1667,7 +2043,14 @@ impl OpenSecretClient {
 
         let mut recovery_used = false;
         loop {
-            let session = self.ensure_transport_session().await?;
+            // A passkey finish only ever runs on the transport session that
+            // issued its challenge; it never handshakes or refreshes one.
+            let session = if passkey_finish {
+                self.require_passkey_ceremony_session(finish_challenge_id.as_deref())?
+            } else {
+                self.ensure_transport_session_with_floor(session_floor)
+                    .await?
+            };
             // Fence each admission after session/attestation awaits, then seal
             // under the same credential read lock. Explicit per-request API
             // keys are immutable and independent of managed defaults.
@@ -1697,15 +2080,34 @@ impl OpenSecretClient {
                     drop(request);
                     // Once encrypted response processing begins, neither
                     // authentication/framing errors nor partial bodies replay.
-                    return response_from_events(
+                    let response = response_from_events(
                         events,
-                        Some((Arc::clone(&self.transport_session), session)),
+                        Some((Arc::clone(&self.transport_session), Arc::clone(&session))),
                     )
-                    .await;
+                    .await?;
+                    // Any outcome but a 401 settles the ceremony: the
+                    // challenge was consumed or was never valid. A 401 means
+                    // the session itself was questioned, so a repaired
+                    // session may still retry the finish.
+                    if passkey_finish && response.status().as_u16() != 401 {
+                        if let Some(challenge_id) = finish_challenge_id.as_deref() {
+                            self.forget_passkey_ceremony(challenge_id)?;
+                        }
+                    }
+                    return Ok((response, session));
                 }
                 Err(error) => {
                     if should_retire_transport_session(&error) {
                         self.clear_transport_session_if(&session)?;
+                    }
+                    if passkey_finish && matches!(error, TransportV2Error::SessionRecoveryHint(_)) {
+                        // The enclave no longer knows the session that issued
+                        // the challenge, so the ceremony cannot continue on a
+                        // replacement session; it must start over.
+                        if let Some(challenge_id) = finish_challenge_id.as_deref() {
+                            self.forget_passkey_ceremony(challenge_id)?;
+                        }
+                        return Err(Error::PasskeyRestartRequired);
                     }
                     if permits_recovery
                         && !recovery_used
@@ -1996,7 +2398,8 @@ impl OpenSecretClient {
 
         let response: LoginResponse = self
             .encrypted_api_call("/login", "POST", Some(credentials))
-            .await?;
+            .await
+            .map_err(map_passkey_2fa_required)?;
 
         // Store the tokens
         self.session_manager.set_tokens(
@@ -2022,7 +2425,8 @@ impl OpenSecretClient {
 
         let response: LoginResponse = self
             .encrypted_api_call("/login", "POST", Some(credentials))
-            .await?;
+            .await
+            .map_err(map_passkey_2fa_required)?;
 
         // Store the tokens
         self.session_manager.set_tokens(
@@ -2073,6 +2477,73 @@ impl OpenSecretClient {
             .await?;
 
         // Store the tokens
+        self.session_manager.set_tokens(
+            response.access_token.clone(),
+            Some(response.refresh_token.clone()),
+        )?;
+
+        Ok(response)
+    }
+
+    /// Password step of the two-step sign-in (`POST /login/v2`).
+    ///
+    /// Accounts without passkeys are signed in immediately and their tokens
+    /// installed, exactly like [`Self::login`]. Accounts with passkey
+    /// two-factor enabled get a passkey challenge instead; complete it with
+    /// [`Self::finish_passkey_login`] on the same Transport V2 session.
+    ///
+    /// The transport session is refreshed up front when less than six
+    /// minutes of its lifetime remain, so the follow-up authenticator prompt
+    /// cannot outlive the session that issued the challenge.
+    pub async fn login_v2(
+        &self,
+        email: String,
+        password: String,
+        client_id: Uuid,
+    ) -> Result<LoginV2Response> {
+        let credentials = LoginCredentials {
+            email: Some(email),
+            id: None,
+            password,
+            client_id,
+        };
+
+        let response: LoginV2Response = self
+            .encrypted_api_call("/login/v2", "POST", Some(credentials))
+            .await?;
+
+        if let LoginV2Response::Authenticated(login) = &response {
+            self.session_manager.set_tokens(
+                login.access_token.clone(),
+                Some(login.refresh_token.clone()),
+            )?;
+        }
+
+        Ok(response)
+    }
+
+    /// Finishes the two-step sign-in with the WebAuthn assertion the
+    /// authenticator produced (`POST /login/v2/passkey/finish`), and installs
+    /// the durable passkey session it issues.
+    ///
+    /// `credential` is the authenticator's assertion in the server's
+    /// `PublicKeyCredential` JSON shape. The challenge only resolves on the
+    /// transport session that issued it; if that session ended, this returns
+    /// [`Error::PasskeyRestartRequired`] and the sign-in must start over
+    /// with [`Self::login_v2`].
+    pub async fn finish_passkey_login(
+        &self,
+        challenge_id: String,
+        credential: serde_json::Value,
+    ) -> Result<LoginResponse> {
+        let request = PasskeyCeremonyFinishRequest {
+            challenge_id: &challenge_id,
+            credential: &credential,
+        };
+        let response: LoginResponse = self
+            .encrypted_api_call("/login/v2/passkey/finish", "POST", Some(request))
+            .await?;
+
         self.session_manager.set_tokens(
             response.access_token.clone(),
             Some(response.refresh_token.clone()),
@@ -2855,15 +3326,27 @@ impl OpenSecretClient {
         let response: CredentialUpdateResponse = self
             .authenticated_api_call("/protected/change_password", "POST", Some(request))
             .await?;
-        if let Some(access_token) = response.access_token {
-            let refresh_token = match response.refresh_token {
-                Some(refresh_token) => Some(refresh_token),
-                None => self.session_manager.get_refresh_token()?,
-            };
-            self.session_manager
-                .set_tokens(access_token, refresh_token)?;
-        }
-        Ok(())
+        self.install_credential_update(response.access_token, response.refresh_token)
+    }
+
+    /// Changes the password using a single-use step-up token from
+    /// [`Self::finish_passkey_step_up`] with the `change_password` action
+    /// instead of the current password, as required on a passkey two-factor
+    /// account. The new tokens the server issues for the calling session are
+    /// installed.
+    pub async fn change_password_with_step_up(
+        &self,
+        step_up_token: String,
+        new_password: String,
+    ) -> Result<()> {
+        let request = StepUpChangePasswordRequest {
+            step_up_token: &step_up_token,
+            new_password: &new_password,
+        };
+        let response: CredentialUpdateResponse = self
+            .authenticated_api_call("/protected/change_password", "POST", Some(request))
+            .await?;
+        self.install_credential_update(response.access_token, response.refresh_token)
     }
 
     /// Requests a password reset for the given email
@@ -2938,7 +3421,12 @@ impl OpenSecretClient {
             .await
     }
 
-    /// Completes a password reset and signs in with the new password.
+    /// Completes a password reset. A reset that yields a password-only account
+    /// signs the user in with the new password. A reset of a passkey-protected
+    /// account (a preserving reset that kept the passkeys, or a
+    /// [`PasswordResetCompletion::RecoverPasskeys`] reset) issues no tokens;
+    /// every session was revoked server-side, so the local sign-in is cleared
+    /// as well and the user signs in again with the new password.
     ///
     /// A [`PasswordResetCompletion::Preserve`] completion with a well-formed
     /// but wrong recovery code consumes the reset request, so the user must
@@ -2975,11 +3463,29 @@ impl OpenSecretClient {
             .encrypted_api_call("/password-reset/v2/complete", "POST", Some(request))
             .await?;
 
-        if !self.session_manager.set_user_tokens_if_generation(
-            token_generation,
+        let applied = match (
             response.access_token.clone(),
-            Some(response.refresh_token.clone()),
-        )? {
+            response.refresh_token.clone(),
+        ) {
+            (Some(access_token), Some(refresh_token)) => {
+                self.session_manager.set_user_tokens_if_generation(
+                    token_generation,
+                    access_token,
+                    Some(refresh_token),
+                )?
+            }
+            (None, None) => self
+                .session_manager
+                .clear_tokens_if_generation(token_generation)?,
+            (Some(_), None) | (None, Some(_)) => {
+                response.access_token.zeroize();
+                response.refresh_token.zeroize();
+                return Err(Error::InvalidResponse(
+                    "Password reset returned an incomplete token pair".to_string(),
+                ));
+            }
+        };
+        if !applied {
             response.access_token.zeroize();
             response.refresh_token.zeroize();
             return Err(Error::Authentication(
@@ -3009,6 +3515,21 @@ impl OpenSecretClient {
             .await
     }
 
+    /// Enrolls a recovery code using a single-use step-up token from
+    /// [`Self::finish_passkey_step_up`] with the `recovery_enroll` action
+    /// instead of the current password, as required on a passkey two-factor
+    /// account.
+    pub async fn enroll_recovery_code_with_step_up(
+        &self,
+        step_up_token: String,
+    ) -> Result<RecoveryCodeResponse> {
+        let request = PasskeyStepUpTokenRequest {
+            step_up_token: &step_up_token,
+        };
+        self.authenticated_api_call("/protected/recovery-code/enroll", "POST", Some(request))
+            .await
+    }
+
     /// Replaces the enrolled recovery code; the previous code stops working.
     /// The server returns the replacement code only once.
     pub async fn rotate_recovery_code(
@@ -3016,6 +3537,21 @@ impl OpenSecretClient {
         current_password: String,
     ) -> Result<RecoveryCodeResponse> {
         let request = RecoveryCodePasswordRequest { current_password };
+        self.authenticated_api_call("/protected/recovery-code/rotate", "POST", Some(request))
+            .await
+    }
+
+    /// Replaces the enrolled recovery code using a single-use step-up token
+    /// from [`Self::finish_passkey_step_up`] with the `recovery_rotate`
+    /// action instead of the current password, as required on a passkey
+    /// two-factor account.
+    pub async fn rotate_recovery_code_with_step_up(
+        &self,
+        step_up_token: String,
+    ) -> Result<RecoveryCodeResponse> {
+        let request = PasskeyStepUpTokenRequest {
+            step_up_token: &step_up_token,
+        };
         self.authenticated_api_call("/protected/recovery-code/rotate", "POST", Some(request))
             .await
     }
@@ -3028,6 +3564,176 @@ impl OpenSecretClient {
             .authenticated_api_call("/protected/recovery-code", "DELETE", Some(request))
             .await?;
         Ok(())
+    }
+
+    /// Removes the enrolled recovery code using a single-use step-up token
+    /// from [`Self::finish_passkey_step_up`] with the `recovery_disable`
+    /// action instead of the current password, as required on a passkey
+    /// two-factor account.
+    pub async fn disable_recovery_code_with_step_up(&self, step_up_token: String) -> Result<()> {
+        let request = PasskeyStepUpTokenRequest {
+            step_up_token: &step_up_token,
+        };
+        let _: serde_json::Value = self
+            .authenticated_api_call("/protected/recovery-code", "DELETE", Some(request))
+            .await?;
+        Ok(())
+    }
+
+    // Passkey Two-Factor APIs
+
+    /// Lists the passkeys enrolled on the signed-in account.
+    pub async fn list_passkeys(&self) -> Result<PasskeyListResponse> {
+        self.authenticated_api_call("/protected/passkeys", "GET", None::<()>)
+            .await
+    }
+
+    /// Starts a step-up ceremony for a sensitive action on a passkey
+    /// two-factor account (`POST /protected/passkeys/step-up/start`).
+    ///
+    /// The current password confirms the signed-in user; the returned
+    /// challenge is bound to this transport session and to `action`, and
+    /// completes with [`Self::finish_passkey_step_up`]. A `register_passkey`
+    /// step-up budgets enough session lifetime for the follow-on
+    /// registration, because the grant it returns is only valid on the
+    /// transport session that issued it.
+    pub async fn start_passkey_step_up(
+        &self,
+        action: PasskeyStepUpAction,
+        current_password: String,
+    ) -> Result<PasskeyChallenge> {
+        let request = PasskeyStepUpStartRequest {
+            action: &action,
+            current_password: &current_password,
+        };
+        self.authenticated_api_call("/protected/passkeys/step-up/start", "POST", Some(request))
+            .await
+    }
+
+    /// Finishes a step-up ceremony with the WebAuthn assertion the
+    /// authenticator produced (`POST /protected/passkeys/step-up/finish`),
+    /// yielding a single-use grant scoped to the ceremony's action.
+    ///
+    /// The challenge only resolves on the transport session that issued it;
+    /// if that session ended, this returns [`Error::PasskeyRestartRequired`]
+    /// and the ceremony must start over.
+    pub async fn finish_passkey_step_up(
+        &self,
+        challenge_id: String,
+        credential: serde_json::Value,
+    ) -> Result<PasskeyStepUpResult> {
+        self.assert_passkey_finish_session(&challenge_id)?;
+        let request = PasskeyCeremonyFinishRequest {
+            challenge_id: &challenge_id,
+            credential: &credential,
+        };
+        self.authenticated_api_call("/protected/passkeys/step-up/finish", "POST", Some(request))
+            .await
+    }
+
+    /// Starts enrolling a passkey (`POST /protected/passkeys/register/start`).
+    ///
+    /// - First passkey: [`PasskeyRegistrationAuthorization::CurrentPassword`]
+    ///   confirms the signed-in user.
+    /// - Additional passkeys on a two-factor account:
+    ///   [`PasskeyRegistrationAuthorization::StepUpToken`] from a completed
+    ///   `register_passkey` step-up authorizes the enrollment instead.
+    pub async fn start_passkey_registration(
+        &self,
+        authorization: PasskeyRegistrationAuthorization,
+        label: String,
+    ) -> Result<PasskeyChallenge> {
+        let (current_password, step_up_token) = match authorization {
+            PasskeyRegistrationAuthorization::CurrentPassword(current_password) => {
+                (Some(current_password), None)
+            }
+            PasskeyRegistrationAuthorization::StepUpToken(step_up_token) => {
+                (None, Some(step_up_token))
+            }
+        };
+        let request = PasskeyRegisterStartRequest {
+            current_password: current_password.as_deref(),
+            step_up_token: step_up_token.as_deref(),
+            label: &label,
+        };
+        self.authenticated_api_call("/protected/passkeys/register/start", "POST", Some(request))
+            .await
+    }
+
+    /// Finishes enrollment with the WebAuthn attestation the authenticator
+    /// produced (`POST /protected/passkeys/register/finish`).
+    ///
+    /// Enrolling the first passkey signs out every other session and issues
+    /// fresh credentials for this one, which are installed; additional
+    /// enrollments keep the current session. The challenge only resolves on
+    /// the transport session that issued it; if that session ended, this
+    /// returns [`Error::PasskeyRestartRequired`] and the enrollment must
+    /// start over.
+    pub async fn finish_passkey_registration(
+        &self,
+        challenge_id: String,
+        credential: serde_json::Value,
+    ) -> Result<PasskeyRegistrationResult> {
+        self.assert_passkey_finish_session(&challenge_id)?;
+        let request = PasskeyCeremonyFinishRequest {
+            challenge_id: &challenge_id,
+            credential: &credential,
+        };
+        let response: PasskeyRegistrationResult = self
+            .authenticated_api_call("/protected/passkeys/register/finish", "POST", Some(request))
+            .await?;
+        self.install_credential_update(
+            response.access_token.clone(),
+            response.refresh_token.clone(),
+        )?;
+        Ok(response)
+    }
+
+    /// Renames an enrolled passkey (`PATCH /protected/passkeys/:id`).
+    pub async fn rename_passkey(&self, passkey_id: Uuid, label: String) -> Result<PasskeyMetadata> {
+        #[derive(Deserialize)]
+        struct RenamedPasskey {
+            passkey: PasskeyMetadata,
+        }
+        let request = PasskeyLabelRequest { label: &label };
+        let response: RenamedPasskey = self
+            .authenticated_api_call(
+                &format!("/protected/passkeys/{passkey_id}"),
+                "PATCH",
+                Some(request),
+            )
+            .await?;
+        Ok(response.passkey)
+    }
+
+    /// Deletes a passkey (`DELETE /protected/passkeys/:id`), authorized by a
+    /// single-use step-up token from [`Self::finish_passkey_step_up`] with
+    /// the `delete_passkey` action.
+    ///
+    /// Deleting the last passkey turns the account back into a password-only
+    /// account; the server re-issues credentials for the calling session,
+    /// which are installed.
+    pub async fn delete_passkey(
+        &self,
+        passkey_id: Uuid,
+        step_up_token: String,
+    ) -> Result<PasskeyDeleteResult> {
+        let request = PasskeyStepUpTokenRequest {
+            step_up_token: &step_up_token,
+        };
+        let response: PasskeyDeleteResponse = self
+            .authenticated_api_call(
+                &format!("/protected/passkeys/{passkey_id}"),
+                "DELETE",
+                Some(request),
+            )
+            .await?;
+        self.install_credential_update(response.access_token, response.refresh_token)?;
+        Ok(PasskeyDeleteResult {
+            deleted_id: response.deleted_id,
+            remaining_passkeys: response.remaining_passkeys,
+            revoked_sessions: response.revoked_sessions,
+        })
     }
 
     /// Verifies an email address with the code from the verification email
@@ -4062,7 +4768,10 @@ mod tests {
     async fn password_reset_installs_tokens_when_credentials_are_unchanged() {
         let (client, result) = complete_password_reset_with_in_flight_change(|_| {}).await;
 
-        assert_eq!(result.unwrap().access_token, "reset-access");
+        assert_eq!(
+            result.unwrap().access_token.as_deref(),
+            Some("reset-access")
+        );
         let tokens = client.get_tokens().unwrap().unwrap();
         assert_eq!(tokens.access_token, "reset-access");
         assert_eq!(tokens.refresh_token.as_deref(), Some("reset-refresh"));
@@ -4928,6 +5637,9 @@ mod tests {
 
 #[cfg(test)]
 mod recovery_tests;
+
+#[cfg(test)]
+mod passkey_tests;
 
 #[cfg(test)]
 mod client_app_tests;
