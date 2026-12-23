@@ -1,6 +1,6 @@
 import { webOAuthCallbackUrl } from "@/utils/webOAuth";
 import { createFileRoute, Link, useLocation, useNavigate, useRouter } from "@tanstack/react-router";
-import { useOpenSecret, type LoginResponse, type SignupVerificationOptions } from "@mapleai/sdk";
+import { useOpenSecret, type LoginResponse } from "@mapleai/sdk";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -28,7 +28,11 @@ import { shouldRedirectAuthenticatedSignup } from "@/utils/signupRedirect";
 import { startNativeOAuth } from "@/services/nativeOAuthAttempt";
 import { useOAuthProviderPending } from "@/services/useOAuthProviderPending";
 import { clearDesktopOAuthTransport } from "@/services/desktopOAuthTransport";
-import { createTurnstileLoader, type TurnstileHandle } from "@/services/turnstile";
+import {
+  createTurnstileLoader,
+  runTurnstileVerification,
+  type TurnstileHandle
+} from "@/services/turnstile";
 
 type SignupSearchParams = {
   next?: string;
@@ -47,27 +51,6 @@ export const Route = createFileRoute("/signup")({
 
 type SignUpMethod = "email" | "github" | "google" | "apple" | "guest" | null;
 const signupCanonicalUrl = appUrl("/signup");
-
-/**
- * Run the widget and turn its answer into the signup options. Only the one
- * status that means this build carries no site key keeps the request body
- * exactly as it was before the bot check existed; every other status —
- * including the native webview, where no widget can run — travels with the
- * signup so the backend can record why a token is missing. A missing token
- * never stops the submit.
- */
-async function runSignupVerification(
-  loader: TurnstileHandle | null
-): Promise<SignupVerificationOptions | undefined> {
-  if (!loader) {
-    return undefined;
-  }
-  const result = await loader.run();
-  if (result.status === "not_configured") {
-    return undefined;
-  }
-  return { turnstileToken: result.token, turnstileClientStatus: result.status };
-}
 
 /** The same destination the in-page navigation uses, as a full-load URL. */
 function signupSuccessPath(
@@ -177,7 +160,7 @@ function SignupPage() {
     const turnstile = turnstileRef.current;
 
     try {
-      const verification = await runSignupVerification(turnstile);
+      const verification = await runTurnstileVerification(turnstile);
       await os.signUp(email, password, "", "ANON", verification);
       // Clear any existing billing token to prevent session mixing
       try {
@@ -328,7 +311,7 @@ function SignupPage() {
     const turnstile = turnstileRef.current;
 
     try {
-      const verification = await runSignupVerification(turnstile);
+      const verification = await runTurnstileVerification(turnstile);
       const response: LoginResponse = await os.signUpGuest(password, "", verification);
       setGuestUuid(response.id);
       // Clear any existing billing token to prevent session mixing

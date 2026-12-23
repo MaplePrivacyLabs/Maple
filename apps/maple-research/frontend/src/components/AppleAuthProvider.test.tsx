@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-import { createContext, useContext, useState, type ReactNode } from "react";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { createContext, useContext, useState, type ReactElement, type ReactNode } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import {
   createMemoryHistory,
@@ -10,6 +10,11 @@ import {
 } from "@tanstack/react-router";
 
 import type { AppleAuthorization } from "./AppleAuthProvider";
+import type {
+  TurnstileHandle,
+  TurnstileLoaderOptions,
+  TurnstileRunResult
+} from "@/services/turnstile";
 
 class MemoryStorage implements Storage {
   private readonly values = new Map<string, string>();
@@ -105,8 +110,10 @@ mock.module("@mapleai/sdk", () => ({
 }));
 
 const { initBillingService } = await import("@/billing/billingService");
+const { AlertDestructive } = await import("./AlertDestructive");
 const { AppleAuthProvider } = await import("./AppleAuthProvider");
 const { RootRuntimeLayout } = await import("./RootRuntimeLayout");
+const turnstileModule = await import("@/services/turnstile");
 const { Route: callbackRoute } = await import("@/routes/auth.$provider.callback");
 const { Route: desktopRoute } = await import("@/routes/desktop-auth");
 const { Route: loginRoute } = await import("@/routes/login");
@@ -148,6 +155,7 @@ describe("AppleAuthProvider", () => {
   let redirectAfterLogin: ReturnType<typeof mock>;
   let appleInit: ReturnType<typeof mock>;
   let appleSignIn: ReturnType<typeof mock>;
+  let locationAssign: ReturnType<typeof mock>;
   let originalConsoleError: typeof console.error;
 
   beforeEach(() => {
@@ -176,6 +184,7 @@ describe("AppleAuthProvider", () => {
           signInControls.push({ resolve, reject });
         })
     );
+    locationAssign = mock(() => {});
 
     currentAuthority = { principalId: "user-one", revision: 1, credentials: {} };
     currentOpenSecret = {
@@ -203,7 +212,9 @@ describe("AppleAuthProvider", () => {
       location: {
         href: "https://trymaple.ai/login",
         origin: "https://trymaple.ai",
-        protocol: "https:"
+        protocol: "https:",
+        search: "",
+        assign: locationAssign
       },
       sessionStorage
     };
@@ -992,4 +1003,314 @@ describe("AppleAuthProvider", () => {
       expect(handleAppleCallback).not.toHaveBeenCalled();
     });
   }
+
+  describe("Turnstile verification", () => {
+    type StubLoaderHandle = TurnstileHandle & {
+      run: ReturnType<typeof mock>;
+      reset: ReturnType<typeof mock>;
+      dispose: ReturnType<typeof mock>;
+    };
+
+    const SIGNUP_VERIFICATION_FAILED_MESSAGE = "We couldn't verify this sign-up. Please try again.";
+    const SIGNUP_VERIFICATION_UNAVAILABLE_MESSAGE =
+      "Sign-up verification is temporarily unavailable. Please try again in a few minutes.";
+
+    let loaderCalls: Array<{ container: unknown; options: TurnstileLoaderOptions }>;
+    let loaderHandles: StubLoaderHandle[];
+    let loaderFactory: (container: unknown, options: TurnstileLoaderOptions) => StubLoaderHandle;
+    let loaderSpy: { mockRestore(): void } | null = null;
+
+    function createImmediateHandle(
+      result: TurnstileRunResult,
+      addedScript: boolean
+    ): StubLoaderHandle {
+      return {
+        run: mock(() => Promise.resolve(result)),
+        reset: mock(() => {}),
+        dispose: mock(() => {}),
+        addedScript
+      };
+    }
+
+    beforeEach(() => {
+      loaderCalls = [];
+      loaderHandles = [];
+      loaderFactory = () => createImmediateHandle({ token: "apple-token", status: "ok" }, true);
+      loaderSpy = spyOn(turnstileModule, "createTurnstileLoader").mockImplementation(
+        (container, options) => {
+          const handle = loaderFactory(container, options);
+          loaderCalls.push({ container, options });
+          loaderHandles.push(handle);
+          return handle;
+        }
+      );
+    });
+
+    afterEach(() => {
+      loaderSpy?.mockRestore();
+      loaderSpy = null;
+    });
+
+    function renderWithContainer(element: ReactElement): Promise<void> {
+      return act(async () => {
+        renderer = create(element, {
+          createNodeMock: (node) => ({ host: node.type })
+        });
+      });
+    }
+
+    test("creates the loader only after signIn resolves, passes options to the SDK, and does a full load on script-loaded success", async () => {
+      await renderWithContainer(
+        <AppleAuthProvider
+          onSuccess={onSuccess}
+          onError={onError}
+          redirectAfterLogin={redirectAfterLogin}
+          selectedPlan="pro"
+        />
+      );
+
+      expect(loaderCalls).toHaveLength(0);
+
+      const attempt = await startAttempt();
+      expect(loaderCalls).toHaveLength(0);
+
+      await act(async () => {
+        attempt.control.resolve({ authorization: { code: "apple-code", state: "state-one" } });
+        await attempt.completion;
+      });
+
+      expect(loaderCalls).toHaveLength(1);
+      expect(loaderCalls[0].options).toEqual({
+        action: "oauth_callback",
+        execution: "render"
+      });
+      expect(loaderCalls[0].container).toBeDefined();
+      expect(handleAppleCallback).toHaveBeenCalledTimes(1);
+      expect(handleAppleCallback).toHaveBeenCalledWith("apple-code", "state-one", "", {
+        turnstileToken: "apple-token",
+        turnstileClientStatus: "ok"
+      });
+      expect(loaderHandles[0].dispose).toHaveBeenCalledTimes(1);
+      expect(onSuccess).toHaveBeenCalledTimes(1);
+      expect(locationAssign).toHaveBeenCalledWith("/pricing?selected_plan=pro");
+      expect(redirectAfterLogin).not.toHaveBeenCalled();
+    });
+
+    test("full-loads to the safe next redirect when no plan is selected", async () => {
+      Object.assign(window.location, {
+        href: "https://trymaple.ai/login?next=%2Fsettings%2Fapi%3Ftab%3Dkeys",
+        search: "?next=%2Fsettings%2Fapi%3Ftab%3Dkeys"
+      });
+      await renderWithContainer(
+        <AppleAuthProvider
+          onSuccess={onSuccess}
+          onError={onError}
+          redirectAfterLogin={redirectAfterLogin}
+        />
+      );
+
+      const attempt = await startAttempt();
+      await act(async () => {
+        attempt.control.resolve({ authorization: { code: "apple-code", state: "state-one" } });
+        await attempt.completion;
+      });
+
+      expect(locationAssign).toHaveBeenCalledWith("/settings/api?tab=keys");
+      expect(redirectAfterLogin).not.toHaveBeenCalled();
+    });
+
+    test("still calls handleAppleCallback with the status when the loader resolves without a token", async () => {
+      loaderFactory = () => createImmediateHandle({ status: "timeout" }, true);
+      await renderWithContainer(
+        <AppleAuthProvider
+          onSuccess={onSuccess}
+          onError={onError}
+          redirectAfterLogin={redirectAfterLogin}
+        />
+      );
+
+      const attempt = await startAttempt();
+      await act(async () => {
+        attempt.control.resolve({ authorization: { code: "apple-code", state: "state-one" } });
+        await attempt.completion;
+      });
+
+      expect(handleAppleCallback).toHaveBeenCalledWith("apple-code", "state-one", "", {
+        turnstileToken: undefined,
+        turnstileClientStatus: "timeout"
+      });
+      expect(locationAssign).toHaveBeenCalledWith("/");
+    });
+
+    test("without a site key omits options and keeps redirectAfterLogin", async () => {
+      loaderFactory = () => createImmediateHandle({ status: "not_configured" }, false);
+      await renderWithContainer(
+        <AppleAuthProvider
+          onSuccess={onSuccess}
+          onError={onError}
+          redirectAfterLogin={redirectAfterLogin}
+          selectedPlan="pro"
+        />
+      );
+
+      const attempt = await startAttempt();
+      await act(async () => {
+        attempt.control.resolve({ authorization: { code: "apple-code", state: "state-one" } });
+        await attempt.completion;
+      });
+
+      expect(handleAppleCallback).toHaveBeenCalledWith("apple-code", "state-one", "");
+      expect(locationAssign).not.toHaveBeenCalled();
+      expect(redirectAfterLogin).toHaveBeenCalledWith("pro");
+    });
+
+    test("cancelling the popup creates no widget, and retrying after a failure disposes the first loader", async () => {
+      handleAppleCallback.mockImplementationOnce(async () => {
+        throw Object.assign(new Error(SIGNUP_VERIFICATION_FAILED_MESSAGE), {
+          status: 403,
+          code: "signup_verification_failed"
+        });
+      });
+
+      await renderWithContainer(
+        <AppleAuthProvider
+          onSuccess={onSuccess}
+          onError={onError}
+          redirectAfterLogin={redirectAfterLogin}
+        />
+      );
+
+      const cancelled = await startAttempt();
+      await act(async () => {
+        cancelled.control.reject({ error: "user_cancelled_authorize" });
+        await cancelled.completion;
+      });
+      expect(loaderCalls).toHaveLength(0);
+      expect(onError).not.toHaveBeenCalled();
+
+      const failed = await startAttempt();
+      await act(async () => {
+        failed.control.resolve({ authorization: { code: "code-one", state: "state-two" } });
+        await failed.completion;
+      });
+      expect(loaderHandles).toHaveLength(1);
+      expect(loaderHandles[0].dispose).toHaveBeenCalledTimes(1);
+      expect(onError).toHaveBeenCalledTimes(1);
+      expectPending(false);
+
+      const retry = await startAttempt();
+      await act(async () => {
+        retry.control.resolve({ authorization: { code: "code-two", state: "state-three" } });
+        await retry.completion;
+      });
+      expect(loaderHandles).toHaveLength(2);
+      expect(loaderHandles[0].dispose).toHaveBeenCalledTimes(1);
+      expect(loaderHandles[1].dispose).toHaveBeenCalledTimes(1);
+      expect(handleAppleCallback).toHaveBeenCalledTimes(2);
+      expect(locationAssign).toHaveBeenCalledWith("/");
+    });
+
+    test("disposes an active loader and skips handleAppleCallback if unmounted while waiting on the widget", async () => {
+      let resolveWidget!: (result: TurnstileRunResult) => void;
+      loaderFactory = () => ({
+        run: mock(
+          () =>
+            new Promise<TurnstileRunResult>((resolve) => {
+              resolveWidget = resolve;
+            })
+        ),
+        reset: mock(() => {}),
+        dispose: mock(() => {
+          resolveWidget({ status: "widget_error" });
+        }),
+        addedScript: true
+      });
+
+      await renderWithContainer(<AppleAuthProvider onError={onError} />);
+      const attempt = await startAttempt();
+
+      await act(async () => {
+        attempt.control.resolve({ authorization: { code: "apple-code", state: "state-one" } });
+        await Promise.resolve();
+      });
+      expect(loaderHandles).toHaveLength(1);
+      expect(handleAppleCallback).not.toHaveBeenCalled();
+
+      await act(async () => {
+        renderer?.unmount();
+        renderer = null;
+        await attempt.completion;
+      });
+
+      expect(loaderHandles[0].dispose).toHaveBeenCalledTimes(1);
+      expect(handleAppleCallback).not.toHaveBeenCalled();
+    });
+
+    for (const [label, status, code, message] of [
+      [
+        "verification failed",
+        403,
+        "signup_verification_failed",
+        SIGNUP_VERIFICATION_FAILED_MESSAGE
+      ],
+      [
+        "verification unavailable",
+        503,
+        "signup_verification_unavailable",
+        SIGNUP_VERIFICATION_UNAVAILABLE_MESSAGE
+      ]
+    ] as const) {
+      test(`displays the SDK's ${label} message on the signup page and allows starting over`, async () => {
+        currentOpenSecret.auth = { loading: false, user: undefined };
+        handleAppleCallback.mockImplementationOnce(async () => {
+          throw Object.assign(new Error(message), { status, code });
+        });
+
+        const rootRoute = createRootRoute();
+        const route = signupRoute.update({
+          getParentRoute: () => rootRoute,
+          path: "/signup"
+        } as never);
+        const router = createRouter({
+          routeTree: rootRoute.addChildren([route]),
+          history: createMemoryHistory({ initialEntries: ["/signup"] })
+        });
+        await router.load();
+        await renderWithContainer(<RouterProvider router={router} />);
+
+        const appleButton = renderer!.root
+          .findAllByType("button")
+          .find((button) =>
+            button.children.some(
+              (child) => typeof child === "string" && child.includes("Sign up with Apple")
+            )
+          );
+        expect(appleButton).toBeDefined();
+
+        let completion!: Promise<void>;
+        await act(async () => {
+          completion = appleButton!.props.onClick();
+          for (let index = 0; index < 5 && signInControls.length === 0; index += 1) {
+            await Promise.resolve();
+          }
+        });
+        await act(async () => {
+          signInControls.shift()!.resolve({
+            authorization: { code: "apple-code", state: "state-one" }
+          });
+          await completion;
+        });
+
+        expect(renderer!.root.findByType(AlertDestructive).props.description).toBe(message);
+        const retryButton = renderer!.root
+          .findAllByType("button")
+          .find((button) =>
+            button.children.some(
+              (child) => typeof child === "string" && child.includes("Sign up with Apple")
+            )
+          );
+        expect(retryButton?.props.disabled).toBe(false);
+      });
+    }
+  });
 });

@@ -1,12 +1,18 @@
 import { webOAuthCallbackUrl } from "@/utils/webOAuth";
 import React, { useEffect, useRef, useState } from "react";
-import { useOpenSecret } from "@mapleai/sdk";
+import { useOpenSecret, type SignupVerificationOptions } from "@mapleai/sdk";
 import { Loader2 } from "lucide-react";
 import { Button, type ButtonProps } from "./ui/button";
 import { Apple } from "./icons/Apple";
 import { HostedNativeSignInConfirmation } from "./HostedNativeSignInConfirmation";
 import { getBillingService } from "@/billing/billingService";
 import { getReferralsService } from "@/services/referralsService";
+import { getSafeInternalRedirect } from "@/utils/internalRedirect";
+import {
+  createTurnstileLoader,
+  runTurnstileVerification,
+  type TurnstileHandle
+} from "@/services/turnstile";
 import {
   clearDesktopOAuthTransport,
   clearDesktopOAuthTarget,
@@ -110,6 +116,16 @@ function getAppleAuthorizationClientId(authUrl: string): string {
   return clientId;
 }
 
+/** The same destination the in-page navigation uses, as a full-load URL. */
+function appleSuccessPath(selectedPlan: string | undefined): string {
+  if (selectedPlan) {
+    return `/pricing?selected_plan=${encodeURIComponent(selectedPlan)}`;
+  }
+  const searchParams = new URLSearchParams(window.location.search);
+  const safeNext = getSafeInternalRedirect(searchParams.get("next"));
+  return safeNext ?? "/";
+}
+
 export function AppleAuthProvider({
   onSuccess,
   onError,
@@ -127,9 +143,16 @@ export function AppleAuthProvider({
   const [isPending, setIsPending] = useState(false);
   const active = useRef(true);
   const ownedTarget = useRef<TransportV2DesktopOAuthState | null>(null);
+  const turnstileContainerRef = useRef<HTMLDivElement | null>(null);
+  const turnstileRef = useRef<TurnstileHandle | null>(null);
   const [nativeConfirmation, setNativeConfirmation] = useState<TransportV2DesktopOAuthState | null>(
     null
   );
+
+  const disposeTurnstile = () => {
+    turnstileRef.current?.dispose();
+    turnstileRef.current = null;
+  };
 
   useEffect(() => {
     if (appleScriptLoaded.current) return;
@@ -154,6 +177,7 @@ export function AppleAuthProvider({
     active.current = true;
     return () => {
       active.current = false;
+      disposeTurnstile();
       queueMicrotask(() => {
         if (!active.current && ownedTarget.current) clearDesktopOAuthTarget(ownedTarget.current);
       });
@@ -195,11 +219,45 @@ export function AppleAuthProvider({
     authorization: AppleAuthorization,
     nativeFlow: boolean,
     target: TransportV2DesktopOAuthState | null
-  ) => {
+  ): Promise<boolean> => {
     sessionStorage.removeItem("apple_auth_state");
-    await os.handleAppleCallback(authorization.code, authorization.state, inviteCode || "");
+    disposeTurnstile();
 
-    if (!active.current) return;
+    const container = turnstileContainerRef.current;
+    const loader = container
+      ? createTurnstileLoader(container, { action: "oauth_callback", execution: "render" })
+      : null;
+    turnstileRef.current = loader;
+
+    let verification: SignupVerificationOptions | undefined;
+    let scriptAdded = false;
+    try {
+      verification = await runTurnstileVerification(loader);
+      scriptAdded = loader?.addedScript ?? false;
+    } finally {
+      // Dispose only our own loader: unmount or a retry may have already
+      // disposed it or replaced it with a fresh one.
+      if (turnstileRef.current === loader) {
+        disposeTurnstile();
+      }
+    }
+
+    if (!active.current || (target && !isCurrentDesktopOAuthTarget(target))) {
+      return false;
+    }
+
+    if (verification) {
+      await os.handleAppleCallback(
+        authorization.code,
+        authorization.state,
+        inviteCode || "",
+        verification
+      );
+    } else {
+      await os.handleAppleCallback(authorization.code, authorization.state, inviteCode || "");
+    }
+
+    if (!active.current) return false;
 
     try {
       getBillingService().clearToken();
@@ -217,11 +275,18 @@ export function AppleAuthProvider({
         throw new Error("Native sign-in changed or expired; please restart login in Maple.");
       }
       setNativeConfirmation(target);
-      return;
+      return true;
     }
 
     onSuccess?.();
-    redirectAfterLogin?.(selectedPlan);
+    if (scriptAdded) {
+      // Cloudflare's script must not stay loaded in the signed-in tab, so
+      // leave the page completely instead of navigating within it.
+      window.location.assign(appleSuccessPath(selectedPlan));
+    } else {
+      redirectAfterLogin?.(selectedPlan);
+    }
+    return true;
   };
 
   const handleAppleSignIn = async () => {
@@ -249,8 +314,7 @@ export function AppleAuthProvider({
         throw new Error("Missing required authentication data");
       }
 
-      await completeAuthorization(authorization, nativeFlow, target);
-      completed = true;
+      completed = await completeAuthorization(authorization, nativeFlow, target);
     } catch (error) {
       if (!active.current || (target && !isCurrentDesktopOAuthTarget(target))) return;
       const signInError = getAppleAuthError(error);
@@ -260,6 +324,7 @@ export function AppleAuthProvider({
         onError?.(signInError);
       }
     } finally {
+      disposeTurnstile();
       // Successful sign-in stays busy until navigation or account confirmation replaces it.
       if (!completed) {
         isSignInPending.current = false;
@@ -276,25 +341,31 @@ export function AppleAuthProvider({
     return <HostedNativeSignInConfirmation target={nativeConfirmation} />;
   }
 
-  return children ? (
-    <div onClick={handleAppleSignIn} className={className}>
-      {children}
-    </div>
-  ) : (
-    <Button
-      type="button"
-      onClick={handleAppleSignIn}
-      variant={buttonVariant}
-      className={className || "w-full"}
-      disabled={isPending}
-      aria-busy={isPending}
-    >
-      {isPending ? (
-        <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
+  return (
+    <div className="w-full">
+      {children ? (
+        <div onClick={handleAppleSignIn} className={className}>
+          {children}
+        </div>
       ) : (
-        <Apple className="mr-2 h-4 w-4" />
+        <Button
+          type="button"
+          onClick={handleAppleSignIn}
+          variant={buttonVariant}
+          className={className || "w-full"}
+          disabled={isPending}
+          aria-busy={isPending}
+        >
+          {isPending ? (
+            <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
+          ) : (
+            <Apple className="mr-2 h-4 w-4" />
+          )}
+          {isPending ? "Signing in…" : buttonLabel}
+        </Button>
       )}
-      {isPending ? "Signing in…" : buttonLabel}
-    </Button>
+      {/* Cloudflare draws its checkbox here when it wants one. */}
+      <div ref={turnstileContainerRef} />
+    </div>
   );
 }
