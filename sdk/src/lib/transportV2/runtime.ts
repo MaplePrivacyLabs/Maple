@@ -24,14 +24,41 @@ const OAUTH_CONTINUATION_PREFIX = "opensecret:transport-v2:oauth-session:v1:";
 // OpenSecret keeps each passkey challenge in enclave memory bound to the
 // transport session that started it, so the finish step only works on that
 // same session and the start step needs one that will outlive the ceremony.
-const PASSKEY_START_TARGETS = new Set(["/login/v2", "/protected/passkeys/register/start"]);
+const PASSKEY_START_TARGETS = new Set([
+  "/login/v2",
+  "/protected/passkeys/register/start",
+  "/protected/passkeys/step-up/start"
+]);
 const PASSKEY_FINISH_TARGETS = new Set([
   "/login/v2/passkey/finish",
-  "/protected/passkeys/register/finish"
+  "/protected/passkeys/register/finish",
+  "/protected/passkeys/step-up/finish"
 ]);
+
+/**
+ * Logical target (path without any query string) starts a passkey ceremony.
+ */
+export function isPasskeyStartTarget(target: string): boolean {
+  return PASSKEY_START_TARGETS.has(target.split("?", 1)[0]);
+}
+
+/**
+ * Logical target (path without any query string) carries a passkey ceremony
+ * finish. The challenge lives in the enclave memory of the session that
+ * issued it, so a finish call can never succeed on a session that was
+ * established after the ceremony started.
+ */
+export function isPasskeyFinishTarget(target: string): boolean {
+  return PASSKEY_FINISH_TARGETS.has(target.split("?", 1)[0]);
+}
 // The enclave challenge lives five minutes; one extra minute covers a slow
 // authenticator prompt and clock drift between the SDK and the enclave.
-const PASSKEY_START_MIN_SESSION_REMAINING_MS = 6 * 60_000;
+export const PASSKEY_START_MIN_SESSION_REMAINING_MS = 6 * 60_000;
+// Adding a second passkey chains two prompts on one transport: a 5-minute
+// step-up challenge, a 2-minute step-up grant, and a 5-minute registration
+// challenge, plus one minute of margin per prompt.
+export const PASSKEY_STEP_UP_REGISTER_MIN_SESSION_REMAINING_MS = 14 * 60_000;
+const MAX_TRACKED_PASSKEY_CEREMONIES = 64;
 const NON_REPLAYABLE_AUTH_TARGETS = new Set([
   "/auth/github/callback",
   "/auth/google/callback",
@@ -72,6 +99,10 @@ export interface TransportV2RuntimeRequest {
   beforeSend?: () => void;
   /** Caller-owned replay budget, checked after repairing a recoverable session. */
   canReplay?: () => boolean;
+  /** Minimum remaining transport lifetime required before sending; overrides target defaults. */
+  minSessionRemainingMs?: number;
+  /** Challenge ID for a passkey finish request, verified against the starting transport. */
+  passkeyChallengeId?: string;
   oauthCallback?: {
     provider: TransportV2OAuthProvider;
     state: string;
@@ -81,6 +112,8 @@ export interface TransportV2RuntimeRequest {
 export interface TransportV2RuntimeResponse {
   response: Response;
   rememberOAuthContinuation(provider: TransportV2OAuthProvider, state: string): void;
+  /** Bind a started passkey challenge to the transport session that received it. */
+  rememberPasskeyCeremony?: (challengeId: string) => void;
 }
 
 export interface TransportV2RuntimeDependencies {
@@ -314,6 +347,8 @@ export class TransportV2Runtime {
   #generations = new Map<string, number>();
   #active = new WeakMap<TransportV2Client, number>();
   #retired = new WeakSet<TransportV2Client>();
+  #clientTokens = new WeakMap<TransportV2Client, symbol>();
+  #passkeyCeremonies = new Map<string, symbol>();
   #dependencies: TransportV2RuntimeDependencies;
 
   constructor(dependencies: TransportV2RuntimeDependencies = defaultDependencies()) {
@@ -343,6 +378,80 @@ export class TransportV2Runtime {
 
   #generation(scope: string): number {
     return this.#generations.get(scope) ?? 0;
+  }
+
+  #usableClient(
+    identity: { scope: string },
+    minRemainingMs: number
+  ): TransportV2Client | undefined {
+    const current = this.#clients.get(identity.scope);
+    if (!current) return undefined;
+    if (current.isUsable(Date.now() + minRemainingMs)) return current;
+    this.#retire(identity.scope, current);
+    return undefined;
+  }
+
+  #clientToken(client: TransportV2Client): symbol {
+    let token = this.#clientTokens.get(client);
+    if (!token) {
+      token = Symbol("transport-v2-session");
+      this.#clientTokens.set(client, token);
+    }
+    return token;
+  }
+
+  #ceremonyKey(scope: string, challengeId: string): string {
+    return `${scope}\n${challengeId}`;
+  }
+
+  #rememberPasskeyCeremony(client: TransportV2Client, scope: string, challengeId: string): void {
+    if (!challengeId) return;
+    const key = this.#ceremonyKey(scope, challengeId);
+    this.#passkeyCeremonies.delete(key);
+    this.#passkeyCeremonies.set(key, this.#clientToken(client));
+    while (this.#passkeyCeremonies.size > MAX_TRACKED_PASSKEY_CEREMONIES) {
+      const oldest = this.#passkeyCeremonies.keys().next().value;
+      if (oldest === undefined) break;
+      this.#passkeyCeremonies.delete(oldest);
+    }
+  }
+
+  #requirePasskeyCeremonyClient(
+    identity: { scope: string },
+    challengeId?: string
+  ): TransportV2Client {
+    const current = this.#usableClient(identity, 0);
+    if (!current) {
+      if (challengeId !== undefined) {
+        this.#passkeyCeremonies.delete(this.#ceremonyKey(identity.scope, challengeId));
+      }
+      throw new TransportV2PasskeyRestartRequired("session_not_found");
+    }
+    if (challengeId !== undefined) {
+      const key = this.#ceremonyKey(identity.scope, challengeId);
+      const expectedToken = this.#passkeyCeremonies.get(key);
+      const matchesStartingSession =
+        expectedToken !== undefined && this.#clientToken(current) === expectedToken;
+      if (!matchesStartingSession) {
+        this.#passkeyCeremonies.delete(key);
+        throw new TransportV2PasskeyRestartRequired("session_not_found");
+      }
+    }
+    return current;
+  }
+
+  /**
+   * Verifies that the transport session holding a passkey ceremony is still
+   * the active usable session for this scope, without refreshing or opening a
+   * new transport. Callers run this before any token refresh on finish paths.
+   */
+  assertPasskeyFinishSession(
+    apiUrl: string,
+    pcrConfig: PcrConfig | undefined,
+    challengeId?: string
+  ): void {
+    const identity = this.#identity(apiUrl, pcrConfig);
+    this.#requirePasskeyCeremonyClient(identity, challengeId);
   }
 
   #invalidateScope(scope: string): void {
@@ -494,9 +603,11 @@ export class TransportV2Runtime {
     const path = request.target.split("?", 1)[0];
     const sessionBound = oauthCallback !== undefined || NON_REPLAYABLE_AUTH_TARGETS.has(path);
     const passkeyFinish = PASSKEY_FINISH_TARGETS.has(path);
-    const minRemainingMs = PASSKEY_START_TARGETS.has(path)
+    const defaultMinRemainingMs = PASSKEY_START_TARGETS.has(path)
       ? PASSKEY_START_MIN_SESSION_REMAINING_MS
       : 0;
+    const minRemainingMs = input.minSessionRemainingMs ?? defaultMinRemainingMs;
+    const passkeyChallengeId = input.passkeyChallengeId;
     try {
       signal?.throwIfAborted();
       let client: TransportV2Client;
@@ -509,6 +620,10 @@ export class TransportV2Runtime {
         );
         this.#invalidateScope(identity.scope);
         this.#clients.set(identity.scope, client);
+      } else if (passkeyFinish) {
+        // The ceremony's challenge lives in enclave memory on the session that
+        // issued it; a missing or replacement session can never satisfy it.
+        client = this.#requirePasskeyCeremonyClient(identity, passkeyChallengeId);
       } else {
         client = await this.#clientFor(identity.apiUrl, identity.policy, signal, minRemainingMs);
       }
@@ -519,10 +634,19 @@ export class TransportV2Runtime {
         this.#retain(client);
         try {
           logical = await client.request(request, signal, beforeSend);
+          // A 401 means the session itself was rejected, so the caller may
+          // still retry the finish on a repaired session; any other outcome
+          // settles the ceremony and releases its binding.
+          if (passkeyFinish && passkeyChallengeId !== undefined && logical.status !== 401) {
+            this.#passkeyCeremonies.delete(this.#ceremonyKey(identity.scope, passkeyChallengeId));
+          }
           break;
         } catch (error) {
           this.#retire(identity.scope, client);
           if (passkeyFinish && error instanceof TransportV2UntrustedRecoveryHint) {
+            if (passkeyChallengeId !== undefined) {
+              this.#passkeyCeremonies.delete(this.#ceremonyKey(identity.scope, passkeyChallengeId));
+            }
             throw new TransportV2PasskeyRestartRequired(error.code);
           }
           if (
@@ -549,7 +673,9 @@ export class TransportV2Runtime {
       return {
         response,
         rememberOAuthContinuation: (provider, state) =>
-          this.#rememberOAuth(client, identity.apiUrl, identity.serializedPolicy, provider, state)
+          this.#rememberOAuth(client, identity.apiUrl, identity.serializedPolicy, provider, state),
+        rememberPasskeyCeremony: (challengeId) =>
+          this.#rememberPasskeyCeremony(client, identity.scope, challengeId)
       };
     } finally {
       request.body?.fill(0);

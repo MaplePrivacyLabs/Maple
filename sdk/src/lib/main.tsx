@@ -151,7 +151,7 @@ export type OpenSecretContextType = {
    * @param email - The email address the reset was requested for
    * @param alphanumericCode - The code from the password reset email
    * @param plaintextSecret - The plaintext secret hashed in requestPasswordReset
-   * @returns Whether the account has an enrolled recovery code
+   * @returns Which completions the account supports (recovery code, passkeys, destructive reset)
    * @throws {Error} With the same generic message for every invalid proof
    *
    * The reset request stays active, so this can be called before choosing
@@ -163,16 +163,18 @@ export type OpenSecretContextType = {
     plaintextSecret: string
   ) => Promise<api.PasswordResetOptions>;
   /**
-   * Completes a password reset and signs the user in with the new password
+   * Completes a password reset
    * @param email - The email address the reset was requested for
    * @param alphanumericCode - The code from the password reset email
    * @param plaintextSecret - The plaintext secret hashed in requestPasswordReset
    * @param newPassword - The new password
-   * @param completion - Preserve data with the recovery code, or acknowledge data loss
+   * @param completion - Preserve data with the recovery code, discard enrolled passkeys with `recover_passkeys`, or acknowledge data loss
    * @throws {Error} With the same generic message for every rejection
    *
    * A well-formed but wrong recovery code consumes the reset request; the
-   * user must request a new reset email before trying again.
+   * user must request a new reset email before trying again. Resetting a
+   * passkey-protected account signs no one in; the user must sign in again
+   * afterwards.
    */
   completePasswordReset: (
     email: string,
@@ -187,22 +189,31 @@ export type OpenSecretContextType = {
   getRecoveryCodeStatus: () => Promise<api.RecoveryCodeStatus>;
   /**
    * Enrolls a recovery code for the signed-in email-and-password user
-   * @param currentPassword - The user's current password
+   * @param currentPassword - The user's current password; pass `undefined` together with `stepUpToken` for a passkey two-factor account
+   * @param stepUpToken - Single-use token from `finishPasskeyStepUp("recovery_enroll", ...)`
    * @returns The recovery code; the server never returns it again
    * @throws {Error} With status 409 when a recovery code is already enrolled
    */
-  enrollRecoveryCode: (currentPassword: string) => Promise<api.RecoveryCodeResponse>;
+  enrollRecoveryCode: (
+    currentPassword: string | undefined,
+    stepUpToken?: string
+  ) => Promise<api.RecoveryCodeResponse>;
   /**
    * Replaces the enrolled recovery code; the previous code stops working
-   * @param currentPassword - The user's current password
+   * @param currentPassword - The user's current password; pass `undefined` together with `stepUpToken` for a passkey two-factor account
+   * @param stepUpToken - Single-use token from `finishPasskeyStepUp("recovery_rotate", ...)`
    * @returns The replacement code; the server never returns it again
    */
-  rotateRecoveryCode: (currentPassword: string) => Promise<api.RecoveryCodeResponse>;
+  rotateRecoveryCode: (
+    currentPassword: string | undefined,
+    stepUpToken?: string
+  ) => Promise<api.RecoveryCodeResponse>;
   /**
    * Removes the enrolled recovery code, so later password resets are destructive
-   * @param currentPassword - The user's current password
+   * @param currentPassword - The user's current password; pass `undefined` together with `stepUpToken` for a passkey two-factor account
+   * @param stepUpToken - Single-use token from `finishPasskeyStepUp("recovery_disable", ...)`
    */
-  disableRecoveryCode: (currentPassword: string) => Promise<void>;
+  disableRecoveryCode: (currentPassword: string | undefined, stepUpToken?: string) => Promise<void>;
   /**
    * Initiates the account deletion process for logged-in users
    * @param hashedSecret - Client-side hashed secret for verification
@@ -801,6 +812,7 @@ export const OpenSecretContext = createContext<OpenSecretContextType>({
   confirmPasswordReset: async () => {},
   getPasswordResetOptions: async () => ({
     recovery_enrolled: false,
+    passkeys_enrolled: false,
     destructive_reset_available: false
   }),
   completePasswordReset: async () => {},
@@ -1094,7 +1106,7 @@ export function OpenSecretProvider({
     newPassword: string,
     completion: api.PasswordResetCompletion
   ) {
-    await api.completePasswordReset(
+    const reset = await api.completePasswordReset(
       email,
       alphanumericCode,
       plaintextSecret,
@@ -1104,7 +1116,15 @@ export function OpenSecretProvider({
     );
     // Clear API key on the new sign-in to ensure user-scoped keys
     setApiKey(undefined);
-    await fetchUser();
+    if (reset.access_token) {
+      await fetchUser();
+      return;
+    }
+    // A reset of a passkey-protected account issues no new session and the
+    // server revoked every existing session, so the local credentials are
+    // dead; drop them and return to the signed-out state.
+    clearUserCredentialsForSignOut(apiUrl, authenticatedUserId);
+    setAuth({ loading: false, user: undefined });
   }
 
   async function signUp(email: string, password: string, inviteCode: string, name?: string) {
@@ -1282,12 +1302,12 @@ export function OpenSecretProvider({
       api.fetchPasswordResetOptions(email, alphanumericCode, plaintextSecret, clientId),
     completePasswordReset,
     getRecoveryCodeStatus: () => api.fetchRecoveryCodeStatus(authenticatedUserId),
-    enrollRecoveryCode: (currentPassword) =>
-      api.enrollRecoveryCode(currentPassword, authenticatedUserId),
-    rotateRecoveryCode: (currentPassword) =>
-      api.rotateRecoveryCode(currentPassword, authenticatedUserId),
-    disableRecoveryCode: (currentPassword) =>
-      api.disableRecoveryCode(currentPassword, authenticatedUserId),
+    enrollRecoveryCode: (currentPassword, stepUpToken) =>
+      api.enrollRecoveryCode(currentPassword, authenticatedUserId, stepUpToken),
+    rotateRecoveryCode: (currentPassword, stepUpToken) =>
+      api.rotateRecoveryCode(currentPassword, authenticatedUserId, stepUpToken),
+    disableRecoveryCode: (currentPassword, stepUpToken) =>
+      api.disableRecoveryCode(currentPassword, authenticatedUserId, stepUpToken),
     requestAccountDeletion: (hashedSecret) =>
       api.requestAccountDeletion(hashedSecret, authenticatedUserId),
     confirmAccountDeletion: (confirmationCode, plaintextSecret) =>
