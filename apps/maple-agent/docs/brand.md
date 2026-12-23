@@ -64,7 +64,7 @@ Five scales, ten steps each (Neutral has twelve). The 500 step is the
 | Role | Value | Scale ref |
 |---|---|---|
 | Primary | `#ff9771` | Maple 500 |
-| On primary | `#f7f7f9` | Pebble 50 (the kit's swatch shows white text on the coral tile) |
+| On primary | `#27272e` | Ink, never white: 7.0:1 on Maple 500 (Semantic Mappings in the Figma file "Maple Brand Kit") |
 | Primary container | `#ffe8e0` | Maple 100 |
 | Secondary | `#8a8b9a` | Pebble 500 |
 | On secondary | `#f7f7f9` | |
@@ -194,7 +194,7 @@ the dark background.
 | `text_muted` | `#a3a3a3` Neutral 400 | `#9c9dab` Pebble 400 | AA on well and elevated |
 | `accent` | `#ff9771` Maple 500 | same | primary |
 | `accent_hover` | `#f67d57` Maple 600 | `#ffa88a` Maple 400 | |
-| `on_accent` | `#f7f7f9` | same | on primary (stays bright so coral stays readable) |
+| `on_accent` | `#27272e` Ink | same | on primary: labels and marks on the coral, never white. 7.0:1 at rest, 5.6:1 or better hovered |
 | `accent_container`, `permission_fill` | `#ffe8e0` Maple 100 | `#3a2118` / `#2a1a14` | primary container |
 | `accent_ink` | `#d04926` Maple 800 | `#ff9771` Maple 500 | coral icon on a primary container, 3:1 or better |
 | `bg_composer_tray` | `#f7f7f9` Pebble 50 | `#222228` | panel docked inside the composer; the frame around it |
@@ -264,7 +264,7 @@ for it.
 ### Buttons
 
 `ui::widgets` provides `default_button` (inverted neutral pill: Pebble 100
-on dark, Neutral 900 on light), `primary_button` (coral pill, `on_accent`
+on dark, Neutral 900 on light), `primary_button` (coral pill, Ink `on_accent`
 label), `secondary_button` (Pebble 100 pill), and `ghost_button` (text only,
 hover overlay). All share 8 px vertical and 20 px horizontal padding
 (`theme::SPACE_MD`, the kit's medium button) and a Manrope Medium label.
@@ -282,9 +282,7 @@ takes a `Tone` (error, warning, info) and draws a neutral `bg_elevated` card
 with a hairline border; the tone shows only as its icon (`circle-alert`,
 `triangle-alert`, `info`) on a small tile tinted with the status hue. The
 message keeps `text_primary`, and actions line up at the card's end as
-ordinary default, secondary or ghost buttons. (`primary_button` and
-`danger_button` still put an `on_accent` label on coral and on
-`status_error`; that is the buttons' own follow-up.)
+ordinary default, secondary or ghost buttons.
 
 A state that will turn the next message away sits with the composer
 instead of the transcript. When a task's latest turn ended out of usage, a

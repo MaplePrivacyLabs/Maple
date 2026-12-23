@@ -1551,28 +1551,33 @@ mod contrast_tests {
                     "{name}: on_error on status_error is {err_ratio:.2}:1"
                 ));
             }
-            // All new non-brand-locked themes keep >= 4.5:1 on accent fills
-            // under a label in all three button states, and
-            // 3:1 for the marks on the bare accent (a checkbox's check, an
-            // on switch's knob).
-            if !matches!(id, PaletteId::Dark | PaletteId::Light) {
-                for (label, bg, floor) in [
-                    ("accent_fill", palette.accent_fill, 4.5),
-                    ("accent_fill_hover", palette.accent_fill_hover, 4.5),
-                    (
-                        "accent_fill_pressed",
-                        shaded(palette.accent_fill, palette.on_accent, true),
-                        4.5,
-                    ),
-                    ("send_bottom", palette.send_bottom, 4.5),
-                    ("accent", palette.accent, 3.),
-                ] {
-                    let ratio = contrast(palette.on_accent, bg);
-                    if ratio < floor {
-                        failures.push(format!(
-                            "{name}: on_accent on {label} is {ratio:.2}:1 (< {floor}:1)"
-                        ));
-                    }
+            // Every theme keeps >= 4.5:1 on accent fills under a label in
+            // all three button states, and 3:1 for the marks on the bare
+            // accent (a checkbox's check, an on switch's knob). The send
+            // arrow is a mark as well: Cloud and Graphite hold it to 3:1 at
+            // the foot of the brand's gradient (maple-700), where Ink reads
+            // 4.44:1.
+            let send_floor = if matches!(id, PaletteId::Dark | PaletteId::Light) {
+                3.
+            } else {
+                4.5
+            };
+            for (label, bg, floor) in [
+                ("accent_fill", palette.accent_fill, 4.5),
+                ("accent_fill_hover", palette.accent_fill_hover, 4.5),
+                (
+                    "accent_fill_pressed",
+                    shaded(palette.accent_fill, palette.on_accent, true),
+                    4.5,
+                ),
+                ("send_bottom", palette.send_bottom, send_floor),
+                ("accent", palette.accent, 3.),
+            ] {
+                let ratio = contrast(palette.on_accent, bg);
+                if ratio < floor {
+                    failures.push(format!(
+                        "{name}: on_accent on {label} is {ratio:.2}:1 (< {floor}:1)"
+                    ));
                 }
             }
             for (label, fg, bg) in [
@@ -1605,19 +1610,15 @@ mod contrast_tests {
     /// surfaces above: 4.5:1 for text, 3:1 for status labels and for marks,
     /// knobs and focus rings (WCAG non-text contrast).
     ///
-    /// Cloud and Graphite predate these checks. Their known shortfalls in
-    /// controls they already had are listed in `STOCK_EXEMPT` rather than
-    /// changed; every other theme meets every floor.
+    /// Cloud predates these checks. Its known shortfalls in controls it
+    /// already had are listed in `STOCK_EXEMPT` rather than changed; every
+    /// other theme meets every floor.
     #[test]
     fn rendered_pairs_meet_their_floors() {
         const TEXT: f64 = 4.5;
         const LABEL: f64 = 3.;
         const MARK: f64 = 3.;
         const STOCK_EXEMPT: &[(PaletteId, &str)] = &[
-            (PaletteId::Dark, "completed plan check"),
-            (PaletteId::Dark, "recording stop square"),
-            (PaletteId::Dark, "send arrow (top)"),
-            (PaletteId::Light, "send arrow (top)"),
             (PaletteId::Light, "switch knob (off)"),
             // maple-900, the darkest brand coral, on the selected fill
             (
