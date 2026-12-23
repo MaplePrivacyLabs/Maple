@@ -132,7 +132,13 @@ pub fn primary_button(id: impl Into<ElementId>) -> HoverBackground {
         .bg(gpui::rgb(theme::accent_fill()))
         .text_color(gpui::rgb(theme::on_accent()))
         .hover(|style| style.cursor_pointer())
-        .active(|style| press_depth(style.bg(gpui::rgb(theme::send_bottom()))))
+        .active(|style| {
+            press_depth(style.bg(gpui::rgb(theme::shaded(
+                theme::accent_fill(),
+                theme::on_accent(),
+                true,
+            ))))
+        })
         .hover_bg(gpui::rgb(theme::accent_fill_hover()))
 }
 /// Neutral pill for the second action beside a [`primary_button`]

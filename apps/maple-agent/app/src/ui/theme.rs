@@ -12,7 +12,7 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 
 use gpui::{Background, ColorSpace, Hsla, Pixels, Rgba, linear_color_stop, linear_gradient, px};
@@ -211,8 +211,7 @@ impl Preference {
 
     /// Whether this is one of the nine Maple finishes rather than a
     /// standard look (Auto, Cloud, Graphite).
-    // For Settings' Theme grid, which builds on this.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub const fn is_finish(self) -> bool {
         !matches!(self, Self::System | Self::Light | Self::Dark)
     }
@@ -323,7 +322,6 @@ impl ActiveTheme for gpui::App {
 
 static PREFERENCE: AtomicU8 = AtomicU8::new(0);
 static ACTIVE_PALETTE: AtomicU8 = AtomicU8::new(0);
-static PREVIEWING: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "linux")]
 static SYSTEM_APPEARANCE: AtomicU8 = AtomicU8::new(0);
 
@@ -390,7 +388,6 @@ impl TestThemeGuard {
 impl Drop for TestThemeGuard {
     fn drop(&mut self) {
         FADE.set(None);
-        PREVIEWING.store(false, Ordering::Relaxed);
         set_preference(Preference::System);
         resolve(gpui::WindowAppearance::Dark);
     }
@@ -401,17 +398,15 @@ impl Drop for TestThemeGuard {
 /// `System` hands window appearance control back to the OS.
 pub fn apply_preference(preference: Preference, cx: &mut gpui::App) {
     PREFERENCE.store(preference as u8, Ordering::Relaxed);
-    // A look applied at once ends any fade, and any preview, in progress.
     FADE.set(None);
-    PREVIEWING.store(false, Ordering::Relaxed);
-    let palette = resolved_palette(preference, cx.window_appearance(), linux_system_override());
-    ACTIVE_PALETTE.store(palette as u8, Ordering::Relaxed);
-    publish(cx);
+    // Clear the override before querying the OS when returning to System.
     cx.set_window_appearance(
         preference
             .fixed_palette()
             .map(|id| id.theme().appearance.window_appearance()),
     );
+    resolve(cx.window_appearance());
+    publish(cx);
     cx.refresh_windows();
 }
 
@@ -420,7 +415,7 @@ pub fn apply_preference(preference: Preference, cx: &mut gpui::App) {
 /// a finish arrives in one motion instead of snapping in. A second choice
 /// mid-way starts from the colors on screen, never from an endpoint.
 /// Reduced motion switches at once. A choice that keeps the palette changes
-/// nothing on screen: a fade toward it carries on. Ends any preview; saving
+/// nothing on screen: a fade toward it carries on. Saving
 /// the choice is the caller's.
 pub fn transition_to(preference: Preference, cx: &mut gpui::App) {
     let on_screen = shown_colors();
@@ -440,22 +435,6 @@ pub fn transition_to(preference: Preference, cx: &mut gpui::App) {
         }));
     }
     publish(cx);
-}
-
-/// [`transition_to`] for a look worn without saving it, as Settings
-/// previews a finish. The next [`transition_to`] or [`apply_preference`]
-/// ends it.
-// For Settings' Theme grid, which builds on this.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn preview(preference: Preference, cx: &mut gpui::App) {
-    transition_to(preference, cx);
-    PREVIEWING.store(true, Ordering::Relaxed);
-}
-
-/// Whether the look on screen is a preview: worn, not saved.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn previewing() -> bool {
-    PREVIEWING.load(Ordering::Relaxed)
 }
 
 /// A palette change in progress: the colors on screen when it began, and
@@ -1164,33 +1143,6 @@ mod fade_tests {
         motion::set_test_now(None);
     }
 
-    /// A preview wears a look without saving it; the next choice, eased or
-    /// at once, ends it.
-    #[gpui::test]
-    fn a_preview_lasts_until_the_next_choice(cx: &mut TestAppContext) {
-        let _theme = TestThemeGuard::acquire();
-        cx.update(|cx| {
-            cx.set_reduce_motion(true);
-            apply_preference(Preference::Dark, cx);
-            assert!(!previewing());
-            preview(Preference::Steel, cx);
-        });
-        assert!(previewing());
-        assert_eq!(preference(), Preference::Steel);
-        assert_eq!(bg_app(), colors(PaletteId::Steel).bg_app);
-
-        cx.update(|cx| transition_to(Preference::Dark, cx));
-        assert!(!previewing());
-        assert_eq!(bg_app(), colors(PaletteId::Dark).bg_app);
-
-        cx.update(|cx| {
-            preview(Preference::Olive, cx);
-            assert!(previewing());
-            apply_preference(Preference::Dark, cx);
-        });
-        assert!(!previewing());
-    }
-
     /// Mixing lands exactly on both ends, and Oklab round-trips every
     /// palette color within a step of 8-bit rounding.
     #[test]
@@ -1336,13 +1288,18 @@ mod contrast_tests {
                 ));
             }
             // All new non-brand-locked themes keep >= 4.5:1 on accent fills
-            // under a label (the accent button, pressed on send_bottom), and
+            // under a label in all three button states, and
             // 3:1 for the marks on the bare accent (a checkbox's check, an
             // on switch's knob).
             if !matches!(id, PaletteId::Dark | PaletteId::Light) {
                 for (label, bg, floor) in [
                     ("accent_fill", palette.accent_fill, 4.5),
                     ("accent_fill_hover", palette.accent_fill_hover, 4.5),
+                    (
+                        "accent_fill_pressed",
+                        shaded(palette.accent_fill, palette.on_accent, true),
+                        4.5,
+                    ),
                     ("send_bottom", palette.send_bottom, 4.5),
                     ("accent", palette.accent, 3.),
                 ] {
