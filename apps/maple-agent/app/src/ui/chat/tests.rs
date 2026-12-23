@@ -3264,7 +3264,7 @@ mod state_tests {
                 let _shortcuts =
                     crate::shortcuts::ShortcutRuntime::bootstrap(&Default::default(), cx);
                 theme::apply_preference(
-                    theme::Preference::parse(&crate::settings::load_settings().theme),
+                    theme::Selection::read(&crate::settings::load_settings()),
                     cx,
                 );
                 let backend = Arc::new(

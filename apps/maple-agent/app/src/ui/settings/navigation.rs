@@ -45,6 +45,7 @@ pub(super) enum GeneralTarget {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum AppearanceTarget {
+    Mode(crate::ui::theme::Mode),
     ThemeToggle,
     Theme(crate::ui::theme::Preference),
     ReduceMotion,
@@ -227,11 +228,17 @@ impl SettingsScreen {
             )
             .collect(),
             Section::Appearance => {
-                let mut targets = vec![AppearanceTarget::ThemeToggle];
+                let mut targets: Vec<_> = crate::ui::theme::Mode::ALL
+                    .into_iter()
+                    .map(AppearanceTarget::Mode)
+                    .collect();
+                targets.push(AppearanceTarget::ThemeToggle);
                 if self.theme_picker_open {
                     targets.extend(
-                        crate::ui::theme::Preference::ALL
-                            .into_iter()
+                        self.appearance
+                            .choices()
+                            .iter()
+                            .copied()
                             .map(AppearanceTarget::Theme),
                     );
                 }
@@ -599,6 +606,7 @@ impl SettingsScreen {
 
     fn activate_appearance_target(&mut self, target: AppearanceTarget, cx: &mut Context<Self>) {
         match target {
+            AppearanceTarget::Mode(mode) => self.choose_mode(mode, cx),
             AppearanceTarget::ThemeToggle => self.toggle_theme_picker(cx),
             AppearanceTarget::Theme(preference) => self.choose_theme(preference, cx),
             AppearanceTarget::ReduceMotion => self.toggle_reduce_motion(cx),
@@ -1798,7 +1806,7 @@ mod tests {
             this.pick_setting_option(SettingMenu::Voice, 8, cx);
             assert_eq!(this.settings.tts_voice, "es_female");
             assert_eq!(this.menu_value(SettingMenu::Voice), voices[8].label);
-            this.choose_theme(crate::ui::theme::Preference::Dark, cx);
+            this.choose_mode(crate::ui::theme::Mode::Dark, cx);
             assert_eq!(this.settings.theme, "dark");
             assert_eq!(Section::General.id(), "General");
             assert_eq!(Section::Account.label().as_ref(), "Cuenta y seguridad");
@@ -2010,6 +2018,39 @@ mod tests {
     }
 
     #[gpui::test]
+    fn appearance_saved_in_system_mode_restores_both_palettes(cx: &mut TestAppContext) {
+        use crate::ui::theme::{Appearance, Mode, Preference, Selection};
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let root = tempfile::tempdir().unwrap();
+        let paths = maple_agent::store::StorePaths::new(root.path());
+        let store = std::sync::Arc::new(maple_agent::store::Store::open(paths.clone()).unwrap());
+        crate::settings::install_test_store(store.clone());
+        let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, app| app.set_reduce_motion(true));
+        for (mode, choice) in [
+            (Mode::Light, Preference::Titanium),
+            (Mode::Dark, Preference::Enamel),
+        ] {
+            settings.update(cx, |this, cx| this.choose_mode(mode, cx));
+            cx.run_until_parked();
+            settings.update(cx, |this, cx| this.choose_theme(choice, cx));
+        }
+        settings.update(cx, |this, cx| this.choose_mode(Mode::System, cx));
+        crate::settings::update_settings_and_wait(|_| {});
+        crate::settings::discard_decrypted_cache();
+        store.close().unwrap();
+        drop(store);
+        let reopened = maple_agent::store::Store::open(paths).unwrap();
+        let saved = crate::settings::load_host_settings(&reopened, None).unwrap();
+        let restored = Selection::read(&saved);
+        assert_eq!(restored.mode, Mode::System);
+        assert_eq!(restored.selected(Appearance::Light), Preference::Titanium);
+        assert_eq!(restored.selected(Appearance::Dark), Preference::Enamel);
+        reopened.close().unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
     fn picking_from_the_dropdown_persists_in_reopened_store(cx: &mut TestAppContext) {
         let _localization = crate::ui::i18n::TestLocalizationGuard::enable();
         let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
@@ -2024,7 +2065,7 @@ mod tests {
         cx.simulate_resize(gpui::size(px(1200.), px(800.)));
 
         settings.update(cx, |this, cx| {
-            this.choose_theme(crate::ui::theme::Preference::Light, cx);
+            this.choose_mode(crate::ui::theme::Mode::Light, cx);
             this.toggle_setting_menu(SettingMenu::Language, cx);
             this.pick_setting_option(SettingMenu::Language, 3, cx);
         });
@@ -2554,7 +2595,10 @@ mod tests {
         });
         cx.run_until_parked();
 
-        // Collapsed by default: the compact toggle renders without expanding all 12 cards.
+        let dark = cx.debug_bounds("setting-mode-dark").unwrap();
+        cx.simulate_click(dark.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        // The compact toggle stays collapsed when changing modes.
         settings.update(cx, |this, _| {
             assert!(!this.theme_picker_open);
         });
@@ -2568,26 +2612,106 @@ mod tests {
             assert!(this.theme_picker_open);
         });
 
+        assert!(cx.debug_bounds("setting-appearance-mecha").is_none());
         let dracula = cx
             .debug_bounds("setting-appearance-dracula")
             .expect("Dracula theme card renders when expanded");
+        let gilded = cx.debug_bounds("setting-appearance-gilded").unwrap();
+        assert!((gilded.size.width - dracula.size.width).abs() <= px(1.));
         cx.simulate_click(dracula.center(), gpui::Modifiers::default());
         cx.run_until_parked();
         settings.update(cx, |this, _| {
-            assert_eq!(this.settings.theme, "dracula");
-            assert_eq!(this.theme, crate::ui::theme::Preference::Dracula);
+            assert_eq!(this.settings.theme, "dark");
+            assert_eq!(this.settings.dark_theme.as_deref(), Some("dracula"));
         });
 
         cx.update(|window, app| {
             settings.update(app, |this, cx| {
                 this.application_vim.region = SettingsRegion::Pane;
                 this.application_vim.target = Some(SettingsTarget::Appearance(
-                    AppearanceTarget::Theme(crate::ui::theme::Preference::Light),
+                    AppearanceTarget::Mode(crate::ui::theme::Mode::Light),
                 ));
                 this.execute_application_vim(SettingsApplicationCommand::Activate, window, cx);
                 assert_eq!(this.settings.theme, "light");
-                assert_eq!(this.theme, crate::ui::theme::Preference::Light);
             });
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("setting-appearance-dracula").is_none());
+        let mecha = cx.debug_bounds("setting-appearance-mecha").unwrap();
+        cx.simulate_click(mecha.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        let system = cx.debug_bounds("setting-mode-system").unwrap();
+        cx.simulate_click(system.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        settings.update(cx, |this, _| {
+            assert_eq!(this.settings.theme, "system");
+            assert_eq!(this.settings.light_theme.as_deref(), Some("mecha"));
+            assert_eq!(this.settings.dark_theme.as_deref(), Some("dracula"));
+        });
+        let choice = settings.read_with(cx, |this, _| {
+            if this.appearance.is_light() {
+                "setting-appearance-titanium"
+            } else {
+                "setting-appearance-steel"
+            }
+        });
+        let card = cx
+            .debug_bounds(choice)
+            .expect("System offers the active gallery");
+        cx.simulate_click(card.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        settings.update(cx, |this, _| {
+            assert_eq!(this.settings.theme, "system");
+            let pair = if this.appearance.is_light() {
+                ("titanium", "dracula")
+            } else {
+                ("mecha", "steel")
+            };
+            assert_eq!(this.settings.light_theme.as_deref(), Some(pair.0));
+            assert_eq!(this.settings.dark_theme.as_deref(), Some(pair.1));
+        });
+        crate::settings::discard_decrypted_cache();
+    }
+
+    #[gpui::test]
+    fn appearance_switch_with_grid_open_returns_focus_to_the_toggle(cx: &mut TestAppContext) {
+        use crate::ui::theme::{Mode, Preference};
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        let (settings, cx) = dropdown_window(cx, true);
+        cx.update(|_, app| app.set_reduce_motion(true));
+        settings.update(cx, |this, cx| {
+            this.select_section(Section::Appearance, cx);
+            this.choose_mode(Mode::Dark, cx);
+            this.toggle_theme_picker(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            settings.update(app, |this, cx| {
+                this.application_vim.region = SettingsRegion::Pane;
+                this.application_vim.target = Some(SettingsTarget::Appearance(
+                    AppearanceTarget::Theme(Preference::Gilded),
+                ));
+                window.focus(&this.theme_card_focus[7], cx);
+                this.choose_mode(Mode::Light, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            settings.read_with(app, |this, _| {
+                assert!(this.theme_toggle_focus.is_focused(window));
+                assert_eq!(
+                    this.application_vim.target,
+                    Some(SettingsTarget::Appearance(AppearanceTarget::ThemeToggle))
+                );
+                assert!(
+                    !this
+                        .visible_application_targets()
+                        .contains(&SettingsTarget::Appearance(AppearanceTarget::Theme(
+                            Preference::Gilded
+                        )))
+                );
+            })
         });
         crate::settings::discard_decrypted_cache();
     }
@@ -2607,6 +2731,31 @@ mod tests {
         cx.run_until_parked();
     }
 
+    #[gpui::test]
+    fn mode_arrows_move_focus_and_select_across_both_ends(cx: &mut TestAppContext) {
+        use crate::ui::theme::Mode;
+
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, app| app.set_reduce_motion(true));
+        settings.update(cx, |this, cx| this.select_section(Section::Appearance, cx));
+        cx.run_until_parked();
+        let system = cx.debug_bounds("setting-mode-system").unwrap();
+        cx.simulate_click(system.center(), gpui::Modifiers::default());
+        for (key, index) in [("left", 2), ("right", 0), ("right", 1)] {
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            cx.update(|window, app| {
+                settings.read_with(app, |this, _| {
+                    assert!(this.mode_focus[index].is_focused(window));
+                    assert_eq!(this.themes.mode, Mode::ALL[index]);
+                });
+            });
+        }
+        crate::settings::discard_decrypted_cache();
+    }
+
     /// Without Application Vim, the theme toggle and expanded theme cards are
     /// ordinary tab stops: full Enter/Space press+release activates them once,
     /// Escape restores focus to the toggle, and Tab scrolls off-screen cards
@@ -2619,6 +2768,7 @@ mod tests {
         cx.update(|_, app| app.set_reduce_motion(true));
         settings.update(cx, |this, cx| {
             this.select_section(Section::Appearance, cx);
+            this.choose_mode(crate::ui::theme::Mode::Light, cx);
         });
         cx.run_until_parked();
 
@@ -2637,7 +2787,7 @@ mod tests {
             );
         });
 
-        // Clicking Cloud (`light`) focuses it; Tab then reaches Graphite (`dark`).
+        // Clicking Cloud (`light`) focuses it; Tab then reaches Mecha.
         let light = cx
             .debug_bounds("setting-appearance-light")
             .expect("Cloud theme card renders");
@@ -2645,13 +2795,13 @@ mod tests {
         cx.simulate_keystrokes("tab");
         press_and_release("space", cx);
         settings.update(cx, |this, _| {
-            assert_eq!(this.settings.theme, "dark");
-            assert_eq!(this.theme, crate::ui::theme::Preference::Dark);
+            assert_eq!(this.settings.theme, "light");
+            assert_eq!(this.settings.light_theme.as_deref(), Some("mecha"));
         });
         cx.simulate_keystrokes("shift-tab");
         press_and_release("enter", cx);
         settings.update(cx, |this, _| {
-            assert_eq!(this.settings.theme, "light");
+            assert_eq!(this.settings.light_theme.as_deref(), Some("light"));
         });
 
         // Escape on a focused card collapses the gallery and restores focus to the toggle.
@@ -2701,6 +2851,7 @@ mod tests {
             app.set_reduce_motion(true);
         });
         short_settings.update(short_cx, |this, cx| {
+            this.choose_mode(crate::ui::theme::Mode::Dark, cx);
             this.select_section(Section::Appearance, cx);
         });
         short_cx.run_until_parked();
@@ -2711,7 +2862,7 @@ mod tests {
         });
         short_cx.run_until_parked();
         press_and_release("enter", short_cx);
-        for _ in 0..12 {
+        for _ in 0..8 {
             short_cx.simulate_keystrokes("tab");
             short_cx.run_until_parked();
         }
@@ -2721,8 +2872,8 @@ mod tests {
                     (
                         this.pane_scroll.offset().y,
                         this.pane_scroll.bounds(),
-                        this.theme_card_bounds.borrow()[11],
-                        this.theme_card_focus[11].is_focused(window),
+                        this.theme_card_bounds.borrow()[7],
+                        this.theme_card_focus[7].is_focused(window),
                     )
                 })
             });
@@ -2774,26 +2925,27 @@ mod tests {
         });
         settings.update(cx, |this, cx| {
             this.select_section(Section::Appearance, cx);
+            this.choose_mode(crate::ui::theme::Mode::Dark, cx);
             this.toggle_theme_picker(cx);
         });
         cx.run_until_parked();
 
-        // With Application Vim enabled at 640px wide, all 4 columns stay inside the viewport.
+        // With Application Vim enabled at 640px wide, all 3 columns stay inside the viewport.
         let window_right = px(640.);
-        let mecha = cx
-            .debug_bounds("setting-appearance-mecha")
-            .expect("Mecha card renders");
+        let dracula = cx
+            .debug_bounds("setting-appearance-dracula")
+            .expect("Dracula card renders");
         let gilded = cx
             .debug_bounds("setting-appearance-gilded")
             .expect("Gilded card renders");
         assert!(
-            mecha.right() <= window_right,
-            "4th column Mecha ({:?}) stays within 640px viewport",
-            mecha.right()
+            dracula.right() <= window_right,
+            "3rd column Dracula ({:?}) stays within 640px viewport",
+            dracula.right()
         );
         assert!(
             gilded.right() <= window_right,
-            "4th column Gilded ({:?}) stays within 640px viewport",
+            "Bottom row Gilded ({:?}) stays within 640px viewport",
             gilded.right()
         );
 
@@ -2801,7 +2953,7 @@ mod tests {
         settings.update(cx, |this, cx| {
             this.application_vim.region = SettingsRegion::Pane;
             this.application_vim.target = Some(SettingsTarget::Appearance(
-                AppearanceTarget::Theme(crate::ui::theme::Preference::System),
+                AppearanceTarget::Theme(crate::ui::theme::Preference::Dark),
             ));
             this.toggle_theme_picker(cx);
             assert_eq!(

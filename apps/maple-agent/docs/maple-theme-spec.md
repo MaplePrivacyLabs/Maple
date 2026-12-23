@@ -222,11 +222,15 @@ SF Mono, Menlo, Consolas.
 
 ## 12. Standard looks and Maple Finishes
 
-Settings → Appearance offers twelve looks, four to a row: the standard looks
-(Auto, which follows the OS, Cloud and Graphite) beside Mecha; Carbon,
-Titanium, Dracula and Patina; and Steel, Olive, Enamel and Gilded. Titanium
-and Mecha are light; the other finishes are dark. `theme::Preference::ALL`
-holds that order.
+Settings → Appearance has three modes. System follows the device while
+Light and Dark keep a fixed appearance. The gallery uses the current
+appearance, including when the device changes while Settings is open.
+
+- Light offers Cloud (default), Mecha and Titanium.
+- Dark offers Graphite (default), Carbon, Dracula, Patina, Steel, Olive,
+  Enamel and Gilded.
+
+All themes are available on every plan.
 
 Settings has no accent choice; each finish comes with its own. Carbon and
 Steel draw Maple orange bright with an ink label (`#F67D57`), and Titanium's
@@ -242,13 +246,15 @@ graphite type. Enamel is lapis enamel: deep blue surfaces (`#111A34`) with
 porcelain type. Dracula is the editor theme from draculatheme.com, as #1653
 first drew it.
 
-The saved `theme` setting is the choice's stable ID: `system`, `light` and
-`dark` for the standard looks, which are the values earlier versions saved,
-and a finish's ID (`mecha`, `carbon`, `titanium`, `dracula`, `patina`,
-`steel`, `olive`, `enamel`, `gilded`). `copper` and `brass`, from an earlier
-lineup, wear Carbon and Gilded. An unknown ID, such as a finish from a newer
-version, draws as Standard Maple and stays saved until the user picks
-another look.
+The saved `theme` mode is `system`, `light` or `dark`. The optional
+`light_theme` and `dark_theme` fields remember the corresponding palette
+IDs. Cloud and Graphite keep the IDs `light` and `dark`. Changing a palette
+leaves the mode and other palette intact. An OS change writes nothing.
+
+Older named choices open in their original fixed appearance. Copper maps
+to Carbon and Brass to Gilded. On the next appearance edit Maple writes
+the mode and both choices together. An invalid or mismatched palette
+falls back independently of the other choice.
 
 Each finish is a `Theme` in `app/src/ui/theme/palettes.rs` and lists every
 role. `text_roles_read_on_every_surface` and `rendered_pairs_meet_their_floors`
@@ -268,9 +274,7 @@ starts from the colors on screen; the same choice again lets the fade finish.
 Reduced motion switches at once, and turned on mid-fade lands the fade on the
 next frame. Each window's `theme::sync_window` mixes the frame's colors once,
 which the color getters and `cx.theme()` then read, and asks every window for
-the next frame until the fade ends. `theme::preview` wears a look without
-saving it (`theme::previewing()`), and the next `transition_to` or
-`apply_preference` ends it. Translucent overlays, shadows and monochrome
+the next frame until the fade ends. Translucent overlays, shadows and monochrome
 marks switch with `theme::is_light()` at once, and the usage chart with the
 active theme.
 

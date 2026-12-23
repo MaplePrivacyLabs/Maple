@@ -238,9 +238,14 @@ pub struct AppSettings {
     /// UI language override; None follows the operating system.
     #[serde(default, deserialize_with = "view_preference_or_default")]
     pub locale: Option<String>,
-    /// Color theme: "system", "dark", or "light".
+    /// Appearance mode. Older clients also wrote individual palette IDs here.
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// Remember each mode independently, including while following the OS.
+    #[serde(default, deserialize_with = "view_preference_or_default")]
+    pub light_theme: Option<String>,
+    #[serde(default, deserialize_with = "view_preference_or_default")]
+    pub dark_theme: Option<String>,
     /// Chat reading face: "system", "manrope", "geist", or "serif".
     /// Retired `"sf-pro"` values parse as `"system"`.
     #[serde(default = "default_chat_font_family")]
@@ -411,6 +416,8 @@ impl Default for AppSettings {
             window: None,
             locale: None,
             theme: default_theme(),
+            light_theme: None,
+            dark_theme: None,
             chat_font_family: default_chat_font_family(),
             chat_font_size: default_chat_font_size(),
             tts_voice: default_tts_voice(),

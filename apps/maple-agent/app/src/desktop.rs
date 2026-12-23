@@ -970,10 +970,7 @@ impl MapleApp {
                     }
                     this.set_store_resident(status.keeps_resident(), cx);
                     ui::i18n::initialize_saved_preference(this.settings.locale.as_deref());
-                    ui::theme::apply_preference(
-                        ui::theme::Preference::parse(&this.settings.theme),
-                        cx,
-                    );
+                    ui::theme::apply_preference(ui::theme::Selection::read(&this.settings), cx);
                     ui::typography::apply(
                         ui::typography::ChatFontFamily::parse(&this.settings.chat_font_family),
                         this.settings.chat_font_size,
@@ -2420,7 +2417,7 @@ impl MapleApp {
         // edits are forwarded separately and must not be replaced by that copy.
         updated.remote_sidebars = self.settings.remote_sidebars.clone();
         self.settings = updated;
-        ui::theme::apply_preference(ui::theme::Preference::parse(&self.settings.theme), cx);
+        ui::theme::apply_preference(ui::theme::Selection::read(&self.settings), cx);
         ui::typography::apply(
             ui::typography::ChatFontFamily::parse(&self.settings.chat_font_family),
             self.settings.chat_font_size,
@@ -4567,7 +4564,7 @@ fn show_startup_error(error: String) {
         ui::i18n::initialize_saved_preference(
             fixture_locale.as_deref().or(settings.locale.as_deref()),
         );
-        ui::theme::apply_preference(ui::theme::Preference::parse(&settings.theme), cx);
+        ui::theme::apply_preference(ui::theme::Selection::read(&settings), cx);
         #[cfg(target_os = "linux")]
         if let Some(path) = restart_path {
             cx.set_restart_path(path);
@@ -4759,7 +4756,7 @@ pub fn run() {
                 &startup_settings.shortcut_overrides,
                 cx,
             );
-            ui::theme::apply_preference(ui::theme::Preference::parse(&startup_settings.theme), cx);
+            ui::theme::apply_preference(ui::theme::Selection::read(&startup_settings), cx);
             #[cfg(target_os = "linux")]
             crate::platform::portal::start(&backend, cx);
             ui::typography::apply(
@@ -5205,7 +5202,7 @@ const STARTUP_QUIT_POLL: std::time::Duration = std::time::Duration::from_millis(
 /// window. A Quit started before then holds the window until it is
 /// cancelled or fails; the store can lock meanwhile, so it is checked again.
 async fn finish_startup<T>(
-    theme: Option<String>,
+    theme: Option<ui::theme::Selection>,
     store_open: impl Fn() -> bool,
     open: impl FnOnce(&mut App) -> T,
     cx: &mut gpui::AsyncApp,
@@ -5221,8 +5218,8 @@ async fn finish_startup<T>(
             },
             crate::startup_elapsed()
         );
-        if let Some(theme) = &theme {
-            ui::theme::apply_preference(ui::theme::Preference::parse(theme), cx);
+        if let Some(theme) = theme {
+            ui::theme::apply_preference(theme, cx);
         }
         theme.is_some()
     });
@@ -5246,7 +5243,9 @@ const STARTUP_THEME_DEADLINE: std::time::Duration = std::time::Duration::from_mi
 
 /// The saved theme for the first frame: read only while the store is Open,
 /// and `None` on an error or after the deadline.
-fn startup_theme(backend: Arc<AgentBackend>) -> tokio::task::JoinHandle<Option<String>> {
+fn startup_theme(
+    backend: Arc<AgentBackend>,
+) -> tokio::task::JoinHandle<Option<ui::theme::Selection>> {
     let status_backend = backend.clone();
     let settings_backend = backend.clone();
     backend.spawn(async move {
@@ -5261,7 +5260,7 @@ fn startup_theme(backend: Arc<AgentBackend>) -> tokio::task::JoinHandle<Option<S
                 settings_backend
                     .get_ui_settings()
                     .await
-                    .map(|settings| settings.theme)
+                    .map(|settings| ui::theme::Selection::read(&settings))
             },
         )
         .await
@@ -5272,11 +5271,11 @@ async fn saved_theme_within<S, F, T>(
     deadline: std::time::Duration,
     status: S,
     settings: F,
-) -> Option<String>
+) -> Option<ui::theme::Selection>
 where
     S: std::future::Future<Output = Result<DesktopStoreStatus, String>>,
     F: FnOnce() -> T,
-    T: std::future::Future<Output = Result<String, String>>,
+    T: std::future::Future<Output = Result<ui::theme::Selection, String>>,
 {
     tokio::time::timeout(deadline, async {
         let status = status.await.ok()?;
@@ -5313,10 +5312,10 @@ mod startup_theme_tests {
         let theme = saved_theme_within(
             STARTUP_THEME_DEADLINE,
             async { status(StoreState::Open) },
-            || async { Ok("dark".to_string()) },
+            || async { Ok(ui::theme::Preference::Dark.into()) },
         )
         .await;
-        assert_eq!(theme.as_deref(), Some("dark"));
+        assert_eq!(theme, Some(ui::theme::Preference::Dark.into()));
     }
 
     #[tokio::test]
@@ -5341,7 +5340,7 @@ mod startup_theme_tests {
         let theme = saved_theme_within(
             STARTUP_THEME_DEADLINE,
             async { Err("host unavailable".to_string()) },
-            || async { Ok("dark".to_string()) },
+            || async { Ok(ui::theme::Preference::Dark.into()) },
         )
         .await;
         assert_eq!(theme, None);
@@ -5364,7 +5363,7 @@ mod startup_theme_tests {
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 status(StoreState::Open)
             },
-            || async { Ok("dark".to_string()) },
+            || async { Ok(ui::theme::Preference::Dark.into()) },
         );
         let started = tokio::time::Instant::now();
         assert_eq!(slow_status.await, None);
@@ -5375,7 +5374,7 @@ mod startup_theme_tests {
             async { status(StoreState::Open) },
             || async {
                 tokio::time::sleep(Duration::from_secs(30)).await;
-                Ok("dark".to_string())
+                Ok(ui::theme::Preference::Dark.into())
             },
         );
         let started = tokio::time::Instant::now();
@@ -5399,7 +5398,7 @@ mod startup_theme_tests {
         let count = opened.clone();
         cx.spawn(|mut cx| async move {
             finish_startup(
-                Some("dark".to_string()),
+                Some(ui::theme::Preference::Dark.into()),
                 move || open.get(),
                 move |_| count.set(count.get() + 1),
                 &mut cx,

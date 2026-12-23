@@ -2,16 +2,16 @@
 //!
 //! Built around Zed's `GlobalTheme` + `ActiveTheme` (`cx.theme()`) architecture
 //! backed by typed `Theme` structs (`palettes.rs`) so built-in finishes and
-//! future custom JSON themes share one rendering path. Standard Maple (`Auto`,
-//! `Cloud`, `Graphite`) preserves `docs/brand.md`'s exact light and dark
+//! future custom JSON themes share one rendering path. Cloud and Graphite
+//! preserve `docs/brand.md`'s exact light and dark
 //! palettes; the nine Maple finishes (`Mecha`, `Carbon`, `Titanium`,
 //! `Dracula`, `Patina`, `Steel`, `Olive`, `Enamel`, `Gilded`) follow the same
 //! 60/30/10 hierarchy and automated WCAG contrast floors. Mecha, Titanium,
-//! Enamel and Gilded are also made of something (`materials.rs`). A choice
+//! Enamel and Gilded also have materials (`materials.rs`). A choice
 //! made on screen goes through [`transition_to`], which eases every color,
 //! and the material, from the one on screen.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
@@ -105,7 +105,7 @@ impl PaletteId {
     }
 }
 
-/// Theme preference persisted in `settings.theme`.
+/// Stable identifiers for palettes and the legacy single-choice setting.
 ///
 /// `System`, `Light` (`Cloud`), and `Dark` (`Graphite`) keep their historical
 /// serialized strings (`"system"`, `"light"`, `"dark"`) so existing settings
@@ -128,9 +128,8 @@ pub enum Preference {
 }
 
 impl Preference {
-    /// Canonical 4×3 gallery order (3 rows of 4): the standard looks beside
-    /// Mecha; Carbon, Titanium, Dracula and Patina; Steel, Olive, Enamel and
-    /// Gilded.
+    /// All legacy identifiers.
+    #[cfg(test)]
     pub const ALL: [Self; 12] = [
         Self::System,
         Self::Light,
@@ -199,8 +198,7 @@ impl Preference {
         }
     }
 
-    /// Fixed palette for explicit themes; `None` for `System` (which follows OS
-    /// appearance between `Cloud` and `Graphite`).
+    /// System is a mode and therefore has no fixed palette.
     pub const fn fixed_palette(self) -> Option<PaletteId> {
         match self {
             Self::System => None,
@@ -219,12 +217,13 @@ impl Preference {
     }
 
     /// Whether this is one of the nine Maple finishes rather than a
-    /// standard look (Auto, Cloud, Graphite).
+    /// standard option (System, Cloud, Graphite).
     #[cfg(test)]
     pub const fn is_finish(self) -> bool {
         !matches!(self, Self::System | Self::Light | Self::Dark)
     }
 
+    #[cfg(test)]
     fn from_u8(value: u8) -> Self {
         match value {
             1 => Self::Light,
@@ -240,6 +239,134 @@ impl Preference {
             11 => Self::Gilded,
             _ => Self::System,
         }
+    }
+}
+
+/// The override for native windows is independent of either palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    System,
+    Light,
+    Dark,
+}
+
+impl Mode {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    fn forced(self) -> Option<Appearance> {
+        match self {
+            Self::System => None,
+            Self::Light => Some(Appearance::Light),
+            Self::Dark => Some(Appearance::Dark),
+        }
+    }
+
+    fn resolve(self, native: gpui::WindowAppearance, system: Option<bool>) -> Appearance {
+        self.forced().unwrap_or_else(|| {
+            if system.unwrap_or_else(|| appearance_is_light(native)) {
+                Appearance::Light
+            } else {
+                Appearance::Dark
+            }
+        })
+    }
+
+    pub fn current(self, native: gpui::WindowAppearance) -> Appearance {
+        self.resolve(native, linux_system_override())
+    }
+}
+
+impl Appearance {
+    pub const fn choices(self) -> &'static [Preference] {
+        use Preference::*;
+        match self {
+            Self::Light => &[Light, Mecha, Titanium],
+            Self::Dark => &[Dark, Carbon, Dracula, Patina, Steel, Olive, Enamel, Gilded],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Selection {
+    pub mode: Mode,
+    light: Preference,
+    dark: Preference,
+}
+
+impl Selection {
+    const DEFAULT: Self = Self {
+        mode: Mode::System,
+        light: Preference::Light,
+        dark: Preference::Dark,
+    };
+
+    pub fn read(settings: &crate::settings::AppSettings) -> Self {
+        // Legacy named themes were fixed. Keep their appearance until the
+        // user explicitly changes it, and migrate on the next theme edit.
+        let mut selection = Self::from(Preference::parse(&settings.theme));
+        for (appearance, value) in [
+            (Appearance::Light, &settings.light_theme),
+            (Appearance::Dark, &settings.dark_theme),
+        ] {
+            if let Some(value) = value {
+                selection.choose(appearance, Preference::parse(value));
+            }
+        }
+        selection
+    }
+
+    pub fn write(self, settings: &mut crate::settings::AppSettings) {
+        settings.theme = self.mode.as_str().into();
+        settings.light_theme = Some(self.light.as_str().into());
+        settings.dark_theme = Some(self.dark.as_str().into());
+    }
+
+    pub fn selected(self, appearance: Appearance) -> Preference {
+        match appearance {
+            Appearance::Light => self.light,
+            Appearance::Dark => self.dark,
+        }
+    }
+
+    pub fn choose(&mut self, appearance: Appearance, choice: Preference) -> bool {
+        if !appearance.choices().contains(&choice) {
+            return false;
+        }
+        match appearance {
+            Appearance::Light => self.light = choice,
+            Appearance::Dark => self.dark = choice,
+        }
+        true
+    }
+
+    fn palette(self, native: gpui::WindowAppearance, system: Option<bool>) -> PaletteId {
+        self.selected(self.mode.resolve(native, system))
+            .fixed_palette()
+            .expect("each appearance has a concrete theme")
+    }
+}
+
+impl From<Preference> for Selection {
+    fn from(choice: Preference) -> Self {
+        let mut selection = Self::DEFAULT;
+        if let Some(id) = choice.fixed_palette() {
+            let appearance = id.theme().appearance;
+            selection.mode = if appearance.is_light() {
+                Mode::Light
+            } else {
+                Mode::Dark
+            };
+            selection.choose(appearance, choice);
+        }
+        selection
     }
 }
 
@@ -332,7 +459,11 @@ impl ActiveTheme for gpui::App {
     }
 }
 
-static PREFERENCE: AtomicU8 = AtomicU8::new(0);
+// Like FADE, selection is read and updated on the GPUI thread. The
+// resolved palette remains available to non-window color readers.
+thread_local! {
+    static SELECTION: Cell<Selection> = const { Cell::new(Selection::DEFAULT) };
+}
 static ACTIVE_PALETTE: AtomicU8 = AtomicU8::new(0);
 #[cfg(target_os = "linux")]
 static SYSTEM_APPEARANCE: AtomicU8 = AtomicU8::new(0);
@@ -375,13 +506,13 @@ fn linux_system_override() -> Option<bool> {
 
 #[cfg(test)]
 pub fn set_preference(preference: Preference) {
-    PREFERENCE.store(preference as u8, Ordering::Relaxed);
+    SELECTION.set(preference.into());
     if let Some(palette) = preference.fixed_palette() {
         ACTIVE_PALETTE.store(palette as u8, Ordering::Relaxed);
     }
 }
 
-/// Serializes tests that change the process-wide theme, and restores Auto
+/// Serializes tests that change the process-wide theme, and restores System
 /// on a dark OS when the test ends, panics included.
 #[cfg(test)]
 pub(crate) struct TestThemeGuard {
@@ -408,15 +539,12 @@ impl Drop for TestThemeGuard {
 /// Set the preference, update `GlobalTheme`, restyle native window chrome
 /// (traffic lights, native menus, scrollbars), and repaint every window.
 /// `System` hands window appearance control back to the OS.
-pub fn apply_preference(preference: Preference, cx: &mut gpui::App) {
-    PREFERENCE.store(preference as u8, Ordering::Relaxed);
+pub fn apply_preference(selection: impl Into<Selection>, cx: &mut gpui::App) {
+    let selection = selection.into();
+    SELECTION.set(selection);
     FADE.set(None);
     // Clear the override before querying the OS when returning to System.
-    cx.set_window_appearance(
-        preference
-            .fixed_palette()
-            .map(|id| id.theme().appearance.window_appearance()),
-    );
+    cx.set_window_appearance(selection.mode.forced().map(Appearance::window_appearance));
     resolve(cx.window_appearance());
     publish(cx);
     cx.refresh_windows();
@@ -429,7 +557,7 @@ pub fn apply_preference(preference: Preference, cx: &mut gpui::App) {
 /// Reduced motion switches at once. A choice that keeps the palette changes
 /// nothing on screen: a fade toward it carries on. Saving
 /// the choice is the caller's.
-pub fn transition_to(preference: Preference, cx: &mut gpui::App) {
+pub fn transition_to(preference: impl Into<Selection>, cx: &mut gpui::App) {
     let on_screen = shown_colors();
     let material_on_screen = material().map(|worn| (worn.material, worn.amount));
     let before = active_palette_id();
@@ -566,7 +694,13 @@ fn publish(cx: &mut gpui::App) {
 }
 
 pub fn preference() -> Preference {
-    Preference::from_u8(PREFERENCE.load(Ordering::Relaxed))
+    let selection = SELECTION.get();
+    selection
+        .mode
+        .forced()
+        .map_or(Preference::System, |appearance| {
+            selection.selected(appearance)
+        })
 }
 
 pub fn active_palette_id() -> PaletteId {
@@ -589,13 +723,13 @@ pub fn chart() -> &'static ChartPalette {
 /// whether the active palette changed, in which case every view must
 /// render again.
 pub fn resolve(appearance: gpui::WindowAppearance) -> bool {
-    let next = resolved_palette(preference(), appearance, linux_system_override());
+    let next = SELECTION.get().palette(appearance, linux_system_override());
     ACTIVE_PALETTE.swap(next as u8, Ordering::Relaxed) != next as u8
 }
 
 /// Resolve the active palette for a window, sync `GlobalTheme`, and refresh
 /// all windows if the active palette changed (e.g. OS switched Light ↔ Dark
-/// while in `Auto` mode).
+/// while in `System` mode).
 pub fn sync_window(window: &gpui::Window, cx: &mut gpui::App) {
     // Reduced motion turned on mid-fade lands the fade on this frame.
     let landed = cx.reduce_motion() && FADE.take().is_some();
@@ -616,22 +750,6 @@ pub fn sync_window(window: &gpui::Window, cx: &mut gpui::App) {
     if fading {
         // Every window, cached views included, draws each frame of a fade.
         window.on_next_frame(|_, cx| cx.refresh_windows());
-    }
-}
-
-fn resolved_palette(
-    preference: Preference,
-    appearance: gpui::WindowAppearance,
-    system: Option<bool>,
-) -> PaletteId {
-    if let Some(fixed) = preference.fixed_palette() {
-        return fixed;
-    }
-    let light = system.unwrap_or_else(|| appearance_is_light(appearance));
-    if light {
-        PaletteId::Light
-    } else {
-        PaletteId::Dark
     }
 }
 
@@ -993,49 +1111,43 @@ mod system_appearance_tests {
     #[test]
     fn helper_overrides_stale_native_appearance_only_in_system_mode() {
         assert_eq!(
-            resolved_palette(Preference::System, Light, Some(false)),
+            Selection::DEFAULT.palette(Light, Some(false)),
             PaletteId::Dark
         );
         assert_eq!(
-            resolved_palette(Preference::System, Dark, Some(true)),
+            Selection::DEFAULT.palette(Dark, Some(true)),
             PaletteId::Light
         );
         assert_eq!(
-            resolved_palette(Preference::Dark, Light, Some(true)),
+            Selection::from(Preference::Dark).palette(Light, Some(true)),
             PaletteId::Dark
         );
         assert_eq!(
-            resolved_palette(Preference::Light, Dark, Some(false)),
+            Selection::from(Preference::Light).palette(Dark, Some(false)),
             PaletteId::Light
         );
         assert_eq!(
-            resolved_palette(Preference::Dracula, Light, Some(true)),
+            Selection::from(Preference::Dracula).palette(Light, Some(true)),
             PaletteId::Dracula
         );
         assert_eq!(
-            resolved_palette(Preference::Gilded, Dark, Some(false)),
+            Selection::from(Preference::Gilded).palette(Dark, Some(false)),
             PaletteId::Gilded
         );
     }
 
     #[test]
     fn missing_helper_preserves_native_fallback() {
-        assert_eq!(
-            resolved_palette(Preference::System, Light, None),
-            PaletteId::Light
-        );
-        assert_eq!(
-            resolved_palette(Preference::System, Dark, None),
-            PaletteId::Dark
-        );
+        assert_eq!(Selection::DEFAULT.palette(Light, None), PaletteId::Light);
+        assert_eq!(Selection::DEFAULT.palette(Dark, None), PaletteId::Dark);
     }
 
     #[test]
-    fn preference_roundtrips_all_twelve_themes() {
+    fn preference_roundtrips_every_saved_theme() {
         assert_eq!(Preference::ALL.len(), 12);
         for (index, pref) in Preference::ALL.into_iter().enumerate() {
             assert_eq!(Preference::parse(pref.as_str()), pref);
-            assert_eq!(pref as usize, index, "{pref:?} follows the grid");
+            assert_eq!(pref as usize, index, "{pref:?} has a stable ID");
             assert_eq!(Preference::from_u8(pref as u8), pref);
             assert_eq!(
                 pref.i18n_key(),
@@ -1060,7 +1172,85 @@ mod system_appearance_tests {
     }
 
     #[test]
-    fn finishes_ignore_the_os_appearance() {
+    fn every_palette_is_available_in_exactly_its_own_appearance() {
+        let mut choices = Vec::new();
+        for appearance in [Appearance::Light, Appearance::Dark] {
+            for &choice in appearance.choices() {
+                let palette = choice.fixed_palette().unwrap();
+                assert_eq!(palette.theme().appearance, appearance);
+                assert!(!choices.contains(&palette));
+                choices.push(palette);
+            }
+        }
+        assert_eq!(choices.len(), PaletteId::ALL.len());
+    }
+
+    #[test]
+    fn system_restores_both_saved_choices_and_honors_the_linux_override() {
+        let mut selection = Selection::DEFAULT;
+        assert!(selection.choose(Appearance::Light, Preference::Mecha));
+        assert!(selection.choose(Appearance::Dark, Preference::Gilded));
+        assert!(!selection.choose(Appearance::Light, Preference::Steel));
+        assert!(!selection.choose(Appearance::Dark, Preference::System));
+        let mut settings = crate::settings::AppSettings::default();
+        selection.write(&mut settings);
+        let saved = serde_json::to_string(&settings).unwrap();
+        let mut restored = Selection::read(&serde_json::from_str(&saved).unwrap());
+        assert_eq!(restored, selection);
+        assert_eq!(restored.palette(Light, None), PaletteId::Mecha);
+        assert_eq!(restored.palette(Dark, None), PaletteId::Gilded);
+        assert_eq!(restored.palette(Dark, Some(true)), PaletteId::Mecha);
+        assert_eq!(restored.palette(Light, Some(false)), PaletteId::Gilded);
+        restored.mode = Mode::Light;
+        assert_eq!(restored.palette(Dark, Some(false)), PaletteId::Mecha);
+        restored.mode = Mode::Dark;
+        assert_eq!(restored.palette(Light, Some(true)), PaletteId::Gilded);
+    }
+
+    #[gpui::test]
+    fn system_switches_live_until_a_mode_is_forced(cx: &mut gpui::TestAppContext) {
+        let _guard = TestThemeGuard::acquire();
+        let mut selection = Selection::DEFAULT;
+        selection.choose(Appearance::Light, Preference::Titanium);
+        selection.choose(Appearance::Dark, Preference::Gilded);
+        cx.update(|cx| apply_preference(selection, cx));
+        resolve(Light);
+        assert_eq!(active_palette_id(), PaletteId::Titanium);
+        assert!(resolve(Dark));
+        assert_eq!(active_palette_id(), PaletteId::Gilded);
+        assert_eq!(preference(), Preference::System);
+        selection.mode = Mode::Dark;
+        cx.update(|cx| apply_preference(selection, cx));
+        assert!(!resolve(Light));
+        assert_eq!(active_palette_id(), PaletteId::Gilded);
+        selection.mode = Mode::System;
+        cx.update(|cx| apply_preference(selection, cx));
+        resolve(Light);
+        assert_eq!(active_palette_id(), PaletteId::Titanium);
+    }
+
+    #[test]
+    fn migrate_legacy_choices_and_reject_mismatched_slots_independently() {
+        let mut settings = crate::settings::AppSettings::default();
+        for choice in Preference::ALL {
+            settings.theme = choice.as_str().into();
+            let selected = Selection::read(&settings);
+            let mut migrated = crate::settings::AppSettings::default();
+            selected.write(&mut migrated);
+            assert_eq!(Selection::read(&migrated), selected);
+            if let Some(id) = choice.fixed_palette() {
+                assert_eq!(selected.palette(Light, None), id);
+                assert_eq!(selected.palette(Dark, None), id);
+            }
+        }
+        let bad = serde_json::json!({"theme":"system","light_theme":"steel","dark_theme":"olive"});
+        let selected = Selection::read(&serde_json::from_value(bad).unwrap());
+        assert_eq!(selected.palette(Light, None), PaletteId::Light);
+        assert_eq!(selected.palette(Dark, None), PaletteId::Olive);
+    }
+
+    #[test]
+    fn legacy_fixed_themes_ignore_the_os_appearance() {
         for preference in Preference::ALL {
             assert_eq!(
                 preference.is_finish(),
@@ -1074,7 +1264,10 @@ mod system_appearance_tests {
             };
             for appearance in [Light, Dark] {
                 for system in [None, Some(true), Some(false)] {
-                    assert_eq!(resolved_palette(preference, appearance, system), fixed);
+                    assert_eq!(
+                        Selection::from(preference).palette(appearance, system),
+                        fixed
+                    );
                 }
             }
         }
