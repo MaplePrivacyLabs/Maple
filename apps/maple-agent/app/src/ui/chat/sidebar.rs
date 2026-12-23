@@ -96,8 +96,9 @@ use super::navigation::SidebarTarget;
 use super::{ChatScreen, section_label};
 use crate::backend::AgentBackend;
 use crate::settings::{SidebarGroup, SidebarItemKey, SidebarOrder, SidebarSort, SidebarView};
+use crate::ui::christmas::wordmark;
 use crate::ui::i18n::{MessageCache, UiText, tr, tr_args};
-use crate::ui::icons::{icon, wordmark};
+use crate::ui::icons::icon;
 use crate::ui::morph_text::morph_text;
 use crate::ui::motion;
 use crate::ui::popup::{Menu, MenuItem, Placement, Popup};
@@ -372,6 +373,14 @@ impl SidebarRow {
 const FOLDER_HEADER_PADDING: gpui::Rems = gpui::rems(1.);
 const FOLDER_HEADER_GAP: gpui::Rems = gpui::rems(0.5);
 const FOLDER_ICON_SIZE: gpui::Pixels = px(16.);
+
+/// A task row's width: the sidebar's, less the row's margin each side.
+fn task_row_width(window: &Window) -> gpui::Pixels {
+    super::SIDEBAR_WIDTH - gpui::rems(1.).to_pixels(window.rem_size())
+}
+
+/// The room a pinned row's pin keeps at its end, clear of the hover strip.
+const PIN_SLOT: gpui::Pixels = px(26.);
 
 /// Task titles share the project-name column, regardless of their computer or state.
 fn task_row_padding(window: &Window) -> gpui::Pixels {
@@ -3571,7 +3580,7 @@ impl Sidebar {
             .when(application_selected, |row| {
                 row.rounded(theme::RADIUS_SM)
                     .border_l_2()
-                    .border_color(gpui::rgb(theme::accent()))
+                    .border_color(gpui::rgb(theme::accent_ink()))
             })
             .child(entry)
             .when_some(insertion, |row, after| {
@@ -4115,6 +4124,7 @@ impl Sidebar {
                         &root.row_group,
                         tr("chat-project-options"),
                         open,
+                        None,
                     )
                     .when(!open, |button| {
                         button.tooltip(widgets::tooltip(tr("chat-project-options"), None))
@@ -4131,8 +4141,8 @@ impl Sidebar {
         &self,
         row: &SidebarRow,
         target: TaskTarget,
-        pinned: bool,
-        rung: TaskRung,
+        (pinned, rung): (bool, TaskRung),
+        inlay: Option<theme::WornInlay>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -4156,10 +4166,16 @@ impl Sidebar {
             .child(
                 self.popup.trigger(
                     key,
-                    row_menu_button(row.menu_id.clone(), &row.group, tr("chat-more"), open)
-                        .when(!open, |button| {
-                            button.tooltip(widgets::tooltip(tr("chat-more"), None))
-                        }),
+                    row_menu_button(
+                        row.menu_id.clone(),
+                        &row.group,
+                        tr("chat-more"),
+                        open,
+                        inlay,
+                    )
+                    .when(!open, |button| {
+                        button.tooltip(widgets::tooltip(tr("chat-more"), None))
+                    }),
                     cx,
                     move |this, _, cx| match &target {
                         TaskTarget::Own(id) => this.toggle_task_menu(id.clone(), cx),
@@ -4216,7 +4232,7 @@ impl Sidebar {
         row: &SidebarRow,
         target: TaskTarget,
         state: (bool, TaskRung),
-        hover_bg: u32,
+        (hover_bg, inlay): (u32, Option<theme::WornInlay>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -4231,27 +4247,47 @@ impl Sidebar {
         hover_actions(&row.group, hover_bg)
             .when(open, |strip| strip.bg(gpui::rgb(hover_bg)))
             .pl_0()
-            .when(pinned, |overlay| overlay.right(px(26.)))
+            .when(pinned, |overlay| overlay.right(PIN_SLOT))
             .when(!pinned, |overlay| overlay.right_0().rounded_r(ROW_RADIUS))
             .pr_4()
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .right_full()
-                    .w(ROW_FADE)
-                    .when(open, |fade| fade.bg(row_fade_background(hover_bg)))
-                    .group_hover(row.group.clone(), |style| {
-                        style.bg(row_fade_background(hover_bg))
-                    }),
-            )
-            .child(self.task_menu_trigger(row, target, pinned, rung, window, cx))
+            .map(|strip| match inlay {
+                // Over metal the strip shows the row's own metal, lined up
+                // with it, which no fade could match: the buttons cover the
+                // title's end on it.
+                Some(inlay) => strip.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .opacity(if open { 1. } else { 0. })
+                        .group_hover(row.group.clone(), |style| style.opacity(1.))
+                        .child(inlay.metal_through(
+                            task_row_width(window),
+                            if pinned { PIN_SLOT } else { px(0.) },
+                            ROW_RADIUS,
+                        )),
+                ),
+                None => strip.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_full()
+                        .w(ROW_FADE)
+                        .when(open, |fade| fade.bg(row_fade_background(hover_bg)))
+                        .group_hover(row.group.clone(), |style| {
+                            style.bg(row_fade_background(hover_bg))
+                        }),
+                ),
+            })
+            .child(self.task_menu_trigger(row, target, (pinned, rung), inlay, window, cx))
             .child(row_action(
                 row.rename_id.clone(),
                 &row.group,
                 "pencil",
                 tr("chat-rename"),
+                inlay,
                 cx.listener(move |this, _event, _window, cx| {
                     cx.stop_propagation();
                     this.begin_rename(rename.rename_target(), cx);
@@ -4262,6 +4298,7 @@ impl Sidebar {
                 &row.group,
                 step.icon,
                 tr(step.row_label),
+                inlay,
                 cx.listener(move |this, _event, _window, cx| {
                     cx.stop_propagation();
                     this.move_task_target(&advance, rung.next(), cx);
@@ -4311,6 +4348,14 @@ impl Sidebar {
         } = task;
         let row = &self.rows[index];
         let is_selected = selected == Some(&*row.id);
+        let rename_field = self.task_rename_field(&row.id, cx);
+        let renaming = rename_field.is_some();
+        // Metal set into the selected row brings its own label and mark
+        // colors. A row being renamed is a text field, drawn in the field's
+        // own colors, so it goes without.
+        let inlay = (is_selected && !renaming)
+            .then(|| theme::inlay(theme::Inlaid::Selection))
+            .flatten();
         let bulk_selected = self.selected_tasks.contains(row.selection_key.as_ref());
         let activity = (!archived)
             .then(|| self.session_activity(&row.id))
@@ -4320,8 +4365,6 @@ impl Sidebar {
         let long_press_key = row.selection_key.clone();
         let rung = TaskRung::of(task);
         let pin_task_id = Arc::clone(&row.id);
-        let rename_field = self.task_rename_field(&row.id, cx);
-        let renaming = rename_field.is_some();
         let hover_bg = if is_selected || bulk_selected {
             theme::bg_sidebar_row_selected_hover()
         } else {
@@ -4361,12 +4404,16 @@ impl Sidebar {
             .pl(task_row_padding(window))
             .pr_4()
             .py_1()
-            .rounded(ROW_RADIUS)
+            .map(|row| theme::plate(row, ROW_RADIUS))
             .text_sm()
             .when(is_selected || bulk_selected, |row| {
                 row.bg(gpui::rgb(theme::bg_sidebar_row_selected()))
+                    .shadow(theme::relief(theme::Part::Row))
+                    .children(inlay.map(|inlay| inlay.metal(ROW_RADIUS)))
             })
-            .text_color(gpui::rgb(theme::text_sidebar()))
+            .text_color(gpui::rgb(inlay.map_or(theme::text_sidebar(), |inlay| {
+                inlay.label(theme::text_sidebar())
+            })))
             // A row being renamed is a text field: no hover highlight and
             // no hover actions over it, so the edit is plain to see.
             .hover_bg(gpui::rgb(hover_bg))
@@ -4396,8 +4443,14 @@ impl Sidebar {
                     .flex_col()
                     .map(|column| match rename_field {
                         Some(field) => column.child(field),
+                        // The running shine is a light sweep for the
+                        // palette's type; on metal it would wash out the
+                        // metal's ink.
                         None => column.child(row_line(
-                            task_title(&row.title, activity == Some(SessionActivity::Running)),
+                            task_title(
+                                &row.title,
+                                activity == Some(SessionActivity::Running) && inlay.is_none(),
+                            ),
                             hover_group,
                             row_bg,
                             hover_bg,
@@ -4407,16 +4460,19 @@ impl Sidebar {
                         column.child(
                             row_line(row.metadata.clone(), hover_group, row_bg, hover_bg)
                                 .text_xs()
-                                .text_color(gpui::rgb(if is_selected {
-                                    theme::text_secondary()
-                                } else {
-                                    theme::text_muted()
+                                // Muted text falls short on the selected
+                                // fill, which a bulk selection wears too. On
+                                // metal it takes the metal's detail ink.
+                                .text_color(gpui::rgb(match inlay {
+                                    Some(inlay) => inlay.detail(theme::text_secondary()),
+                                    None if is_selected || bulk_selected => theme::text_secondary(),
+                                    None => theme::text_muted(),
                                 })),
                         )
                     }),
             )
             .when_some(activity, |row_element, activity| {
-                row_element.child(activity_indicator(&row.spinner_id, activity))
+                row_element.child(activity_indicator(&row.spinner_id, activity, inlay))
             })
             .when(is_pinned && self.selected_tasks.is_empty(), |row_element| {
                 row_element.child(
@@ -4429,15 +4485,26 @@ impl Sidebar {
                         .items_center()
                         .justify_center()
                         .rounded(theme::RADIUS_SM)
-                        .hover_bg(theme::overlay_hover())
+                        .hover_bg(
+                            inlay.map_or(theme::overlay_hover(), |inlay| inlay.press().into()),
+                        )
                         .hover(|style| style.cursor_pointer())
-                        .active(|style| style.bg(theme::overlay_press()))
+                        .active(move |style| {
+                            style.bg(inlay
+                                .map_or(theme::overlay_press(), |inlay| inlay.pressed().into()))
+                        })
                         .tooltip(widgets::tooltip(tr("chat-unpin"), None))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             cx.stop_propagation();
                             this.toggle_task_pin(&pin_task_id, cx);
                         }))
-                        .child(icon("pin", px(13.), theme::accent())),
+                        .child(icon(
+                            "pin",
+                            px(13.),
+                            inlay.map_or(theme::accent_ink_strong(), |inlay| {
+                                inlay.detail(theme::accent_ink_strong())
+                            }),
+                        )),
                 )
             })
             .when(
@@ -4447,7 +4514,7 @@ impl Sidebar {
                         row,
                         TaskTarget::Own(row.id.clone()),
                         (is_pinned, rung),
-                        hover_bg,
+                        (hover_bg, inlay),
                         window,
                         cx,
                     ))
@@ -4529,7 +4596,13 @@ impl Render for Sidebar {
             .size_full()
             .flex()
             .flex_col()
-            .bg(gpui::rgb(theme::bg_sidebar()))
+            // Clear over the worn material's sheet, which the column draws.
+            .when(!theme::sheet_worn(), |root| {
+                root.bg(gpui::rgb(theme::bg_sidebar()))
+            })
+            .when(crate::ui::christmas::active(), |root| {
+                root.child(crate::ui::christmas::sidebar_snow())
+            })
             .child(titlebar::drag_region(
                 div()
                     .id("sidebar-top-row")
@@ -4578,8 +4651,6 @@ impl Render for Sidebar {
             .when(!self.selected_tasks.is_empty(), |sidebar| {
                 sidebar.child(self.render_selection_bar(cx))
             })
-            // Settings stays opaque outside this cached, fading subtree.
-            .child(div().h(px(54.)).flex_none())
     }
 }
 
@@ -4589,12 +4660,22 @@ fn one_line(text: &str) -> SharedString {
 }
 
 /// Fade a line into its row background; renames and drags omit the hover group.
+/// Over a sheet the line ends in an ellipsis instead: a fade into a flat
+/// color can't match the metal behind the row.
 fn row_line(
     text: impl IntoElement,
     hover_group: Option<&SharedString>,
     row_bg: u32,
     hover_bg: u32,
 ) -> Div {
+    if theme::sheet_worn() {
+        return div()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .child(text);
+    }
     div()
         .relative()
         .overflow_hidden()
@@ -4664,65 +4745,105 @@ fn task_title(title: &SharedString, running: bool) -> AnyElement {
 /// keyed by `spinner_id`, which names the task, so an indicator that
 /// first appears (a list that loads, a row that scrolls in) shows its
 /// state at once.
-fn activity_indicator(spinner_id: &SharedString, activity: SessionActivity) -> AnyElement {
-    let layer = |name: &'static str, state: SessionActivity, glyph: fn() -> AnyElement| {
-        motion::animated(
-            name,
-            if activity == state { 1. } else { 0. },
-            motion::TOGGLE,
-            move |shown| {
-                if shown <= 0. {
-                    return div().into_any_element();
-                }
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .opacity(shown)
-                    .child(glyph())
-                    .into_any_element()
-            },
-        )
-    };
-    fn running() -> AnyElement {
-        motion::ticker("running-breath", motion::RUNNING_BREATH, |phase| {
-            let grey = gpui::rgb(theme::sidebar_running());
-            // Phase 0 is the full dot, so a paused loop rests on it.
-            let breath = motion::pulse(phase, 0.25, 0., 1.);
-            div()
-                .size(px(8.))
-                .rounded_full()
-                .bg(grey.alpha(0.5 + 0.5 * breath))
-                .shadow(vec![
-                    gpui::BoxShadow::new(px(0.), px(0.), grey.alpha(0.3 * breath).into())
-                        .blur_radius(px(4.)),
-                ])
-                .into_any_element()
-        })
-        .into_any_element()
-    }
+///
+/// On metal (`inlay`, the selected row's) every mark takes the metal's
+/// detail color, unlit: the palette's marks and lamps are made for the
+/// sidebar.
+fn activity_indicator(
+    spinner_id: &SharedString,
+    activity: SessionActivity,
+    inlay: Option<theme::WornInlay>,
+) -> AnyElement {
+    let mark = move |color: u32| inlay.map_or(color, |inlay| inlay.detail(color));
+    let lit = inlay.is_none();
+    let running = mark(theme::sidebar_running());
+    let warning = mark(theme::status_warning());
+    let error = mark(theme::sidebar_failed());
+    let finished = mark(theme::sidebar_finished());
     div()
         .id(spinner_id.clone())
         .relative()
         .size(px(13.))
         .flex_none()
-        .child(layer("running", SessionActivity::Running, running))
-        .child(layer("needs-you", SessionActivity::NeedsYou, || {
-            icon("message-square", px(13.), theme::status_warning()).into_any_element()
-        }))
-        .child(layer("failed", SessionActivity::Failed, || {
-            icon("circle-alert", px(13.), theme::status_error()).into_any_element()
-        }))
-        .child(layer("completed", SessionActivity::CompletedUnread, || {
-            div()
-                .size(px(8.))
-                .rounded_full()
-                .bg(gpui::rgb(theme::sidebar_finished()))
+        .child(activity_layer(
+            "running",
+            activity == SessionActivity::Running,
+            move || {
+                motion::ticker("running-breath", motion::RUNNING_BREATH, move |phase| {
+                    let grey = gpui::rgb(running);
+                    // Phase 0 is the full dot, so a paused loop rests on it.
+                    let breath = motion::pulse(phase, 0.25, 0., 1.);
+                    div()
+                        .size(px(8.))
+                        .rounded_full()
+                        .bg(grey.alpha(0.5 + 0.5 * breath))
+                        .when(lit, |dot| {
+                            dot.shadow(vec![
+                                gpui::BoxShadow::new(
+                                    px(0.),
+                                    px(0.),
+                                    grey.alpha(0.3 * breath).into(),
+                                )
+                                .blur_radius(px(4.)),
+                            ])
+                        })
+                        .into_any_element()
+                })
                 .into_any_element()
-        }))
+            },
+        ))
+        .child(activity_layer(
+            "needs-you",
+            activity == SessionActivity::NeedsYou,
+            move || icon("message-square", px(13.), warning).into_any_element(),
+        ))
+        .child(activity_layer(
+            "failed",
+            activity == SessionActivity::Failed,
+            move || icon("circle-alert", px(13.), error).into_any_element(),
+        ))
+        .child(activity_layer(
+            "completed",
+            activity == SessionActivity::CompletedUnread,
+            move || {
+                div()
+                    .size(px(8.))
+                    .rounded_full()
+                    .bg(gpui::rgb(finished))
+                    .when(lit, |dot| dot.shadow(theme::lamp(finished)))
+                    .into_any_element()
+            },
+        ))
         .into_any_element()
+}
+
+/// One of [`activity_indicator`]'s states, easing in while `current`.
+/// Generic over its glyph, so a row's four layers box nothing beyond what
+/// [`motion::animated`] holds.
+fn activity_layer(
+    name: &'static str,
+    current: bool,
+    glyph: impl Fn() -> AnyElement + 'static,
+) -> motion::Animated {
+    motion::animated(
+        name,
+        if current { 1. } else { 0. },
+        motion::TOGGLE,
+        move |shown| {
+            if shown <= 0. {
+                return div().into_any_element();
+            }
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .opacity(shown)
+                .child(glyph())
+                .into_any_element()
+        },
+    )
 }
 
 impl Sidebar {
@@ -4774,16 +4895,18 @@ fn hover_actions(group: &SharedString, hover_bg: u32) -> Div {
         .group_hover(group.clone(), |style| style.bg(gpui::rgb(hover_bg)))
 }
 
-/// Small icon button that shows only while the pointer is over its row.
-pub(super) fn row_action(
+/// Small icon button that shows only while the pointer is over its row,
+/// on the row's metal if it has any (`inlay`).
+fn row_action(
     id: SharedString,
     group: &SharedString,
     icon_name: &'static str,
     label: impl Into<SharedString>,
+    inlay: Option<theme::WornInlay>,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> crate::ui::motion::HoverBackground {
     let label = label.into();
-    row_button(id, group, icon_name, label.clone(), false)
+    row_button_on(id, group, icon_name, label.clone(), false, inlay)
         .tooltip(widgets::tooltip(label, None))
         .on_click(on_click)
 }
@@ -4795,9 +4918,10 @@ fn row_menu_button(
     group: &SharedString,
     label: impl Into<SharedString>,
     open: bool,
+    inlay: Option<theme::WornInlay>,
 ) -> crate::ui::motion::HoverBackground {
     let label = label.into();
-    row_button(id, group, "ellipsis", label, open).when(open, |button| button.opacity(1.))
+    row_button_on(id, group, "ellipsis", label, open, inlay).when(open, |button| button.opacity(1.))
 }
 
 /// An icon button of the Projects header. It stays pressed, without its
@@ -4842,7 +4966,32 @@ fn row_button(
     label: impl Into<SharedString>,
     pressed: bool,
 ) -> crate::ui::motion::HoverBackground {
+    row_button_on(id, group, icon_name, label, pressed, None)
+}
+
+/// [`row_button`] on the row's metal, if it has any (`inlay`): its icon in
+/// the metal's label color, its hover and press a tint over the metal.
+fn row_button_on(
+    id: SharedString,
+    group: &SharedString,
+    icon_name: &'static str,
+    label: impl Into<SharedString>,
+    pressed: bool,
+    inlay: Option<theme::WornInlay>,
+) -> crate::ui::motion::HoverBackground {
     let label = label.into();
+    let (hover, press, color): (gpui::Hsla, gpui::Hsla, u32) = match inlay {
+        Some(inlay) => (
+            inlay.press().into(),
+            inlay.pressed().into(),
+            inlay.label(theme::text_secondary()),
+        ),
+        None => (
+            theme::overlay_hover(),
+            theme::overlay_press(),
+            theme::text_secondary(),
+        ),
+    };
     div()
         .debug_selector(|| id.to_string())
         .id(id)
@@ -4856,15 +5005,11 @@ fn row_button(
         .rounded(theme::RADIUS_SM)
         .opacity(0.)
         .group_hover(group.clone(), |style| style.opacity(1.))
-        .when(pressed, |button| button.bg(theme::overlay_press()))
-        .hover_bg(if pressed {
-            theme::overlay_press()
-        } else {
-            theme::overlay_hover()
-        })
+        .when(pressed, |button| button.bg(press))
+        .hover_bg(if pressed { press } else { hover })
         .hover(|style| style.cursor_pointer())
-        .active(|style| style.bg(theme::overlay_press()))
-        .child(icon(icon_name, px(14.), theme::text_secondary()))
+        .active(move |style| style.bg(press))
+        .child(icon(icon_name, px(14.), color))
 }
 
 /// A task or project menu action as a popup menu item.

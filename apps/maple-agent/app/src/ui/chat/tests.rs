@@ -2455,6 +2455,66 @@ mod state_tests {
     }
 
     #[gpui::test]
+    fn snow_control_leaves_reconnect_visible_and_respects_reduced_motion(cx: &mut TestAppContext) {
+        // Acquire SETTINGS_IO_LOCK before TestThemeGuard to match desktop tests
+        // and prevent lock-order deadlocks under parallel test execution.
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = theme::TestThemeGuard::acquire();
+        let (screen, cx) = chat_window(cx, |this, cx| {
+            cx.set_reduce_motion(false);
+            theme::apply_preference(theme::Preference::Christmas, cx);
+            this.handle_service_event(AgentServiceEvent::HostReconnecting, cx);
+        });
+        let spinner = cx.debug_bounds("host-reconnecting").unwrap();
+        let pause = cx.debug_bounds("pause-snow").unwrap();
+        assert!(pause.right() <= spinner.left());
+        press(cx, "pause-snow");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("resume-snow").is_some());
+
+        // Start from the composer so this exercises Tab even on platforms
+        // where clicking a title bar button leaves keyboard focus in place.
+        cx.update(|window, app| {
+            let composer = screen.read(app).composer.as_ref().unwrap().read(app);
+            window.focus(&composer.focus_handle(app), app);
+        });
+        for _ in 0..16 {
+            cx.simulate_keystrokes("tab");
+            if cx.update(|window, app| {
+                window
+                    .focused(app)
+                    .is_some_and(|focus| focus.tab_index == 10)
+            }) {
+                break;
+            }
+        }
+        assert_eq!(
+            cx.update(|window, app| window.focused(app).unwrap().tab_index),
+            10
+        );
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, app| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                }),
+                app,
+            );
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("pause-snow").is_some());
+
+        screen.update(cx, |_, cx| {
+            cx.set_reduce_motion(true);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("pause-snow").is_none());
+        assert!(cx.debug_bounds("resume-snow").is_none());
+        assert!(cx.debug_bounds("host-reconnecting").is_some());
+    }
+
+    #[gpui::test]
     fn reconnecting_shows_only_the_header_spinner(cx: &mut TestAppContext) {
         let (screen, cx) = chat_window(cx, |this, _| {
             this.booting = false;
@@ -3351,7 +3411,7 @@ mod state_tests {
                 let _shortcuts =
                     crate::shortcuts::ShortcutRuntime::bootstrap(&Default::default(), cx);
                 theme::apply_preference(
-                    theme::Preference::parse(&crate::settings::load_settings().theme),
+                    theme::Selection::read(&crate::settings::load_settings()),
                     cx,
                 );
                 let backend = Arc::new(
@@ -10528,18 +10588,23 @@ mod state_tests {
             cx.update(|window, app| window.focus(&composer_focus, app));
             cx.run_until_parked();
             // Walk the real tab order rather than depending on hidden controls.
-            for _ in 0..8 {
+            let mut footer = Vec::new();
+            for _ in 0..12 {
                 cx.simulate_keystrokes("tab");
-                if cx.update(|window, app| {
-                    window
-                        .focused(app)
-                        .is_some_and(|focus| focus.tab_index == 6)
-                }) {
+                let index = cx.update(|window, app| window.focused(app).unwrap().tab_index);
+                if index >= 6 {
+                    footer.push(index);
+                }
+                if index == 8 {
                     break;
                 }
             }
+            if cx.debug_bounds("try-christmas").is_some() {
+                assert_eq!(footer, [6, 7, 8]);
+            } else {
+                assert_eq!(footer, [8]);
+            }
             let settings_focus = cx.update(|window, app| window.focused(app).unwrap());
-            assert_eq!(settings_focus.tab_index, 6);
             cx.simulate_keystrokes("enter");
             cx.update(|window, app| {
                 window.dispatch_event(
@@ -16557,6 +16622,25 @@ mod state_tests {
     }
 
     #[gpui::test]
+    fn holiday_invitation_yields_to_updates_and_bootstrap(cx: &mut TestAppContext) {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let (chat, cx) = chat_window(cx, |chat, _| {
+            chat.invitation = holiday::Invitation::read(&crate::settings::AppSettings::default());
+        });
+        chat.update(cx, |chat, cx| {
+            assert!(chat.holiday_notice(today, cx).is_some());
+            chat.booting = true;
+            assert!(chat.holiday_notice(today, cx).is_none());
+            chat.booting = false;
+            chat.update.state = crate::update::State::Ready;
+            chat.update.show_banner = true;
+            assert!(chat.holiday_notice(today, cx).is_none());
+            chat.update.show_banner = false;
+            assert!(chat.holiday_notice(today, cx).is_some());
+        });
+    }
+
+    #[gpui::test]
     fn update_controls_route_by_state_without_opening_settings(cx: &mut TestAppContext) {
         use std::cell::RefCell;
         use std::rc::Rc;
@@ -16692,7 +16776,7 @@ mod state_tests {
             for key in ["enter", "space"] {
                 composer.update(cx, |input, cx| input.set_text("Unsent draft", cx));
                 cx.update(|window, app| window.focus(&composer_focus, app));
-                let update_tab_index = if collapsed { 6 } else { 7 };
+                let update_tab_index = if collapsed { 8 } else { 9 };
                 for _ in 0..12 {
                     cx.simulate_keystrokes("tab");
                     if cx.update(|window, app| {
@@ -18181,7 +18265,7 @@ mod state_tests {
         /// catalog that serves no groups names none.
         #[test]
         fn models_list_in_the_catalogs_groups() {
-            use crate::ui::chat::composer::ModelSections;
+            use crate::ui::chat::composer::{ModelBadge, ModelSections};
             let catalog: maple_sdk::ModelCatalogResponse =
                 serde_json::from_value(serde_json::json!({
                     "object": "list",
@@ -18194,6 +18278,8 @@ mod state_tests {
                     ],
                     "data": [
                         {"id": "flash", "group": "fast", "badges": ["New"]},
+                        {"id": "fast-exp", "group": "fast", "badges": ["Experimental"]},
+                        {"id": "exp-new", "group": "fast", "badges": ["New", "Experimental"]},
                         {"id": "gemma", "group": "fast"},
                         {"id": "ungrouped"},
                         {"id": "kimi", "group": "capable"},
@@ -18217,23 +18303,81 @@ mod state_tests {
                     (Some("Most capable".to_string()), vec!["kimi", "glm"]),
                     (Some("Uncensored".to_string()), vec!["uncensored"]),
                     (Some("Private preview".to_string()), vec!["preview"]),
-                    (Some("Fast & cheap".to_string()), vec!["flash", "gemma"]),
+                    (
+                        Some("Fast & cheap".to_string()),
+                        vec!["flash", "fast-exp", "exp-new", "gemma"]
+                    ),
                     (
                         Some("More models".to_string()),
                         vec!["ungrouped", "unlisted-group"]
                     ),
                 ]
             );
+            assert!(sections.is_experimental("fast-exp"));
+            assert!(sections.is_experimental("exp-new"));
+            assert!(!sections.is_experimental("flash"));
+            assert!(!sections.is_experimental("uncensored"));
             assert!(sections.is_new("flash"));
+            assert!(sections.is_new("exp-new"));
+            assert!(!sections.is_new("fast-exp"));
             assert!(!sections.is_new("uncensored"));
             assert!(!sections.is_new("glm"));
             assert!(sections.is_popular("uncensored"));
             assert!(!sections.is_popular("glm"));
+            assert_eq!(sections.badge("fast-exp"), Some(ModelBadge::Experimental));
+            assert_eq!(sections.badge("exp-new"), Some(ModelBadge::Experimental));
+            assert_eq!(sections.badge("flash"), Some(ModelBadge::New));
+            assert_eq!(sections.badge("uncensored"), Some(ModelBadge::Popular));
+            assert_eq!(sections.badge("glm"), None);
 
             let ungrouped = vec!["model-a".to_string(), "model-b".to_string()];
             assert_eq!(
                 ModelSections::default().group(&ungrouped),
                 vec![(None, vec!["model-a", "model-b"])]
+            );
+        }
+
+        /// Models carrying the catalog `Experimental` badge show that badge in
+        /// the model picker alongside `New` and `Popular` models.
+        #[gpui::test]
+        fn model_menu_renders_experimental_badge_from_catalog(cx: &mut TestAppContext) {
+            use crate::ui::chat::composer::ModelSections;
+            let catalog: maple_sdk::ModelCatalogResponse =
+                serde_json::from_value(serde_json::json!({
+                    "object": "list",
+                    "groups": [{"id": "capable", "label": "Most capable"}],
+                    "data": [
+                        {
+                            "id": "deepseek-v4-1-flash-1214-fast",
+                            "group": "capable",
+                            "badges": ["Experimental"]
+                        },
+                        {
+                            "id": "deepseek-v4-1-flash-1214",
+                            "group": "capable"
+                        },
+                    ],
+                }))
+                .expect("catalog");
+            let sections = ModelSections::from_catalog(&catalog);
+            let (_chat, cx) = chat_window(cx, |this, _| {
+                this.models = vec![
+                    "deepseek-v4-1-flash-1214-fast".to_string(),
+                    "deepseek-v4-1-flash-1214".to_string(),
+                ];
+                this.selected_model = Some("deepseek-v4-1-flash-1214".into());
+                this.model_sections = sections;
+            });
+            press(cx, "model-picker");
+            assert!(
+                cx.debug_bounds("model-badge-experimental-deepseek-v4-1-flash-1214-fast")
+                    .is_some(),
+                "experimental model should render its Experimental badge"
+            );
+            assert!(
+                cx.debug_bounds("model-badge-experimental-deepseek-v4-1-flash-1214")
+                    .is_none(),
+                "unbadged model should not render an Experimental badge"
             );
         }
 

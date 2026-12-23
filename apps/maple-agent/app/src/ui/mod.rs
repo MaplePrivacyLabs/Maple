@@ -2,6 +2,7 @@
 
 pub(crate) mod application_vim;
 pub mod chat;
+pub(crate) mod christmas;
 pub mod decorations;
 pub mod effort_slider;
 pub(crate) mod i18n;

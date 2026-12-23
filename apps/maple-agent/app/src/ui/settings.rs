@@ -32,6 +32,12 @@ use crate::shortcuts::{
 use crate::ui::theme;
 use crate::ui::widgets;
 
+const THEME_CARD_COUNT: usize = {
+    let dark = theme::Appearance::Dark.choices().len();
+    let light = theme::Appearance::Light.choices().len();
+    if dark > light { dark } else { light }
+};
+
 mod account;
 #[cfg(feature = "acp")]
 mod acp;
@@ -292,22 +298,23 @@ pub struct SettingsScreen {
     user_id: String,
     settings: AppSettings,
     update: crate::update::Snapshot,
-    /// `settings.theme` parsed once; render only reads the label.
-    theme: theme::Preference,
-    /// Whether the inline 4×3 Appearance theme gallery is unfolded. Collapsed
+    themes: theme::Selection,
+    /// The last rendered gallery, including live System changes.
+    appearance: theme::Appearance,
+    /// Whether the inline Appearance theme gallery is unfolded. Collapsed
     /// by default so Settings → Appearance stays compact unless changing themes.
     theme_picker_open: bool,
+    mode_focus: [gpui::FocusHandle; theme::Mode::ALL.len()],
     /// Persistent focus handle for the theme disclosure button so Escape on a
     /// theme card returns keyboard focus to a surviving control.
     theme_toggle_focus: gpui::FocusHandle,
-    /// Persistent focus handles for the 12 theme cards so Tab/Shift-Tab reveals
+    /// Persistent focus handles for the largest gallery so Tab/Shift-Tab reveals
     /// focused cards inside the scrollable Settings pane.
-    theme_card_focus: [gpui::FocusHandle; theme::Preference::ALL.len()],
+    theme_card_focus: [gpui::FocusHandle; THEME_CARD_COUNT],
     /// Last painted screen bounds of each theme card, used to scroll off-screen
     /// cards into view on keyboard focus without jumping already-visible cards.
-    theme_card_bounds: std::rc::Rc<
-        std::cell::RefCell<[Option<gpui::Bounds<gpui::Pixels>>; theme::Preference::ALL.len()]>,
-    >,
+    theme_card_bounds:
+        std::rc::Rc<std::cell::RefCell<[Option<gpui::Bounds<gpui::Pixels>>; THEME_CARD_COUNT]>>,
     /// Focus subscriptions attached on first render (requires the window).
     theme_card_focus_subscriptions: Vec<Subscription>,
     section: Section,
@@ -683,6 +690,7 @@ impl SettingsScreen {
         let application_focus_pending = true;
         let advanced_state =
             advanced::AdvancedState::new(application_vim_enabled, application_focus.clone(), cx);
+        let themes = theme::Selection::read(&settings);
         let mut this = Self {
             locale: super::i18n::current_locale(),
             messages: Default::default(),
@@ -691,15 +699,17 @@ impl SettingsScreen {
             integrations_backend,
             remote_screen,
             user_id,
-            theme: theme::Preference::parse(&settings.theme),
+            themes,
+            appearance: themes.mode.current(cx.window_appearance()),
             theme_picker_open: false,
-            theme_toggle_focus: cx.focus_handle().tab_stop(true).tab_index(1),
-            theme_card_focus: std::array::from_fn(|i| {
-                cx.focus_handle().tab_stop(true).tab_index(2 + i as isize)
+            mode_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_stop(true).tab_index(1 + i as isize)
             }),
-            theme_card_bounds: std::rc::Rc::new(std::cell::RefCell::new(
-                [None; theme::Preference::ALL.len()],
-            )),
+            theme_toggle_focus: cx.focus_handle().tab_stop(true).tab_index(4),
+            theme_card_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_stop(true).tab_index(5 + i as isize)
+            }),
+            theme_card_bounds: std::rc::Rc::new(std::cell::RefCell::new([None; THEME_CARD_COUNT])),
             theme_card_focus_subscriptions: Vec::new(),
             settings,
             update: crate::update::Snapshot::initial(),
@@ -1487,15 +1497,50 @@ impl SettingsScreen {
         }
     }
 
+    fn choose_mode(&mut self, mode: theme::Mode, cx: &mut Context<Self>) {
+        if self.themes.mode != mode {
+            self.themes.mode = mode;
+            self.save_themes(cx);
+        }
+    }
+
     fn choose_theme(&mut self, preference: theme::Preference, cx: &mut Context<Self>) {
-        self.theme = preference;
-        self.edit_setting(
-            move |settings| settings.theme = preference.as_str().to_string(),
-            cx,
-        );
-        // The root view resolves the palette on its next render and
-        // refreshes every view when it changed.
-        crate::ui::theme::apply_preference(preference, cx);
+        // Use the gallery's window appearance. App-level appearance can
+        // lag the window or Linux portal during a System change.
+        if self.themes.choose(self.appearance, preference) {
+            self.save_themes(cx);
+        }
+    }
+
+    fn save_themes(&mut self, cx: &mut Context<Self>) {
+        let themes = self.themes;
+        self.edit_setting(move |settings| themes.write(settings), cx);
+        theme::transition_to(themes, cx);
+    }
+
+    fn sync_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let appearance = self.themes.mode.current(window.appearance());
+        if self.appearance == appearance {
+            return;
+        }
+        self.appearance = appearance;
+        self.theme_card_bounds.borrow_mut().fill(None);
+        if self.theme_picker_open {
+            if self
+                .theme_card_focus
+                .iter()
+                .any(|handle| handle.is_focused(window))
+            {
+                window.focus(&self.theme_toggle_focus, cx);
+            }
+            if matches!(
+                self.application_vim.target,
+                Some(SettingsTarget::Appearance(AppearanceTarget::Theme(_)))
+            ) {
+                self.application_vim.target =
+                    Some(SettingsTarget::Appearance(AppearanceTarget::ThemeToggle));
+            }
+        }
     }
 
     fn choose_chat_font(
@@ -1974,6 +2019,7 @@ fn merge_shortcut_overrides(settings: &mut AppSettings, shortcut_overrides: Shor
 
 impl Render for SettingsScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_appearance(window, cx);
         if self.activation_subscription.is_none() {
             self.activation_subscription =
                 Some(cx.observe_window_activation(window, |this, window, cx| {
@@ -2073,7 +2119,7 @@ impl Render for SettingsScreen {
             .flex()
             .flex_row()
             .bg(gpui::rgb(theme::bg_app()))
-            .child(self.render_sidebar(cx))
+            .child(self.render_sidebar(window, cx))
             .child(
                 div()
                     .flex_1()
@@ -2156,13 +2202,16 @@ impl SettingsScreen {
             } else {
                 theme::text_secondary()
             }))
-            .bg(gpui::rgb(if selected {
-                theme::bg_elevated()
-            } else {
-                theme::bg_sidebar()
-            }))
+            .when(selected || !theme::sheet_worn(), |row| {
+                row.bg(gpui::rgb(if selected {
+                    theme::bg_elevated()
+                } else {
+                    theme::bg_sidebar()
+                }))
+            })
             .when(application_selected, |row| {
-                row.border_l_2().border_color(gpui::rgb(theme::accent()))
+                row.border_l_2()
+                    .border_color(gpui::rgb(theme::accent_ink()))
             })
             .hover(|style| style.cursor_pointer())
             .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -2200,7 +2249,7 @@ impl SettingsScreen {
     /// where the task screen's toolbar starts and the screen's title where
     /// its wordmark sits: beside traffic lights Back joins them in the
     /// title bar; without them it leads the title's row.
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn render_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let back_in_title_bar = crate::ui::titlebar::TRANSPARENT_TITLEBAR;
         let back = self.render_back(cx);
         let (row_back, bar_back) = if back_in_title_bar {
@@ -2217,6 +2266,11 @@ impl SettingsScreen {
             .flex()
             .flex_col()
             .bg(gpui::rgb(theme::bg_sidebar()))
+            // The worn material's metal, under everything in the sidebar.
+            .children(theme::sheet(
+                px(0.),
+                crate::ui::titlebar::page_height(window, cx),
+            ))
             .child(crate::ui::titlebar::drag_region(
                 div()
                     .id("settings-sidebar-top-row")
@@ -2283,7 +2337,9 @@ impl SettingsScreen {
             .flex_col()
             .gap_1()
             .p_3()
-            .bg(gpui::rgb(theme::bg_sidebar()))
+            .when(!theme::sheet_worn(), |nav| {
+                nav.bg(gpui::rgb(theme::bg_sidebar()))
+            })
             .child(
                 widgets::input_frame()
                     .mb_2()
@@ -4335,25 +4391,7 @@ fn portable_keystroke_token(keystroke: &gpui::Keystroke) -> String {
 
 /// Title and description column shared by every settings row.
 pub(crate) fn setting_copy(title: impl AsRef<str>, description: impl AsRef<str>) -> Div {
-    let (title, description) = (title.as_ref(), description.as_ref());
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .min_w_0()
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(gpui::rgb(theme::text_primary()))
-                .child(title.to_string()),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(gpui::rgb(theme::text_muted()))
-                .child(description.to_string()),
-        )
+    widgets::title_and_description(title.as_ref().to_string(), description.as_ref().to_string())
 }
 
 /// One dropdown choice as data: the label shown in the menu and whether

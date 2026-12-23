@@ -219,3 +219,154 @@ SF Mono, Menlo, Consolas.
   (`#2F2F37` to `#FF9771`). Buttons show focus with a 2 px `#FF9771` ring.
 - The coral `#FF9771` is the same in both themes. Only the "on primary" text
   changes (`#0A0A0A` dark, `#FFFFFF` light).
+
+## 12. Standard looks and Maple Finishes
+
+Settings → Appearance has three modes. System follows the device while
+Light and Dark keep a fixed appearance. The gallery uses the current
+appearance, including when the device changes while Settings is open.
+
+- Light offers Cloud (default), Mecha, Titanium and Christmas.
+- Dark offers Graphite (default), Carbon, Dracula, Patina, Steel, Olive,
+  Enamel, Gilded and Christmas.
+
+All themes are available year-round on every plan. A Maple Christmas turns
+Maple’s square dots into snow, a tree on New Task and a bell in conversations.
+Its day and night palettes can be selected independently.
+
+In December the expanded sidebar offers Christmas if neither palette is
+selected and no update needs attention. Trying it changes just the active
+appearance. Dismissing or accepting it silences the invitation for that year.
+
+Settings has no accent choice; each finish comes with its own. Carbon and
+Steel draw Maple orange bright with an ink label (`#F67D57`), and Titanium's
+light metal a deeper step of it with a white label (`#D2522A`, filled
+`#C14A23` under a label). The rest keep accents of their own: cobalt
+(`#2346D1`, beside Mecha's red send plate and yellow selection), Dracula
+purple (`#BD93F9`), bone (`#E2D9BC`), verdigris (`#56C2A2`), lapis blue
+(`#78B4EF` with an ink label, filled `#92CBFF`) and antique gold (`#D8BC78`
+with an ink mark, filled `#C4A15A` with an ink label). Gilded is black and
+gold: warm blacks (`#0D0B08`) with ivory reading text (`#F1E6CC`) and gold
+type. Titanium is satin titanium: cool silver surfaces (`#EBEDEF`) with
+graphite type. Enamel is lapis enamel: deep blue surfaces (`#111A34`) with
+porcelain type. Dracula is the editor theme from draculatheme.com, as #1653
+first drew it.
+
+The saved `theme` mode is `system`, `light` or `dark`. The optional
+`light_theme` and `dark_theme` fields remember the corresponding palette
+IDs. Cloud and Graphite keep the IDs `light` and `dark`. Changing a palette
+leaves the mode and other palette intact. An OS change writes nothing.
+
+Older named choices open in their original fixed appearance. Copper maps
+to Carbon and Brass to Gilded. On the next appearance edit Maple writes
+the mode and both choices together. An invalid or mismatched palette
+falls back independently of the other choice.
+
+Each finish is a `Theme` in `app/src/ui/theme/palettes.rs` and lists every
+role. `text_roles_read_on_every_surface` and `rendered_pairs_meet_their_floors`
+pin the pairs the app draws, and every finish meets them without exemptions:
+4.5:1 for body text and labels; 3:1 for status and link colors and for marks,
+knobs and focus rings. The legacy accent button fills with `accent_fill`
+(`accent_fill_hover` hovered), which equals the accent except where the
+accent suits marks better than a label (Titanium, Enamel, Gilded). The
+slider thumb has its own role, `slider_thumb`. Gallery previews draw a miniature window over each theme’s artwork.
+Each chart keeps the
+validated light or dark series with gridlines of its own.
+
+A choice made in Settings goes through `theme::transition_to`: the new palette
+is active at once, but every color on screen eases to it over the `RECOLOR`
+motion token (240 ms), mixed in Oklab, once per frame. A second choice mid-way
+starts from the colors on screen; the same choice again lets the fade finish.
+Reduced motion switches at once, and turned on mid-fade lands the fade on the
+next frame. Each window's `theme::sync_window` mixes the frame's colors once,
+which the color getters and `cx.theme()` then read, and asks every window for
+the next frame until the fade ends. Translucent overlays, shadows and monochrome
+marks switch with `theme::is_light()` at once, and the usage chart with the
+active theme.
+
+### Materials
+
+A finish can be made of something as well as colored: a `Theme` may carry a
+`material` (`app/src/ui/theme/materials.rs`) that adds a sheet of its metal,
+the relief and polish of its keys, wells and cards, lamps for status, and the
+outline of its plates, as data beside its palette. Mecha, Titanium, Enamel and
+Gilded wear one; Cloud, Graphite and every other finish have none and draw
+flat, exactly as before. The palette still owns every color text is drawn in,
+so the contrast tests keep covering what people read.
+
+- **Sheet.** An opaque image of the metal (`app/assets/materials/`, 300×1100
+  pt at 2x for the brushed sheets, whose grain needs it, and at 1x for
+  Enamel's unbrushed glaze, which has no detail finer than a point) drawn
+  behind everything in the chat and Settings sidebars, from their top left at
+  its own width, as tall as the sidebar (the window, less the title bar the
+  app draws where the system draws none) or its own height if that is more.
+  The parts of a sidebar leave their own backgrounds clear over it; the chat
+  sidebar's footer, which must hide the rows scrolling under it, draws its own
+  piece lined up with the rest. A fade into a flat color can't match metal, so
+  over a sheet cut-off titles end in an ellipsis instead. Every color the
+  sheet holds keeps the sidebar's text, muted text, icons, focus ring, Vim
+  marker and pin over their floors (`sheets_keep_sidebar_type_over_their_floors`
+  reads its palette). Gilded's sheet, plate and coin are generated by the
+  design artifacts' `premium/textures.py`: brushed black metal with a soft
+  falloff of light from the top, fine horizontal brushing and grain, and no
+  sweeping reflections. Titanium's and Enamel's are generated by the design
+  artifacts' `rework/app_assets.py`: horizontal satin brushing with a broad
+  reflection, and an unbrushed glaze with a broad light and a narrow
+  rolled-edge reflection. Each is saved with only the colors it uses in its
+  palette, so the tests read exactly what is on screen.
+- **Keys.** The selected task row, the composer's controls and the filled pill
+  buttons can be raised: a light lip along the top, a ring and a cast shadow,
+  and a press that sinks the key by its travel instead of the flat inset
+  press. A key face may bring its own fills and label colors, as Enamel's
+  enamel caps do; `material_faces_and_lamps_meet_their_floors` holds those
+  labels to 4.5:1 on every fill the key shows. Raised composer controls stand
+  6 pt apart instead of 4 so their rings keep some air.
+- **Send key.** Round by default, or a key of its own size and radius
+  (Mecha's plate, Enamel's 34-point key, Gilded's 36-point coin). It grows out
+  of the round button as the material fades in, its corners tighter than the
+  circle's from the first frame. Its relief fades with the send fill, so the
+  key stands up, and a press sinks it, only while there is something to send.
+  A material may strike a coin for it: an image three times the key's size
+  drawn over the fill under the arrow; the arrow clears 3:1 on every opaque
+  color it holds, hovered and pressed too.
+- **Inlays.** Gilded sets brushed gold into your messages' bubbles and the
+  selected task row, and Titanium a darker strip of satin titanium into the
+  selected row alone: an opaque image of the metal stretched over each inside
+  its border, fading in and out with the material. A light hairline along its
+  top and shade along its foot are drawn over the image (a surface's own
+  inset shadows paint under its children). Text on it takes the metal's own
+  ink in place of the palette's, and the row's project line its detail color.
+  On the selected row the status marks take the detail color, unlit, and the
+  hover buttons sit on the same metal, lined up with the row's own, their
+  hover and press a tint over it. `inlays_keep_their_labels_over_their_floors`
+  reads every color the image holds: label and detail at 4.5:1, an icon under
+  the press tint at 3:1. While a material fades, its text changes lightness
+  once, halfway, from the palette's to the metal's ink, in step with the
+  metal; where the metal at that frame's opacity would leave the text under
+  4.5:1 it holds back before the switch, or comes forward after it, so every
+  frame reads at 4.5:1 or as well as the palette's own text on the surface
+  under it (two looks of opposite lightness pass through grey), on the
+  selected row's fill at rest and hovered alike.
+  `inlaid_text_reads_on_every_frame_of_a_fade` checks every frame both ways
+  and with fades turned back part way. Only a material with a sheet inlays the
+  selection, since elsewhere titles fade into the row's color. A row being
+  renamed goes without its metal, and a running title on metal goes without
+  its shine, which would wash out the metal's ink.
+- **Wells and cards.** The composer, code blocks and diffs can be carved in;
+  your messages' bubbles and permission requests get a lip or a cast shadow.
+- **Lamps.** The dot of a task that finished unseen sits in a dark bezel and
+  glows in its own color; the running dot keeps its own breathing glow. A lamp
+  clears 3:1 on the sidebar by its own color or its bezel. On metal every mark
+  takes the metal's detail color, unlit.
+- **Groove.** A material may engrave the line over the sidebar's footer: a cut
+  with light under it, Mecha's seam between two plates.
+- **Plates.** Mecha cuts the top-right and bottom-left corners of its rows,
+  cards, composer, controls and pills nearly square, like plate armour. The
+  composer's frame is cut to match, and frame and box rise as one plate with
+  one shadow: the plate's relief takes over from the frame's lift, and the box
+  casts none of its own.
+
+The material fades with the palette: during `theme::transition_to` the one
+leaving fades out over the first half of `RECOLOR` and the one arriving fades
+in over the second, so two never show at once. A choice made mid-fade starts
+from the material on screen, and reduced motion switches at once.

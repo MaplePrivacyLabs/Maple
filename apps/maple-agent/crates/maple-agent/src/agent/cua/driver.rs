@@ -36,7 +36,8 @@ use crate::agent::AgentIntegrationPermissions;
 use crate::agent::integrations::CUA_NAME;
 
 use super::projection::{
-    CatalogTool, bound_arguments_with_defaults, parse_catalog, parse_result, result_for_model,
+    CatalogTool, bound_arguments_with_defaults, cdp_screenshot_mime_type, parse_catalog,
+    parse_result, promote_cdp_screenshot, result_for_model,
 };
 use super::{TOOL_PREFIX, missing_permission_message};
 
@@ -329,12 +330,10 @@ fn process_driver() -> Result<Arc<CuaDriver>, String> {
 
 fn driver_options(max_session_ttl: u64, max_idle_ttl: u64) -> ConfiguredDriverOptions {
     ConfiguredDriverOptions {
-        claude_code_compatibility: false,
         authorization: RuntimeAuthorizationOptions {
             allowed_modes: vec![SessionPermissionMode::Standard],
             compatibility_mode: SessionPermissionMode::Standard,
             compatibility_capability_manifest_path: None,
-            compatibility_bounded_manifest_path: None,
             unrestricted_acknowledged: false,
             max_session_ttl_seconds: max_session_ttl,
             max_idle_ttl_seconds: max_idle_ttl,
@@ -709,7 +708,6 @@ fn trusted_session_options(public_session: String, lease: Lease) -> TrustedSessi
         ttl_seconds: lease.ttl_seconds,
         idle_ttl_seconds: lease.idle_ttl_seconds,
         capability_manifest_path: None,
-        bounded_manifest_path: None,
     }
 }
 
@@ -782,6 +780,7 @@ impl AgentTool for CuaTool {
             Value::Object(arguments) => arguments,
             _ => Map::new(),
         };
+        let cdp_screenshot_mime = cdp_screenshot_mime_type(&self.name, &arguments);
         let default_foreground = self.supports_delivery_mode && super::managed_x11_desktop();
         let raw = match self
             .binding
@@ -796,10 +795,13 @@ impl AgentTool for CuaTool {
             Ok(raw) => raw,
             Err(error) => return Ok(AgentToolResult::error(error)),
         };
-        let result = match parse_result(&raw) {
+        let mut result = match parse_result(&raw) {
             Ok(result) => result,
             Err(error) => return Ok(AgentToolResult::error(error)),
         };
+        if let Some(mime_type) = cdp_screenshot_mime {
+            promote_cdp_screenshot(&mut result, mime_type);
+        }
         let describe = |screenshot: super::projection::Screenshot| {
             let models = self.models.clone();
             let session_id = self.session_id.clone();

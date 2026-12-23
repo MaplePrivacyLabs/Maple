@@ -181,6 +181,78 @@ fn content_block(block: &Value) -> Content {
     }
 }
 
+/// If `tool_name` + `arguments` is a CDP `Page.captureScreenshot` call, return
+/// the expected fallback MIME type for its `structuredContent.result.data`
+/// payload. `cua-driver` 0.85+ returns raw CDP responses as structured JSON
+/// without an MCP image block, so Maple promotes the pixels before structured
+/// redaction.
+pub(super) fn cdp_screenshot_mime_type(
+    tool_name: &str,
+    arguments: &Map<String, Value>,
+) -> Option<&'static str> {
+    if tool_name != "browser_cdp"
+        || arguments.get("method").and_then(Value::as_str) != Some("Page.captureScreenshot")
+    {
+        return None;
+    }
+    let format = arguments
+        .get("params")
+        .and_then(|params| params.get("format"))
+        .and_then(Value::as_str);
+    Some(match format {
+        Some(value) if value.eq_ignore_ascii_case("jpeg") || value.eq_ignore_ascii_case("jpg") => {
+            "image/jpeg"
+        }
+        Some(value) if value.eq_ignore_ascii_case("webp") => "image/webp",
+        _ => "image/png",
+    })
+}
+
+/// Promote a `browser_cdp` `Page.captureScreenshot` base64 payload from
+/// `structuredContent.result.data` into an explicit image block so vision
+/// models receive it and text-only models describe it through the screenshot
+/// helper, then redact the structured field so pixels are never echoed twice.
+pub(super) fn promote_cdp_screenshot(result: &mut CuaResult, default_mime_type: &str) {
+    if result.is_error
+        || result
+            .content
+            .iter()
+            .any(|block| matches!(block, Content::Image(_)))
+    {
+        return;
+    }
+    let Some(data_slot) = result
+        .structured
+        .as_mut()
+        .and_then(|structured| structured.pointer_mut("/result/data"))
+    else {
+        return;
+    };
+    let Some(raw) = data_slot.as_str() else {
+        return;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+    {
+        return;
+    }
+    let mime_type = if trimmed.starts_with("iVBORw0KGgo") {
+        "image/png"
+    } else if trimmed.starts_with("/9j/") {
+        "image/jpeg"
+    } else if trimmed.starts_with("UklGR") {
+        "image/webp"
+    } else {
+        default_mime_type
+    };
+    let data = trimmed.to_string();
+    *data_slot = Value::String(REDACTED_IMAGE_PAYLOAD.to_string());
+    result.content.push(Content::image(data, mime_type));
+}
+
 /// The structured observation without pixels, and without what a text
 /// block already carries. Both the model's projection and the helper's
 /// context are cut from it.
@@ -1114,5 +1186,140 @@ mod tests {
         let disabled =
             bound_arguments_with_defaults(serde_json::from_value(json!({"x": 10})).unwrap(), false);
         assert_eq!(disabled.get("delivery_mode"), None);
+    }
+
+    #[test]
+    fn cdp_screenshot_mime_type_matches_only_page_capture_screenshot() {
+        let map = |value: Value| serde_json::from_value::<Map<String, Value>>(value).unwrap();
+        assert_eq!(
+            cdp_screenshot_mime_type(
+                "browser_cdp",
+                &map(json!({"method": "Page.captureScreenshot"}))
+            ),
+            Some("image/png")
+        );
+        assert_eq!(
+            cdp_screenshot_mime_type(
+                "browser_cdp",
+                &map(json!({"method": "Page.captureScreenshot", "params": {"format": "jpeg"}}))
+            ),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            cdp_screenshot_mime_type(
+                "browser_cdp",
+                &map(json!({"method": "Page.captureScreenshot", "params": {"format": "webp"}}))
+            ),
+            Some("image/webp")
+        );
+        assert_eq!(
+            cdp_screenshot_mime_type("browser_cdp", &map(json!({"method": "Runtime.evaluate"}))),
+            None
+        );
+        assert_eq!(
+            cdp_screenshot_mime_type(
+                "get_window_state",
+                &map(json!({"method": "Page.captureScreenshot"}))
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn cdp_capture_screenshot_is_promoted_for_vision_and_described_for_text_only_models() {
+        let png_b64 = format!("iVBORw0KGgo{}", "A".repeat(MIN_REDACTED_BASE64_CHARS));
+        let raw = json!({
+            "content": [{"type": "text", "text": "ok"}],
+            "structuredContent": {
+                "status": "ok",
+                "nav_epoch": 4,
+                "result": {"data": png_b64}
+            },
+            "isError": false
+        })
+        .to_string();
+
+        // Vision model gets the promoted image block and redacted structured data.
+        let mut vision_result = parse_result(&raw).unwrap();
+        promote_cdp_screenshot(&mut vision_result, "image/jpeg");
+        let vision = result_for_model(
+            "browser_cdp",
+            vision_result,
+            true,
+            &CancellationToken::new(),
+            no_helper,
+        )
+        .await
+        .unwrap();
+        assert_eq!(images(&vision), 1);
+        assert!(vision.content.iter().any(|block| {
+            matches!(block, Content::Image(image) if image.mime_type == "image/png" && image.data == png_b64)
+        }));
+        let vision_text = text(&vision);
+        assert!(vision_text.contains("\"nav_epoch\":4"));
+        assert!(vision_text.contains(REDACTED_IMAGE_PAYLOAD));
+        assert!(!vision_text.contains(&png_b64));
+
+        // Text-only model routes the promoted screenshot through the helper.
+        let mut text_only_result = parse_result(&raw).unwrap();
+        promote_cdp_screenshot(&mut text_only_result, "image/png");
+        let described = result_for_model(
+            "browser_cdp",
+            text_only_result,
+            false,
+            &CancellationToken::new(),
+            |screenshot: Screenshot| {
+                let expected = png_b64.clone();
+                async move {
+                    assert_eq!(screenshot.mime_type, "image/png");
+                    assert_eq!(screenshot.data, expected);
+                    Ok("Browser viewport showing example.org".to_string())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(images(&described), 0);
+        assert!(text(&described).contains("Browser viewport showing example.org"));
+
+        // Existing image blocks and errors are not duplicated or promoted.
+        let mut with_existing = parse_result(
+            &json!({
+                "content": [
+                    {"type": "text", "text": "ok"},
+                    {"type": "image", "mimeType": "image/jpeg", "data": "/9j/abc"}
+                ],
+                "structuredContent": {"result": {"data": "/9j/abc"}},
+                "isError": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        promote_cdp_screenshot(&mut with_existing, "image/jpeg");
+        assert_eq!(
+            with_existing
+                .content
+                .iter()
+                .filter(|b| matches!(b, Content::Image(_)))
+                .count(),
+            1
+        );
+
+        let mut errored = parse_result(
+            &json!({
+                "content": [{"type": "text", "text": "failed"}],
+                "structuredContent": {"result": {"data": "iVBORw0KGgoAAAA"}},
+                "isError": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        promote_cdp_screenshot(&mut errored, "image/png");
+        assert!(
+            !errored
+                .content
+                .iter()
+                .any(|block| matches!(block, Content::Image(_)))
+        );
     }
 }

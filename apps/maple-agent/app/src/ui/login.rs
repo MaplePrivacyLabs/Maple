@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 use super::i18n::{MessageCache, UiText, tr};
 use crate::backend::{AgentBackend, AuthSession, OAuthProvider};
-use crate::ui::icons::wordmark;
+use crate::ui::christmas::wordmark;
 use crate::ui::secret_input::{SecretInput, SecretInputSubmitted};
 use crate::ui::text_input::TextInput;
 use crate::ui::theme;
@@ -393,7 +393,10 @@ impl Drop for LoginScreen {
 impl EventEmitter<LoginSucceeded> for LoginScreen {}
 
 impl Render for LoginScreen {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (sky, snow_control) = super::christmas::scene(true, window, cx)
+            .map(|scene| (scene.backdrop, scene.control))
+            .unzip();
         let busy = self.busy;
         let mut card = div()
             .flex()
@@ -407,7 +410,7 @@ impl Render for LoginScreen {
             .border_color(gpui::rgb(theme::border()))
             .when(
                 busy && !matches!(self.oauth, OAuthFlow::Hosted { .. }),
-                |container| container.opacity(0.7),
+                |container| container.opacity(theme::BUSY_FORM_OPACITY),
             )
             .tab_group()
             .child(
@@ -549,7 +552,7 @@ impl Render for LoginScreen {
                         widgets::primary_button("oauth-confirm")
                             .debug_selector(|| "oauth-confirm".to_string())
                             .w_full()
-                            .when(busy, |el| el.bg(gpui::rgb(theme::bg_sidebar_pill())))
+                            .when(busy, busy_submit)
                             .when(!busy, |el| {
                                 el.on_click(cx.listener(|this, _event, _window, cx| {
                                     let redirected = this.callback_input.read(cx).text();
@@ -621,8 +624,12 @@ impl Render for LoginScreen {
             .justify_center()
             .items_center()
             .bg(gpui::rgb(theme::bg_app()))
+            .children(sky)
             .child(crate::ui::titlebar::drag_strip())
             .child(card)
+            .when_some(snow_control.flatten(), |root, toggle| {
+                root.child(toggle.absolute().top_2().right_3().tab_index(2))
+            })
     }
 }
 
@@ -630,7 +637,7 @@ fn submit_button(busy: bool, cx: &mut Context<LoginScreen>) -> crate::ui::motion
     widgets::primary_button("login-submit")
         .w_full()
         .mt_1()
-        .when(busy, |el| el.bg(gpui::rgb(theme::bg_sidebar_pill())))
+        .when(busy, busy_submit)
         .when(!busy, |el| {
             el.on_click(cx.listener(LoginScreen::submit_clicked))
         })
@@ -639,6 +646,18 @@ fn submit_button(busy: bool, cx: &mut Context<LoginScreen>) -> crate::ui::motion
         } else {
             tr("flows-login-sign-in").to_string()
         }))
+}
+
+/// A sign-in form's submit while it runs: a neutral pill that keeps its
+/// fill under the pointer and pressed, with a label that reads inside the
+/// faded form. The accent's label was unreadable on it.
+fn busy_submit(button: crate::ui::motion::HoverBackground) -> crate::ui::motion::HoverBackground {
+    let fill = gpui::rgb(theme::bg_sidebar_pill());
+    button
+        .bg(fill)
+        .highlighted(false)
+        .active(move |style| style.bg(fill))
+        .text_color(gpui::rgb(theme::text_primary()))
 }
 
 fn deletion_status_text(status: crate::backend::AccountDeletionStatus) -> UiText {
@@ -1198,6 +1217,50 @@ mod tests {
         assert!(
             released.await.is_err(),
             "screen disposal must abort, rather than detach, its backend work"
+        );
+    }
+
+    #[gpui::test]
+    fn christmas_snow_toggle_tabs_back_into_login_form(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = theme::TestThemeGuard::acquire();
+        cx.executor().allow_parking();
+        let backend = Arc::new(
+            AgentBackend::for_test("http://127.0.0.1:9".to_string(), String::new()).unwrap(),
+        );
+        let screen = cx.new(|cx| LoginScreen::new(backend, cx));
+        let (_host, cx) = cx.add_window_view(|_window, cx| {
+            cx.set_reduce_motion(false);
+            theme::apply_preference(theme::Preference::Christmas, cx);
+            LoginHost {
+                screen: screen.clone(),
+            }
+        });
+        cx.simulate_resize(size(px(900.), px(700.)));
+        assert!(cx.debug_bounds("pause-snow").is_some());
+        cx.update(|window, app| {
+            let email = screen.read(app).email_input.read(app);
+            window.focus(&email.focus_handle(app), app);
+        });
+        let mut saw_snow = false;
+        let mut returned_to_form = false;
+        for _ in 0..8 {
+            cx.simulate_keystrokes("tab");
+            let focused_tab = cx.update(|window, app| window.focused(app).map(|f| f.tab_index));
+            if focused_tab == Some(2) {
+                saw_snow = true;
+            } else if saw_snow && matches!(focused_tab, Some(0 | 1)) {
+                returned_to_form = true;
+                break;
+            }
+        }
+        assert!(
+            saw_snow,
+            "Tab should reach the snow toggle on Christmas login"
+        );
+        assert!(
+            returned_to_form,
+            "Tab from the snow toggle must cycle back into the login form"
         );
     }
 }

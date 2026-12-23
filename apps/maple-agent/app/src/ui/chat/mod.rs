@@ -48,6 +48,8 @@ use computers::{Computer, Destination, Navigate, NavigationChanged};
 mod dialogs;
 mod drafts;
 mod effort;
+mod holiday;
+pub(crate) use holiday::HolidayResponse;
 mod feedback;
 mod navigation;
 mod paging;
@@ -133,6 +135,11 @@ struct QueueEdit {
 pub(crate) const SIDEBAR_WIDTH: gpui::Pixels = px(300.);
 /// Width of the rail that stands in for the sidebar while it is collapsed.
 const SIDEBAR_RAIL_WIDTH: gpui::Pixels = px(48.);
+/// The Settings button's bar along the sidebar's foot.
+const SIDEBAR_FOOTER_HEIGHT: gpui::Pixels = px(54.);
+/// The footer while the collapsed rail stacks an update button over
+/// Settings.
+const SIDEBAR_FOOTER_STACKED_HEIGHT: gpui::Pixels = px(94.);
 
 /// Where the header's toolbar starts, from the window's left edge, as the
 /// sidebar goes from collapsed (0) to expanded (1). Beside traffic lights
@@ -668,6 +675,7 @@ pub struct ChatScreen {
     effort_body: std::cell::Cell<effort::EffortBody>,
     /// Desktop notifications enabled (settings).
     notify_enabled: bool,
+    invitation: holiday::Invitation,
     /// Local-store policy, independent of the selected execution computer.
     notify_details: bool,
     /// Mirrors `window.is_window_active()` from the last render; refreshed
@@ -1735,6 +1743,7 @@ impl ChatScreen {
             effort_keyed: false,
             effort_body: Default::default(),
             notify_enabled: settings.desktop_notifications,
+            invitation: holiday::Invitation::read(&settings),
             notify_details: settings.notification_details_enabled(),
             window_active: true,
             sidebar_plan: None,
@@ -3809,6 +3818,7 @@ impl ChatScreen {
     ) {
         self.tool_details = settings.tool_details;
         self.apply_notification_settings(settings);
+        self.invitation = holiday::Invitation::read(settings);
         self.summaries_enabled = settings.tool_summaries;
         self.composer_vim_enabled = settings.composer_vim_enabled;
         self.steer_active_run_messages = settings.steer_active_run_messages;
@@ -8826,6 +8836,12 @@ impl Render for ChatScreen {
         let sidebar_expansion = self.sidebar_expansion(window, cx);
         let rise = gpui::point(px(0.), motion::RISE);
         let composer_resize = self.composer_resize_frame(window, cx);
+        let winter = if empty {
+            crate::ui::christmas::scene(false, window, cx)
+        } else {
+            None
+        };
+        let (sky, snow_control) = winter.map(|scene| (scene.backdrop, scene.control)).unzip();
         let main = if empty {
             // No slot under a transcript here; rows opening from it start at
             // 0, and the next slot to appear comes with a send.
@@ -8997,11 +9013,17 @@ impl Render for ChatScreen {
                             .h_full()
                             .min_w_0()
                             .bg(gpui::rgb(theme::bg_app()))
+                            .children(sky)
                             .child(
                                 // The header is the window's title bar; a wheel
                                 // over it scrolls nothing.
-                                self.render_header(sidebar_expansion, window, cx)
-                                    .on_scroll(|_, _, cx| cx.stop_propagation()),
+                                self.render_header(
+                                    sidebar_expansion,
+                                    snow_control.flatten(),
+                                    window,
+                                    cx,
+                                )
+                                .on_scroll(|_, _, cx| cx.stop_propagation()),
                             )
                             .child(
                                 div()
@@ -9010,7 +9032,6 @@ impl Render for ChatScreen {
                                     .flex_col()
                                     .flex_1()
                                     .min_h_0()
-                                    .bg(gpui::rgb(theme::bg_app()))
                                     .child(main),
                             ),
                     ),
@@ -9208,6 +9229,9 @@ impl ChatScreen {
             .w(width)
             .h_full()
             .bg(gpui::rgb(theme::bg_sidebar()))
+            // The worn material's metal, under the rail, the list and the
+            // footer, which leave their own backgrounds clear over it.
+            .children(theme::sheet(px(0.), titlebar::page_height(window, cx)))
             // Clip only during motion: settled sidebar menus may extend
             // into the content pane as before.
             .when(expansion > 0. && expansion < 1., |column| {
@@ -9217,6 +9241,8 @@ impl ChatScreen {
                 column.child(self.render_sidebar_rail(cx))
             })
             .when(expansion > 0., |column| {
+                // Keep the task list height fixed while the whole column fades.
+                let invitation = self.holiday_notice(chrono::Local::now().date_naive(), cx);
                 column.child(
                     div()
                         .absolute()
@@ -9225,16 +9251,20 @@ impl ChatScreen {
                         .w(SIDEBAR_WIDTH)
                         .h_full()
                         .opacity(expansion)
+                        .flex()
+                        .flex_col()
                         // Fixed bounds keep labels from wrapping as the
                         // outer column narrows; settled frames stay cached.
                         .child(embed_cached_view(
                             self.sidebar.clone(),
                             gpui::StyleRefinement::default()
                                 .w(SIDEBAR_WIDTH)
-                                .h_full()
-                                .flex_none(),
+                                .flex_1()
+                                .min_h_0(),
                             window.is_a11y_active(),
-                        )),
+                        ))
+                        .children(invitation)
+                        .child(div().h(SIDEBAR_FOOTER_HEIGHT).flex_none()),
                 )
             })
             .child(self.render_sidebar_settings(expansion, window, cx))
@@ -9291,7 +9321,7 @@ impl ChatScreen {
                 .p_0()
                 .size(px(32.))
                 .rounded(theme::RADIUS_SM)
-                .tab_index(if expanded { 7 } else { 6 })
+                .tab_index(if expanded { 9 } else { 8 })
                 .on_key_down(Self::sidebar_button_key_down)
                 .child(update_mark(failed))
                 .when(!failed, |button| {
@@ -9351,12 +9381,16 @@ impl ChatScreen {
             .h(px(40.))
             .px_2()
             .rounded(theme::RADIUS_SM)
-            .tab_index(if stacked { 7 } else { 6 })
+            .tab_index(if stacked { 9 } else { 8 })
             .on_key_down(Self::sidebar_button_key_down)
             .when(open && !inline, |button| {
                 button.bg(gpui::rgb(theme::bg_sidebar_row_hover()))
             })
-            .child(icon("settings", px(16.), theme::text_secondary()))
+            .child(if expanded && crate::ui::christmas::active() {
+                icon("bauble", px(18.), theme::status_error())
+            } else {
+                icon("settings", px(16.), theme::text_secondary())
+            })
             .when(expanded, |button| {
                 button
                     .justify_start()
@@ -9373,6 +9407,12 @@ impl ChatScreen {
             .trigger(ChatPopup::Settings, button, cx, |this, _, cx| {
                 this.popup.toggle(ChatPopup::Settings, cx);
             });
+        let height = titlebar::page_height(window, cx);
+        let footer_height = if stacked {
+            SIDEBAR_FOOTER_STACKED_HEIGHT
+        } else {
+            SIDEBAR_FOOTER_HEIGHT
+        };
         let controls = if expanded {
             let row = div()
                 .id("settings-controls")
@@ -9439,12 +9479,28 @@ impl ChatScreen {
             } else {
                 SIDEBAR_RAIL_WIDTH
             })
-            .h(px(if stacked { 94. } else { 54. }))
+            .h(footer_height)
             .px_2()
             .py(px(6.))
             .border_t_1()
             .border_color(gpui::rgb(theme::border_subtle()))
             .bg(gpui::rgb(theme::bg_sidebar()))
+            // Over a sheet, the footer still hides the rows scrolling under
+            // it, with its own piece of the metal lined up with the rest:
+            // its content starts under the top border.
+            .children(theme::sheet(height - footer_height + px(1.), height))
+            // A material may engrave the line: a cut, with light under it.
+            .when_some(theme::groove(), |footer, (line, light)| {
+                footer.border_color(line).child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(1.))
+                        .bg(light),
+                )
+            })
             .child(controls);
         if open {
             let usage_label = self.sidebar_plan.as_ref().map_or_else(
@@ -9766,7 +9822,9 @@ impl ChatScreen {
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .bg(gpui::rgb(theme::bg_sidebar())),
+                .when(!theme::sheet_worn(), |rail| {
+                    rail.bg(gpui::rgb(theme::bg_sidebar()))
+                }),
         )
         .child(
             div()
@@ -9822,7 +9880,9 @@ impl ChatScreen {
                     .id("sidebar-rail-titlebar")
                     .h(titlebar::TITLE_BAR_HEIGHT)
                     .flex_none()
-                    .bg(gpui::rgb(theme::bg_sidebar())),
+                    .when(!theme::sheet_worn(), |bar| {
+                        bar.bg(gpui::rgb(theme::bg_sidebar()))
+                    }),
             ))
             .child(rail)
     }
@@ -9885,6 +9945,7 @@ impl ChatScreen {
                     .flex()
                     .flex_col()
                     .items_center()
+                    .children(crate::ui::christmas::tree(window))
                     .child(empty_title(tr("chat-empty-title"))),
                 measured.title,
                 true,

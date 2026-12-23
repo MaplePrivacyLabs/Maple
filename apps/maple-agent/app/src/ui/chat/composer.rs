@@ -194,6 +194,7 @@ impl ChatScreen {
     pub(super) fn render_header(
         &self,
         sidebar_expansion: f32,
+        snow_control: Option<motion::HoverBackground>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
@@ -223,8 +224,7 @@ impl ChatScreen {
                 .h(titlebar::TITLE_BAR_HEIGHT)
                 .flex_none()
                 .pl(inset)
-                .pr_3()
-                .bg(gpui::rgb(theme::bg_app())),
+                .pr_3(),
         )
         .child(
             div()
@@ -306,6 +306,7 @@ impl ChatScreen {
                 ),
         )
         .child(div().flex_1())
+        .when_some(snow_control, |row, toggle| row.child(toggle.tab_index(10)))
         .when_some(self.host_reconnect_status(), |row, status| {
             row.child(
                 // The padding is hover room: the tooltip is how to find out
@@ -476,11 +477,9 @@ impl ChatScreen {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(theme::RADIUS_LG)
-            .when(open, |el| el.bg(gpui::rgb(theme::bg_sidebar_pill())))
-            .hover_bg(gpui::rgb(theme::bg_sidebar_pill()))
+            .map(|el| theme::plate(el, theme::RADIUS_LG));
+        let button = chip_surface(button, open)
             .hover(|style| style.cursor_pointer())
-            .active(|style| style.bg(gpui::rgb(theme::bg_sidebar_row_selected())))
             .when(self.attachment_picking, |el| el.opacity(0.5))
             .when(!open, |el| el.tooltip(widgets::tooltip(label, None)))
             .child(icon("plus", px(18.), chip_color(open)));
@@ -552,14 +551,25 @@ impl ChatScreen {
         let chosen = self.effort_chosen();
         let level = chosen.map(thinking_label);
         // At a model's top level the effort word stays warm, as the
-        // panel's slider does.
-        let detail_color: gpui::Hsla = match (self.thinking.as_ref(), chosen) {
+        // panel's slider does, in an ink that reads on the chip's hover and
+        // open fills too. Pressed, the selected fill is too dark for muted
+        // text, so the word takes secondary text.
+        let top = matches!(
+            (self.thinking.as_ref(), chosen),
             (Some(state), Some(chosen))
-                if state.levels.len() > 1 && state.levels.last() == Some(&chosen) =>
-            {
-                crate::ui::effort_slider::heat_color(super::effort::level_heat(chosen))
-            }
-            _ => gpui::rgb(theme::text_muted()).into(),
+                if state.levels.len() > 1 && state.levels.last() == Some(&chosen)
+        );
+        let detail_color = ChipDetail {
+            rest: gpui::rgb(chip_ink(
+                if top {
+                    theme::accent_ink_strong()
+                } else {
+                    theme::text_muted()
+                },
+                |face| face.detail,
+            ))
+            .into(),
+            pressed: gpui::rgb(chip_ink(theme::text_secondary(), |face| face.detail)).into(),
         };
         let mut button = chip(
             "model-picker",
@@ -641,6 +651,22 @@ impl ChatScreen {
             // A Send with nothing to send (or waiting on mode change): named, and disabled.
             PrimaryAction::Idle => ("send-message", Some(tr("chat-send"))),
         };
+        // A material may shape the button as a key: its outline, raised
+        // relief and press travel, and a face for its neutral looks.
+        let (shape, key) = theme::send_key();
+        let neutral_face = chip_ink(theme::bg_sidebar_pill(), |face| face.rest);
+        let theme::WornKeys {
+            rest: relief,
+            pressed,
+            travel,
+            ..
+        } = key;
+        // The key stands up only while there is something to send: its
+        // relief fades with the send fill, and only then does a press sink
+        // it.
+        let sending = matches!(action, PrimaryAction::Send | PrimaryAction::Steer);
+        let pressable = controls.primary_target != PrimaryTargetKey::None;
+        let sinks = sending && pressable && !pressed.is_empty();
         // One layer per look; each eases to on or off by itself, so a
         // change of job never shows two glyphs at full strength.
         let neutral = matches!(
@@ -655,34 +681,51 @@ impl ChatScreen {
             .composer_view
             .send_launched
             .is_some_and(|at| now.saturating_duration_since(at) < motion::TOGGLE.settle);
-        let layers = [
-            primary_layer("composer-primary-neutral", neutral, |on| {
-                fill(on, theme::bg_sidebar_pill()).into_any_element()
+        let faces = [
+            primary_layer("composer-primary-neutral", neutral, move |on| {
+                fill(on, neutral_face, shape).into_any_element()
             }),
-            primary_layer(
-                "composer-primary-send",
-                matches!(action, PrimaryAction::Send | PrimaryAction::Steer),
-                |on| {
-                    fill(on, theme::send_top())
-                        .bg(gpui::linear_gradient(
-                            180.,
-                            gpui::linear_color_stop(gpui::rgb(theme::send_top()), 0.),
-                            gpui::linear_color_stop(gpui::rgb(theme::send_bottom()), 1.),
-                        ))
-                        .into_any_element()
-                },
-            ),
+            primary_layer("composer-primary-send", sending, move |on| {
+                if on <= 0. {
+                    return fill(0., theme::send_top(), shape).into_any_element();
+                }
+                fill(on, theme::send_top(), shape)
+                    .id("composer-primary-send-face")
+                    .bg(gpui::linear_gradient(
+                        180.,
+                        gpui::linear_color_stop(gpui::rgb(theme::send_top()), 0.),
+                        gpui::linear_color_stop(gpui::rgb(theme::send_bottom()), 1.),
+                    ))
+                    .shadow(relief.clone())
+                    .children(theme::coin())
+                    .when(sinks, |face| {
+                        // GPUI paints inset shadows before children. Keep the
+                        // rim behind the fill, but press the bevel over the coin.
+                        let (inset, outer): (Vec<_>, Vec<_>) =
+                            pressed.iter().cloned().partition(|shadow| shadow.inset);
+                        face.group_active(PRIMARY_GROUP, move |style| style.shadow(outer))
+                            .child(
+                                div()
+                                    .id("composer-primary-send-bevel")
+                                    .absolute()
+                                    .inset_0()
+                                    .map(|layer| send_outline(layer, shape))
+                                    .group_active(PRIMARY_GROUP, move |style| style.shadow(inset)),
+                            )
+                    })
+                    .into_any_element()
+            }),
             primary_layer(
                 "composer-primary-stop",
                 action == PrimaryAction::Stop,
-                |on| fill(on, theme::bg_default_button()).into_any_element(),
+                move |on| fill(on, theme::bg_default_button(), shape).into_any_element(),
             ),
             primary_layer(
                 "composer-primary-recording",
                 action == PrimaryAction::Recording,
-                |on| {
+                move |on| {
                     if on <= 0. {
-                        return fill(0., theme::status_error()).into_any_element();
+                        return fill(0., theme::status_error(), shape).into_any_element();
                     }
                     // Listening breathes, so the button says it is live.
                     motion::ticker(
@@ -692,6 +735,7 @@ impl ChatScreen {
                             fill(
                                 on * motion::pulse(phase, 0., 0.78, 1.),
                                 theme::status_error(),
+                                shape,
                             )
                             .into_any_element()
                         },
@@ -699,10 +743,37 @@ impl ChatScreen {
                     .into_any_element()
                 },
             ),
+        ];
+        // Hovered and pressed, a shade between the faces and the glyphs,
+        // away from the glyph's lightness, so the glyph keeps its contrast:
+        // fading the whole button faded the glyph with it.
+        let (face, ink) = match action {
+            PrimaryAction::Send | PrimaryAction::Steer => (theme::send_top(), theme::on_accent()),
+            PrimaryAction::Stop => (theme::bg_default_button(), theme::text_on_default_button()),
+            PrimaryAction::Recording => (theme::status_error(), theme::on_accent()),
+            _ => (neutral_face, theme::text_primary()),
+        };
+        let shade = div()
+            .id("composer-primary-shade")
+            .absolute()
+            .inset_0()
+            .map(|el| send_outline(el, shape))
+            .when(pressable, |el| {
+                el.group_hover(PRIMARY_GROUP, move |style| {
+                    style.bg(theme::shade(face, ink, false))
+                })
+                .group_active(PRIMARY_GROUP, move |style| {
+                    style.bg(theme::shade(face, ink, true))
+                })
+            });
+        let glyphs = [
             primary_layer(
                 "composer-primary-mic",
                 action == PrimaryAction::Dictate,
-                |on| glyph(on, scaled_icon("mic", theme::text_secondary(), on)),
+                |on| {
+                    let ink = chip_ink(theme::text_secondary(), |face| face.label);
+                    glyph(on, scaled_icon("mic", ink, on))
+                },
             ),
             primary_layer(
                 "composer-primary-arrow",
@@ -718,7 +789,10 @@ impl ChatScreen {
             primary_layer(
                 "composer-primary-idle",
                 action == PrimaryAction::Idle,
-                |on| glyph(on, scaled_icon("arrow-up", theme::text_muted(), on)),
+                |on| {
+                    let ink = chip_ink(theme::text_muted(), |face| face.label);
+                    glyph(on, scaled_icon("arrow-up", ink, on))
+                },
             ),
             primary_layer(
                 "composer-primary-stop-square",
@@ -763,7 +837,6 @@ impl ChatScreen {
             PrimaryAction::Send | PrimaryAction::Steer | PrimaryAction::Queue
         )
         .then_some("↵");
-        let pressable = controls.primary_target != PrimaryTargetKey::None;
         // Enter sends from the field and Escape stops; dictation has no key
         // of its own, so the button is a tab stop while it dictates.
         let dictation = matches!(action, PrimaryAction::Dictate | PrimaryAction::Recording);
@@ -774,7 +847,7 @@ impl ChatScreen {
             .debug_selector(move || selector.to_string())
             .absolute()
             .inset_0()
-            .rounded_full()
+            .map(|el| send_outline(el, shape))
             .when_some(label.clone(), |el, label| {
                 el.role(gpui::Role::Button).aria_label(label)
             })
@@ -809,19 +882,33 @@ impl ChatScreen {
                         }
                     }))
             });
+        let (key_width, key_height) = match shape {
+            theme::SendShape::Round => (px(32.), px(32.)),
+            theme::SendShape::Key { width, height, .. } => (px(width), px(height)),
+        };
+        // Keep the interactive wrapper and overlay stationary so pressing
+        // the top 1 px edge never shifts the hitbox out from under the pointer.
+        let visual = div()
+            .id("composer-primary-visual")
+            .absolute()
+            .inset_0()
+            .map(|el| send_outline(el, shape))
+            .when(sinks, |el| {
+                el.group_active(PRIMARY_GROUP, move |style| style.top(travel))
+            })
+            .children(faces)
+            .child(shade)
+            .children(glyphs)
+            .children(busy);
         let button = div()
             .id("composer-primary")
+            .group(PRIMARY_GROUP)
             .relative()
             .flex_none()
-            .h_8()
-            .w(px(32.) + (queue_pill_width - px(32.)) * queue)
-            .rounded_full()
-            .when(pressable, |el| {
-                el.hover(|style| style.opacity(0.9))
-                    .active(|style| style.opacity(0.75))
-            })
-            .children(layers)
-            .children(busy)
+            .h(key_height)
+            .w(key_width + (queue_pill_width - key_width) * queue)
+            .map(|el| send_outline(el, shape))
+            .child(visual)
             .child(overlay);
         vim_mark(
             div().child(button),
@@ -856,12 +943,20 @@ impl ChatScreen {
             .debug_selector(|| "record-voice-aside".to_string())
             .absolute()
             .inset_0()
+            // Raised keys position the button relative to its slot so a
+            // press can sink it; the slot's full size keeps it there.
+            .size_full()
             .flex()
             .items_center()
             .justify_center()
-            .rounded(theme::RADIUS_LG)
-            .opacity(eased);
-        let glyph = icon("mic", px(16.), theme::text_muted());
+            .map(|el| theme::plate(el, theme::RADIUS_LG))
+            .opacity(eased)
+            .map(|el| chip_surface(el, false));
+        let glyph = icon(
+            "mic",
+            px(16.),
+            chip_ink(theme::text_muted(), |face| face.label),
+        );
         let button = if shown {
             frame
                 .role(gpui::Role::Button)
@@ -870,9 +965,7 @@ impl ChatScreen {
                 // It has no fill at rest; the ring's own would cover the glyph.
                 .focus_visible(widgets::focus_ring_on(gpui::rgb(theme::bg_sidebar_pill())))
                 .on_key_down(ChatScreen::sidebar_button_key_down)
-                .hover_bg(gpui::rgb(theme::bg_sidebar_pill()))
                 .hover(|style| style.cursor_pointer())
-                .active(|style| style.bg(gpui::rgb(theme::bg_sidebar_row_selected())))
                 .tooltip(widgets::tooltip(tr("chat-dictate"), None))
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.toggle_recording(cx);
@@ -881,7 +974,7 @@ impl ChatScreen {
                 .into_any_element()
         } else {
             // Folding away: drawn, but no longer a control.
-            frame.child(glyph).into_any_element()
+            frame.highlighted(false).child(glyph).into_any_element()
         };
         vim_mark(
             div()
@@ -1065,18 +1158,21 @@ impl ChatScreen {
             menu = menu.items(models.into_iter().map(|model| {
                 let pick = model.to_string();
                 let label = self.model_label(model).to_string();
-                let popular = self.model_sections.is_popular(model);
-                let new = self.model_sections.is_new(model);
+                let badge = self.model_sections.badge(model);
                 // The badge is drawn content; the row's name carries it for
                 // assistive technology.
-                let name: SharedString = if new {
-                    self.messages
-                        .get("chat-model-new-row", [("model", label.clone().into())])
-                } else if popular {
-                    self.messages
-                        .get("chat-model-popular-row", [("model", label.clone().into())])
-                } else {
-                    label.clone().into()
+                let name: SharedString = match badge {
+                    Some(ModelBadge::Experimental) => self.messages.get(
+                        "chat-model-experimental-row",
+                        [("model", label.clone().into())],
+                    ),
+                    Some(ModelBadge::New) => self
+                        .messages
+                        .get("chat-model-new-row", [("model", label.clone().into())]),
+                    Some(ModelBadge::Popular) => self
+                        .messages
+                        .get("chat-model-popular-row", [("model", label.clone().into())]),
+                    None => label.clone().into(),
                 };
                 let row = MenuItem::new(
                     SharedString::from(format!("model-{model}")),
@@ -1086,12 +1182,13 @@ impl ChatScreen {
                     },
                 )
                 .current(selected == Some(model));
-                if popular || new {
-                    let badge = if new {
-                        tr("chat-model-new")
-                    } else {
-                        tr("chat-model-popular")
+                if let Some(badge) = badge {
+                    let (badge_kind, badge_label) = match badge {
+                        ModelBadge::Experimental => ("experimental", tr("chat-model-experimental")),
+                        ModelBadge::New => ("new", tr("chat-model-new")),
+                        ModelBadge::Popular => ("popular", tr("chat-model-popular")),
                     };
+                    let badge_selector = format!("model-badge-{badge_kind}-{model}");
                     row.content(
                         div()
                             .min_w_0()
@@ -1099,7 +1196,10 @@ impl ChatScreen {
                             .items_center()
                             .gap_2()
                             .child(div().min_w_0().truncate().child(label))
-                            .child(model_badge(badge)),
+                            .child(
+                                model_badge(badge_label)
+                                    .debug_selector(move || badge_selector.clone()),
+                            ),
                     )
                 } else {
                     row
@@ -1170,7 +1270,7 @@ impl ChatScreen {
                     .child(
                         div()
                             .font_family(crate::assets::FONT_MONO)
-                            .text_color(gpui::rgb(theme::accent()))
+                            .text_color(gpui::rgb(theme::accent_ink_strong()))
                             .child(format!("/{}", entry.name)),
                     )
                     .child(
@@ -1178,7 +1278,12 @@ impl ChatScreen {
                             .min_w_0()
                             .flex_1()
                             .text_xs()
-                            .text_color(gpui::rgb(theme::text_muted()))
+                            // Muted text falls short on the selected fill.
+                            .text_color(gpui::rgb(if is_selected {
+                                theme::text_secondary()
+                            } else {
+                                theme::text_muted()
+                            }))
                             .line_clamp(1)
                             .text_ellipsis()
                             .child(entry.description.clone()),
@@ -1360,15 +1465,10 @@ impl ChatScreen {
             // bubble, the answer is plain text on the left.
             body = body.child(
                 div().flex().flex_col().items_end().mt_1().child(
-                    div()
+                    super::transcript::user_bubble(div())
                         .max_w(gpui::relative(0.75))
                         .px_3()
                         .py_1p5()
-                        .rounded(theme::RADIUS_MD)
-                        .bg(gpui::rgb(theme::bg_user_bubble()))
-                        .border_1()
-                        .border_color(gpui::rgb(theme::user_bubble_border()))
-                        .text_color(gpui::rgb(theme::text_primary()))
                         .child(turn.question.clone()),
                 ),
             );
@@ -1571,12 +1671,14 @@ impl ChatScreen {
         // The row takes the room left beside Send and wraps onto a second
         // line when the chips do not fit, rather than letting a chip shrink
         // under its neighbours. Only a chip alone on its line still gives
-        // way, the model chip's name first.
+        // way, the model chip's name first. Raised keys need air between
+        // their rings, eased in with the material.
+        let keys = theme::chips_raised();
         let row = div()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_1()
+            .gap(px(4.) + px(2.) * keys)
             .flex_auto()
             .min_w_0()
             .children(controls);
@@ -1704,19 +1806,14 @@ impl ChatScreen {
                     .min_w_0()
                     .flex()
                     .flex_col()
+                    .gap(widgets::TITLE_GAP)
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(gpui::rgb(theme::text_heading()))
-                            .child(gpui::text!(tr("chat-usage-limit-title"))),
+                        widgets::card_title(gpui::text!(tr("chat-usage-limit-title")))
+                            .text_color(gpui::rgb(theme::text_heading())),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(gpui::rgb(theme::text_muted()))
-                            .child(gpui::text!(tr("chat-usage-limit-body"))),
-                    ),
+                    .child(widgets::card_description(gpui::text!(tr(
+                        "chat-usage-limit-body"
+                    )))),
             )
             .child(
                 widgets::default_button("composer-open-billing")
@@ -1871,8 +1968,12 @@ impl ChatScreen {
             .relative()
             .debug_selector(|| "composer-box".to_string())
             .when(fills, |container| container.flex_1().min_h_0())
-            .rounded(theme::RADIUS_XL)
+            .map(|container| theme::plate(container, theme::RADIUS_XL))
             .bg(gpui::rgb(theme::bg_input()))
+            // A plated composer's relief is its frame's (`composer_shadow`).
+            .when(theme::plated() <= 0., |container| {
+                container.shadow(theme::relief(theme::Part::Composer))
+            })
             .border_1()
             .border_color(if disabled {
                 border
@@ -2211,6 +2312,14 @@ pub(super) fn slash_entries_for(token: &str, skills: &[AgentSlashCommand]) -> Ve
         .collect()
 }
 
+/// A chip's detail colors: at rest, hovered and open, and while the chip
+/// is pressed, on its darkest fill.
+#[derive(Clone, Copy)]
+struct ChipDetail {
+    rest: gpui::Hsla,
+    pressed: gpui::Hsla,
+}
+
 /// The model chip beside `+` in the composer, with its menu's chevron.
 /// `detail` is a second, quieter value after the label (the model's
 /// effort); with one, the label gives way first when the row runs out of
@@ -2218,7 +2327,7 @@ pub(super) fn slash_entries_for(token: &str, skills: &[AgentSlashCommand]) -> Ve
 fn chip(
     id: &'static str,
     label: impl Into<SharedString>,
-    detail: Option<(SharedString, gpui::Hsla, usize)>,
+    detail: Option<(SharedString, ChipDetail, usize)>,
     active: bool,
 ) -> crate::ui::motion::HoverBackground {
     let label = label.into();
@@ -2233,11 +2342,16 @@ fn chip(
         )
         // The detail morphs from one value to the next (High to Maximum)
         // while `subject` stays the same; another subject's value swaps in.
+        // It paints in the color its box gives it, which a press on the
+        // chip (its group) changes.
         .children(detail.map(|(detail, color, subject)| {
             div()
+                .id("chip-detail")
                 .flex_none()
                 .whitespace_nowrap()
-                .child(crate::ui::morph_text::morph_text((id, subject), detail).color(color))
+                .text_color(color.rest)
+                .group_active(id, move |style| style.text_color(color.pressed))
+                .child(crate::ui::morph_text::morph_text((id, subject), detail))
         }))
         .child(icon("chevron-down", px(14.), chip_color(active)).flex_none())
 }
@@ -2293,12 +2407,18 @@ fn project_chip(
 }
 
 fn chip_color(active: bool) -> u32 {
-    if active {
-        theme::text_primary()
-    } else {
-        theme::text_secondary()
-    }
+    chip_ink(
+        if active {
+            theme::text_primary()
+        } else {
+            theme::text_secondary()
+        },
+        |face| face.label,
+    )
 }
+
+/// The send button's group: a press anywhere on it sinks the key's face.
+const PRIMARY_GROUP: &str = "composer-primary";
 
 /// One look of the round button, easing on or off by itself.
 fn primary_layer(
@@ -2309,12 +2429,12 @@ fn primary_layer(
     motion::animated(id, if on { 1. } else { 0. }, motion::TOGGLE, build)
 }
 
-/// The round button's fill at `on` strength.
-fn fill(on: f32, color: u32) -> Div {
+/// The round button's fill at `on` strength, in its `shape`.
+fn fill(on: f32, color: u32, shape: theme::SendShape) -> Div {
     div()
         .absolute()
         .inset_0()
-        .rounded_full()
+        .map(|fill| send_outline(fill, shape))
         .bg(gpui::rgb(color))
         .opacity(on)
 }
@@ -2397,29 +2517,40 @@ pub(super) fn vim_mark(element: Div, selected: bool) -> Div {
                 .right_1()
                 .h(px(2.))
                 .rounded_full()
-                .bg(gpui::rgb(theme::accent())),
+                .bg(gpui::rgb(theme::accent_ink())),
         )
     })
 }
 
-/// The lift under the composer's frame, which floats on the page.
+/// The lift under the composer's frame, which floats on the page. A
+/// material that cuts the composer as a plate raises frame and box as one
+/// plate: its relief takes over from the lift here and the box casts none,
+/// so the composer has one shadow.
 pub(super) fn composer_shadow() -> Vec<gpui::BoxShadow> {
+    let plated = theme::plated();
+    let lift = 1. - plated;
     let shadow = |alpha: f32, y: f32, blur: f32| gpui::BoxShadow {
         color: if theme::is_light() {
-            gpui::hsla(0., 0., 0.09, alpha)
+            gpui::hsla(0., 0., 0.09, alpha * lift)
         } else {
-            gpui::hsla(0., 0., 0., alpha)
+            gpui::hsla(0., 0., 0., alpha * lift)
         },
         offset: gpui::point(px(0.), px(y)),
         blur_radius: px(blur),
         spread_radius: px(0.),
         inset: false,
     };
-    if theme::is_light() {
+    let mut shadows = if lift <= 0. {
+        Vec::new()
+    } else if theme::is_light() {
         vec![shadow(0.05, 1., 2.), shadow(0.05, 6., 18.)]
     } else {
         vec![shadow(0.22, 6., 18.)]
+    };
+    if plated > 0. {
+        shadows.extend(theme::relief(theme::Part::Composer));
     }
+    shadows
 }
 
 /// What every chip shares: the button, its accessible name, its states and
@@ -2431,8 +2562,10 @@ fn chip_frame(
     active: bool,
 ) -> crate::ui::motion::HoverBackground {
     let color = chip_color(active);
-    div()
+    let control = div()
         .id(id)
+        // A group of its own, so what it holds can answer its press.
+        .group(id)
         .debug_selector(|| id.to_string())
         .role(gpui::Role::Button)
         .aria_label(name)
@@ -2442,15 +2575,60 @@ fn chip_frame(
         .gap_1()
         .px_2()
         // Concentric with the composer box: 24px radius minus the 8px inset.
-        .rounded(theme::RADIUS_LG)
+        .map(|el| theme::plate(el, theme::RADIUS_LG))
         .text_xs()
         .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(gpui::rgb(color))
-        .when(active, |el| el.bg(gpui::rgb(theme::bg_sidebar_pill())))
-        .hover_bg(gpui::rgb(theme::bg_sidebar_pill()))
+        .text_color(gpui::rgb(color));
+    chip_surface(control, active)
         .hover(|style| style.cursor_pointer())
-        .active(|style| style.bg(gpui::rgb(theme::bg_sidebar_row_selected())))
         .children(leading.map(|name| icon(name, px(16.), color)))
+}
+
+/// A composer control's fill, hover and press. Flat by default: no fill
+/// until hovered or open. A material that raises the composer's controls
+/// makes each a key: always faced (fading in with the material), sunk by
+/// a press, in the key's own face colors where it has them.
+fn chip_surface(control: gpui::Stateful<Div>, active: bool) -> crate::ui::motion::HoverBackground {
+    match theme::chip_keys() {
+        Some(keys) => {
+            let face = |base: u32, pick: fn(&theme::Face) -> u32| keys.tint(base, pick);
+            let rest = face(theme::bg_sidebar_pill(), |face| face.rest);
+            let hover = face(theme::bg_sidebar_row_selected(), |face| face.hover);
+            let pressed_fill = face(theme::bg_sidebar_row_selected(), |face| face.pressed);
+            let mut resting: gpui::Hsla = gpui::rgb(if active { hover } else { rest }).into();
+            if !active {
+                resting.a *= keys.amount;
+            }
+            let theme::WornKeys {
+                rest: relief,
+                pressed,
+                ..
+            } = keys;
+            control
+                .relative()
+                .bg(resting)
+                .shadow(relief)
+                .active(move |style| style.bg(gpui::rgb(pressed_fill)).shadow(pressed.clone()))
+                .hover_bg(gpui::rgb(hover))
+        }
+        None => control
+            .when(active, |el| el.bg(gpui::rgb(theme::bg_sidebar_pill())))
+            .active(|style| style.bg(gpui::rgb(theme::bg_sidebar_row_selected())))
+            .hover_bg(gpui::rgb(theme::bg_sidebar_pill())),
+    }
+}
+
+/// `base`, a composer control's label color, or the worn key face's own.
+fn chip_ink(base: u32, pick: fn(&theme::Face) -> u32) -> u32 {
+    theme::chip_tint(base, pick)
+}
+
+/// The send button's outline: round, or the worn material's key.
+fn send_outline<E: Styled>(element: E, shape: theme::SendShape) -> E {
+    match shape {
+        theme::SendShape::Round => element.rounded_full(),
+        theme::SendShape::Key { radius, .. } => theme::plate(element, px(radius)),
+    }
 }
 
 /// A catalog badge on a model row: coral on dark, grey on light (see
@@ -2468,18 +2646,29 @@ fn model_badge(label: SharedString) -> Div {
         .child(label)
 }
 
+/// Catalog badge displayed on a model row, in display precedence order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ModelBadge {
+    Experimental,
+    New,
+    Popular,
+}
+
 /// How the catalog presents the models: the panel's sections in display
-/// order, each model's section, and its New/Popular model badges. The server
-/// owns all three, so a model deployed without an app release lists where
-/// its release put it.
+/// order, each model's section, and its Experimental/New/Popular model badges.
+/// The server owns all three, so a model deployed without an app release lists
+/// where its release put it.
 #[derive(Clone, Debug, Default)]
 pub(super) struct ModelSections {
     groups: Vec<maple_sdk::CatalogGroup>,
     group_of: HashMap<String, String>,
+    experimental: HashSet<String>,
     popular: HashSet<String>,
     new: HashSet<String>,
 }
 
+/// The badge string the catalog marks an experimental model with.
+const EXPERIMENTAL_BADGE: &str = "Experimental";
 /// The badge string the catalog marks a popular model with.
 const POPULAR_BADGE: &str = "Popular";
 /// The badge string the catalog marks a newly launched model with.
@@ -2493,6 +2682,12 @@ impl ModelSections {
                 .data
                 .iter()
                 .filter_map(|model| Some((model.id.clone(), model.group.clone()?)))
+                .collect(),
+            experimental: catalog
+                .data
+                .iter()
+                .filter(|model| model.badges.iter().any(|badge| badge == EXPERIMENTAL_BADGE))
+                .map(|model| model.id.clone())
                 .collect(),
             new: catalog
                 .data
@@ -2509,12 +2704,28 @@ impl ModelSections {
         }
     }
 
+    pub(super) fn is_experimental(&self, model: &str) -> bool {
+        self.experimental.contains(model)
+    }
+
     pub(super) fn is_popular(&self, model: &str) -> bool {
         self.popular.contains(model)
     }
 
     pub(super) fn is_new(&self, model: &str) -> bool {
         self.new.contains(model)
+    }
+
+    pub(super) fn badge(&self, model: &str) -> Option<ModelBadge> {
+        if self.is_experimental(model) {
+            Some(ModelBadge::Experimental)
+        } else if self.is_new(model) {
+            Some(ModelBadge::New)
+        } else if self.is_popular(model) {
+            Some(ModelBadge::Popular)
+        } else {
+            None
+        }
     }
 
     /// `models` in their sections: the catalog's groups in its order, each
