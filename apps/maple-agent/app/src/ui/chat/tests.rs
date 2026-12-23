@@ -18094,7 +18094,7 @@ mod state_tests {
         /// catalog that serves no groups names none.
         #[test]
         fn models_list_in_the_catalogs_groups() {
-            use crate::ui::chat::composer::ModelSections;
+            use crate::ui::chat::composer::{ModelBadge, ModelSections};
             let catalog: maple_sdk::ModelCatalogResponse =
                 serde_json::from_value(serde_json::json!({
                     "object": "list",
@@ -18107,6 +18107,8 @@ mod state_tests {
                     ],
                     "data": [
                         {"id": "flash", "group": "fast", "badges": ["New"]},
+                        {"id": "fast-exp", "group": "fast", "badges": ["Experimental"]},
+                        {"id": "exp-new", "group": "fast", "badges": ["New", "Experimental"]},
                         {"id": "gemma", "group": "fast"},
                         {"id": "ungrouped"},
                         {"id": "kimi", "group": "capable"},
@@ -18130,23 +18132,81 @@ mod state_tests {
                     (Some("Most capable".to_string()), vec!["kimi", "glm"]),
                     (Some("Uncensored".to_string()), vec!["uncensored"]),
                     (Some("Private preview".to_string()), vec!["preview"]),
-                    (Some("Fast & cheap".to_string()), vec!["flash", "gemma"]),
+                    (
+                        Some("Fast & cheap".to_string()),
+                        vec!["flash", "fast-exp", "exp-new", "gemma"]
+                    ),
                     (
                         Some("More models".to_string()),
                         vec!["ungrouped", "unlisted-group"]
                     ),
                 ]
             );
+            assert!(sections.is_experimental("fast-exp"));
+            assert!(sections.is_experimental("exp-new"));
+            assert!(!sections.is_experimental("flash"));
+            assert!(!sections.is_experimental("uncensored"));
             assert!(sections.is_new("flash"));
+            assert!(sections.is_new("exp-new"));
+            assert!(!sections.is_new("fast-exp"));
             assert!(!sections.is_new("uncensored"));
             assert!(!sections.is_new("glm"));
             assert!(sections.is_popular("uncensored"));
             assert!(!sections.is_popular("glm"));
+            assert_eq!(sections.badge("fast-exp"), Some(ModelBadge::Experimental));
+            assert_eq!(sections.badge("exp-new"), Some(ModelBadge::Experimental));
+            assert_eq!(sections.badge("flash"), Some(ModelBadge::New));
+            assert_eq!(sections.badge("uncensored"), Some(ModelBadge::Popular));
+            assert_eq!(sections.badge("glm"), None);
 
             let ungrouped = vec!["model-a".to_string(), "model-b".to_string()];
             assert_eq!(
                 ModelSections::default().group(&ungrouped),
                 vec![(None, vec!["model-a", "model-b"])]
+            );
+        }
+
+        /// Models carrying the catalog `Experimental` badge show that badge in
+        /// the model picker alongside `New` and `Popular` models.
+        #[gpui::test]
+        fn model_menu_renders_experimental_badge_from_catalog(cx: &mut TestAppContext) {
+            use crate::ui::chat::composer::ModelSections;
+            let catalog: maple_sdk::ModelCatalogResponse =
+                serde_json::from_value(serde_json::json!({
+                    "object": "list",
+                    "groups": [{"id": "capable", "label": "Most capable"}],
+                    "data": [
+                        {
+                            "id": "deepseek-v4-1-flash-1214-fast",
+                            "group": "capable",
+                            "badges": ["Experimental"]
+                        },
+                        {
+                            "id": "deepseek-v4-1-flash-1214",
+                            "group": "capable"
+                        },
+                    ],
+                }))
+                .expect("catalog");
+            let sections = ModelSections::from_catalog(&catalog);
+            let (_chat, cx) = chat_window(cx, |this, _| {
+                this.models = vec![
+                    "deepseek-v4-1-flash-1214-fast".to_string(),
+                    "deepseek-v4-1-flash-1214".to_string(),
+                ];
+                this.selected_model = Some("deepseek-v4-1-flash-1214".into());
+                this.model_sections = sections;
+            });
+            press(cx, "model-picker");
+            assert!(
+                cx.debug_bounds("model-badge-experimental-deepseek-v4-1-flash-1214-fast")
+                    .is_some(),
+                "experimental model should render its Experimental badge"
+            );
+            assert!(
+                cx.debug_bounds("model-badge-experimental-deepseek-v4-1-flash-1214")
+                    .is_none(),
+                "unbadged model should not render an Experimental badge"
             );
         }
 

@@ -1540,6 +1540,9 @@ chat-model-group-capable = 최고 성능
 chat-model-group-uncensored = 무검열
 chat-model-group-fast = 빠르고 저렴함
 chat-model-group-more = 기타 모델
+chat-model-experimental = 실험적
+# $model is the model display name; include its catalog badge in the accessible row name.
+chat-model-experimental-row = { $model }, 실험적
 chat-model-new = 신규
 # $model is the model display name; include its catalog badge in the accessible row name.
 chat-model-new-row = { $model }, 신규
