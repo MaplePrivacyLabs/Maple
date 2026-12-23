@@ -19,6 +19,7 @@ pub mod remote_enrollment;
 pub mod response_compaction;
 pub mod responses;
 pub mod schema;
+pub mod signup_checks;
 pub mod token_usage;
 pub mod user_api_keys;
 pub mod user_seed_wrappings;

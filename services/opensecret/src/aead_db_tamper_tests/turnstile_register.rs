@@ -1,17 +1,14 @@
 //! Disposable-database tests for `/register` signup verification and
 //! duplicate-email conflict mapping.
-use super::{build_local_test_app_state, first_active_project};
+use super::{build_local_test_app_state, build_turnstile_test_app_state, first_active_project};
 use crate::{
     db::DBError,
     encrypt::encrypt_with_key,
     models::users::NewUser,
     transport_v2::crypto::SessionId,
-    turnstile::{
-        test_support::{local_check, SiteverifyStub},
-        TurnstileCheck,
-    },
+    turnstile::test_support::{local_check, SiteverifyStub},
     web::{encryption_middleware::TransportSession, login_routes::router as login_router},
-    AppMode, AppState, AppStateBuilder, Error, ERROR_CODE_HEADER,
+    Error, ERROR_CODE_HEADER,
 };
 use axum::{
     body::Body,
@@ -21,7 +18,6 @@ use password_auth::generate_hash;
 use secp256k1::SecretKey;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tokio::sync::RwLock;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -47,25 +43,6 @@ async fn register_siteverify_stub() -> SiteverifyStub {
         "error-codes": []
     }))
     .await
-}
-
-async fn build_turnstile_test_app_state(
-    database_url: String,
-    turnstile: TurnstileCheck,
-) -> AppState {
-    let db = crate::db::setup_test_db(database_url);
-    AppStateBuilder::default()
-        .app_mode(AppMode::Local)
-        .db(db)
-        .enclave_key(vec![42u8; 32])
-        .aws_credential_manager(Arc::new(RwLock::new(None)))
-        .openai_api_base("http://localhost:9".to_string())
-        .tinfoil_api_base("http://localhost:9".to_string())
-        .jwt_secret(vec![24u8; 32])
-        .turnstile(turnstile)
-        .build()
-        .await
-        .expect("local test app state should build")
 }
 
 #[tokio::test]

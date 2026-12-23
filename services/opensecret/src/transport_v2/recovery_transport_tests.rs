@@ -114,6 +114,7 @@ async fn db_recovery_flow_completes_only_through_the_gateway() {
             password: password.to_string(),
             client_id: project.client_id,
             turnstile_token: None,
+            turnstile_client_status: None,
         })
         .await
         .unwrap();

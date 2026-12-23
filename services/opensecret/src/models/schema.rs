@@ -468,6 +468,13 @@ diesel::table! {
 }
 
 diesel::table! {
+    signup_checks (user_id) {
+        user_id -> Uuid,
+        outcome -> Text,
+    }
+}
+
+diesel::table! {
     token_usage (id) {
         id -> Int8,
         user_id -> Uuid,
@@ -700,6 +707,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     reasoning_items,
     remote_enrollment_records,
     responses,
+    signup_checks,
     token_usage,
     tool_calls,
     tool_outputs,

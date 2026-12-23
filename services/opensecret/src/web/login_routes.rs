@@ -137,6 +137,8 @@ pub struct RegisterCredentials {
     pub client_id: Uuid,
     #[serde(default)]
     pub turnstile_token: Option<String>,
+    #[serde(default)]
+    pub turnstile_client_status: Option<String>,
 }
 
 impl std::fmt::Debug for RegisterCredentials {
@@ -147,6 +149,11 @@ impl std::fmt::Debug for RegisterCredentials {
             .field("password", &"[redacted]")
             .field("client_id", &self.client_id)
             .field("turnstile_token", &"[redacted]")
+            .field(
+                "turnstile_client_status",
+                &crate::turnstile::ClientStatus::normalize(self.turnstile_client_status.as_deref())
+                    .map(crate::turnstile::ClientStatus::as_str),
+            )
             .finish()
     }
 }
@@ -579,16 +586,23 @@ pub async fn register(
             ))?;
     }
 
+    let client_app = ClientApp::from_headers(&headers);
+    let check_context = crate::turnstile::TurnstileCheckContext::new(
+        creds.turnstile_client_status.as_deref(),
+        client_app,
+    );
     let route = if creds.email.is_some() {
         "register_email"
     } else {
         "register_guest"
     };
-    data.turnstile
+    let signup_outcome = data
+        .turnstile
         .verify_and_enforce(
             route,
             creds.turnstile_token.as_deref(),
             crate::turnstile::ACTION_REGISTER,
+            check_context,
         )
         .await?;
 
@@ -607,11 +621,13 @@ pub async fn register(
         }
     };
 
+    crate::turnstile::save_signup_check_best_effort(data.db.as_ref(), user.uuid, signup_outcome);
+
     // Handle new user registration
     handle_new_user_registration(&data, &user, true).await?;
 
     // After registration, proceed with login
-    let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
+    let client_app = client_app.map(|app| app.as_str().to_owned());
     let login_result = login_internal(
         data.clone(),
         Credentials {
@@ -1230,29 +1246,46 @@ mod tests {
     }
 
     #[test]
-    fn register_credentials_deserialize_with_and_without_turnstile_token_and_redact_debug() {
+    fn register_credentials_deserialize_with_and_without_turnstile_fields_and_redact_debug() {
         let client_id = Uuid::new_v4();
-        let without_token: RegisterCredentials = serde_json::from_value(json!({
+        let without_turnstile: RegisterCredentials = serde_json::from_value(json!({
             "email": "user@example.com",
             "password": "super-secret-password",
             "client_id": client_id,
         }))
-        .expect("RegisterCredentials without turnstile_token should deserialize");
-        assert!(without_token.turnstile_token.is_none());
+        .expect("RegisterCredentials without turnstile fields should deserialize");
+        assert!(without_turnstile.turnstile_token.is_none());
+        assert!(without_turnstile.turnstile_client_status.is_none());
 
         let token = "turnstile-one-time-token-98765";
-        let with_token: RegisterCredentials = serde_json::from_value(json!({
+        let with_turnstile: RegisterCredentials = serde_json::from_value(json!({
             "email": "user@example.com",
             "password": "super-secret-password",
             "client_id": client_id,
             "turnstile_token": token,
+            "turnstile_client_status": "ok",
         }))
-        .expect("RegisterCredentials with turnstile_token should deserialize");
-        assert_eq!(with_token.turnstile_token.as_deref(), Some(token));
+        .expect("RegisterCredentials with turnstile fields should deserialize");
+        assert_eq!(with_turnstile.turnstile_token.as_deref(), Some(token));
+        assert_eq!(
+            with_turnstile.turnstile_client_status.as_deref(),
+            Some("ok")
+        );
 
-        let debug = format!("{with_token:?}");
+        let with_unknown_status: RegisterCredentials = serde_json::from_value(json!({
+            "email": "user@example.com",
+            "password": "super-secret-password",
+            "client_id": client_id,
+            "turnstile_token": token,
+            "turnstile_client_status": "raw-unexpected-status-value",
+        }))
+        .expect("RegisterCredentials with unrecognized status should deserialize");
+
+        let debug = format!("{with_unknown_status:?}");
         assert!(!debug.contains(token));
         assert!(!debug.contains("super-secret-password"));
+        assert!(!debug.contains("raw-unexpected-status-value"));
         assert!(debug.contains("[redacted]"));
+        assert!(debug.contains("other"));
     }
 }
