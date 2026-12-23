@@ -476,11 +476,9 @@ impl ChatScreen {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(theme::RADIUS_LG)
-            .when(open, |el| el.bg(gpui::rgb(theme::bg_sidebar_pill())))
-            .hover_bg(gpui::rgb(theme::bg_sidebar_pill()))
+            .map(|el| theme::plate(el, theme::RADIUS_LG));
+        let button = chip_surface(button, open)
             .hover(|style| style.cursor_pointer())
-            .active(|style| style.bg(gpui::rgb(theme::bg_sidebar_row_selected())))
             .when(self.attachment_picking, |el| el.opacity(0.5))
             .when(!open, |el| el.tooltip(widgets::tooltip(label, None)))
             .child(icon("plus", px(18.), chip_color(open)));
@@ -561,13 +559,16 @@ impl ChatScreen {
                 if state.levels.len() > 1 && state.levels.last() == Some(&chosen)
         );
         let detail_color = ChipDetail {
-            rest: gpui::rgb(if top {
-                theme::accent_ink_strong()
-            } else {
-                theme::text_muted()
-            })
+            rest: gpui::rgb(chip_ink(
+                if top {
+                    theme::accent_ink_strong()
+                } else {
+                    theme::text_muted()
+                },
+                |face| face.detail,
+            ))
             .into(),
-            pressed: gpui::rgb(theme::text_secondary()).into(),
+            pressed: gpui::rgb(chip_ink(theme::text_secondary(), |face| face.detail)).into(),
         };
         let mut button = chip(
             "model-picker",
@@ -649,6 +650,22 @@ impl ChatScreen {
             // A Send with nothing to send (or waiting on mode change): named, and disabled.
             PrimaryAction::Idle => ("send-message", Some(tr("chat-send"))),
         };
+        // A material may shape the button as a key: its outline, raised
+        // relief and press travel, and a face for its neutral looks.
+        let (shape, key) = theme::send_key();
+        let neutral_face = chip_ink(theme::bg_sidebar_pill(), |face| face.rest);
+        let theme::WornKeys {
+            rest: relief,
+            pressed,
+            travel,
+            ..
+        } = key;
+        // The key stands up only while there is something to send: its
+        // relief fades with the send fill, and only then does a press sink
+        // it.
+        let sending = matches!(action, PrimaryAction::Send | PrimaryAction::Steer);
+        let pressable = controls.primary_target != PrimaryTargetKey::None;
+        let sinks = sending && pressable && !pressed.is_empty();
         // One layer per look; each eases to on or off by itself, so a
         // change of job never shows two glyphs at full strength.
         let neutral = matches!(
@@ -664,33 +681,50 @@ impl ChatScreen {
             .send_launched
             .is_some_and(|at| now.saturating_duration_since(at) < motion::TOGGLE.settle);
         let faces = [
-            primary_layer("composer-primary-neutral", neutral, |on| {
-                fill(on, theme::bg_sidebar_pill()).into_any_element()
+            primary_layer("composer-primary-neutral", neutral, move |on| {
+                fill(on, neutral_face, shape).into_any_element()
             }),
-            primary_layer(
-                "composer-primary-send",
-                matches!(action, PrimaryAction::Send | PrimaryAction::Steer),
-                |on| {
-                    fill(on, theme::send_top())
-                        .bg(gpui::linear_gradient(
-                            180.,
-                            gpui::linear_color_stop(gpui::rgb(theme::send_top()), 0.),
-                            gpui::linear_color_stop(gpui::rgb(theme::send_bottom()), 1.),
-                        ))
-                        .into_any_element()
-                },
-            ),
+            primary_layer("composer-primary-send", sending, move |on| {
+                if on <= 0. {
+                    return fill(0., theme::send_top(), shape).into_any_element();
+                }
+                fill(on, theme::send_top(), shape)
+                    .id("composer-primary-send-face")
+                    .bg(gpui::linear_gradient(
+                        180.,
+                        gpui::linear_color_stop(gpui::rgb(theme::send_top()), 0.),
+                        gpui::linear_color_stop(gpui::rgb(theme::send_bottom()), 1.),
+                    ))
+                    .shadow(relief.clone())
+                    .children(theme::coin())
+                    .when(sinks, |face| {
+                        // GPUI paints inset shadows before children. Keep the
+                        // rim behind the fill, but press the bevel over the coin.
+                        let (inset, outer): (Vec<_>, Vec<_>) =
+                            pressed.iter().cloned().partition(|shadow| shadow.inset);
+                        face.group_active(PRIMARY_GROUP, move |style| style.shadow(outer))
+                            .child(
+                                div()
+                                    .id("composer-primary-send-bevel")
+                                    .absolute()
+                                    .inset_0()
+                                    .map(|layer| send_outline(layer, shape))
+                                    .group_active(PRIMARY_GROUP, move |style| style.shadow(inset)),
+                            )
+                    })
+                    .into_any_element()
+            }),
             primary_layer(
                 "composer-primary-stop",
                 action == PrimaryAction::Stop,
-                |on| fill(on, theme::bg_default_button()).into_any_element(),
+                move |on| fill(on, theme::bg_default_button(), shape).into_any_element(),
             ),
             primary_layer(
                 "composer-primary-recording",
                 action == PrimaryAction::Recording,
-                |on| {
+                move |on| {
                     if on <= 0. {
-                        return fill(0., theme::status_error()).into_any_element();
+                        return fill(0., theme::status_error(), shape).into_any_element();
                     }
                     // Listening breathes, so the button says it is live.
                     motion::ticker(
@@ -700,6 +734,7 @@ impl ChatScreen {
                             fill(
                                 on * motion::pulse(phase, 0., 0.78, 1.),
                                 theme::status_error(),
+                                shape,
                             )
                             .into_any_element()
                         },
@@ -711,18 +746,17 @@ impl ChatScreen {
         // Hovered and pressed, a shade between the faces and the glyphs,
         // away from the glyph's lightness, so the glyph keeps its contrast:
         // fading the whole button faded the glyph with it.
-        let pressable = controls.primary_target != PrimaryTargetKey::None;
         let (face, ink) = match action {
             PrimaryAction::Send | PrimaryAction::Steer => (theme::send_top(), theme::on_accent()),
             PrimaryAction::Stop => (theme::bg_default_button(), theme::text_on_default_button()),
             PrimaryAction::Recording => (theme::status_error(), theme::on_accent()),
-            _ => (theme::bg_sidebar_pill(), theme::text_primary()),
+            _ => (neutral_face, theme::text_primary()),
         };
         let shade = div()
             .id("composer-primary-shade")
             .absolute()
             .inset_0()
-            .rounded_full()
+            .map(|el| send_outline(el, shape))
             .when(pressable, |el| {
                 el.group_hover(PRIMARY_GROUP, move |style| {
                     style.bg(theme::shade(face, ink, false))
@@ -735,7 +769,10 @@ impl ChatScreen {
             primary_layer(
                 "composer-primary-mic",
                 action == PrimaryAction::Dictate,
-                |on| glyph(on, scaled_icon("mic", theme::text_secondary(), on)),
+                |on| {
+                    let ink = chip_ink(theme::text_secondary(), |face| face.label);
+                    glyph(on, scaled_icon("mic", ink, on))
+                },
             ),
             primary_layer(
                 "composer-primary-arrow",
@@ -751,7 +788,10 @@ impl ChatScreen {
             primary_layer(
                 "composer-primary-idle",
                 action == PrimaryAction::Idle,
-                |on| glyph(on, scaled_icon("arrow-up", theme::text_muted(), on)),
+                |on| {
+                    let ink = chip_ink(theme::text_muted(), |face| face.label);
+                    glyph(on, scaled_icon("arrow-up", ink, on))
+                },
             ),
             primary_layer(
                 "composer-primary-stop-square",
@@ -806,7 +846,7 @@ impl ChatScreen {
             .debug_selector(move || selector.to_string())
             .absolute()
             .inset_0()
-            .rounded_full()
+            .map(|el| send_outline(el, shape))
             .when_some(label.clone(), |el, label| {
                 el.role(gpui::Role::Button).aria_label(label)
             })
@@ -841,14 +881,19 @@ impl ChatScreen {
                         }
                     }))
             });
+        let (key_width, key_height) = match shape {
+            theme::SendShape::Round => (px(32.), px(32.)),
+            theme::SendShape::Key { width, height, .. } => (px(width), px(height)),
+        };
         let button = div()
             .id("composer-primary")
             .group(PRIMARY_GROUP)
             .relative()
             .flex_none()
-            .h_8()
-            .w(px(32.) + (queue_pill_width - px(32.)) * queue)
-            .rounded_full()
+            .h(key_height)
+            .w(key_width + (queue_pill_width - key_width) * queue)
+            .map(|el| send_outline(el, shape))
+            .when(sinks, |el| el.active(move |style| style.top(travel)))
             .children(faces)
             .child(shade)
             .children(glyphs)
@@ -887,12 +932,20 @@ impl ChatScreen {
             .debug_selector(|| "record-voice-aside".to_string())
             .absolute()
             .inset_0()
+            // Raised keys position the button relative to its slot so a
+            // press can sink it; the slot's full size keeps it there.
+            .size_full()
             .flex()
             .items_center()
             .justify_center()
-            .rounded(theme::RADIUS_LG)
-            .opacity(eased);
-        let glyph = icon("mic", px(16.), theme::text_muted());
+            .map(|el| theme::plate(el, theme::RADIUS_LG))
+            .opacity(eased)
+            .map(|el| chip_surface(el, false));
+        let glyph = icon(
+            "mic",
+            px(16.),
+            chip_ink(theme::text_muted(), |face| face.label),
+        );
         let button = if shown {
             frame
                 .role(gpui::Role::Button)
@@ -901,9 +954,7 @@ impl ChatScreen {
                 // It has no fill at rest; the ring's own would cover the glyph.
                 .focus_visible(widgets::focus_ring_on(gpui::rgb(theme::bg_sidebar_pill())))
                 .on_key_down(ChatScreen::sidebar_button_key_down)
-                .hover_bg(gpui::rgb(theme::bg_sidebar_pill()))
                 .hover(|style| style.cursor_pointer())
-                .active(|style| style.bg(gpui::rgb(theme::bg_sidebar_row_selected())))
                 .tooltip(widgets::tooltip(tr("chat-dictate"), None))
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.toggle_recording(cx);
@@ -912,7 +963,7 @@ impl ChatScreen {
                 .into_any_element()
         } else {
             // Folding away: drawn, but no longer a control.
-            frame.child(glyph).into_any_element()
+            frame.highlighted(false).child(glyph).into_any_element()
         };
         vim_mark(
             div()
@@ -1396,15 +1447,10 @@ impl ChatScreen {
             // bubble, the answer is plain text on the left.
             body = body.child(
                 div().flex().flex_col().items_end().mt_1().child(
-                    div()
+                    super::transcript::user_bubble(div())
                         .max_w(gpui::relative(0.75))
                         .px_3()
                         .py_1p5()
-                        .rounded(theme::RADIUS_MD)
-                        .bg(gpui::rgb(theme::bg_user_bubble()))
-                        .border_1()
-                        .border_color(gpui::rgb(theme::user_bubble_border()))
-                        .text_color(gpui::rgb(theme::text_primary()))
                         .child(turn.question.clone()),
                 ),
             );
@@ -1607,12 +1653,14 @@ impl ChatScreen {
         // The row takes the room left beside Send and wraps onto a second
         // line when the chips do not fit, rather than letting a chip shrink
         // under its neighbours. Only a chip alone on its line still gives
-        // way, the model chip's name first.
+        // way, the model chip's name first. Raised keys need air between
+        // their rings, eased in with the material.
+        let keys = theme::chips_raised();
         let row = div()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_1()
+            .gap(px(4.) + px(2.) * keys)
             .flex_auto()
             .min_w_0()
             .children(controls);
@@ -1902,8 +1950,12 @@ impl ChatScreen {
             .relative()
             .debug_selector(|| "composer-box".to_string())
             .when(fills, |container| container.flex_1().min_h_0())
-            .rounded(theme::RADIUS_XL)
+            .map(|container| theme::plate(container, theme::RADIUS_XL))
             .bg(gpui::rgb(theme::bg_input()))
+            // A plated composer's relief is its frame's (`composer_shadow`).
+            .when(theme::plated() <= 0., |container| {
+                container.shadow(theme::relief(theme::Part::Composer))
+            })
             .border_1()
             .border_color(if disabled {
                 border
@@ -2337,12 +2389,18 @@ fn project_chip(
 }
 
 fn chip_color(active: bool) -> u32 {
-    if active {
-        theme::text_primary()
-    } else {
-        theme::text_secondary()
-    }
+    chip_ink(
+        if active {
+            theme::text_primary()
+        } else {
+            theme::text_secondary()
+        },
+        |face| face.label,
+    )
 }
+
+/// The send button's group: a press anywhere on it sinks the key's face.
+const PRIMARY_GROUP: &str = "composer-primary";
 
 /// One look of the round button, easing on or off by itself.
 fn primary_layer(
@@ -2353,12 +2411,12 @@ fn primary_layer(
     motion::animated(id, if on { 1. } else { 0. }, motion::TOGGLE, build)
 }
 
-/// The round button's fill at `on` strength.
-fn fill(on: f32, color: u32) -> Div {
+/// The round button's fill at `on` strength, in its `shape`.
+fn fill(on: f32, color: u32, shape: theme::SendShape) -> Div {
     div()
         .absolute()
         .inset_0()
-        .rounded_full()
+        .map(|fill| send_outline(fill, shape))
         .bg(gpui::rgb(color))
         .opacity(on)
 }
@@ -2428,9 +2486,6 @@ fn expand_glyphs(expanded: bool, shown: f32) -> Div {
     )
 }
 
-/// The round button's group, which its hover and press shade answers.
-const PRIMARY_GROUP: &str = "composer-primary";
-
 /// The accent bar application Vim draws under the control it has
 /// selected, as on sidebar and transcript rows: along the bottom, without
 /// changing the row's layout.
@@ -2449,24 +2504,35 @@ pub(super) fn vim_mark(element: Div, selected: bool) -> Div {
     })
 }
 
-/// The lift under the composer's frame, which floats on the page.
+/// The lift under the composer's frame, which floats on the page. A
+/// material that cuts the composer as a plate raises frame and box as one
+/// plate: its relief takes over from the lift here and the box casts none,
+/// so the composer has one shadow.
 pub(super) fn composer_shadow() -> Vec<gpui::BoxShadow> {
+    let plated = theme::plated();
+    let lift = 1. - plated;
     let shadow = |alpha: f32, y: f32, blur: f32| gpui::BoxShadow {
         color: if theme::is_light() {
-            gpui::hsla(0., 0., 0.09, alpha)
+            gpui::hsla(0., 0., 0.09, alpha * lift)
         } else {
-            gpui::hsla(0., 0., 0., alpha)
+            gpui::hsla(0., 0., 0., alpha * lift)
         },
         offset: gpui::point(px(0.), px(y)),
         blur_radius: px(blur),
         spread_radius: px(0.),
         inset: false,
     };
-    if theme::is_light() {
+    let mut shadows = if lift <= 0. {
+        Vec::new()
+    } else if theme::is_light() {
         vec![shadow(0.05, 1., 2.), shadow(0.05, 6., 18.)]
     } else {
         vec![shadow(0.22, 6., 18.)]
+    };
+    if plated > 0. {
+        shadows.extend(theme::relief(theme::Part::Composer));
     }
+    shadows
 }
 
 /// What every chip shares: the button, its accessible name, its states and
@@ -2478,7 +2544,7 @@ fn chip_frame(
     active: bool,
 ) -> crate::ui::motion::HoverBackground {
     let color = chip_color(active);
-    div()
+    let control = div()
         .id(id)
         // A group of its own, so what it holds can answer its press.
         .group(id)
@@ -2491,15 +2557,66 @@ fn chip_frame(
         .gap_1()
         .px_2()
         // Concentric with the composer box: 24px radius minus the 8px inset.
-        .rounded(theme::RADIUS_LG)
+        .map(|el| theme::plate(el, theme::RADIUS_LG))
         .text_xs()
         .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(gpui::rgb(color))
-        .when(active, |el| el.bg(gpui::rgb(theme::bg_sidebar_pill())))
-        .hover_bg(gpui::rgb(theme::bg_sidebar_pill()))
+        .text_color(gpui::rgb(color));
+    chip_surface(control, active)
         .hover(|style| style.cursor_pointer())
-        .active(|style| style.bg(gpui::rgb(theme::bg_sidebar_row_selected())))
         .children(leading.map(|name| icon(name, px(16.), color)))
+}
+
+/// A composer control's fill, hover and press. Flat by default: no fill
+/// until hovered or open. A material that raises the composer's controls
+/// makes each a key: always faced (fading in with the material), sunk by
+/// a press, in the key's own face colors where it has them.
+fn chip_surface(control: gpui::Stateful<Div>, active: bool) -> crate::ui::motion::HoverBackground {
+    match theme::chip_keys() {
+        Some(keys) => {
+            let face = |base: u32, pick: fn(&theme::Face) -> u32| keys.tint(base, pick);
+            let rest = face(theme::bg_sidebar_pill(), |face| face.rest);
+            let hover = face(theme::bg_sidebar_row_selected(), |face| face.hover);
+            let pressed_fill = face(theme::bg_sidebar_row_selected(), |face| face.pressed);
+            let mut resting: gpui::Hsla = gpui::rgb(if active { hover } else { rest }).into();
+            if !active {
+                resting.a *= keys.amount;
+            }
+            let theme::WornKeys {
+                rest: relief,
+                pressed,
+                travel,
+                ..
+            } = keys;
+            control
+                .relative()
+                .bg(resting)
+                .shadow(relief)
+                .active(move |style| {
+                    style
+                        .bg(gpui::rgb(pressed_fill))
+                        .top(travel)
+                        .shadow(pressed.clone())
+                })
+                .hover_bg(gpui::rgb(hover))
+        }
+        None => control
+            .when(active, |el| el.bg(gpui::rgb(theme::bg_sidebar_pill())))
+            .active(|style| style.bg(gpui::rgb(theme::bg_sidebar_row_selected())))
+            .hover_bg(gpui::rgb(theme::bg_sidebar_pill())),
+    }
+}
+
+/// `base`, a composer control's label color, or the worn key face's own.
+fn chip_ink(base: u32, pick: fn(&theme::Face) -> u32) -> u32 {
+    theme::chip_tint(base, pick)
+}
+
+/// The send button's outline: round, or the worn material's key.
+fn send_outline<E: Styled>(element: E, shape: theme::SendShape) -> E {
+    match shape {
+        theme::SendShape::Round => element.rounded_full(),
+        theme::SendShape::Key { radius, .. } => theme::plate(element, px(radius)),
+    }
 }
 
 /// A catalog badge on a model row: coral on dark, grey on light (see

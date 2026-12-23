@@ -2073,7 +2073,7 @@ impl Render for SettingsScreen {
             .flex()
             .flex_row()
             .bg(gpui::rgb(theme::bg_app()))
-            .child(self.render_sidebar(cx))
+            .child(self.render_sidebar(window, cx))
             .child(
                 div()
                     .flex_1()
@@ -2156,11 +2156,13 @@ impl SettingsScreen {
             } else {
                 theme::text_secondary()
             }))
-            .bg(gpui::rgb(if selected {
-                theme::bg_elevated()
-            } else {
-                theme::bg_sidebar()
-            }))
+            .when(selected || !theme::sheet_worn(), |row| {
+                row.bg(gpui::rgb(if selected {
+                    theme::bg_elevated()
+                } else {
+                    theme::bg_sidebar()
+                }))
+            })
             .when(application_selected, |row| {
                 row.border_l_2()
                     .border_color(gpui::rgb(theme::accent_ink()))
@@ -2201,7 +2203,7 @@ impl SettingsScreen {
     /// where the task screen's toolbar starts and the screen's title where
     /// its wordmark sits: beside traffic lights Back joins them in the
     /// title bar; without them it leads the title's row.
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn render_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let back_in_title_bar = crate::ui::titlebar::TRANSPARENT_TITLEBAR;
         let back = self.render_back(cx);
         let (row_back, bar_back) = if back_in_title_bar {
@@ -2218,6 +2220,11 @@ impl SettingsScreen {
             .flex()
             .flex_col()
             .bg(gpui::rgb(theme::bg_sidebar()))
+            // The worn material's metal, under everything in the sidebar.
+            .children(theme::sheet(
+                px(0.),
+                crate::ui::titlebar::page_height(window, cx),
+            ))
             .child(crate::ui::titlebar::drag_region(
                 div()
                     .id("settings-sidebar-top-row")
@@ -2284,7 +2291,9 @@ impl SettingsScreen {
             .flex_col()
             .gap_1()
             .p_3()
-            .bg(gpui::rgb(theme::bg_sidebar()))
+            .when(!theme::sheet_worn(), |nav| {
+                nav.bg(gpui::rgb(theme::bg_sidebar()))
+            })
             .child(
                 widgets::input_frame()
                     .mb_2()

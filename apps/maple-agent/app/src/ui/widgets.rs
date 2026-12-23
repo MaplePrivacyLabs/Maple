@@ -60,6 +60,29 @@ fn press_depth(style: StyleRefinement) -> StyleRefinement {
     ])
 }
 
+/// A filled pill as the worn material's key, if it raises them: its relief
+/// at rest, and a press that sinks it, in place of [`press_depth`].
+/// `pressed_fill` is the pressed color either way.
+fn pill_surface(pill: Stateful<Div>, pressed_fill: u32) -> Stateful<Div> {
+    match theme::pill_keys() {
+        Some(keys) => {
+            let theme::WornKeys {
+                rest,
+                pressed,
+                travel,
+                ..
+            } = keys;
+            pill.relative().shadow(rest).active(move |style| {
+                style
+                    .bg(gpui::rgb(pressed_fill))
+                    .top(travel)
+                    .shadow(pressed.clone())
+            })
+        }
+        None => pill.active(move |style| press_depth(style.bg(gpui::rgb(pressed_fill)))),
+    }
+}
+
 /// Floating panel behind a context menu or dropdown: an elevated surface
 /// with a border and a shadow, stacked as a column. It blocks the pointer
 /// from what lies beneath it.
@@ -96,7 +119,7 @@ fn pill(id: impl Into<ElementId>) -> Stateful<Div> {
         .gap_1p5()
         .px(theme::SPACE_MD)
         .py_2()
-        .rounded_full()
+        .map(theme::plate_pill)
         .text_sm()
         .font_weight(gpui::FontWeight::MEDIUM)
         .focus_visible(focus_ring)
@@ -117,39 +140,39 @@ pub fn navigate_mark(color: u32) -> gpui::Svg {
 
 /// Accessible default/primary action button: high-contrast neutral inverted pill.
 pub fn default_button(id: impl Into<ElementId>) -> HoverBackground {
-    pill(id)
-        .bg(gpui::rgb(theme::bg_default_button()))
-        .text_color(gpui::rgb(theme::text_on_default_button()))
-        .hover(|style| style.cursor_pointer())
-        .active(|style| press_depth(style.bg(gpui::rgb(theme::bg_default_button_active()))))
-        .hover_bg(gpui::rgb(theme::bg_default_button_hover()))
+    pill_surface(
+        pill(id)
+            .bg(gpui::rgb(theme::bg_default_button()))
+            .text_color(gpui::rgb(theme::text_on_default_button()))
+            .hover(|style| style.cursor_pointer()),
+        theme::bg_default_button_active(),
+    )
+    .hover_bg(gpui::rgb(theme::bg_default_button_hover()))
 }
 
 /// Legacy accent-filled action button; new and Settings surfaces use
 /// [`default_button`] for WCAG contrast until legacy callers migrate globally.
 pub fn primary_button(id: impl Into<ElementId>) -> HoverBackground {
-    pill(id)
-        .bg(gpui::rgb(theme::accent_fill()))
-        .text_color(gpui::rgb(theme::on_accent()))
-        .hover(|style| style.cursor_pointer())
-        .active(|style| {
-            press_depth(style.bg(gpui::rgb(theme::shaded(
-                theme::accent_fill(),
-                theme::on_accent(),
-                true,
-            ))))
-        })
-        .hover_bg(gpui::rgb(theme::accent_fill_hover()))
+    pill_surface(
+        pill(id)
+            .bg(gpui::rgb(theme::accent_fill()))
+            .text_color(gpui::rgb(theme::on_accent()))
+            .hover(|style| style.cursor_pointer()),
+        theme::shaded(theme::accent_fill(), theme::on_accent(), true),
+    )
+    .hover_bg(gpui::rgb(theme::accent_fill_hover()))
 }
 /// Neutral pill for the second action beside a [`primary_button`]
 /// (Cancel, Back, alternate sign-in): a pebble fill that darkens on hover.
 pub fn secondary_button(id: impl Into<ElementId>) -> HoverBackground {
-    pill(id)
-        .bg(gpui::rgb(theme::bg_sidebar_pill()))
-        .text_color(gpui::rgb(theme::text_primary()))
-        .hover(|style| style.cursor_pointer())
-        .active(|style| press_depth(style.bg(gpui::rgb(theme::border()))))
-        .hover_bg(gpui::rgb(theme::bg_sidebar_row_selected()))
+    pill_surface(
+        pill(id)
+            .bg(gpui::rgb(theme::bg_sidebar_pill()))
+            .text_color(gpui::rgb(theme::text_primary()))
+            .hover(|style| style.cursor_pointer()),
+        theme::border(),
+    )
+    .hover_bg(gpui::rgb(theme::bg_sidebar_row_selected()))
 }
 
 /// A key named beside the control it works: one fixed height, so a row of
@@ -191,17 +214,20 @@ pub fn ghost_button(id: impl Into<ElementId>) -> HoverBackground {
 }
 
 /// Destructive pill (Remove, Deny): error fill with a contrasting label.
+/// Raised like the other filled pills where the worn material raises its
+/// keys.
 /// Hovered and pressed, the fill shades away from the label, which stays
 /// opaque.
 pub fn danger_button(id: impl Into<ElementId>) -> HoverBackground {
     let (error, label) = (theme::status_error(), theme::on_error());
-    let pressed = gpui::rgb(theme::shaded(error, label, true));
-    pill(id)
-        .bg(gpui::rgb(error))
-        .text_color(gpui::rgb(label))
-        .hover(|style| style.cursor_pointer())
-        .active(move |style| press_depth(style.bg(pressed)))
-        .hover_bg(gpui::rgb(theme::shaded(error, label, false)))
+    pill_surface(
+        pill(id)
+            .bg(gpui::rgb(error))
+            .text_color(gpui::rgb(label))
+            .hover(|style| style.cursor_pointer()),
+        theme::shaded(error, label, true),
+    )
+    .hover_bg(gpui::rgb(theme::shaded(error, label, false)))
 }
 
 /// A destructive action at rest: outlined in the error color, filled only
