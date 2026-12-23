@@ -313,6 +313,22 @@ impl WornInlay {
             ])
     }
 
+    /// Solid fallback tone painted behind the inlay image so text keeps full
+    /// contrast while GPUI decodes the PNG asynchronously (or if decoding fails).
+    fn backing(&self) -> gpui::Div {
+        use gpui::prelude::*;
+        let (dark, light) = self.inlay.tones;
+        let mid = over(light, dark, 0.5);
+        let mut color = gpui::rgb(mid);
+        color.a = self.amount;
+        gpui::div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(color)
+    }
+
     /// The metal, as the first child of the surface it covers: rounded to
     /// `radius`, the surface's own less any border.
     pub fn metal(&self, radius: Pixels) -> gpui::Div {
@@ -322,6 +338,7 @@ impl WornInlay {
             .top_0()
             .left_0()
             .size_full()
+            .child(plate(self.backing(), radius))
             .child(plate(self.image(), radius))
             .child(plate(self.bevel(), radius))
     }
@@ -345,6 +362,7 @@ impl WornInlay {
                     .bottom_0()
                     .right(-inset)
                     .w(width)
+                    .child(plate(self.backing(), radius))
                     .child(plate(self.image(), radius))
                     .child(plate(self.bevel(), radius)),
             )

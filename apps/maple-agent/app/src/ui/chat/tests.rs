@@ -2456,6 +2456,9 @@ mod state_tests {
 
     #[gpui::test]
     fn snow_control_leaves_reconnect_visible_and_respects_reduced_motion(cx: &mut TestAppContext) {
+        // Acquire SETTINGS_IO_LOCK before TestThemeGuard to match desktop tests
+        // and prevent lock-order deadlocks under parallel test execution.
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
         let _theme = theme::TestThemeGuard::acquire();
         let (screen, cx) = chat_window(cx, |this, cx| {
             cx.set_reduce_motion(false);

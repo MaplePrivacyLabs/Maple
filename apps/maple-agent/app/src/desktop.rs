@@ -183,9 +183,24 @@ struct StoreAttention {
     epoch: u64,
 }
 
+struct StartupBootstrap {
+    status: DesktopStoreStatus,
+    settings: crate::settings::AppSettings,
+}
+
+impl StartupBootstrap {
+    fn selection(&self) -> ui::theme::Selection {
+        ui::theme::Selection::read(&self.settings)
+    }
+}
+
 struct MapleApp {
     backend: Arc<AgentBackend>,
     screen: Screen,
+    /// Open-store snapshot prefetched in parallel with GPUI startup so the
+    /// first hydration reuses it instead of repeating `store_status` +
+    /// `get_ui_settings`.
+    prefetched_bootstrap: Option<StartupBootstrap>,
     user_id: Option<String>,
     /// The chat screen is parked while settings is open so Back returns to
     /// it with its state intact.
@@ -808,6 +823,7 @@ impl MapleApp {
     /// screen; `None` keeps it.
     fn clear_store_ui(&mut self, look: Option<ui::theme::Preference>, cx: &mut Context<Self>) {
         self.store_load_epoch = self.store_load_epoch.wrapping_add(1);
+        self.prefetched_bootstrap = None;
         self.password_settings_refresh_pending = false;
         self.store_ready = false;
         self.updater.set_auto_download(false);
@@ -901,6 +917,21 @@ impl MapleApp {
         self.store_load_epoch = self.store_load_epoch.wrapping_add(1);
         let epoch = self.store_load_epoch;
         self.screen = Screen::Restoring;
+        if let Some(boot) = self.prefetched_bootstrap.take()
+            && boot.status.state == maple_agent::store::StoreState::Open
+            && self.backend.store_state() == maple_agent::store::StoreState::Open
+        {
+            // Defer one tick so `apply_open_store_snapshot` never re-enters an
+            // already-borrowed window during `show_store_state`.
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.apply_open_store_snapshot(epoch, boot.settings, boot.status, cx);
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
         let backend = self.backend.clone();
         let load = backend.clone().spawn(async move {
             let (settings, status) = tokio::join!(
@@ -912,96 +943,7 @@ impl MapleApp {
         cx.spawn(async move |this, cx| match load.await {
             Ok(Ok((settings, status))) => {
                 let _ = this.update(cx, |this, cx| {
-                    if this.store_load_epoch != epoch
-                        || status.state != maple_agent::store::StoreState::Open
-                        || this.backend.store_state() != maple_agent::store::StoreState::Open
-                    {
-                        return;
-                    }
-                    if this.store_id.is_some() && this.store_id != status.store_id {
-                        crate::settings::discard_decrypted_cache();
-                        ui::spell::clear_user_words();
-                        ui::i18n::clear_saved_preference();
-                    }
-                    this.store_id = status.store_id.clone();
-                    this.apply_store_completion_notice(&status, cx);
-                    crate::settings::attach_backend(this.backend.clone(), settings);
-                    this.settings = crate::settings::load_settings();
-                    this.store_ready = true;
-                    let updater = this.updater.clone();
-                    let automatic = this.settings.automatic_update_downloads;
-                    updater.set_auto_download(automatic);
-                    // Retain the previous app until current Open-store bootstrap
-                    // succeeds; never use provisional download preferences.
-                    drop(this.backend.spawn(async move {
-                        updater.run().await;
-                    }));
-                    if std::mem::replace(&mut this.restore_window_geometry, false)
-                        && let Some(saved) = this
-                            .settings
-                            .window
-                            .clone()
-                            .map(crate::settings::WindowState::clamped)
-                    {
-                        let root_id = cx.entity().entity_id();
-                        for handle in cx.windows() {
-                            let _ = handle.update(cx, |_, window, cx| {
-                                if window
-                                    .root::<MapleApp>()
-                                    .flatten()
-                                    .is_some_and(|root| root.entity_id() == root_id)
-                                {
-                                    #[cfg(target_os = "macos")]
-                                    let placed = native_window::place(window, cx, &saved);
-                                    #[cfg(not(target_os = "macos"))]
-                                    let placed = {
-                                        let _ = cx;
-                                        false
-                                    };
-                                    if !placed {
-                                        window.resize(size(px(saved.width), px(saved.height)));
-                                    }
-                                    if saved.maximized && !window.is_maximized() {
-                                        window.zoom_window();
-                                    }
-                                }
-                            });
-                        }
-                    }
-                    this.set_store_resident(status.keeps_resident(), cx);
-                    ui::i18n::initialize_saved_preference(this.settings.locale.as_deref());
-                    ui::theme::apply_preference(ui::theme::Selection::read(&this.settings), cx);
-                    ui::typography::apply(
-                        ui::typography::ChatFontFamily::parse(&this.settings.chat_font_family),
-                        this.settings.chat_font_size,
-                    );
-                    cx.set_reduce_motion(this.settings.reduce_motion);
-                    if let Err(error) = this
-                        .shortcuts
-                        .replace(&this.settings.shortcut_overrides, cx)
-                    {
-                        log::warn!("Could not load stored shortcuts: {error}");
-                    }
-                    match this.backend.saved_user_id() {
-                        Some(user) => {
-                            this.open_chat(user, cx);
-                            let restore = this.backend.restore_in_background();
-                            cx.spawn(async move |this, cx| {
-                                if restore.await.ok()
-                                    == Some(crate::backend::RestoreOutcome::Rejected)
-                                {
-                                    let _ = this.update(cx, |this, cx| {
-                                        if this.store_load_epoch == epoch {
-                                            this.show_login(cx);
-                                        }
-                                    });
-                                }
-                            })
-                            .detach();
-                        }
-                        None => this.show_login(cx),
-                    }
-                    this.load_dictionary(epoch, cx);
+                    this.apply_open_store_snapshot(epoch, settings, status, cx);
                 });
             }
             result => {
@@ -1020,6 +962,106 @@ impl MapleApp {
         })
         .detach();
         cx.notify();
+    }
+
+    fn apply_open_store_snapshot(
+        &mut self,
+        epoch: u64,
+        settings: crate::settings::AppSettings,
+        status: DesktopStoreStatus,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store_load_epoch != epoch
+            || status.state != maple_agent::store::StoreState::Open
+            || self.backend.store_state() != maple_agent::store::StoreState::Open
+        {
+            return;
+        }
+        if self.store_id.is_some() && self.store_id != status.store_id {
+            crate::settings::discard_decrypted_cache();
+            ui::spell::clear_user_words();
+            ui::i18n::clear_saved_preference();
+        }
+        self.store_id = status.store_id.clone();
+        self.apply_store_completion_notice(&status, cx);
+        crate::settings::attach_backend(self.backend.clone(), settings);
+        self.settings = crate::settings::load_settings();
+        self.store_ready = true;
+        let updater = self.updater.clone();
+        let automatic = self.settings.automatic_update_downloads;
+        updater.set_auto_download(automatic);
+        // Retain the previous app until current Open-store bootstrap
+        // succeeds; never use provisional download preferences.
+        drop(self.backend.spawn(async move {
+            updater.run().await;
+        }));
+        if std::mem::replace(&mut self.restore_window_geometry, false)
+            && let Some(saved) = self
+                .settings
+                .window
+                .clone()
+                .map(crate::settings::WindowState::clamped)
+        {
+            let root_id = cx.entity().entity_id();
+            for handle in cx.windows() {
+                let _ = handle.update(cx, |_, window, cx| {
+                    if window
+                        .root::<MapleApp>()
+                        .flatten()
+                        .is_some_and(|root| root.entity_id() == root_id)
+                    {
+                        #[cfg(target_os = "macos")]
+                        let placed = native_window::place(window, cx, &saved);
+                        #[cfg(not(target_os = "macos"))]
+                        let placed = {
+                            let _ = cx;
+                            false
+                        };
+                        if !placed {
+                            window.resize(size(px(saved.width), px(saved.height)));
+                        }
+                        if saved.maximized && !window.is_maximized() {
+                            window.zoom_window();
+                        }
+                    }
+                });
+            }
+        }
+        self.set_store_resident(status.keeps_resident(), cx);
+        ui::i18n::initialize_saved_preference(self.settings.locale.as_deref());
+        let selection = ui::theme::Selection::read(&self.settings);
+        if selection != ui::theme::current_selection() {
+            ui::theme::apply_preference(selection, cx);
+        }
+        ui::typography::apply(
+            ui::typography::ChatFontFamily::parse(&self.settings.chat_font_family),
+            self.settings.chat_font_size,
+        );
+        cx.set_reduce_motion(self.settings.reduce_motion);
+        if let Err(error) = self
+            .shortcuts
+            .replace(&self.settings.shortcut_overrides, cx)
+        {
+            log::warn!("Could not load stored shortcuts: {error}");
+        }
+        match self.backend.saved_user_id() {
+            Some(user) => {
+                self.open_chat(user, cx);
+                let restore = self.backend.restore_in_background();
+                cx.spawn(async move |this, cx| {
+                    if restore.await.ok() == Some(crate::backend::RestoreOutcome::Rejected) {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.store_load_epoch == epoch {
+                                this.show_login(cx);
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+            None => self.show_login(cx),
+        }
+        self.load_dictionary(epoch, cx);
     }
 
     fn load_dictionary(&self, epoch: u64, cx: &mut Context<Self>) {
@@ -2325,6 +2367,13 @@ impl MapleApp {
                     return;
                 }
                 let year = chrono::Local::now().year();
+                // Sync theme slots from the live settings cache in case
+                // Settings was left via notification or sign-out without
+                // closing through `close_settings`.
+                let live = crate::settings::load_settings();
+                app.settings.theme = live.theme;
+                app.settings.light_theme = live.light_theme;
+                app.settings.dark_theme = live.dark_theme;
                 let selection = response.apply(year, &mut app.settings);
                 crate::settings::update_settings_in_background(move |settings| {
                     settings.holiday_notice_year = Some(year);
@@ -2445,7 +2494,10 @@ impl MapleApp {
         // edits are forwarded separately and must not be replaced by that copy.
         updated.remote_sidebars = self.settings.remote_sidebars.clone();
         self.settings = updated;
-        ui::theme::apply_preference(ui::theme::Selection::read(&self.settings), cx);
+        let next_theme = ui::theme::Selection::read(&self.settings);
+        if next_theme != ui::theme::current_selection() {
+            ui::theme::apply_preference(next_theme, cx);
+        }
         ui::typography::apply(
             ui::typography::ChatFontFamily::parse(&self.settings.chat_font_family),
             self.settings.chat_font_size,
@@ -4750,6 +4802,9 @@ pub fn run() {
         }
     };
     log::debug!("startup: backend ready at {} ms", crate::startup_elapsed());
+    // Overlap the open-store theme/settings prefetch with GPUI, font, menu and
+    // tray initialization so first-window creation rarely waits on host IPC.
+    let saved_bootstrap = startup_bootstrap(backend.clone());
 
     gpui_platform::application()
         .with_assets(crate::assets::Assets)
@@ -4943,7 +4998,7 @@ pub fn run() {
             let root_backend = backend.clone();
             let root_settings = startup_settings.clone();
             let root_updater = updater.clone();
-            let open_main = move |cx: &mut App| {
+            let open_main = move |cx: &mut App, prefetched_bootstrap: Option<StartupBootstrap>| {
                 cx.open_window(
                     main_window_options(window_placement),
                     move |window, cx| {
@@ -4951,6 +5006,7 @@ pub fn run() {
                         cx.new(move |cx| MapleApp {
                             backend: root_backend,
                             screen: Screen::Restoring,
+                            prefetched_bootstrap,
                             user_id: None,
                             parked_chat: None,
                             local_chat: None,
@@ -5004,14 +5060,14 @@ pub fn run() {
                     },
                 )
             };
-            // The first frame wears the saved theme if it arrives in time.
-            let saved_theme = startup_theme(backend.clone());
+            // The first frame wears the saved theme if the prefetch arrived in
+            // time, and `load_open_store` reuses the same snapshot.
             let store = backend.clone();
             cx.spawn(async move |cx| {
-                let theme = saved_theme.await.ok().flatten();
+                let bootstrap = saved_bootstrap.await.ok().flatten();
                 let store_open =
                     move || store.store_state() == maple_agent::store::StoreState::Open;
-                let open_main = finish_startup(theme, store_open, open_main, cx).await;
+                let open_main = finish_startup(bootstrap, store_open, open_main, cx).await;
                 let window = open_main
                     .await
                     .unwrap_or_else(|error| panic!("{}", main_window_failure(&error)));
@@ -5227,29 +5283,30 @@ fn standard_look() -> ui::theme::Preference {
 const STARTUP_QUIT_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Wears the saved theme if the store is still open, then opens the main
-/// window. A Quit started before then holds the window until it is
-/// cancelled or fails; the store can lock meanwhile, so it is checked again.
+/// window with the validated bootstrap snapshot. A Quit started before then
+/// holds the window until it is cancelled or fails; the store can lock
+/// meanwhile, so it is checked again.
 async fn finish_startup<T>(
-    theme: Option<ui::theme::Selection>,
+    bootstrap: Option<StartupBootstrap>,
     store_open: impl Fn() -> bool,
-    open: impl FnOnce(&mut App) -> T,
+    open: impl FnOnce(&mut App, Option<StartupBootstrap>) -> T,
     cx: &mut gpui::AsyncApp,
 ) -> T {
-    let worn = cx.update(|cx| {
-        let theme = theme.filter(|_| store_open());
+    let mut bootstrap = cx.update(|cx| {
+        let bootstrap = bootstrap.filter(|_| store_open());
         log::debug!(
             "startup: saved theme {} at {} ms",
-            if theme.is_some() {
+            if bootstrap.is_some() {
                 "applied"
             } else {
                 "not available"
             },
             crate::startup_elapsed()
         );
-        if let Some(theme) = theme {
-            ui::theme::apply_preference(theme, cx);
+        if let Some(boot) = &bootstrap {
+            ui::theme::apply_preference(boot.selection(), cx);
         }
-        theme.is_some()
+        bootstrap
     });
     while cx.update(|cx| {
         cx.try_global::<DesktopLifecycle>()
@@ -5258,59 +5315,61 @@ async fn finish_startup<T>(
         cx.background_executor().timer(STARTUP_QUIT_POLL).await;
     }
     cx.update(|cx| {
-        if worn && !store_open() {
+        if bootstrap.is_some() && !store_open() {
+            bootstrap = None;
             ui::theme::apply_preference(standard_look(), cx);
         }
-        open(cx)
+        open(cx, bootstrap)
     })
 }
 
-/// How long the main window waits for the saved theme before it opens in
-/// the standard one.
-const STARTUP_THEME_DEADLINE: std::time::Duration = std::time::Duration::from_millis(400);
+/// How long startup waits for the saved theme and settings snapshot from
+/// backend readiness (overlapping GPUI/font/menu initialization) before
+/// opening the main window in the standard theme.
+const STARTUP_THEME_DEADLINE: std::time::Duration = std::time::Duration::from_millis(150);
 
-/// The saved theme for the first frame: read only while the store is Open,
-/// and `None` on an error or after the deadline.
-fn startup_theme(
+/// Prefetches the open store's status and UI settings for the first frame:
+/// skipped immediately unless the store is already Open, and `None` on an
+/// error or after the deadline.
+fn startup_bootstrap(
     backend: Arc<AgentBackend>,
-) -> tokio::task::JoinHandle<Option<ui::theme::Selection>> {
+) -> tokio::task::JoinHandle<Option<StartupBootstrap>> {
     let status_backend = backend.clone();
     let settings_backend = backend.clone();
     backend.spawn(async move {
-        saved_theme_within(
+        if status_backend.store_state() != maple_agent::store::StoreState::Open {
+            return None;
+        }
+        saved_bootstrap_within(
             STARTUP_THEME_DEADLINE,
             async move {
                 status_backend
                     .local_control::<DesktopStoreStatus>("store_status", ())
                     .await
             },
-            || async move {
-                settings_backend
-                    .get_ui_settings()
-                    .await
-                    .map(|settings| ui::theme::Selection::read(&settings))
-            },
+            || async move { settings_backend.get_ui_settings().await },
         )
         .await
     })
 }
 
-async fn saved_theme_within<S, F, T>(
+async fn saved_bootstrap_within<S, F, T>(
     deadline: std::time::Duration,
     status: S,
     settings: F,
-) -> Option<ui::theme::Selection>
+) -> Option<StartupBootstrap>
 where
     S: std::future::Future<Output = Result<DesktopStoreStatus, String>>,
     F: FnOnce() -> T,
-    T: std::future::Future<Output = Result<ui::theme::Selection, String>>,
+    T: std::future::Future<Output = Result<crate::settings::AppSettings, String>>,
 {
     tokio::time::timeout(deadline, async {
         let status = status.await.ok()?;
         if status.state != maple_agent::store::StoreState::Open {
             return None;
         }
-        settings().await.ok()
+        let settings = settings().await.ok()?;
+        Some(StartupBootstrap { status, settings })
     })
     .await
     .ok()
@@ -5335,15 +5394,31 @@ mod startup_theme_tests {
         Ok(status)
     }
 
+    fn dark_settings() -> crate::settings::AppSettings {
+        let mut settings = crate::settings::AppSettings::default();
+        ui::theme::Selection::from(ui::theme::Preference::Dark).write(&mut settings);
+        settings
+    }
+
+    fn dark_bootstrap() -> StartupBootstrap {
+        StartupBootstrap {
+            status: status(StoreState::Open).expect("open status"),
+            settings: dark_settings(),
+        }
+    }
+
     #[tokio::test]
     async fn an_open_store_supplies_its_saved_theme() {
-        let theme = saved_theme_within(
+        let boot = saved_bootstrap_within(
             STARTUP_THEME_DEADLINE,
             async { status(StoreState::Open) },
-            || async { Ok(ui::theme::Preference::Dark.into()) },
+            || async { Ok(dark_settings()) },
         )
         .await;
-        assert_eq!(theme, Some(ui::theme::Preference::Dark.into()));
+        assert_eq!(
+            boot.map(|boot| boot.selection()),
+            Some(ui::theme::Preference::Dark.into())
+        );
     }
 
     #[tokio::test]
@@ -5353,60 +5428,60 @@ mod startup_theme_tests {
             StoreState::NeedsSetup,
             StoreState::Maintenance,
         ] {
-            let theme = saved_theme_within(
+            let boot = saved_bootstrap_within(
                 STARTUP_THEME_DEADLINE,
                 async { status(state.clone()) },
                 || async { panic!("settings read before unlock") },
             )
             .await;
-            assert_eq!(theme, None, "{state:?}");
+            assert!(boot.is_none(), "{state:?}");
         }
     }
 
     #[tokio::test]
     async fn host_errors_open_in_the_standard_theme() {
-        let theme = saved_theme_within(
+        let boot = saved_bootstrap_within(
             STARTUP_THEME_DEADLINE,
             async { Err("host unavailable".to_string()) },
-            || async { Ok(ui::theme::Preference::Dark.into()) },
+            || async { Ok(dark_settings()) },
         )
         .await;
-        assert_eq!(theme, None);
-        let theme = saved_theme_within(
+        assert!(boot.is_none());
+        let boot = saved_bootstrap_within(
             STARTUP_THEME_DEADLINE,
             async { status(StoreState::Open) },
             || async { Err("Could not read UI settings".to_string()) },
         )
         .await;
-        assert_eq!(theme, None);
+        assert!(boot.is_none());
     }
 
     /// A slow host never holds the window past the deadline, whichever
     /// request is slow.
     #[tokio::test(start_paused = true)]
     async fn a_slow_host_is_bounded_by_the_deadline() {
-        let slow_status = saved_theme_within(
+        let slow_status = saved_bootstrap_within(
             STARTUP_THEME_DEADLINE,
             async {
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 status(StoreState::Open)
             },
-            || async { Ok(ui::theme::Preference::Dark.into()) },
+            || async { Ok(dark_settings()) },
         );
         let started = tokio::time::Instant::now();
-        assert_eq!(slow_status.await, None);
+        assert!(slow_status.await.is_none());
         assert_eq!(started.elapsed(), STARTUP_THEME_DEADLINE);
 
-        let slow_settings = saved_theme_within(
+        let slow_settings = saved_bootstrap_within(
             STARTUP_THEME_DEADLINE,
             async { status(StoreState::Open) },
             || async {
                 tokio::time::sleep(Duration::from_secs(30)).await;
-                Ok(ui::theme::Preference::Dark.into())
+                Ok(dark_settings())
             },
         );
         let started = tokio::time::Instant::now();
-        assert_eq!(slow_settings.await, None);
+        assert!(slow_settings.await.is_none());
         assert_eq!(started.elapsed(), STARTUP_THEME_DEADLINE);
     }
 
@@ -5424,11 +5499,15 @@ mod startup_theme_tests {
     fn finish(open: Rc<Cell<bool>>, cx: &mut gpui::TestAppContext) -> Rc<Cell<u32>> {
         let opened = Rc::new(Cell::new(0));
         let count = opened.clone();
+        let open_check = open.clone();
         cx.spawn(|mut cx| async move {
             finish_startup(
-                Some(ui::theme::Preference::Dark.into()),
-                move || open.get(),
-                move |_| count.set(count.get() + 1),
+                Some(dark_bootstrap()),
+                move || open_check.get(),
+                move |_, boot| {
+                    assert_eq!(boot.is_some(), open.get());
+                    count.set(count.get() + 1);
+                },
                 &mut cx,
             )
             .await
@@ -6776,6 +6855,7 @@ mod tests {
             MapleApp {
                 backend,
                 screen: Screen::Chat(local.clone()),
+                prefetched_bootstrap: None,
                 user_id: Some("user".into()),
                 parked_chat: None,
                 local_chat: Some(local),

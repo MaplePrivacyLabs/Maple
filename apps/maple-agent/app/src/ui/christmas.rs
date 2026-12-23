@@ -137,7 +137,14 @@ pub fn scene(login: bool, window: &mut Window, cx: &mut App) -> Option<Scene> {
                 .size_full()
                 .object_fit(ObjectFit::Fill),
         )
-        .child(snow.read(cx).clone())
+        .child(
+            snow.read(cx).clone().cached(
+                gpui::StyleRefinement::default()
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+            ),
+        )
         .child(
             img(hills)
                 .absolute()
@@ -160,6 +167,23 @@ pub fn scene(login: bool, window: &mut Window, cx: &mut App) -> Option<Scene> {
             // itself is the parent. Neither should see this press.
             .occlude()
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(|event, window, cx| {
+                if event.keystroke.key == "space" {
+                    cx.stop_propagation();
+                } else if event.keystroke.key == "tab"
+                    && event
+                        .keystroke
+                        .modifiers
+                        .is_subset_of(&gpui::Modifiers::shift())
+                {
+                    if event.keystroke.modifiers.shift {
+                        window.focus_prev(cx);
+                    } else {
+                        window.focus_next(cx);
+                    }
+                    cx.stop_propagation();
+                }
+            })
             .on_click(move |_, _, cx| {
                 paused.update(cx, |paused, cx| {
                     *paused = !*paused;
@@ -198,7 +222,7 @@ impl Render for Snow {
                     return;
                 }
                 let area = if login { 2000. } else { 4100. };
-                let count = ((width * height / area).ceil() as usize).min(1200);
+                let count = ((width * height / area).ceil() as usize).min(400);
                 for index in 0..count {
                     let i = index as f32;
                     let phase = i * 13.17;
