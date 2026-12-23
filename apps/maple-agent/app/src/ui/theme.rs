@@ -4,14 +4,20 @@
 //! backed by typed `Theme` structs (`palettes.rs`) so built-in finishes and
 //! future custom JSON themes share one rendering path. Standard Maple (`Auto`,
 //! `Cloud`, `Graphite`) preserves `docs/brand.md`'s exact light and dark
-//! palettes; 9 additional curated built-in themes (`Dracula`, `Carbon`,
-//! `Titanium`, `Copper`, `Patina`, `Steel`, `Olive`, `Brass`, `Gilded`) follow
-//! the same 60/30/10 hierarchy and automated WCAG contrast floors.
+//! palettes; the nine Maple finishes (`Mecha`, `Carbon`, `Titanium`,
+//! `Dracula`, `Patina`, `Steel`, `Olive`, `Enamel`, `Gilded`) follow the same
+//! 60/30/10 hierarchy and automated WCAG contrast floors. A choice made on
+//! screen goes through [`transition_to`], which eases every color from the
+//! one on screen.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Instant;
 
 use gpui::{Background, ColorSpace, Hsla, Pixels, Rgba, linear_color_stop, linear_gradient, px};
+
+use crate::ui::motion;
 
 mod palettes;
 
@@ -42,14 +48,14 @@ impl Appearance {
 pub enum PaletteId {
     Dark = 0,
     Light = 1,
-    Dracula = 2,
+    Mecha = 2,
     Carbon = 3,
     Titanium = 4,
-    Copper = 5,
+    Dracula = 5,
     Patina = 6,
     Steel = 7,
     Olive = 8,
-    Brass = 9,
+    Enamel = 9,
     Gilded = 10,
 }
 
@@ -58,28 +64,28 @@ impl PaletteId {
     pub const ALL: [Self; 11] = [
         Self::Dark,
         Self::Light,
-        Self::Dracula,
+        Self::Mecha,
         Self::Carbon,
         Self::Titanium,
-        Self::Copper,
+        Self::Dracula,
         Self::Patina,
         Self::Steel,
         Self::Olive,
-        Self::Brass,
+        Self::Enamel,
         Self::Gilded,
     ];
 
     fn from_u8(value: u8) -> Self {
         match value {
             1 => Self::Light,
-            2 => Self::Dracula,
+            2 => Self::Mecha,
             3 => Self::Carbon,
             4 => Self::Titanium,
-            5 => Self::Copper,
+            5 => Self::Dracula,
             6 => Self::Patina,
             7 => Self::Steel,
             8 => Self::Olive,
-            9 => Self::Brass,
+            9 => Self::Enamel,
             10 => Self::Gilded,
             _ => Self::Dark,
         }
@@ -101,47 +107,51 @@ pub enum Preference {
     System = 0,
     Light = 1,
     Dark = 2,
-    Dracula = 3,
+    Mecha = 3,
     Carbon = 4,
     Titanium = 5,
-    Copper = 6,
+    Dracula = 6,
     Patina = 7,
     Steel = 8,
     Olive = 9,
-    Brass = 10,
+    Enamel = 10,
     Gilded = 11,
 }
 
 impl Preference {
-    /// Canonical 4×3 gallery order (3 rows of 4).
+    /// Canonical 4×3 gallery order (3 rows of 4): the standard looks beside
+    /// Mecha; Carbon, Titanium, Dracula and Patina; Steel, Olive, Enamel and
+    /// Gilded.
     pub const ALL: [Self; 12] = [
         Self::System,
         Self::Light,
         Self::Dark,
-        Self::Dracula,
+        Self::Mecha,
         Self::Carbon,
         Self::Titanium,
-        Self::Copper,
+        Self::Dracula,
         Self::Patina,
         Self::Steel,
         Self::Olive,
-        Self::Brass,
+        Self::Enamel,
         Self::Gilded,
     ];
 
+    /// `copper` and `brass`, from an earlier lineup, wear the closest look
+    /// that remains: Carbon and Gilded.
     pub fn parse(value: &str) -> Self {
         match value {
             "light" | "cloud" => Self::Light,
             "dark" | "graphite" => Self::Dark,
-            "dracula" => Self::Dracula,
-            "carbon" => Self::Carbon,
+            "mecha" => Self::Mecha,
+            "carbon" | "copper" => Self::Carbon,
             "titanium" => Self::Titanium,
-            "copper" => Self::Copper,
+            "dracula" => Self::Dracula,
             "patina" => Self::Patina,
             "steel" => Self::Steel,
             "olive" => Self::Olive,
-            "brass" => Self::Brass,
-            "gilded" => Self::Gilded,
+            "enamel" => Self::Enamel,
+            "gilded" | "brass" => Self::Gilded,
             _ => Self::System,
         }
     }
@@ -151,14 +161,14 @@ impl Preference {
             Self::System => "system",
             Self::Light => "light",
             Self::Dark => "dark",
-            Self::Dracula => "dracula",
+            Self::Mecha => "mecha",
             Self::Carbon => "carbon",
             Self::Titanium => "titanium",
-            Self::Copper => "copper",
+            Self::Dracula => "dracula",
             Self::Patina => "patina",
             Self::Steel => "steel",
             Self::Olive => "olive",
-            Self::Brass => "brass",
+            Self::Enamel => "enamel",
             Self::Gilded => "gilded",
         }
     }
@@ -168,14 +178,14 @@ impl Preference {
             Self::System => "settings-theme-label-system",
             Self::Light => "settings-theme-label-light",
             Self::Dark => "settings-theme-label-dark",
-            Self::Dracula => "settings-theme-label-dracula",
+            Self::Mecha => "settings-theme-label-mecha",
             Self::Carbon => "settings-theme-label-carbon",
             Self::Titanium => "settings-theme-label-titanium",
-            Self::Copper => "settings-theme-label-copper",
+            Self::Dracula => "settings-theme-label-dracula",
             Self::Patina => "settings-theme-label-patina",
             Self::Steel => "settings-theme-label-steel",
             Self::Olive => "settings-theme-label-olive",
-            Self::Brass => "settings-theme-label-brass",
+            Self::Enamel => "settings-theme-label-enamel",
             Self::Gilded => "settings-theme-label-gilded",
         }
     }
@@ -187,30 +197,37 @@ impl Preference {
             Self::System => None,
             Self::Light => Some(PaletteId::Light),
             Self::Dark => Some(PaletteId::Dark),
-            Self::Dracula => Some(PaletteId::Dracula),
+            Self::Mecha => Some(PaletteId::Mecha),
             Self::Carbon => Some(PaletteId::Carbon),
             Self::Titanium => Some(PaletteId::Titanium),
-            Self::Copper => Some(PaletteId::Copper),
+            Self::Dracula => Some(PaletteId::Dracula),
             Self::Patina => Some(PaletteId::Patina),
             Self::Steel => Some(PaletteId::Steel),
             Self::Olive => Some(PaletteId::Olive),
-            Self::Brass => Some(PaletteId::Brass),
+            Self::Enamel => Some(PaletteId::Enamel),
             Self::Gilded => Some(PaletteId::Gilded),
         }
+    }
+
+    /// Whether this is one of the nine Maple finishes rather than a
+    /// standard look (Auto, Cloud, Graphite).
+    #[cfg(test)]
+    pub const fn is_finish(self) -> bool {
+        !matches!(self, Self::System | Self::Light | Self::Dark)
     }
 
     fn from_u8(value: u8) -> Self {
         match value {
             1 => Self::Light,
             2 => Self::Dark,
-            3 => Self::Dracula,
+            3 => Self::Mecha,
             4 => Self::Carbon,
             5 => Self::Titanium,
-            6 => Self::Copper,
+            6 => Self::Dracula,
             7 => Self::Patina,
             8 => Self::Steel,
             9 => Self::Olive,
-            10 => Self::Brass,
+            10 => Self::Enamel,
             11 => Self::Gilded,
             _ => Self::System,
         }
@@ -370,6 +387,7 @@ impl TestThemeGuard {
 #[cfg(test)]
 impl Drop for TestThemeGuard {
     fn drop(&mut self) {
+        FADE.set(None);
         set_preference(Preference::System);
         resolve(gpui::WindowAppearance::Dark);
     }
@@ -380,18 +398,126 @@ impl Drop for TestThemeGuard {
 /// `System` hands window appearance control back to the OS.
 pub fn apply_preference(preference: Preference, cx: &mut gpui::App) {
     PREFERENCE.store(preference as u8, Ordering::Relaxed);
-    let palette = resolved_palette(preference, cx.window_appearance(), linux_system_override());
-    ACTIVE_PALETTE.store(palette as u8, Ordering::Relaxed);
-    cx.set_global(GlobalTheme {
-        active: Arc::new(palette.theme().clone()),
-        preference,
-    });
+    FADE.set(None);
+    // Clear the override before querying the OS when returning to System.
     cx.set_window_appearance(
         preference
             .fixed_palette()
             .map(|id| id.theme().appearance.window_appearance()),
     );
+    resolve(cx.window_appearance());
+    publish(cx);
     cx.refresh_windows();
+}
+
+/// [`apply_preference`] for a choice made on screen: every color eases from
+/// what the windows show now to the new palette over [`motion::RECOLOR`], so
+/// a finish arrives in one motion instead of snapping in. A second choice
+/// mid-way starts from the colors on screen, never from an endpoint.
+/// Reduced motion switches at once. A choice that keeps the palette changes
+/// nothing on screen: a fade toward it carries on. Saving
+/// the choice is the caller's.
+pub fn transition_to(preference: Preference, cx: &mut gpui::App) {
+    let on_screen = shown_colors();
+    let before = active_palette_id();
+    let running = FADE.take();
+    apply_preference(preference, cx);
+    if cx.reduce_motion() {
+        return;
+    }
+    if active_palette_id() == before {
+        FADE.set(running);
+    } else {
+        FADE.set(Some(Fade {
+            from: on_screen,
+            started: motion::now(),
+            frame: None,
+        }));
+    }
+    publish(cx);
+}
+
+/// A palette change in progress: the colors on screen when it began, and
+/// when. Colors are read where views render, on the main thread, so the
+/// fade lives there too.
+struct Fade {
+    from: ThemeColors,
+    started: Instant,
+    /// Every role as this frame draws it, mixed once when a window syncs
+    /// rather than by each read; `None` until the first frame.
+    frame: Option<ThemeColors>,
+}
+
+thread_local! {
+    static FADE: RefCell<Option<Fade>> = const { RefCell::new(None) };
+}
+
+impl Fade {
+    /// How far the fade is at `now`, eased, or `None` once it has ended.
+    fn amount(&self, now: Instant) -> Option<f32> {
+        let token = motion::RECOLOR;
+        let elapsed = now.saturating_duration_since(self.started);
+        (elapsed < token.duration)
+            .then(|| (token.easing)(elapsed.as_secs_f32() / token.duration.as_secs_f32()))
+    }
+}
+
+/// A role's color on screen: the active palette's, or while a fade runs,
+/// the color on its way there from the colors the fade left.
+fn shown(role: impl Fn(&ThemeColors) -> u32) -> u32 {
+    let to = role(&active().colors);
+    FADE.with_borrow(|fade| match fade {
+        None => to,
+        Some(Fade {
+            frame: Some(frame), ..
+        }) => role(frame),
+        Some(fade) => fade
+            .amount(motion::now())
+            .map_or(to, |amount| blend(role(&fade.from), to, amount)),
+    })
+}
+
+/// Every role as it is on screen now.
+fn shown_colors() -> ThemeColors {
+    let to = active().colors;
+    FADE.with_borrow(|fade| match fade {
+        None => to,
+        Some(Fade {
+            frame: Some(frame), ..
+        }) => *frame,
+        Some(fade) => fade
+            .amount(motion::now())
+            .map_or(to, |amount| fade.from.toward(&to, amount)),
+    })
+}
+
+/// Whether windows need another frame for a fade: while it runs, and once
+/// more after it ends so the last frame lands on the new palette exactly.
+/// A running fade mixes this frame's colors here, once.
+fn fading() -> bool {
+    FADE.with_borrow_mut(|fade| {
+        let Some(running) = fade else {
+            return false;
+        };
+        match running.amount(motion::now()) {
+            Some(amount) => {
+                running.frame = Some(running.from.toward(&active().colors, amount));
+            }
+            None => *fade = None,
+        }
+        true
+    })
+}
+
+/// Point `GlobalTheme` at the theme on screen: the active one, with its
+/// colors part way there while a fade runs.
+fn publish(cx: &mut gpui::App) {
+    let mut active = active().clone();
+    active.colors = shown_colors();
+    cx.set_global(GlobalTheme {
+        active: Arc::new(active),
+        preference: preference(),
+    });
 }
 
 pub fn preference() -> Preference {
@@ -426,19 +552,25 @@ pub fn resolve(appearance: gpui::WindowAppearance) -> bool {
 /// all windows if the active palette changed (e.g. OS switched Light ↔ Dark
 /// while in `Auto` mode).
 pub fn sync_window(window: &gpui::Window, cx: &mut gpui::App) {
-    let changed = resolve(window.appearance());
+    // Reduced motion turned on mid-fade lands the fade on this frame.
+    let landed = cx.reduce_motion() && FADE.take().is_some();
+    let changed = resolve(window.appearance()) || landed;
+    let fading = fading();
     let current = active_palette_id();
-    let needs_global = cx
-        .try_global::<GlobalTheme>()
-        .is_none_or(|g| g.active.id != current.theme().id || g.preference != preference());
+    let needs_global = fading
+        || landed
+        || cx
+            .try_global::<GlobalTheme>()
+            .is_none_or(|g| g.active.id != current.theme().id || g.preference != preference());
     if needs_global {
-        cx.set_global(GlobalTheme {
-            active: Arc::new(current.theme().clone()),
-            preference: preference(),
-        });
+        publish(cx);
     }
     if changed {
         cx.refresh_windows();
+    }
+    if fading {
+        // Every window, cached views included, draws each frame of a fade.
+        window.on_next_frame(|_, cx| cx.refresh_windows());
     }
 }
 
@@ -472,10 +604,19 @@ macro_rules! color_tokens {
             )*
         }
 
+        impl ThemeColors {
+            /// Every role `amount` of the way from these colors to `to`.
+            fn toward(&self, to: &Self, amount: f32) -> Self {
+                Self {
+                    $($name: blend(self.$name, to.$name, amount),)*
+                }
+            }
+        }
+
         $(
             $(#[$doc])*
             pub fn $name() -> u32 {
-                active().colors.$name
+                shown(|colors| colors.$name)
             }
         )*
     };
@@ -512,6 +653,11 @@ color_tokens! {
     accent_hover;
     /// Text and icons placed on an accent fill.
     on_accent;
+    /// The accent button's fill behind its `on_accent` label: the accent,
+    /// a deeper or paler step where the accent itself suits marks better
+    /// than a label (Titanium, Enamel, Gilded).
+    accent_fill;
+    accent_fill_hover;
     /// Soft accent container.
     accent_container;
     /// Accent for an icon or label on an accent container (>= 3:1), text
@@ -582,6 +728,9 @@ color_tokens! {
 
     /// Switch knob in its resting (off) position over `bg_sidebar_row_selected`.
     switch_knob_off;
+
+    /// Effort slider thumb fill, a lifted bright knob.
+    slider_thumb;
 }
 
 /// Translucent selection highlight in text inputs, derived from the active
@@ -604,11 +753,6 @@ pub fn scrim() -> Rgba {
 /// Foreground icon/text color over the dark [`scrim`] backdrop (always bright).
 pub fn on_scrim() -> u32 {
     0xf7f7f9
-}
-
-/// Effort slider thumb fill (a lifted bright knob across both light and dark themes).
-pub fn slider_thumb() -> u32 {
-    if is_light() { 0xffffff } else { 0xf5f5f8 }
 }
 
 /// Translucent fill for hover states and inline code over any surface.
@@ -655,6 +799,68 @@ pub fn shade(fill: u32, label: u32, pressed: bool) -> Rgba {
 pub fn shaded(fill: u32, label: u32, pressed: bool) -> u32 {
     let (toward, alpha) = shading(fill, label, pressed);
     over(toward, fill, alpha)
+}
+
+/// The color `amount` of the way from `from` to `to`, mixed in Oklab so a
+/// fade between two hues passes through colors of even lightness rather
+/// than a muddy midpoint.
+fn blend(from: u32, to: u32, amount: f32) -> u32 {
+    if from == to || amount >= 1. {
+        return to;
+    }
+    if amount <= 0. {
+        return from;
+    }
+    let (a, b) = (oklab(from), oklab(to));
+    let mix = |i: usize| a[i] + (b[i] - a[i]) * amount;
+    srgb([mix(0), mix(1), mix(2)])
+}
+
+/// sRGB channel bytes to linear light, looked up rather than computed:
+/// every role is decoded on each frame of a fade.
+fn linear(byte: u32) -> f32 {
+    static TABLE: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let c = i as f32 / 255.;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    })[(byte & 0xff) as usize]
+}
+
+fn oklab(color: u32) -> [f32; 3] {
+    let (r, g, b) = (linear(color >> 16), linear(color >> 8), linear(color));
+    let l = (0.412_221_46 * r + 0.536_332_5 * g + 0.051_445_995 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    [
+        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+    ]
+}
+
+fn srgb([lightness, a, b]: [f32; 3]) -> u32 {
+    let l = (lightness + 0.396_337_78 * a + 0.215_803_76 * b).powi(3);
+    let m = (lightness - 0.105_561_346 * a - 0.063_854_17 * b).powi(3);
+    let s = (lightness - 0.089_484_18 * a - 1.291_485_5 * b).powi(3);
+    let encode = |c: f32| {
+        let c = c.clamp(0., 1.);
+        let v = if c <= 0.003_130_8 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1. / 2.4) - 0.055
+        };
+        (v * 255.).round() as u32
+    };
+    let r = encode(4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_94 * s);
+    let g = encode(-1.268_438 * l + 2.609_757_4 * m - 0.341_319_38 * s);
+    let b = encode(-0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s);
+    (r << 16) | (g << 8) | b
 }
 
 /// WCAG relative luminance of a 24-bit color.
@@ -776,8 +982,17 @@ mod system_appearance_tests {
     #[test]
     fn preference_roundtrips_all_twelve_themes() {
         assert_eq!(Preference::ALL.len(), 12);
-        for pref in Preference::ALL {
+        for (index, pref) in Preference::ALL.into_iter().enumerate() {
             assert_eq!(Preference::parse(pref.as_str()), pref);
+            assert_eq!(pref as usize, index, "{pref:?} follows the grid");
+            assert_eq!(Preference::from_u8(pref as u8), pref);
+            assert_eq!(
+                pref.i18n_key(),
+                format!("settings-theme-label-{}", pref.as_str())
+            );
+        }
+        for id in PaletteId::ALL {
+            assert_eq!(PaletteId::from_u8(id as u8), id);
         }
         assert_eq!(
             Preference::parse("unknown-future-theme"),
@@ -785,6 +1000,212 @@ mod system_appearance_tests {
         );
         assert_eq!(Preference::parse("cloud"), Preference::Light);
         assert_eq!(Preference::parse("graphite"), Preference::Dark);
+        // Copper and Brass, from an earlier lineup, wear the closest look.
+        assert_eq!(Preference::parse("copper"), Preference::Carbon);
+        assert_eq!(Preference::parse("brass"), Preference::Gilded);
+        for damaged in ["", "Titanium", "finish-from-a-newer-app"] {
+            assert_eq!(Preference::parse(damaged), Preference::System, "{damaged}");
+        }
+    }
+
+    #[test]
+    fn finishes_ignore_the_os_appearance() {
+        for preference in Preference::ALL {
+            assert_eq!(
+                preference.is_finish(),
+                !matches!(
+                    preference,
+                    Preference::System | Preference::Light | Preference::Dark
+                )
+            );
+            let Some(fixed) = preference.fixed_palette() else {
+                continue;
+            };
+            for appearance in [Light, Dark] {
+                for system in [None, Some(true), Some(false)] {
+                    assert_eq!(resolved_palette(preference, appearance, system), fixed);
+                }
+            }
+        }
+        assert_eq!(
+            Preference::ALL
+                .into_iter()
+                .filter(|p| p.is_finish())
+                .count(),
+            9
+        );
+        // Titanium and Mecha are light; the other finishes are dark.
+        for preference in Preference::ALL.into_iter().filter(|p| p.is_finish()) {
+            let light = matches!(preference, Preference::Titanium | Preference::Mecha);
+            let theme = preference.fixed_palette().expect("a finish").theme();
+            assert_eq!(theme.is_light(), light, "{preference:?}");
+            assert_eq!(theme.id, preference.as_str());
+        }
+    }
+}
+
+#[cfg(test)]
+mod fade_tests {
+    use super::*;
+    use gpui::{Context, IntoElement, Render, Styled as _, TestAppContext, Window, div};
+    use std::{cell::Cell, rc::Rc};
+
+    fn colors(id: PaletteId) -> ThemeColors {
+        id.theme().colors
+    }
+
+    /// A choice made in Settings activates the new palette at once but
+    /// draws the colors on screen first, easing to it over `RECOLOR`. A
+    /// second choice mid-way starts from what is on screen, and the fade
+    /// asks for one last frame after it ends.
+    #[gpui::test]
+    fn a_choice_eases_every_color_from_the_screen(cx: &mut TestAppContext) {
+        let _theme = TestThemeGuard::acquire();
+        let (carbon, enamel, steel) = (
+            colors(PaletteId::Carbon),
+            colors(PaletteId::Enamel),
+            colors(PaletteId::Steel),
+        );
+        let start = Instant::now();
+        motion::set_test_now(Some(start));
+        cx.update(|cx| {
+            cx.set_reduce_motion(false);
+            apply_preference(Preference::Carbon, cx);
+            transition_to(Preference::Enamel, cx);
+        });
+        assert_eq!(preference(), Preference::Enamel);
+        assert_eq!(active_palette_id(), PaletteId::Enamel);
+        assert_eq!(bg_app(), carbon.bg_app);
+        assert_eq!(accent(), carbon.accent);
+        cx.update(|cx| assert_eq!(cx.theme().colors.bg_app, carbon.bg_app));
+
+        let half = start + motion::RECOLOR.duration / 2;
+        motion::set_test_now(Some(half));
+        let (canvas, mark) = (bg_app(), accent());
+        assert!(canvas != carbon.bg_app && canvas != enamel.bg_app);
+        assert!(mark != carbon.accent && mark != enamel.accent);
+
+        cx.update(|cx| transition_to(Preference::Steel, cx));
+        assert_eq!((bg_app(), accent()), (canvas, mark), "no jump");
+
+        motion::set_test_now(Some(half + motion::RECOLOR.duration));
+        assert_eq!(bg_app(), steel.bg_app);
+        assert_eq!(accent(), steel.accent);
+        assert!(fading(), "one last frame at the end colors");
+        assert!(!fading());
+        motion::set_test_now(None);
+    }
+
+    #[gpui::test]
+    fn reduced_motion_and_the_same_palette_switch_at_once(cx: &mut TestAppContext) {
+        let _theme = TestThemeGuard::acquire();
+        let patina = colors(PaletteId::Patina);
+        motion::set_test_now(Some(Instant::now()));
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            apply_preference(Preference::Carbon, cx);
+            transition_to(Preference::Patina, cx);
+        });
+        assert_eq!(bg_app(), patina.bg_app);
+        assert!(!fading());
+        cx.update(|cx| {
+            cx.set_reduce_motion(false);
+            transition_to(Preference::Patina, cx);
+        });
+        assert!(!fading(), "the palette on screen again changes nothing");
+        assert_eq!(accent(), patina.accent);
+        motion::set_test_now(None);
+    }
+
+    /// Back re-applies the theme just chosen while it is still fading in:
+    /// the fade carries on from the screen rather than snapping to its end.
+    #[gpui::test]
+    fn the_same_choice_mid_fade_lets_the_fade_finish(cx: &mut TestAppContext) {
+        let _theme = TestThemeGuard::acquire();
+        let gilded = colors(PaletteId::Gilded);
+        let start = Instant::now();
+        motion::set_test_now(Some(start));
+        cx.update(|cx| {
+            cx.set_reduce_motion(false);
+            apply_preference(Preference::Mecha, cx);
+            transition_to(Preference::Gilded, cx);
+        });
+        motion::set_test_now(Some(start + motion::RECOLOR.duration * 3 / 8));
+        let mid_way = bg_app();
+        assert_ne!(mid_way, gilded.bg_app);
+
+        cx.update(|cx| transition_to(Preference::Gilded, cx));
+        assert_eq!(bg_app(), mid_way, "no jump to the end");
+        motion::set_test_now(Some(start + motion::RECOLOR.duration / 2));
+        assert_ne!(bg_app(), mid_way, "the fade still runs");
+        motion::set_test_now(Some(start + motion::RECOLOR.duration));
+        assert_eq!(bg_app(), gilded.bg_app);
+        motion::set_test_now(None);
+    }
+
+    /// Mixing lands exactly on both ends, and Oklab round-trips every
+    /// palette color within a step of 8-bit rounding.
+    #[test]
+    fn colors_mix_from_end_to_end() {
+        let near = |a: u32, b: u32| {
+            [16, 8, 0]
+                .into_iter()
+                .all(|shift| ((a >> shift) & 0xff).abs_diff((b >> shift) & 0xff) <= 1)
+        };
+        for id in PaletteId::ALL {
+            let p = colors(id);
+            for color in [p.bg_app, p.accent, p.text_primary, p.on_accent, p.link] {
+                assert_eq!(blend(color, 0x4f86f7, 0.), color);
+                assert_eq!(blend(0x4f86f7, color, 1.), color);
+                assert_eq!(blend(color, color, 0.5), color);
+                assert!(near(srgb(oklab(color)), color), "{id:?} {color:06x}");
+            }
+        }
+        // Orange to blue passes through a color, not a grey.
+        let middle = blend(0xf67d57, 0x4f86f7, 0.5);
+        let (r, g, b) = (middle >> 16, (middle >> 8) & 0xff, middle & 0xff);
+        assert!(r.max(g).max(b) - r.min(g).min(b) > 30, "{middle:06x}");
+    }
+
+    /// A top-level view that records the canvas color it last painted,
+    /// calling `sync_window` first in render as the app's top-level views do.
+    struct Probe {
+        painted: Rc<Cell<u32>>,
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            sync_window(window, cx);
+            self.painted.set(bg_app());
+            div().size_full().bg(gpui::rgb(bg_app()))
+        }
+    }
+
+    /// Reduced motion turned on while a choice is fading in lands it on the
+    /// next frame instead of letting it run out.
+    #[gpui::test]
+    fn reduced_motion_turned_on_mid_fade_lands_it_on_the_next_frame(cx: &mut TestAppContext) {
+        let _theme = TestThemeGuard::acquire();
+        let enamel = colors(PaletteId::Enamel);
+        let start = Instant::now();
+        motion::set_test_now(Some(start));
+        cx.update(|cx| {
+            cx.set_reduce_motion(false);
+            apply_preference(Preference::Carbon, cx);
+            transition_to(Preference::Enamel, cx);
+        });
+        motion::set_test_now(Some(start + motion::RECOLOR.duration / 4));
+        assert_ne!(bg_app(), enamel.bg_app, "mid-fade");
+
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let painted = Rc::new(Cell::new(0));
+        let probe = painted.clone();
+        cx.add_window(move |_, _| Probe { painted: probe });
+        cx.run_until_parked();
+        assert_eq!(painted.get(), enamel.bg_app);
+        assert!(!fading());
+        cx.update(|cx| assert_eq!(cx.theme().colors.bg_app, enamel.bg_app));
+        motion::set_test_now(None);
     }
 }
 
@@ -866,17 +1287,26 @@ mod contrast_tests {
                     "{name}: on_error on status_error is {err_ratio:.2}:1"
                 ));
             }
-            // All new non-brand-locked themes keep >= 4.5:1 on accent fills.
+            // All new non-brand-locked themes keep >= 4.5:1 on accent fills
+            // under a label in all three button states, and
+            // 3:1 for the marks on the bare accent (a checkbox's check, an
+            // on switch's knob).
             if !matches!(id, PaletteId::Dark | PaletteId::Light) {
-                for (label, bg) in [
-                    ("accent", palette.accent),
-                    ("accent_hover", palette.accent_hover),
-                    ("send_bottom", palette.send_bottom),
+                for (label, bg, floor) in [
+                    ("accent_fill", palette.accent_fill, 4.5),
+                    ("accent_fill_hover", palette.accent_fill_hover, 4.5),
+                    (
+                        "accent_fill_pressed",
+                        shaded(palette.accent_fill, palette.on_accent, true),
+                        4.5,
+                    ),
+                    ("send_bottom", palette.send_bottom, 4.5),
+                    ("accent", palette.accent, 3.),
                 ] {
                     let ratio = contrast(palette.on_accent, bg);
-                    if ratio < 4.5 {
+                    if ratio < floor {
                         failures.push(format!(
-                            "{name}: on_accent on {label} is {ratio:.2}:1 (< 4.5:1)"
+                            "{name}: on_accent on {label} is {ratio:.2}:1 (< {floor}:1)"
                         ));
                     }
                 }
