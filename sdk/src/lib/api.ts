@@ -148,47 +148,194 @@ export async function fetchGuestLogin(
   return installLoginResponse(response, expected);
 }
 
+/** Error code returned when the backend rejects a signup's Turnstile verification. */
+export const SIGNUP_VERIFICATION_FAILED_CODE = "signup_verification_failed";
+
+/** Error code returned when the backend cannot reach or complete Turnstile verification. */
+export const SIGNUP_VERIFICATION_UNAVAILABLE_CODE = "signup_verification_unavailable";
+
+/** Optional Turnstile verification fields carried on account-creating requests. */
+export type SignupVerificationOptions = {
+  turnstileToken?: string;
+  turnstileClientStatus?: string;
+};
+
+type SignupVerificationWireFields = {
+  turnstile_token?: string;
+  turnstile_client_status?: string;
+};
+
+type ErrorDetails = {
+  status?: number;
+  code?: string;
+};
+
+type OAuthCallbackProvider = "GitHub" | "Google" | "Apple";
+
+const ERROR_CODE_HEADER = "x-opensecret-error-code";
+const SIGNUP_VERIFICATION_FAILED_MESSAGE = "We couldn't verify this sign-up. Please try again.";
+const SIGNUP_VERIFICATION_UNAVAILABLE_MESSAGE =
+  "Sign-up verification is temporarily unavailable. Please try again in a few minutes.";
+
+function signupVerificationFields(
+  options?: SignupVerificationOptions
+): SignupVerificationWireFields {
+  const fields: SignupVerificationWireFields = {};
+  const token = options?.turnstileToken;
+  if (typeof token === "string" && token.length > 0) {
+    fields.turnstile_token = token;
+  }
+  const clientStatus = options?.turnstileClientStatus;
+  if (typeof clientStatus === "string" && clientStatus.length > 0) {
+    fields.turnstile_client_status = clientStatus;
+  }
+  return fields;
+}
+
+function readErrorDetails(error: Error): ErrorDetails {
+  const candidate = error as { status?: unknown; code?: unknown; headers?: unknown };
+  const status = typeof candidate.status === "number" ? candidate.status : undefined;
+  const headers = candidate.headers instanceof Headers ? candidate.headers : undefined;
+  const headerCode = headers?.get(ERROR_CODE_HEADER)?.trim() ?? "";
+  const existingCode =
+    typeof candidate.code === "string" && candidate.code.length > 0 ? candidate.code : undefined;
+  const code = headerCode.length > 0 ? headerCode : existingCode;
+  return { status, code };
+}
+
+function attachErrorDetails(error: Error, details: ErrorDetails): Error {
+  const extras: ErrorDetails = {};
+  if (details.status !== undefined) {
+    extras.status = details.status;
+  }
+  if (details.code !== undefined) {
+    extras.code = details.code;
+  }
+  return Object.assign(error, extras);
+}
+
+function mappedError(message: string, details: ErrorDetails, cause: Error): Error {
+  const error = Object.assign(new Error(message), { cause });
+  return attachErrorDetails(error, details);
+}
+
+function signupVerificationErrorMessage(code: string | undefined): string | undefined {
+  if (code === SIGNUP_VERIFICATION_FAILED_CODE) {
+    return SIGNUP_VERIFICATION_FAILED_MESSAGE;
+  }
+  if (code === SIGNUP_VERIFICATION_UNAVAILABLE_CODE) {
+    return SIGNUP_VERIFICATION_UNAVAILABLE_MESSAGE;
+  }
+  return undefined;
+}
+
+function mapSignUpError(error: unknown): unknown {
+  if (isAttestationPolicyError(error) || !(error instanceof Error)) {
+    return error;
+  }
+  const details = readErrorDetails(error);
+  const mappedMessage = signupVerificationErrorMessage(details.code);
+  if (mappedMessage !== undefined) {
+    return mappedError(mappedMessage, details, error);
+  }
+  if (details.code !== undefined) {
+    return attachErrorDetails(error, { code: details.code });
+  }
+  return error;
+}
+
+function mapOAuthCallbackError(provider: OAuthCallbackProvider, error: unknown): unknown {
+  console.error(`Detailed ${provider} callback error:`, error);
+  if (isAttestationPolicyError(error) || !(error instanceof Error)) {
+    return error;
+  }
+
+  const details = readErrorDetails(error);
+  const isExistingAccount =
+    error.message.includes("User exists") || error.message.includes("Email already registered");
+  if (isExistingAccount) {
+    return mappedError(
+      "An account with this email already exists. Please sign in using your existing account.",
+      details,
+      error
+    );
+  }
+  if (error.message.includes("Invalid invite code")) {
+    return mappedError(
+      "Invalid invite code. Please try signing up with a valid invite code.",
+      details,
+      error
+    );
+  }
+  if (error.message.includes("User not found")) {
+    return mappedError(
+      `User not found. Please sign up first before attempting to log in with ${provider}.`,
+      details,
+      error
+    );
+  }
+
+  const verificationMessage = signupVerificationErrorMessage(details.code);
+  if (verificationMessage !== undefined) {
+    return mappedError(verificationMessage, details, error);
+  }
+
+  return mappedError(`Failed to authenticate with ${provider}. Please try again.`, details, error);
+}
+
 export async function fetchSignUp(
   email: string,
   password: string,
   inviteCode: string,
   client_id: string,
-  name?: string | null
+  name?: string | null,
+  options?: SignupVerificationOptions
 ): Promise<LoginResponse> {
   const expected = snapshotTransportV2Auth(apiUrl, "user");
-  const response = await encryptedApiCall<
-    {
-      email: string;
-      password: string;
-      inviteCode: string;
-      name?: string | null;
-      client_id: string;
-    },
-    LoginResponse
-  >(`${apiUrl}/register`, "POST", {
+  const requestBody = {
     email,
     password,
     inviteCode: inviteCode.toLowerCase(),
     client_id,
-    name
-  });
+    name,
+    ...signupVerificationFields(options)
+  };
+  let response: LoginResponse;
+  try {
+    response = await encryptedApiCall<typeof requestBody, LoginResponse>(
+      `${apiUrl}/register`,
+      "POST",
+      requestBody
+    );
+  } catch (error) {
+    throw mapSignUpError(error);
+  }
   return installLoginResponse(response, expected);
 }
 
 export async function fetchGuestSignUp(
   password: string,
   inviteCode: string,
-  client_id: string
+  client_id: string,
+  options?: SignupVerificationOptions
 ): Promise<LoginResponse> {
   const expected = snapshotTransportV2Auth(apiUrl, "user");
-  const response = await encryptedApiCall<
-    { password: string; inviteCode: string; client_id: string },
-    LoginResponse
-  >(`${apiUrl}/register`, "POST", {
+  const requestBody = {
     password,
     inviteCode: inviteCode.toLowerCase(),
-    client_id
-  });
+    client_id,
+    ...signupVerificationFields(options)
+  };
+  let response: LoginResponse;
+  try {
+    response = await encryptedApiCall<typeof requestBody, LoginResponse>(
+      `${apiUrl}/register`,
+      "POST",
+      requestBody
+    );
+  } catch (error) {
+    throw mapSignUpError(error);
+  }
   return installLoginResponse(response, expected);
 }
 
@@ -596,10 +743,16 @@ export async function initiateGitHubAuth(
 export async function handleGitHubCallback(
   code: string,
   state: string,
-  inviteCode: string
+  inviteCode: string,
+  options?: SignupVerificationOptions
 ): Promise<LoginResponse> {
   const expected = snapshotTransportV2Auth(apiUrl, "user");
-  const callbackData = { code, state, invite_code: inviteCode };
+  const callbackData = {
+    code,
+    state,
+    invite_code: inviteCode,
+    ...signupVerificationFields(options)
+  };
   try {
     const response = await encryptedApiCall<typeof callbackData, LoginResponse>(
       `${apiUrl}/auth/github/callback`,
@@ -610,29 +763,7 @@ export async function handleGitHubCallback(
     );
     return installLoginResponse(response, expected);
   } catch (error) {
-    console.error("Detailed GitHub callback error:", error);
-    if (isAttestationPolicyError(error)) {
-      throw error;
-    }
-    if (error instanceof Error) {
-      if (
-        error.message.includes("User exists") ||
-        error.message.includes("Email already registered")
-      ) {
-        throw new Error(
-          "An account with this email already exists. Please sign in using your existing account."
-        );
-      } else if (error.message.includes("Invalid invite code")) {
-        throw new Error("Invalid invite code. Please try signing up with a valid invite code.");
-      } else if (error.message.includes("User not found")) {
-        throw new Error(
-          "User not found. Please sign up first before attempting to log in with GitHub."
-        );
-      } else {
-        throw new Error("Failed to authenticate with GitHub. Please try again.");
-      }
-    }
-    throw error;
+    throw mapOAuthCallbackError("GitHub", error);
   }
 }
 
@@ -781,10 +912,16 @@ export async function initiateGoogleAuth(
 export async function handleGoogleCallback(
   code: string,
   state: string,
-  inviteCode: string
+  inviteCode: string,
+  options?: SignupVerificationOptions
 ): Promise<LoginResponse> {
   const expected = snapshotTransportV2Auth(apiUrl, "user");
-  const callbackData = { code, state, invite_code: inviteCode };
+  const callbackData = {
+    code,
+    state,
+    invite_code: inviteCode,
+    ...signupVerificationFields(options)
+  };
   try {
     const response = await encryptedApiCall<typeof callbackData, LoginResponse>(
       `${apiUrl}/auth/google/callback`,
@@ -795,29 +932,7 @@ export async function handleGoogleCallback(
     );
     return installLoginResponse(response, expected);
   } catch (error) {
-    console.error("Detailed Google callback error:", error);
-    if (isAttestationPolicyError(error)) {
-      throw error;
-    }
-    if (error instanceof Error) {
-      if (
-        error.message.includes("User exists") ||
-        error.message.includes("Email already registered")
-      ) {
-        throw new Error(
-          "An account with this email already exists. Please sign in using your existing account."
-        );
-      } else if (error.message.includes("Invalid invite code")) {
-        throw new Error("Invalid invite code. Please try signing up with a valid invite code.");
-      } else if (error.message.includes("User not found")) {
-        throw new Error(
-          "User not found. Please sign up first before attempting to log in with Google."
-        );
-      } else {
-        throw new Error("Failed to authenticate with Google. Please try again.");
-      }
-    }
-    throw error;
+    throw mapOAuthCallbackError("Google", error);
   }
 }
 
@@ -869,6 +984,7 @@ export async function initiateAppleAuth(
  * @param code - The authorization code from Apple
  * @param state - The state parameter returned by Apple (should match the original state)
  * @param inviteCode - Invite code for new user registration
+ * @param options - Optional Turnstile verification token and client status
  * @returns A promise resolving to login response with access and refresh tokens
  * @description
  * This function completes the Apple OAuth authentication process by:
@@ -882,10 +998,16 @@ export async function initiateAppleAuth(
 export async function handleAppleCallback(
   code: string,
   state: string,
-  inviteCode: string
+  inviteCode: string,
+  options?: SignupVerificationOptions
 ): Promise<LoginResponse> {
   const expected = snapshotTransportV2Auth(apiUrl, "user");
-  const callbackData = { code, state, invite_code: inviteCode };
+  const callbackData = {
+    code,
+    state,
+    invite_code: inviteCode,
+    ...signupVerificationFields(options)
+  };
   try {
     const response = await encryptedApiCall<typeof callbackData, LoginResponse>(
       `${apiUrl}/auth/apple/callback`,
@@ -896,29 +1018,7 @@ export async function handleAppleCallback(
     );
     return installLoginResponse(response, expected);
   } catch (error) {
-    console.error("Detailed Apple callback error:", error);
-    if (isAttestationPolicyError(error)) {
-      throw error;
-    }
-    if (error instanceof Error) {
-      if (
-        error.message.includes("User exists") ||
-        error.message.includes("Email already registered")
-      ) {
-        throw new Error(
-          "An account with this email already exists. Please sign in using your existing account."
-        );
-      } else if (error.message.includes("Invalid invite code")) {
-        throw new Error("Invalid invite code. Please try signing up with a valid invite code.");
-      } else if (error.message.includes("User not found")) {
-        throw new Error(
-          "User not found. Please sign up first before attempting to log in with Apple."
-        );
-      } else {
-        throw new Error("Failed to authenticate with Apple. Please try again.");
-      }
-    }
-    throw error;
+    throw mapOAuthCallbackError("Apple", error);
   }
 }
 
