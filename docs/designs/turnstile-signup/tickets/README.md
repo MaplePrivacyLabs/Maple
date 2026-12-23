@@ -12,6 +12,7 @@ Expected size: about 3000 changed lines for the whole feature, tests included.
 4. [004 — TypeScript SDK sends the Turnstile token and keeps error details](004-sdk-token-and-errors.md) — planned.
 5. [005 — Research web signup form runs Turnstile](005-research-signup-widget.md) — planned; depends on 004.
 6. [006 — Research web OAuth pages run Turnstile](006-research-oauth-widget.md) — planned; depends on 005.
+7. [007 — Log Cloudflare's error codes when siteverify answers 4xx](007-log-error-codes-on-4xx.md) — planned; depends on 001. Added after final review.
 
 001 and 004 start in parallel and touch disjoint trees (`services/opensecret`
 and `sdk`). The backend tickets run one after another because they share
