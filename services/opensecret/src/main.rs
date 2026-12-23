@@ -2345,7 +2345,7 @@ impl AppState {
     }
 
     /// Inspects an account's passkey 2FA state and enforces the strict 1:1
-    /// bijection invariant (decisions D-001 and D-002) through the same shared
+    /// bijection invariant through the same shared
     /// validator as the in-transaction credential mutations:
     /// - Zero `user_passkeys` and zero `password_passkey` wraps -> `Disabled`.
     /// - Any divergence between `user_passkeys` rows and `password_passkey`

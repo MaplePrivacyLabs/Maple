@@ -5,7 +5,8 @@ use diesel::prelude::*;
 use thiserror::Error;
 use uuid::Uuid;
 
-/// Per-account cap on enrolled passkeys (design decision D-014).
+/// Per-account cap on enrolled passkeys. Covers multi-device setups and
+/// backup keys while bounding credential-list payloads and per-login checks.
 pub const MAX_PASSKEYS_PER_USER: i64 = 16;
 /// Maximum length of a passkey label in UTF-8 characters after trimming.
 pub const MAX_PASSKEY_LABEL_CHARS: usize = 64;
@@ -29,7 +30,7 @@ pub enum UserPasskeyError {
 }
 
 /// Trims a user-supplied passkey label and enforces the 1-64 UTF-8 character
-/// bound (design decision D-014). Returns the trimmed label.
+/// bound (at most 64 UTF-8 characters). Returns the trimmed label.
 pub fn validate_passkey_label(raw: &str) -> Result<String, UserPasskeyError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().count() > MAX_PASSKEY_LABEL_CHARS {
@@ -40,7 +41,8 @@ pub fn validate_passkey_label(raw: &str) -> Result<String, UserPasskeyError> {
 
 /// An enrolled WebAuthn credential. `rp_id`, `credential_id`, `cose_alg` and
 /// `public_key_data` are the enclave-authenticated cryptographic identity;
-/// every other column is an untrusted DB hint (design decision D-002).
+/// every other column is an untrusted DB hint, kept apart from the
+/// enclave-authenticated cryptographic identity.
 #[derive(Queryable, Clone, Debug)]
 #[diesel(table_name = user_passkeys)]
 pub struct UserPasskey {

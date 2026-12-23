@@ -1,9 +1,10 @@
 //! WebAuthn/FIDO2 passkey policy, challenge store, and ceremony helpers.
 //!
 //! `WebAuthnConfig::from_app_mode` derives the Relying Party identity and
-//! allowed origins from the compiled `AppMode` (decision D-013) and constructs
+//! allowed origins from the compiled `AppMode` (Prod/Dev origins are hardcoded;
+//! only Local reads `WEBAUTHN_ALLOWED_ORIGINS`) and constructs
 //! the pinned `webauthn-rs-core` verifier. Verified public keys are
-//! canonicalized from parsed `COSEKey` coordinates (decision D-008) so the
+//! canonicalized from parsed `COSEKey` coordinates so the
 //! composite `password_passkey` auth binding never depends on CBOR
 //! re-serialization.
 
@@ -38,8 +39,7 @@ use crate::AppMode;
 /// `password_passkey` auth binding and stored in `user_passkeys.public_key_data`.
 pub const PASSKEY_PUBLIC_KEY_DOMAIN: &str = "os.passkey-public-key.v1";
 
-/// Advertised WebAuthn ceremony timeout and matching enclave challenge TTL
-/// (decision D-009).
+/// Advertised WebAuthn ceremony timeout and matching enclave challenge TTL.
 const AUTHENTICATOR_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const CHALLENGE_TTL: Duration = AUTHENTICATOR_TIMEOUT;
 const CHALLENGE_ID_BYTES: usize = 32;
@@ -52,7 +52,7 @@ const STEP_UP_TOKEN_BYTES: usize = 32;
 const MAX_STEP_UP_GRANTS_PER_USER: usize = 8;
 const MAX_STEP_UP_GRANTS_GLOBAL: usize = 4_096;
 
-/// Advertised `pubKeyCredParams` order (decision D-008): prefer ES384, preserve
+/// Advertised `pubKeyCredParams` order: prefer ES384, preserve
 /// mandatory ES256 for Apple Secure Enclave, keep RS256 for legacy TPMs, and
 /// omit EdDSA in v1.
 pub const ADVERTISED_COSE_ALGORITHMS: [COSEAlgorithm; 3] = [
@@ -135,7 +135,7 @@ pub struct WebAuthnConfig {
 
 impl WebAuthnConfig {
     /// Builds the fail-closed verifier for the compiled `AppMode`
-    /// (decision D-013). `allowed_origins_env` is the raw
+    /// `allowed_origins_env` is the raw
     /// `WEBAUTHN_ALLOWED_ORIGINS` value; it is only honored in
     /// `AppMode::Local` and every entry must be `http://localhost` or
     /// `http://localhost:<port>`. `Preview` and `Custom` modes fail closed.
@@ -169,7 +169,7 @@ impl WebAuthnConfig {
         };
 
         // Strict origin matching: no subdomain or port wildcard relaxation.
-        // The allowlist above is exact on purpose (decision D-013).
+        // The allowlist above is exact on purpose.
         let core = WebauthnCore::new_unsafe_experts_only(
             rp_name,
             rp_id,
@@ -280,7 +280,7 @@ fn parse_local_origin(entry: &str) -> Result<Url, PasskeyError> {
 }
 
 /// WebAuthn in `Local` mode trusts only loopback browser origins
-/// (decision D-013): `http://localhost` or `http://localhost:<port>` with no
+/// `http://localhost` or `http://localhost:<port>` with no
 /// credentials, path, query, or fragment.
 fn is_local_http_origin(url: &Url) -> bool {
     url.scheme() == "http"
@@ -303,7 +303,7 @@ pub fn cose_algorithm_name(algorithm: COSEAlgorithm) -> Result<&'static str, Pas
 
 /// Canonicalizes a verified WebAuthn public key into stable bytes for the
 /// composite `password_passkey` auth binding and the
-/// `user_passkeys.public_key_data` column (decision D-008). Encodes the
+/// `user_passkeys.public_key_data` column. Encodes the
 /// algorithm name plus the parsed COSE coordinates — never re-serialized
 /// CBOR — so the binding cannot drift across `webauthn-rs-core` versions.
 /// Rejects every algorithm outside the advertised
@@ -507,7 +507,7 @@ pub fn credential_from_stored_passkey(
         cred: cose_key,
         counter,
         transports: parse_stored_transports(&passkey.transports),
-        // Decision D-007: request UV=preferred with strict UP=1 in v1, so a
+        // Request UV=preferred with strict UP=1, so a
         // credential enrolled with UV=1 can still authenticate over a non-UV
         // path as a second factor after password verification.
         user_verified: false,
@@ -717,7 +717,7 @@ struct PasskeyChallengeStoreInner {
 }
 
 /// Bounded enclave-memory store for single-use WebAuthn challenges bound to
-/// Transport V2/V3 sessions (decision D-009).
+/// Transport V2/V3 sessions.
 ///
 /// Enforces:
 /// - 5-minute monotonic (`Instant`) TTL;
@@ -1662,7 +1662,7 @@ mod tests {
                 .start_registration(user_id, "alice@example.com", "Alice", Vec::new())
                 .unwrap();
 
-            // Advertised order matches D-008: [ES384, ES256, RS256].
+            // Advertised order: [ES384, ES256, RS256].
             let advertised: Vec<i64> = creation_opts
                 .pub_key_cred_params
                 .iter()
@@ -1720,7 +1720,7 @@ mod tests {
             let reconstructed = credential_from_stored_passkey(&stored, config.rp_id()).unwrap();
             let (auth_opts, auth_state) = config.start_authentication(vec![reconstructed]).unwrap();
 
-            // D-007: even when registered with UV=1, an assertion with UP=1 and
+            // Even when registered with UV=1, an assertion with UP=1 and
             // UV=0 still verifies under UV=preferred.
             authenticator.user_verified = false;
             authenticator.sign_count = 1;

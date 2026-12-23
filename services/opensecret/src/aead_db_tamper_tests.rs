@@ -313,7 +313,7 @@ async fn db_user_passkeys_enforce_credential_uniqueness_scoping_and_per_account_
     };
     insert_passkey(other_rp).expect("same credential under another rp_id should enroll");
 
-    // Per-account cap (D-014): the account is at 2 of 16 already.
+    // Per-account cap: the account is at 2 of 16 already.
     for index in 2..MAX_PASSKEYS_PER_USER {
         insert_passkey(new_test_passkey(
             user.uuid,
