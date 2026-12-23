@@ -230,8 +230,17 @@ without a fold. The grid has four tiles to a row: the looks everyone has
 (Auto, which follows the OS, Cloud and Graphite) beside Mecha; Carbon,
 Titanium, Dracula and Patina, also on every plan; and Steel and Olive, with
 Max and higher, beside Enamel and Gilded, earned by use. Titanium and Mecha
-are light; the other finishes are dark. `theme::Preference::ALL` holds that
-order. Each tile is a miniature window in the look's own colors floating on
+are light; the other finishes are dark.
+
+From December 1 through January 6 (local time), the first two rows are
+Auto, Christmas, Cloud, Graphite / Mecha, Carbon, Dracula, Patina. Christmas
+is available on every plan. Its brass bells and sealed letter stay in the
+sidebar, away from the transcript and composer. The picker checks the date
+when opened and keeps its order until closed. Titanium returns on January 7.
+Both choices keep their own saved IDs year-round. If the current look isn't
+in the grid, its swatch stays above it and Tab lands on Auto without applying it.
+
+Each tile is a miniature window in the look's own colors floating on
 its material (`app/assets/themes/`), with the name under it. The materials
 are one family, generated together by the design artifacts'
 `make_theme_images.py`: layered plates of each look's material under one

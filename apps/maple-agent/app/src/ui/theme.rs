@@ -4,10 +4,10 @@
 //! backed by typed `Theme` structs (`palettes.rs`) so built-in finishes and
 //! future custom JSON themes share one rendering path. Standard Maple (`Auto`,
 //! `Cloud`, `Graphite`) preserves `docs/brand.md`'s exact light and dark
-//! palettes; the nine Maple finishes (`Mecha`, `Carbon`, `Titanium`,
-//! `Dracula`, `Patina`, `Steel`, `Olive`, `Enamel`, `Gilded`) follow the same
+//! palettes; the ten Maple finishes (`Mecha`, `Carbon`, `Titanium`,
+//! `Dracula`, `Patina`, `Steel`, `Olive`, `Enamel`, `Gilded`, `Christmas`) follow the same
 //! 60/30/10 hierarchy and automated WCAG contrast floors. Mecha, Titanium,
-//! Enamel and Gilded are also made of something (`materials.rs`). A choice
+//! Enamel, Christmas and Gilded also have materials (`materials.rs`). A choice
 //! made on screen goes through [`transition_to`], which eases every color,
 //! and the material, from the one on screen.
 
@@ -23,6 +23,7 @@ use crate::ui::motion;
 mod materials;
 mod palettes;
 
+pub(crate) use materials::{CHRISTMAS_RIBBON, christmas_trim};
 pub use materials::{
     Face, Inlaid, Part, SendShape, WornInlay, WornKeys, bubble_inlay, bubble_text, chip_keys,
     chip_tint, chips_raised, coin, groove, inlay, lamp, pill_keys, plate, plate_pill, plated,
@@ -51,7 +52,7 @@ impl Appearance {
     }
 }
 
-/// Concrete resolved palette identity (11 distinct palettes).
+/// Concrete resolved palette identity (12 distinct palettes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PaletteId {
@@ -66,11 +67,12 @@ pub enum PaletteId {
     Olive = 8,
     Enamel = 9,
     Gilded = 10,
+    Christmas = 11,
 }
 
 impl PaletteId {
     #[cfg(test)]
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Dark,
         Self::Light,
         Self::Mecha,
@@ -82,6 +84,7 @@ impl PaletteId {
         Self::Olive,
         Self::Enamel,
         Self::Gilded,
+        Self::Christmas,
     ];
 
     fn from_u8(value: u8) -> Self {
@@ -96,6 +99,7 @@ impl PaletteId {
             8 => Self::Olive,
             9 => Self::Enamel,
             10 => Self::Gilded,
+            11 => Self::Christmas,
             _ => Self::Dark,
         }
     }
@@ -125,13 +129,13 @@ pub enum Preference {
     Olive = 9,
     Enamel = 10,
     Gilded = 11,
+    Christmas = 12,
 }
 
 impl Preference {
-    /// Canonical 4×3 gallery order (3 rows of 4): the standard looks beside
-    /// Mecha; Carbon, Titanium, Dracula and Patina; Steel, Olive, Enamel and
-    /// Gilded.
-    pub const ALL: [Self; 12] = [
+    /// All saved choices, including the one not on display this season.
+    #[cfg(test)]
+    pub const ALL: [Self; 13] = [
         Self::System,
         Self::Light,
         Self::Dark,
@@ -144,6 +148,7 @@ impl Preference {
         Self::Olive,
         Self::Enamel,
         Self::Gilded,
+        Self::Christmas,
     ];
 
     /// `copper` and `brass`, from an earlier lineup, wear the closest look
@@ -161,6 +166,7 @@ impl Preference {
             "olive" => Self::Olive,
             "enamel" => Self::Enamel,
             "gilded" | "brass" => Self::Gilded,
+            "christmas" => Self::Christmas,
             _ => Self::System,
         }
     }
@@ -179,6 +185,7 @@ impl Preference {
             Self::Olive => "olive",
             Self::Enamel => "enamel",
             Self::Gilded => "gilded",
+            Self::Christmas => "christmas",
         }
     }
 
@@ -196,6 +203,7 @@ impl Preference {
             Self::Olive => "settings-theme-label-olive",
             Self::Enamel => "settings-theme-label-enamel",
             Self::Gilded => "settings-theme-label-gilded",
+            Self::Christmas => "settings-theme-label-christmas",
         }
     }
 
@@ -215,10 +223,11 @@ impl Preference {
             Self::Olive => Some(PaletteId::Olive),
             Self::Enamel => Some(PaletteId::Enamel),
             Self::Gilded => Some(PaletteId::Gilded),
+            Self::Christmas => Some(PaletteId::Christmas),
         }
     }
 
-    /// Whether this is one of the nine Maple finishes rather than a
+    /// Whether this is one of the ten Maple finishes rather than a
     /// standard look (Auto, Cloud, Graphite).
     // For Settings' Theme grid, which builds on this.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -239,6 +248,7 @@ impl Preference {
             9 => Self::Olive,
             10 => Self::Enamel,
             11 => Self::Gilded,
+            12 => Self::Christmas,
             _ => Self::System,
         }
     }
@@ -1031,11 +1041,11 @@ mod system_appearance_tests {
     }
 
     #[test]
-    fn preference_roundtrips_all_twelve_themes() {
-        assert_eq!(Preference::ALL.len(), 12);
+    fn preference_roundtrips_every_saved_theme() {
+        assert_eq!(Preference::ALL.len(), 13);
         for (index, pref) in Preference::ALL.into_iter().enumerate() {
             assert_eq!(Preference::parse(pref.as_str()), pref);
-            assert_eq!(pref as usize, index, "{pref:?} follows the grid");
+            assert_eq!(pref as usize, index, "{pref:?} has a stable ID");
             assert_eq!(Preference::from_u8(pref as u8), pref);
             assert_eq!(
                 pref.i18n_key(),
@@ -1083,7 +1093,7 @@ mod system_appearance_tests {
                 .into_iter()
                 .filter(|p| p.is_finish())
                 .count(),
-            9
+            10
         );
         // Titanium and Mecha are light; the other finishes are dark.
         for preference in Preference::ALL.into_iter().filter(|p| p.is_finish()) {
@@ -1538,6 +1548,14 @@ mod contrast_tests {
                     TEXT,
                 ),
             ];
+            if id == PaletteId::Christmas {
+                pairs.push((
+                    "New Task on ribbon".into(),
+                    p.text_primary,
+                    CHRISTMAS_RIBBON,
+                    TEXT,
+                ));
+            }
             // Accent text on resting surfaces: a sandbox's busy line, a
             // step that waits
             for (surface, fill) in [("bg_app", p.bg_app), ("bg_elevated", p.bg_elevated)] {

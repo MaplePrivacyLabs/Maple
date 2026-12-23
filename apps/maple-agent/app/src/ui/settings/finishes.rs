@@ -1,5 +1,5 @@
 //! Inside the Theme row: the current theme with Change beside it, which
-//! unfolds every look in [`Preference::ALL`] as one radio group, four to a
+//! unfolds the current lineup as one radio group, four to a
 //! row, with what the account holds and how to get the rest. This module
 //! reads the plan and the credits the account has used, and never grants
 //! anything on its own.
@@ -19,8 +19,31 @@ use crate::ui::i18n::{tr, tr_args};
 use crate::ui::motion;
 use crate::ui::theme::{ActiveTheme as _, Preference};
 
-/// The Theme grid in reading order, four to a row.
-pub(super) const TILES: [Preference; Preference::ALL.len()] = Preference::ALL;
+/// The picker always has three rows and twelve focus handles. Only the
+/// menu changes with the calendar; both IDs remain valid saved themes.
+pub(super) type Tiles = [Preference; 12];
+pub(super) const TILES: Tiles = {
+    use Preference::*;
+    [
+        System, Light, Dark, Mecha, Carbon, Titanium, Dracula, Patina, Steel, Olive, Enamel, Gilded,
+    ]
+};
+pub(super) const HOLIDAY_TILES: Tiles = {
+    use Preference::*;
+    [
+        System, Christmas, Light, Dark, Mecha, Carbon, Dracula, Patina, Steel, Olive, Enamel,
+        Gilded,
+    ]
+};
+
+pub(super) fn tiles_for(day: chrono::NaiveDate) -> &'static Tiles {
+    use chrono::Datelike as _;
+    match day.month() {
+        12 => &HOLIDAY_TILES,
+        1 if day.day() <= 6 => &HOLIDAY_TILES,
+        _ => &TILES,
+    }
+}
 const COLUMNS: usize = 4;
 
 /// [`SettingsScreen::theme_focused`]'s slot for Upgrade; a tile's slot is
@@ -83,6 +106,7 @@ fn wall(preference: Preference) -> &'static str {
         Preference::Mecha => "themes/mecha.png",
         Preference::Carbon => "themes/carbon.png",
         Preference::Titanium => "themes/titanium.png",
+        Preference::Christmas => "themes/christmas.png",
         Preference::Dracula => "themes/dracula.png",
         Preference::Patina => "themes/patina.png",
         Preference::Steel => "themes/steel.png",
@@ -266,11 +290,6 @@ fn can_preview(preference: Preference) -> bool {
 pub(super) struct Folds {
     pub(super) grid: motion::Presence,
     pub(super) details: motion::Presence,
-}
-
-/// Where `preference` sits in the grid.
-pub(super) fn tile_position(preference: Preference) -> Option<usize> {
-    TILES.iter().position(|&tile| tile == preference)
 }
 
 /// Text a screen reader reads while `live`. While what holds it folds
@@ -1097,7 +1116,7 @@ impl SettingsScreen {
         {
             // Upgrade goes with the details; focus on it goes back to the
             // look's tile once render has the window.
-            self.theme_focus_return = tile_position(look);
+            self.theme_focus_return = self.tile_position(look);
             self.dismiss_finish_details(cx);
         }
         if unchecked.is_some() {
@@ -1248,6 +1267,9 @@ impl SettingsScreen {
     pub(super) fn toggle_theme_picker(&mut self, cx: &mut Context<Self>) {
         if self.theme_picker_open {
             self.dismiss_finish_details(cx);
+        } else {
+            // Don't move the tile under the pointer if midnight passes.
+            self.theme_tiles = tiles_for(chrono::Local::now().date_naive());
         }
         self.theme_picker_open = !self.theme_picker_open;
         // Folded tiles hear no hover-out; no ring waits for the next unfold.
@@ -1305,7 +1327,7 @@ impl SettingsScreen {
     ) -> bool {
         let disclosed = self.finish_disclosed;
         if self.close_finish_details(cx) {
-            if let Some(position) = disclosed.and_then(tile_position)
+            if let Some(position) = disclosed.and_then(|look| self.tile_position(look))
                 && self.theme_upgrade_focus.is_focused(window)
             {
                 window.focus(&self.theme_card_focus[position], cx);
@@ -1439,37 +1461,39 @@ impl SettingsScreen {
                     self.unchecked_message(look),
                 ))
         });
-        let row = div()
-            .debug_selector(|| "setting-theme-row".to_string())
-            .flex()
-            .flex_col()
-            .child(
-                radio_group(live)
-                    .flex()
-                    .flex_col()
-                    .gap(px(ROW_GAP))
-                    // Thumbnails, not their rings, line up with the row's
-                    // edges.
-                    .mx(px(-RING))
-                    .mt(px(-RING))
-                    .children(TILES.chunks(COLUMNS).enumerate().map(|(line, tiles)| {
-                        div()
-                            .flex()
-                            .gap(px(TILE_GAP))
-                            .children(tiles.iter().enumerate().map(|(column, &tile)| {
-                                self.theme_tile(line * COLUMNS + column, tile, &grid, cx)
-                            }))
-                    })),
-            )
-            .children(unchecked)
-            .child(
-                motion::unfold(
-                    "setting-finish-details-fold",
-                    details_open,
-                    div().pt(px(14.)).children(details),
+        let row =
+            div()
+                .debug_selector(|| "setting-theme-row".to_string())
+                .flex()
+                .flex_col()
+                .child(
+                    radio_group(live)
+                        .flex()
+                        .flex_col()
+                        .gap(px(ROW_GAP))
+                        // Thumbnails, not their rings, line up with the row's
+                        // edges.
+                        .mx(px(-RING))
+                        .mt(px(-RING))
+                        .children(self.theme_tiles.chunks(COLUMNS).enumerate().map(
+                            |(line, tiles)| {
+                                div().flex().gap(px(TILE_GAP)).children(
+                                    tiles.iter().enumerate().map(|(column, &tile)| {
+                                        self.theme_tile(line * COLUMNS + column, tile, &grid, cx)
+                                    }),
+                                )
+                            },
+                        )),
                 )
-                .presence(&self.theme_folds.details),
-            );
+                .children(unchecked)
+                .child(
+                    motion::unfold(
+                        "setting-finish-details-fold",
+                        details_open,
+                        div().pt(px(14.)).children(details),
+                    )
+                    .presence(&self.theme_folds.details),
+                );
         // A click that lands off the grid and the details puts them away. The
         // tiles' rings hang past the row's edges, so the box that listens
         // reaches out over them and gives the room back, and a click on a
@@ -1491,6 +1515,10 @@ impl SettingsScreen {
             .child(row)
     }
 
+    fn tile_position(&self, preference: Preference) -> Option<usize> {
+        self.theme_tiles.iter().position(|&tile| tile == preference)
+    }
+
     /// What every tile of one render of the grid shares.
     pub(super) fn grid_state(&self, live: bool, cx: &App) -> GridState {
         let holdings = self.finish_holdings();
@@ -1506,10 +1534,11 @@ impl SettingsScreen {
         // One Tab stop for the whole grid, as a radio group has: the tile
         // whose details are open, or else the chosen one. Arrows move
         // within it.
-        grid.stop = grid
-            .disclosed
-            .and_then(tile_position)
-            .or_else(|| tile_position(grid.worn));
+        // A saved theme outside the current lineup keeps its swatch above
+        // the grid. Tab enters at Auto without selecting or saving it.
+        grid.stop = self
+            .tile_position(grid.disclosed.unwrap_or(grid.worn))
+            .or(Some(0));
         grid
     }
 
@@ -1630,7 +1659,7 @@ impl SettingsScreen {
                                 this.choose_finish(tile, cx);
                             } else if let Some(target) = grid_arrow_target(position, event) {
                                 cx.stop_propagation();
-                                this.choose_finish(TILES[target], cx);
+                                this.choose_finish(this.theme_tiles[target], cx);
                                 window.focus(&this.theme_card_focus[target], cx);
                             }
                         },
@@ -1799,7 +1828,7 @@ pub(super) struct GridState {
     worn: Preference,
     disclosed: Option<Preference>,
     /// The tile that is the grid's one Tab stop.
-    stop: Option<usize>,
+    pub(super) stop: Option<usize>,
     /// Whether the grid is open, rather than folding away.
     live: bool,
     /// The earned looks' copy, worked out once per reading.
@@ -1912,6 +1941,31 @@ fn progress_meter(
 mod tests {
     use super::*;
 
+    #[test]
+    fn christmas_has_one_seasonal_slot_and_the_same_access_as_titanium() {
+        use Preference::*;
+        use chrono::NaiveDate;
+        let on = |y, m, d| tiles_for(NaiveDate::from_ymd_opt(y, m, d).unwrap());
+        assert_eq!(on(2026, 11, 30), &TILES);
+        assert_eq!(on(2026, 12, 1), &HOLIDAY_TILES);
+        assert_eq!(on(2027, 1, 6), &HOLIDAY_TILES);
+        assert_eq!(on(2027, 1, 7), &TILES);
+        assert_eq!(on(2027, 12, 25), &HOLIDAY_TILES);
+        assert_eq!(&HOLIDAY_TILES[..4], &[System, Christmas, Light, Dark]);
+        assert_eq!(&HOLIDAY_TILES[8..], &TILES[8..]);
+        assert_eq!(access(Christmas), Access::Everyone);
+        for look in Preference::ALL {
+            assert_eq!(
+                HOLIDAY_TILES.iter().filter(|&&p| p == look).count(),
+                usize::from(look != Titanium)
+            );
+            assert_eq!(
+                TILES.iter().filter(|&&p| p == look).count(),
+                usize::from(look != Christmas)
+            );
+        }
+    }
+
     fn rate() -> Option<f64> {
         Some(1_000.)
     }
@@ -1920,7 +1974,7 @@ mod tests {
     /// every plan.
     #[test]
     fn every_look_has_its_access() {
-        for look in TILES {
+        for look in Preference::ALL {
             let expected = match look {
                 Preference::Steel | Preference::Olive => Access::Max,
                 Preference::Enamel => Access::CreditsUsed { usd: 10_000 },

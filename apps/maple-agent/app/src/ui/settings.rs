@@ -299,13 +299,14 @@ pub struct SettingsScreen {
     /// Whether the inline 4×3 Appearance theme gallery is unfolded. Collapsed
     /// by default so Settings → Appearance stays compact unless changing themes.
     theme_picker_open: bool,
+    theme_tiles: &'static finishes::Tiles,
     /// Persistent focus handle for the theme disclosure button (Change, then
     /// Done) so Escape on a theme card returns keyboard focus to a surviving
     /// control.
     theme_toggle_focus: gpui::FocusHandle,
     /// Persistent focus handles for the 12 theme cards, so arrow keys can
     /// move focus through the grid.
-    theme_card_focus: [gpui::FocusHandle; theme::Preference::ALL.len()],
+    theme_card_focus: [gpui::FocusHandle; finishes::TILES.len()],
     /// Upgrade's, under a Max theme's preview.
     theme_upgrade_focus: gpui::FocusHandle,
     /// A theme the account does not hold, opened to show how to get it. A
@@ -735,6 +736,7 @@ impl SettingsScreen {
             user_id,
             theme: theme::Preference::parse(&settings.theme),
             theme_picker_open: finishes::debug_grid_open(),
+            theme_tiles: finishes::tiles_for(chrono::Local::now().date_naive()),
             theme_toggle_focus: cx
                 .focus_handle()
                 .tab_stop(true)
@@ -747,7 +749,7 @@ impl SettingsScreen {
             theme_upgrade_focus: cx
                 .focus_handle()
                 .tab_stop(true)
-                .tab_index(finishes::FIRST_TAB_INDEX + theme::Preference::ALL.len() as isize),
+                .tab_index(finishes::FIRST_TAB_INDEX + finishes::TILES.len() as isize),
             finish_disclosed: None,
             finish_credits: None,
             finish_credits_loading: false,

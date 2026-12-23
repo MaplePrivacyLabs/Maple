@@ -234,8 +234,9 @@ impl SettingsScreen {
                 let mut targets = vec![AppearanceTarget::ThemeToggle];
                 if self.theme_picker_open {
                     targets.extend(
-                        crate::ui::theme::Preference::ALL
-                            .into_iter()
+                        self.theme_tiles
+                            .iter()
+                            .copied()
                             .map(AppearanceTarget::Theme),
                     );
                     // Upgrade joins only while it is on screen.
@@ -1447,7 +1448,7 @@ mod tests {
                 .expect("backend"),
         );
         cx.new(|cx| {
-            SettingsScreen::new(
+            let mut screen = SettingsScreen::new(
                 backend.clone(),
                 backend,
                 "user".to_string(),
@@ -1463,7 +1464,10 @@ mod tests {
                 },
                 Section::General,
                 cx,
-            )
+            );
+            // Positional navigation tests use the ordinary layout even in December.
+            screen.theme_tiles = &crate::ui::settings::finishes::TILES;
+            screen
         })
     }
 
@@ -2614,7 +2618,7 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
-        for preference in crate::ui::theme::Preference::ALL {
+        for preference in settings.read_with(cx, |this, _| *this.theme_tiles) {
             let slug = preference.as_str();
             let tile = cx
                 .debug_bounds(format!("setting-appearance-{slug}").leak())
@@ -2694,6 +2698,56 @@ mod tests {
         settings.update(cx, |this, _| {
             assert!(!this.theme_picker_open, "Space closes")
         });
+        crate::settings::discard_decrypted_cache();
+    }
+
+    #[gpui::test]
+    fn holiday_tiles_share_one_order_with_keyboard_and_vim(cx: &mut TestAppContext) {
+        use crate::ui::settings::finishes::{HOLIDAY_TILES, TILES};
+        use crate::ui::theme::Preference;
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = crate::ui::theme::TestThemeGuard::acquire();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, app| app.set_reduce_motion(true));
+        settings.update(cx, |this, cx| {
+            this.select_section(Section::Appearance, cx);
+            this.theme_picker_open = true;
+            this.theme_tiles = &HOLIDAY_TILES;
+            this.choose_finish(Preference::Titanium, cx);
+            assert_eq!(this.grid_state(true, cx).stop, Some(0));
+            assert_eq!(this.shown_theme(), Preference::Titanium);
+            let targets = this.visible_application_targets();
+            let choices: Vec<_> = targets
+                .into_iter()
+                .filter_map(|target| match target {
+                    SettingsTarget::Appearance(AppearanceTarget::Theme(look)) => Some(look),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(choices, HOLIDAY_TILES);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("setting-appearance-titanium").is_none());
+        let auto = cx.debug_bounds("setting-appearance-system").unwrap();
+        let holiday = cx.debug_bounds("setting-appearance-christmas").unwrap();
+        let cloud = cx.debug_bounds("setting-appearance-light").unwrap();
+        assert!(auto.right() <= holiday.left() && holiday.right() <= cloud.left());
+        cx.simulate_click(auto.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("right");
+        cx.run_until_parked();
+        settings.update(cx, |this, cx| {
+            assert_eq!(this.settings.theme, "christmas");
+            assert_eq!(this.grid_state(true, cx).stop, Some(1));
+            this.theme_tiles = &TILES;
+            assert_eq!(this.grid_state(true, cx).stop, Some(0));
+            assert_eq!(this.shown_theme(), Preference::Christmas);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("setting-appearance-titanium").is_some());
+        assert!(cx.debug_bounds("setting-appearance-christmas").is_none());
         crate::settings::discard_decrypted_cache();
     }
 
@@ -4939,16 +4993,16 @@ mod tests {
 
         // With Application Vim enabled at 640px wide, all 4 columns stay inside the viewport.
         let window_right = px(640.);
-        let mecha = cx
-            .debug_bounds("setting-appearance-mecha")
-            .expect("Mecha card renders");
+        let fourth = settings.read_with(cx, |this, _| this.theme_tiles[3]);
+        let last = cx
+            .debug_bounds(format!("setting-appearance-{}", fourth.as_str()).leak())
+            .expect("fourth card renders");
         let gilded = cx
             .debug_bounds("setting-appearance-gilded")
             .expect("Gilded card renders");
         assert!(
-            mecha.right() <= window_right,
-            "4th column Mecha ({:?}) stays within 640px viewport",
-            mecha.right()
+            last.right() <= window_right,
+            "4th column {fourth:?} stays within 640px viewport"
         );
         assert!(
             gilded.right() <= window_right,
