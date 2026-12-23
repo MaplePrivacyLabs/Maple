@@ -103,6 +103,8 @@ how an operator notices.
 
 Accepted: 2026-12-22
 
+Superseded by: [D-014](#d-014--only-the-outcome-is-saved-with-the-account)
+
 **Choice:** In `watch` and `block`, each new account gets a row in
 `signup_checks` with the route, mode, outcome, Cloudflare's hostname and error
 codes, the client's self-reported status and app, and Apple's
@@ -211,3 +213,24 @@ the new version as soon as it is published.
 
 **Tradeoff:** None beyond the usual: `4.5.0` also carries whatever else has
 landed in `sdk/` since `4.4.0` was published.
+
+## D-014 — Only the outcome is saved with the account
+
+Accepted: 2026-12-23
+
+Supersedes: [D-007](#d-007--the-outcome-is-saved-with-the-account)
+
+**Choice:** In `watch` and `block`, each new account gets a `signup_checks` row
+with two columns: `user_id` and `outcome`. The route, mode, Cloudflare's
+hostname and error codes, the client's self-reported status and app, and
+Apple's `real_user_status` go in the per-check log line instead. That line has
+stable field names and carries no user ID, email or token. The insert stays
+best effort, and `turnstile_client_status` is still accepted and normalized on
+the wire; it is logged, not stored.
+
+**Why:** Less client and device detail is held against user accounts.
+Retention is settled too, because the row lives and dies with the account.
+
+**Tradeoff:** The log context cannot be joined to a specific account. The table
+gives outcome counts per account; the reasons behind them are only in
+anonymous logs.

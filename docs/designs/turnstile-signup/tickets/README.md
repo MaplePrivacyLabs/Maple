@@ -4,11 +4,11 @@ The ticket plan for the [design](../design.md). Each file's frontmatter is
 canonical over this list. Hamster starts every available ticket once the user
 approves the plan.
 
-Expected size: about 3200 changed lines for the whole feature, tests included.
+Expected size: about 3000 changed lines for the whole feature, tests included.
 
 1. [001 — `/register` checks a Turnstile token before creating an account](001-register-signup-check.md) — planned.
 2. [002 — OAuth callbacks check a Turnstile token before creating an account](002-oauth-signup-check.md) — planned; depends on 001.
-3. [003 — Each new account gets a saved signup check](003-saved-signup-checks.md) — planned; depends on 002.
+3. [003 — Each new account gets a saved outcome, and the check's log line gets the full context](003-saved-signup-checks.md) — planned; depends on 002.
 4. [004 — TypeScript SDK sends the Turnstile token and keeps error details](004-sdk-token-and-errors.md) — planned.
 5. [005 — Research web signup form runs Turnstile](005-research-signup-widget.md) — planned; depends on 004.
 6. [006 — Research web OAuth pages run Turnstile](006-research-oauth-widget.md) — planned; depends on 005.
@@ -75,17 +75,18 @@ identified Local database first.
 1. Backend with `TURNSTILE_MODE=block` and
    `TURNSTILE_SECRET_KEY=1x0000000000000000000000000000000AA`; Research web
    with `VITE_TURNSTILE_SITE_KEY=1x00000000000000000000AA`. Sign up by email
-   and as a guest. Both succeed, and each new account has a `signup_checks`
-   row with `outcome = passed`, `hostname = example.com` and
-   `client_status = ok`.
+   and as a guest. Both succeed, each new account has a `signup_checks` row
+   with `outcome = passed`, and the backend logs a check line for each with
+   `outcome=passed`, `hostname=example.com` and `client_status=ok`.
 2. Restart the backend with
    `TURNSTILE_SECRET_KEY=2x0000000000000000000000000000000AA`. An email signup
    is refused, the form shows the verification-failed message, and no user row
    is created.
 3. Research web with no `VITE_TURNSTILE_SITE_KEY`, backend still in `block`
    with the always-pass secret. A signup is refused as `missing`. Switch the
-   backend to `TURNSTILE_MODE=watch`: the signup succeeds and its row has
-   `outcome = missing` and `client_status = not_configured`.
+   backend to `TURNSTILE_MODE=watch`: the signup succeeds, its row has
+   `outcome = missing`, and its log line has `outcome=missing` and no
+   `client_status`, since a build without a site key sends no extra fields.
 
 This run does not cover a real widget's keys, the `Dev` and `Prod` hostname
 lists, or the enclave's outbound path. Those are first exercised when the

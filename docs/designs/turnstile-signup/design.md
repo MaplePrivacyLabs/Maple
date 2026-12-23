@@ -115,8 +115,8 @@ What is taken as honest:
 What is not trusted: everything in the signup request. The token comes from
 the client, and a client can leave it out. A client that never sends a token
 is exactly the case `block` refuses. The client's own account of why it has no
-token (`turnstile_client_status`) is saved for debugging and never changes the
-outcome.
+token (`turnstile_client_status`) is logged for debugging, not saved, and never
+changes the outcome.
 
 What this deliberately leaves alone:
 
@@ -299,29 +299,39 @@ use.
 ### What is saved
 
 In `watch` and `block`, each new account gets one row in a new table,
-`signup_checks`:
+`signup_checks`, holding only the outcome:
 
 | Column | Value |
 | --- | --- |
-| `user_id` | The new account. Primary key, and a foreign key that deletes the row with the account. |
-| `created_at` | When the check ran. |
+| `user_id` | The new account. Primary key, and a foreign key to `users(uuid)` that deletes the row with the account. |
+| `outcome` | One of the five outcomes, limited by a `CHECK`. |
+
+Nothing else about the signup is kept against the account: no route, mode,
+hostname, error codes, client status, client app, Apple claim or timestamp, and
+no token, email, IP address or user agent. No row is written for a signup
+refused in `block`, which has no account, or when the mode is off. The insert
+is best effort: if it fails, the signup still succeeds and the failure is
+logged. That also covers a backend deployed before its migration has been
+applied.
+
+The rest of the context goes in the log instead. Each check logs one line with
+stable field names, so an alarm can match on a field such as
+`outcome=unavailable`:
+
+| Field | Value |
+| --- | --- |
 | `route` | `register_email`, `register_guest`, `oauth_github`, `oauth_google`, `oauth_apple` or `apple_native`. |
 | `mode` | `watch` or `block`. |
 | `outcome` | One of the five outcomes. |
 | `hostname` | The hostname Cloudflare reported, when it reported one. |
 | `error_codes` | Cloudflare's error codes, when there were any, limited to the documented codes. |
-| `client_status` | The request's `turnstile_client_status`, when it sent one. |
+| `client_status` | The request's normalized `turnstile_client_status`, when it sent one. |
 | `client_app` | The `x-maple-client-app` header value, when present. Self-reported. |
-| `apple_real_user_status` | Apple's `real_user_status` claim, on `apple_native` rows. |
+| `apple_real_user_status` | Apple's `real_user_status` claim, on `apple_native` checks. |
 
-The row carries no token, email, IP address or user agent. The insert is best
-effort: if it fails, the signup still succeeds and the failure is logged. That
-also covers a backend deployed before its migration has been applied.
-
-Each check also logs one line with the route, mode, outcome and error codes,
-and no email, token or account identifier. That line is the only record of a
-signup refused in `block`, since a refused signup has no account to attach a
-row to. `unavailable` is logged as a warning.
+The line is anonymous: it carries no user ID, email, token or secret, so it
+cannot be tied back to an account. It is also the only record of a signup
+refused in `block`. `unavailable` is logged as a warning.
 
 ### Outbound host
 
@@ -433,14 +443,14 @@ cost is a quiet failure, covered by the `ERROR` line and the effective-mode
 line at startup. See
 [D-006](decisions.md#d-006--the-mode-is-an-operator-setting-and-bad-settings-mean-off).
 
-**A table, not only log lines.** It needs a migration. In return the outcome
-can be joined against what the account did afterward. See
-[D-007](decisions.md#d-007--the-outcome-is-saved-with-the-account).
-
-**`route` and `hostname`, not one surface label.** Which page a signup came
-from falls out of the two together, and the hostname is the only part
-Cloudflare vouches for. A `missing` row has no hostname, so a script and a
-client from before the widget look the same until the newer clients are out.
+**Only the outcome is kept with the account.** The `signup_checks` row holds
+the outcome and nothing else, so little client detail sits against an account,
+and the row is deleted with the account, which settles retention. The rest of
+the context (route, mode, hostname, error codes, client status, client app)
+lives only in anonymous log lines. The cost is that this context cannot be
+joined to a specific account: the table says how many accounts passed or
+failed, and the logs say why, but not for whom. See
+[D-014](decisions.md#d-014--only-the-outcome-is-saved-with-the-account).
 
 ## Open questions
 
@@ -459,9 +469,12 @@ These are not ticketed here.
   the new options only after `4.5.0` is published. It gets its own copy of the
   loader on the OAuth callback and Apple pages, and messages that fit the new
   errors.
-- **Native Research signup.** The native app's email and guest signup move to
-  the hosted auth site in the system browser and hand back to the app, the way
-  its OAuth buttons already do. Until then native signups are `missing`.
+- **Native Research signup.** Undecided. The option under research keeps
+  signup in the app: a small widget page on the auth host, embedded as a frame
+  in the app's signup screen, hands the token back to the app. The fallback is
+  moving the native app's email and guest signup to the hosted auth site in the
+  system browser and handing back to the app, the way its OAuth buttons already
+  do. Not ticketed. Until it is decided, native signups are `missing`.
 - **Turning it on.** Creating the Cloudflare widgets, applying the migration,
   adding the parent-host proxy unit, storing the settings, and switching from
   `watch` to `block` need accounts and access that the build does not have.
