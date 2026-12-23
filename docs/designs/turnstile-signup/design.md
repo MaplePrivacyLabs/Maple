@@ -196,8 +196,8 @@ two more optional fields:
 - `turnstile_token` is the widget's token.
 - `turnstile_client_status` is the page's own account of how the widget went:
   `ok`, `not_configured`, `native_webview`, `script_error`, `widget_error`,
-  `unsupported` or `timeout`. The backend saves a recognized value and stores
-  any other non-empty value as `other`.
+  `unsupported` or `timeout`. The backend logs a recognized value as is and
+  any other non-empty value as `other`; it is not saved.
 
 An existing client sends neither field and keeps working.
 
