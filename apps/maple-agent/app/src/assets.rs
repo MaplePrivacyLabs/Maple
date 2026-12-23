@@ -23,6 +23,18 @@ assets!(
     "materials/gilded-sheet.png",
     "materials/titanium-plate.png",
     "materials/titanium-sheet.png",
+    // Theme thumbnails and swatches, 240x150 pt at 2x.
+    "themes/carbon.png",
+    "themes/cloud.png",
+    "themes/dracula.png",
+    "themes/enamel.png",
+    "themes/gilded.png",
+    "themes/graphite.png",
+    "themes/mecha.png",
+    "themes/olive.png",
+    "themes/patina.png",
+    "themes/steel.png",
+    "themes/titanium.png",
     // Each catalog app's own logo; icons/apps/SOURCES.md says where each came from.
     "icons/apps/airtable.png",
     "icons/apps/atlassian.png",
