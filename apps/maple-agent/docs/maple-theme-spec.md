@@ -219,3 +219,57 @@ SF Mono, Menlo, Consolas.
   (`#2F2F37` to `#FF9771`). Buttons show focus with a 2 px `#FF9771` ring.
 - The coral `#FF9771` is the same in both themes. Only the "on primary" text
   changes (`#0A0A0A` dark, `#FFFFFF` light).
+
+## 12. Standard looks and Maple Finishes
+
+Settings → Appearance offers twelve looks, four to a row: the standard looks
+(Auto, which follows the OS, Cloud and Graphite) beside Mecha; Carbon,
+Titanium, Dracula and Patina; and Steel, Olive, Enamel and Gilded. Titanium
+and Mecha are light; the other finishes are dark. `theme::Preference::ALL`
+holds that order.
+
+Settings has no accent choice; each finish comes with its own. Carbon and
+Steel draw Maple orange bright with an ink label (`#F67D57`), and Titanium's
+light metal a deeper step of it with a white label (`#D2522A`, filled
+`#C14A23` under a label). The rest keep accents of their own: cobalt
+(`#2346D1`, beside Mecha's red send plate and yellow selection), Dracula
+purple (`#BD93F9`), bone (`#E2D9BC`), verdigris (`#56C2A2`), lapis blue
+(`#78B4EF` with an ink label, filled `#92CBFF`) and antique gold (`#D8BC78`
+with an ink mark, filled `#C4A15A` with an ink label). Gilded is black and
+gold: warm blacks (`#0D0B08`) with ivory reading text (`#F1E6CC`) and gold
+type. Titanium is satin titanium: cool silver surfaces (`#EBEDEF`) with
+graphite type. Enamel is lapis enamel: deep blue surfaces (`#111A34`) with
+porcelain type. Dracula is the editor theme from draculatheme.com, as #1653
+first drew it.
+
+The saved `theme` setting is the choice's stable ID: `system`, `light` and
+`dark` for the standard looks, which are the values earlier versions saved,
+and a finish's ID (`mecha`, `carbon`, `titanium`, `dracula`, `patina`,
+`steel`, `olive`, `enamel`, `gilded`). `copper` and `brass`, from an earlier
+lineup, wear Carbon and Gilded. An unknown ID, such as a finish from a newer
+version, draws as Standard Maple and stays saved until the user picks
+another look.
+
+Each finish is a `Theme` in `app/src/ui/theme/palettes.rs` and lists every
+role. `text_roles_read_on_every_surface` and `rendered_pairs_meet_their_floors`
+pin the pairs the app draws, and every finish meets them without exemptions:
+4.5:1 for body text and labels; 3:1 for status and link colors and for marks,
+knobs and focus rings. The legacy accent button fills with `accent_fill`
+(`accent_fill_hover` hovered), which equals the accent except where the
+accent suits marks better than a label (Titanium, Enamel, Gilded). The
+slider thumb has its own role, `slider_thumb`. A finish's gallery bezel
+(`FinishMeta`) is drawn from its own surfaces, and its chart keeps the
+validated light or dark series with gridlines of its own.
+
+A choice made in Settings goes through `theme::transition_to`: the new palette
+is active at once, but every color on screen eases to it over the `RECOLOR`
+motion token (240 ms), mixed in Oklab, once per frame. A second choice mid-way
+starts from the colors on screen; the same choice again lets the fade finish.
+Reduced motion switches at once, and turned on mid-fade lands the fade on the
+next frame. Each window's `theme::sync_window` mixes the frame's colors once,
+which the color getters and `cx.theme()` then read, and asks every window for
+the next frame until the fade ends. `theme::preview` wears a look without
+saving it (`theme::previewing()`), and the next `transition_to` or
+`apply_preference` ends it. Translucent overlays, shadows and monochrome
+marks switch with `theme::is_light()` at once, and the usage chart with the
+active theme.
