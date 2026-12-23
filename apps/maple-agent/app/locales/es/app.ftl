@@ -18,8 +18,8 @@ settings-chat-appearance = Apariencia del chat
 settings-editing = Edición
 settings-voice = Voz
 settings-appearance = Tema
-settings-appearance-description = Usa el tema del sistema o elige un estilo integrado.
-settings-appearance-change-theme = Cambiar tema
+settings-theme-change = Cambiar
+settings-done = Listo
 settings-chat-font = Fuente del chat
 settings-text-size = Tamaño del texto
 settings-text-size-description = Tamaño del texto de la conversación y del cuadro de mensaje. La barra lateral y los botones siguen usando Manrope.
@@ -118,6 +118,18 @@ settings-theme-label-steel = Steel
 settings-theme-label-olive = Olive
 settings-theme-label-enamel = Esmalte
 settings-theme-label-gilded = Gilded
+settings-finish-locked = Bloqueado
+settings-finish-credits-check-failed = No se pudieron verificar tus créditos. Inténtalo de nuevo.
+settings-theme-needs-max = Max
+# $goal is a number of credits, such as 10,000,000, already formatted.
+settings-finish-access-credits = Se desbloquea tras usar { $goal } créditos.
+# $used is the credits used so far, such as 312,480, and $goal the credits it takes, such as 10,000,000; both already formatted.
+settings-finish-progress = { $used } de { $goal } créditos usados
+settings-finish-upgrade-max = Mejorar a Max
+# $finish is a finish name such as Steel, already translated.
+settings-finish-previewing = Vista previa: { $finish }
+# $current is the saved look or finish, such as Graphite or Titanium, already translated.
+settings-finish-previewing-description = Haz clic en otro lugar o pulsa Esc para volver a { $current }.
 settings-font-label-system = Sistema
 settings-font-label-manrope = Manrope
 settings-font-label-geist = Geist
@@ -332,7 +344,6 @@ settings-api-keys-loading-keys = Cargando claves…
 settings-api-keys-api-credits = Créditos de API
 settings-api-keys-buy-more = Comprar más
 settings-api-keys-copy-the-key-now-for-your-privacy-it-is-not-stored-anywhere-you-c = Copia la clave ahora. Por tu privacidad, no se guarda en ningún lugar donde puedas volver a consultarla.
-settings-api-keys-done = Listo
 settings-api-keys-deleting = Eliminando…
 settings-api-keys-confirm-delete = Confirmar eliminación
 settings-api-keys-limits = Límites

@@ -111,6 +111,9 @@ and a plain title.
 | Switches and checkboxes | knob slides, fill cross-fades, `TOGGLE` | same, reversed |
 | Disclosure chevrons | rotate 90°, `TOGGLE` | same, reversed |
 | Look chosen in Settings | every color eases from the one on screen to the new palette, `RECOLOR`; a second choice starts from what is on screen, and the same choice again lets the fade finish | — |
+| The Theme grid (Change / Done) | box unfolds to the grid's height under the current theme and the grid fades in, `PANEL`; an earned finish's tile bar fills from empty | folds the same way, reversed, on Done or Escape; while it folds it is only drawn (no clicks, focus or roles). Leaving the page drops it at once, with its details, so nothing is left to fold |
+| Theme tiles | the selection ring fades onto the chosen tile and off the one it left, `TOGGLE`; a quieter ring eases in under the pointer, `HOVER` | same, reversed |
+| A locked finish's details | unfold under the grid, `PANEL`, and an earned finish's bar fills from empty; a finish of another kind (Max or earned) fades its details in, `REVEAL`; between two earned finishes nothing fades: the bar eases to the new share while the goal counts to the new one, `PANEL` | fold away the same way after a click off the grid, Escape, Done, or a reading that shows the account holds the finish; leaving the page drops them with the grid |
 | Sidebar collapse | width eases, `PANEL` | same, reversed |
 | Task status in the sidebar, project folders | indicators and folder icons cross-fade, `TOGGLE` | same |
 | A running task in the sidebar | grey dot breathes, `RUNNING_BREATH` (2.4 s); on dark a soft band crosses the title, then rests, `RUNNING_SHINE` (4.8 s) | stops at once when the run ends |
@@ -143,8 +146,13 @@ spinner.
   `cx.refresh_windows()`, so cached views repaint too, and once more after it
   ends. Reduce motion turned on mid-fade lands the fade at the next sync.
 - `animated(id, target, ...)` keeps a `Tween` in element state for render code
-  that owns no state (chevrons, switches, icon swaps). It never animates on
-  mount.
+  that owns no state (chevrons, switches, icon swaps). It does not animate on
+  mount unless `.entering_from(value)` names where to arrive from, as a meter
+  filling as it appears. For a value outside `[0, 1]`, such as a count,
+  `.tolerance(..)` sets how near counts as there.
+  Content that costs something to build (the Theme grid) passes a
+  `Presence` with `.presence(..)` and is built only while
+  `presence.shown(open)`: open, or still folding away.
 - `.hover_bg(color)` gives a control a background that eases in under the
   pointer and back to the fill the control has at rest. It reads that fill
   from the control, so set it first with `.bg(..)` and leave it unset for a

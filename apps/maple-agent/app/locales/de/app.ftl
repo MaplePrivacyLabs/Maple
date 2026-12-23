@@ -17,8 +17,8 @@ settings-chat-appearance = Chatdarstellung
 settings-editing = Bearbeitung
 settings-voice = Sprachausgabe
 settings-appearance = Design
-settings-appearance-description = Systemdesign verwenden oder ein integriertes Design auswählen.
-settings-appearance-change-theme = Design ändern
+settings-theme-change = Ändern
+settings-done = Fertig
 settings-chat-font = Chatschrift
 settings-text-size = Textgröße
 settings-text-size-description = Größe des Textes im Gespräch und Eingabefeld. Seitenleiste und Schaltflächen verwenden weiterhin Manrope.
@@ -118,6 +118,18 @@ settings-theme-label-steel = Steel
 settings-theme-label-olive = Olive
 settings-theme-label-enamel = Emaille
 settings-theme-label-gilded = Gilded
+settings-finish-locked = Gesperrt
+settings-finish-credits-check-failed = Deine Guthabenpunkte konnten nicht geprüft werden. Versuche es erneut.
+settings-theme-needs-max = Max
+# $goal is a number of credits, such as 10,000,000, already formatted.
+settings-finish-access-credits = Wird nach { $goal } verbrauchten Guthabenpunkten freigeschaltet.
+# $used is the credits used so far, such as 312,480, and $goal the credits it takes, such as 10,000,000; both already formatted.
+settings-finish-progress = { $used } von { $goal } Guthabenpunkten verbraucht
+settings-finish-upgrade-max = Auf Max upgraden
+# $finish is a finish name such as Steel, already translated.
+settings-finish-previewing = Vorschau: { $finish }
+# $current is the saved look or finish, such as Graphite or Titanium, already translated.
+settings-finish-previewing-description = Klicke woanders hin oder drücke Esc, um zu { $current } zurückzukehren.
 settings-font-label-system = System
 settings-font-label-manrope = Manrope
 settings-font-label-geist = Geist
@@ -332,7 +344,6 @@ settings-api-keys-loading-keys = Schlüssel werden geladen…
 settings-api-keys-api-credits = API-Guthaben
 settings-api-keys-buy-more = Mehr kaufen
 settings-api-keys-copy-the-key-now-for-your-privacy-it-is-not-stored-anywhere-you-c = Kopiere den Schlüssel jetzt. Zum Schutz deiner Privatsphäre wird er nirgendwo gespeichert, wo du ihn erneut abrufen kannst.
-settings-api-keys-done = Fertig
 settings-api-keys-deleting = Wird gelöscht…
 settings-api-keys-confirm-delete = Löschen bestätigen
 settings-api-keys-limits = Limits

@@ -41,6 +41,8 @@ mod api_keys;
 mod billing;
 mod command_line;
 mod diagnostics;
+mod finishes;
+pub(crate) use finishes::{debug_look, wearable};
 mod general;
 use general::{font_label, voice_label};
 mod catalog;
@@ -297,19 +299,58 @@ pub struct SettingsScreen {
     /// Whether the inline 4×3 Appearance theme gallery is unfolded. Collapsed
     /// by default so Settings → Appearance stays compact unless changing themes.
     theme_picker_open: bool,
-    /// Persistent focus handle for the theme disclosure button so Escape on a
-    /// theme card returns keyboard focus to a surviving control.
+    /// Persistent focus handle for the theme disclosure button (Change, then
+    /// Done) so Escape on a theme card returns keyboard focus to a surviving
+    /// control.
     theme_toggle_focus: gpui::FocusHandle,
-    /// Persistent focus handles for the 12 theme cards so Tab/Shift-Tab reveals
-    /// focused cards inside the scrollable Settings pane.
+    /// Persistent focus handles for the 12 theme cards, so arrow keys can
+    /// move focus through the grid.
     theme_card_focus: [gpui::FocusHandle; theme::Preference::ALL.len()],
-    /// Last painted screen bounds of each theme card, used to scroll off-screen
-    /// cards into view on keyboard focus without jumping already-visible cards.
-    theme_card_bounds: std::rc::Rc<
-        std::cell::RefCell<[Option<gpui::Bounds<gpui::Pixels>>; theme::Preference::ALL.len()]>,
-    >,
-    /// Focus subscriptions attached on first render (requires the window).
-    theme_card_focus_subscriptions: Vec<Subscription>,
+    /// Upgrade's, under a Max theme's preview.
+    theme_upgrade_focus: gpui::FocusHandle,
+    /// A theme the account does not hold, opened to show how to get it. A
+    /// Max theme's is also worn without saving, as a preview; leaving
+    /// Settings puts back the saved choice.
+    finish_disclosed: Option<theme::Preference>,
+    /// Credits the account has used, toward the earned themes; `None`
+    /// until billing answers.
+    finish_credits: Option<f64>,
+    finish_credits_loading: bool,
+    /// The theme the details panel last showed, drawn as it was while it
+    /// folds away.
+    finish_details_last: std::cell::Cell<Option<theme::Preference>>,
+    /// Whether the Theme grid and the details are still on screen.
+    theme_folds: finishes::Folds,
+    /// The earned themes' copy and meter, worked out once per reading of
+    /// the credits used and the rate; a new language drops it.
+    earned_figures: std::cell::RefCell<Option<std::rc::Rc<finishes::EarnedFigures>>>,
+    /// A theme chosen before the account's answer for it arrived: chosen
+    /// again once it does, so a held theme never offers an upgrade. Any
+    /// newer choice, a click away, Done or leaving the page drops it.
+    finish_pending: Option<theme::Preference>,
+    /// A theme let go because its answer failed again, said under the grid
+    /// until a reading for it succeeds or something newer happens.
+    finish_unchecked: Option<theme::Preference>,
+    /// The card to hand focus to if Upgrade had it when a reading put the
+    /// details away; render does it, as it has the window.
+    theme_focus_return: Option<usize>,
+    /// The card (by position), or Upgrade (after the cards), that had focus
+    /// at the last render.
+    theme_focused: Option<usize>,
+    /// Scrolls the pane to the card, or Upgrade's details, that keyboard
+    /// focus moves to.
+    theme_anchor: ScrollAnchor,
+    /// The plan's tier as last read, by the app before Settings opened or
+    /// by Settings since; `None` until a reading names a plan. The app
+    /// takes it back when Settings goes.
+    plan_tier: Option<crate::billing::PlanTier>,
+    /// When the request behind `plan_tier` started, to order its answers
+    /// with the app's ([`crate::billing::PlanReading`]).
+    plan_asked: u64,
+    /// The theme card under the pointer, for its ring.
+    appearance_hover: Option<theme::Preference>,
+    /// Debug and test override of what the account holds.
+    finish_override: finishes::Holdings,
     section: Section,
     #[cfg(feature = "acp")]
     developer_tab: DeveloperTab,
@@ -679,6 +720,7 @@ impl SettingsScreen {
         let shortcut_list_cache = ShortcutListCache::rebuild(&shortcut_snapshot, "");
         let pane_scroll = ScrollHandle::new();
         let application_anchor = ScrollAnchor::for_handle(pane_scroll.clone());
+        let theme_anchor = ScrollAnchor::for_handle(pane_scroll.clone());
         let application_vim = SettingsApplicationVimState::new(section);
         let application_focus_pending = true;
         let advanced_state =
@@ -692,15 +734,35 @@ impl SettingsScreen {
             remote_screen,
             user_id,
             theme: theme::Preference::parse(&settings.theme),
-            theme_picker_open: false,
-            theme_toggle_focus: cx.focus_handle().tab_stop(true).tab_index(1),
+            theme_picker_open: finishes::debug_grid_open(),
+            theme_toggle_focus: cx
+                .focus_handle()
+                .tab_stop(true)
+                .tab_index(finishes::CHANGE_TAB_INDEX),
             theme_card_focus: std::array::from_fn(|i| {
-                cx.focus_handle().tab_stop(true).tab_index(2 + i as isize)
+                cx.focus_handle()
+                    .tab_stop(true)
+                    .tab_index(finishes::FIRST_TAB_INDEX + i as isize)
             }),
-            theme_card_bounds: std::rc::Rc::new(std::cell::RefCell::new(
-                [None; theme::Preference::ALL.len()],
-            )),
-            theme_card_focus_subscriptions: Vec::new(),
+            theme_upgrade_focus: cx
+                .focus_handle()
+                .tab_stop(true)
+                .tab_index(finishes::FIRST_TAB_INDEX + theme::Preference::ALL.len() as isize),
+            finish_disclosed: None,
+            finish_credits: None,
+            finish_credits_loading: false,
+            finish_details_last: std::cell::Cell::new(None),
+            theme_folds: Default::default(),
+            earned_figures: Default::default(),
+            finish_pending: None,
+            finish_unchecked: None,
+            theme_focus_return: None,
+            theme_focused: None,
+            theme_anchor,
+            plan_tier: None,
+            plan_asked: 0,
+            appearance_hover: None,
+            finish_override: finishes::debug_override(),
             settings,
             update: crate::update::Snapshot::initial(),
             section,
@@ -772,6 +834,9 @@ impl SettingsScreen {
         this.load_referrals_flag(cx);
         this.load_api_keys(cx);
         this.load_plan(cx);
+        if section == Section::Appearance {
+            this.load_finish_credits(cx);
+        }
         this.refresh_catalog();
         this.load_mcp_servers(cx);
         this.load_integrations(cx);
@@ -1444,51 +1509,14 @@ impl SettingsScreen {
         self.close_setting_menu(cx);
     }
 
-    fn toggle_theme_picker(&mut self, cx: &mut Context<Self>) {
-        self.theme_picker_open = !self.theme_picker_open;
-        if !self.theme_picker_open {
-            self.theme_card_bounds.borrow_mut().fill(None);
-            if matches!(
-                self.application_vim.target,
-                Some(SettingsTarget::Appearance(AppearanceTarget::Theme(_)))
-            ) {
-                self.application_vim.target =
-                    Some(SettingsTarget::Appearance(AppearanceTarget::ThemeToggle));
-            }
-        }
-        cx.notify();
-    }
-
-    fn reveal_theme_card(&self, index: usize, cx: &mut Context<Self>) {
-        if self.section != Section::Appearance || !self.theme_picker_open || self.dialog_open() {
-            return;
-        }
-        let Some(card) = self.theme_card_bounds.borrow()[index] else {
-            return;
-        };
-        let viewport = self.pane_scroll.bounds();
-        if viewport.size.height <= px(0.) {
-            return;
-        }
-        let margin = px(16.);
-        let delta = if card.bottom() > viewport.bottom() - margin {
-            viewport.bottom() - margin - card.bottom()
-        } else if card.top() < viewport.top() + margin {
-            viewport.top() + margin - card.top()
-        } else {
-            return;
-        };
-        let offset = self.pane_scroll.offset();
-        let max_y = self.pane_scroll.max_offset().y;
-        let next_y = (offset.y + delta).clamp(-max_y, px(0.));
-        if next_y != offset.y {
-            self.pane_scroll.set_offset(gpui::point(offset.x, next_y));
-            cx.notify();
-        }
-    }
-
-    fn choose_theme(&mut self, preference: theme::Preference, cx: &mut Context<Self>) {
+    /// Wear and save a theme. It is the newest choice: a theme waiting for
+    /// the plan, a preview and a locked theme's details all give way.
+    pub(crate) fn choose_theme(&mut self, preference: theme::Preference, cx: &mut Context<Self>) {
         self.theme = preference;
+        self.finish_pending = None;
+        self.finish_unchecked = None;
+        self.finish_disclosed = None;
+        self.reconcile_application_vim_target();
         self.edit_setting(
             move |settings| settings.theme = preference.as_str().to_string(),
             cx,
@@ -1878,9 +1906,14 @@ impl SettingsScreen {
             return;
         }
         self.section_history.clear();
+        let arriving = self.section != section;
         if section != Section::Appearance {
+            // Leaving the page, Upgrade's way to Billing included, puts a
+            // preview, a choice waiting for the plan and the grid away, and
+            // nothing of them is left on screen to fold.
+            self.dismiss_finish_details(cx);
             self.theme_picker_open = false;
-            self.theme_card_bounds.borrow_mut().fill(None);
+            self.forget_theme_folds();
         }
         if section != Section::Account {
             self.advanced.form = None;
@@ -1896,6 +1929,11 @@ impl SettingsScreen {
         #[cfg(feature = "proxy")]
         if section == Section::Api {
             self.refresh_local_api_status(cx);
+        }
+        // Credits are used in every app; the earned themes' progress is
+        // fetched again on each visit, once, as the page is arrived at.
+        if section == Section::Appearance && arriving {
+            self.load_finish_credits(cx);
         }
         // Billing changes in a browser tab or on another device; refetch on
         // every visit rather than only when Settings opened.
@@ -1990,6 +2028,7 @@ impl Render for SettingsScreen {
             self.refresh_credit_placeholder(cx);
             self.refresh_catalog();
             self.sessions.rebuild_rows(&self.messages);
+            self.earned_figures.take();
         }
         // First, so focus requested below wins over a dropdown handing it
         // back.
@@ -1998,24 +2037,14 @@ impl Render for SettingsScreen {
             self.application_focus_pending = false;
             window.focus(&self.application_focus, cx);
         }
+        self.return_theme_focus(window, cx);
+        self.reveal_theme_focus(window, cx);
         if self.application_reveal_pending {
             self.application_reveal_pending = false;
             if self.application_vim.target.is_some() && !self.dialog_open() {
                 // The selected row attaches this anchor later in the same render.
                 // ScrollAnchor defers until the fresh layout origin is available.
                 self.application_anchor.scroll_to(window, cx);
-            }
-        }
-        if self.theme_card_focus_subscriptions.is_empty() {
-            for (index, handle) in self.theme_card_focus.iter().enumerate() {
-                let handle = handle.clone();
-                self.theme_card_focus_subscriptions.push(cx.on_focus(
-                    &handle,
-                    window,
-                    move |this, _window, cx| {
-                        this.reveal_theme_card(index, cx);
-                    },
-                ));
             }
         }
         if std::mem::take(&mut self.api_keys.reveal_card) {
@@ -2054,7 +2083,8 @@ impl Render for SettingsScreen {
             // Text fields move focus themselves and stop propagation; this
             // covers Tab from the pills, tabs, and buttons that are tab stops.
             // An open dropdown keeps the keyboard, so Tab never pulls focus
-            // out from under it.
+            // out from under it. Escape without Application Vim puts away
+            // what Appearance's Theme row has open, as Vim's Escape does.
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 let plain = !event.keystroke.modifiers.control
                     && !event.keystroke.modifiers.alt
@@ -2065,6 +2095,11 @@ impl Render for SettingsScreen {
                     } else {
                         window.focus_next(cx);
                     }
+                    cx.stop_propagation();
+                } else if !event.keystroke.modifiers.modified()
+                    && event.keystroke.key == "escape"
+                    && this.plain_escape(window, cx)
+                {
                     cx.stop_propagation();
                 }
             }))

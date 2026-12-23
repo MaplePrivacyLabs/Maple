@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Instant;
 
-use gpui::{Background, ColorSpace, Hsla, Pixels, Rgba, linear_color_stop, linear_gradient, px};
+use gpui::{Hsla, Pixels, Rgba, px};
 
 use crate::ui::motion;
 
@@ -244,26 +244,6 @@ impl Preference {
     }
 }
 
-/// Brushed/machined bezel stops used by theme preview cards, rendered with
-/// GPUI's shader-native Oklab linear gradient (Bayer 4×4 dithered on Metal).
-#[derive(Debug, Clone, Copy)]
-pub struct FinishMeta {
-    pub bezel_top: u32,
-    pub bezel_bottom: u32,
-    pub bezel_border: u32,
-}
-
-impl FinishMeta {
-    pub fn bezel_background(self) -> Background {
-        linear_gradient(
-            145.,
-            linear_color_stop(gpui::rgb(self.bezel_top), 0.),
-            linear_color_stop(gpui::rgb(self.bezel_bottom), 1.),
-        )
-        .color_space(ColorSpace::Oklab)
-    }
-}
-
 /// Theme-aware chart palette preserving CVD-validated categorical ramps.
 #[derive(Debug, Clone, Copy)]
 pub struct ChartPalette {
@@ -287,7 +267,6 @@ pub struct ChartPalette {
 pub struct Theme {
     pub id: &'static str,
     pub appearance: Appearance,
-    pub finish: FinishMeta,
     /// What the look is made of beyond its colors (`materials.rs`); `None`
     /// for the looks that draw flat.
     material: Option<&'static Material>,

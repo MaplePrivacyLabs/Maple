@@ -54,6 +54,15 @@ struct PlanCheck {
     /// Bumped per request; only the newest reading applies.
     seq: u64,
     pending: bool,
+    /// The plan's tier as last read, here or by Settings while it was open;
+    /// `None` until a reading names a plan.
+    tier: Option<crate::billing::PlanTier>,
+    /// When the request behind `tier` started, to order answers with
+    /// Settings' own.
+    asked: u64,
+    /// The account `tier` was read for: a store that opens for another
+    /// account starts without it.
+    account: Option<String>,
     answered_at: Option<std::time::Instant>,
     /// The window's activation as of the last render, to notice a return.
     window_active: bool,
@@ -61,11 +70,35 @@ struct PlanCheck {
 }
 
 impl PlanCheck {
-    /// Forget the previous account's reading and drop its request.
-    fn restart(&mut self) {
+    /// Drop the request on its way, keeping the reading held and whose it is.
+    fn cancel(&mut self) {
         self.pending = false;
         self.answered_at = None;
         self.task = None;
+    }
+
+    /// Forget the previous account's reading and drop its request.
+    fn restart(&mut self) {
+        self.cancel();
+        self.tier = None;
+        self.asked = 0;
+        self.account = None;
+    }
+
+    fn reading(&self) -> crate::billing::PlanReading {
+        crate::billing::PlanReading {
+            tier: self.tier,
+            asked: self.asked,
+        }
+    }
+
+    /// Hold `answer` if it is newer than the reading held, for `account`.
+    fn take(&mut self, answer: crate::billing::PlanReading, account: Option<String>) {
+        if answer.replaces(self.reading()) {
+            self.tier = answer.tier;
+            self.asked = answer.asked;
+            self.account = account;
+        }
     }
 }
 
@@ -262,7 +295,9 @@ impl MapleApp {
             self.inline_password_completion = None;
             self.store_id = status.store_id.clone();
             self.screen = Screen::Restoring;
-            // The replaced store's theme goes with it, Maintenance included.
+            // The replaced store's theme and its account's plan go with it,
+            // Maintenance included.
+            self.plan_check.restart();
             self.clear_store_ui(Some(standard_look()), cx);
             if status.state == maple_agent::store::StoreState::Open {
                 self.load_open_store(cx);
@@ -866,8 +901,16 @@ impl MapleApp {
         }
         // Maintenance is brief and keeps the theme on screen, including the
         // one worn at startup; a locked or damaged store wears the standard one.
+        // Open Settings' newer plan reading comes back first, and the saved
+        // look as the plan allows it replaces any preview.
         let maintenance = state == maple_agent::store::StoreState::Maintenance;
-        self.clear_store_ui((!maintenance).then(standard_look), cx);
+        self.adopt_settings_plan(cx);
+        let look = if maintenance {
+            self.store_ready.then(|| self.saved_look(cx))
+        } else {
+            Some(standard_look())
+        };
+        self.clear_store_ui(look, cx);
         self.set_store_resident(maintenance, cx);
         let gate = cx.new(|cx| ui::store_gate::StoreGate::new(self.backend.clone(), state, cx));
         cx.subscribe(
@@ -918,12 +961,7 @@ impl MapleApp {
                     {
                         return;
                     }
-                    if this.store_id.is_some() && this.store_id != status.store_id {
-                        crate::settings::discard_decrypted_cache();
-                        ui::spell::clear_user_words();
-                        ui::i18n::clear_saved_preference();
-                    }
-                    this.store_id = status.store_id.clone();
+                    this.adopt_store_id(status.store_id.clone());
                     this.apply_store_completion_notice(&status, cx);
                     crate::settings::attach_backend(this.backend.clone(), settings);
                     this.settings = crate::settings::load_settings();
@@ -970,10 +1008,8 @@ impl MapleApp {
                     }
                     this.set_store_resident(status.keeps_resident(), cx);
                     ui::i18n::initialize_saved_preference(this.settings.locale.as_deref());
-                    ui::theme::apply_preference(
-                        ui::theme::Preference::parse(&this.settings.theme),
-                        cx,
-                    );
+                    this.keep_plan_for(this.backend.saved_user_id());
+                    ui::theme::apply_preference(this.wearable_theme(), cx);
                     ui::typography::apply(
                         ui::typography::ChatFontFamily::parse(&this.settings.chat_font_family),
                         this.settings.chat_font_size,
@@ -1367,6 +1403,9 @@ impl MapleApp {
     /// is reported twice (Settings button, then the backend) keeps the
     /// form the user may already be typing in.
     fn show_login(&mut self, cx: &mut Context<Self>) {
+        // Before the plan is forgotten, so the look Login keeps is the one
+        // the account's plan allowed.
+        self.retire_settings(cx);
         if let Some(user_id) = self.user_id.take() {
             crate::settings::retire_sidebar_account(&user_id);
         }
@@ -1378,7 +1417,9 @@ impl MapleApp {
         self.remote_inventory_loaded = false;
         self.requested_navigation = None;
         self.selected_host = None;
-        self.plan_check.restart();
+        // The plan stays held for its account: signing back in to it wears
+        // what it allows at once, and another account starts without it.
+        self.plan_check.cancel();
         if matches!(self.screen, Screen::Login(_)) {
             return;
         }
@@ -1402,6 +1443,7 @@ impl MapleApp {
 
     /// Show the chat screen for a signed-in account and wire its events.
     fn open_chat(&mut self, user_id: String, cx: &mut Context<Self>) {
+        self.retire_settings(cx);
         if self.user_id.as_deref() != Some(user_id.as_str())
             && let Some(previous) = self.user_id.as_deref()
         {
@@ -1425,9 +1467,51 @@ impl MapleApp {
         self.selected_host = None;
         self.subscribe_chat(&chat, cx);
         self.load_remote_sidebars(cx);
-        self.plan_check.restart();
+        // The same account keeps the plan it was read with (a store that
+        // reopened, or signing back in); another starts without one and
+        // wears its saved look until its own plan answers.
+        if self.plan_check.account.is_some() && self.plan_check.account == self.user_id {
+            self.plan_check.cancel();
+        } else {
+            self.plan_check.restart();
+            self.wear_plan_theme(cx);
+        }
         self.check_plan(false, cx);
+        self.wear_debug_theme(cx);
+        self.open_debug_settings(cx);
         cx.notify();
+    }
+
+    /// Wear the debug look ([`ui::settings::debug_look`]) once the chat is
+    /// up, so a QA launch can capture any look without any input. Choosing
+    /// a look in Settings, or any settings change, goes back to the saved
+    /// one as usual.
+    fn wear_debug_theme(&mut self, cx: &mut Context<Self>) {
+        if let Some(look) = ui::settings::debug_look() {
+            ui::theme::apply_preference(look, cx);
+        }
+    }
+
+    /// Debug builds (never tests, never release) open Settings at the
+    /// section MAPLE_DEBUG_OPEN_SETTINGS names (`appearance`, `themes` for
+    /// Appearance with its Theme grid open, `usage`, `billing` or
+    /// `general`) once the chat is up, so a QA launch can capture a
+    /// Settings page without any input.
+    fn open_debug_settings(&mut self, cx: &mut Context<Self>) {
+        if !cfg!(debug_assertions) || cfg!(test) {
+            return;
+        }
+        let Ok(name) = std::env::var("MAPLE_DEBUG_OPEN_SETTINGS") else {
+            return;
+        };
+        let section = match name.trim() {
+            "appearance" | "themes" => Section::Appearance,
+            "usage" => Section::Usage,
+            "billing" => Section::Billing,
+            "general" => Section::General,
+            _ => return,
+        };
+        self.show_settings(section, cx);
     }
 
     /// Read the signed-in account's plan from the billing service. The chat
@@ -1454,6 +1538,7 @@ impl MapleApp {
         self.plan_check.seq += 1;
         self.plan_check.pending = true;
         let seq = self.plan_check.seq;
+        let asked = crate::billing::PlanReading::ask();
         let backend = self.backend.clone();
         let account = user_id.clone();
         // Replacing an older request drops its bridge, so it never answers.
@@ -1465,13 +1550,17 @@ impl MapleApp {
                     log::warn!("plan check unavailable: {error}");
                 }
                 let access = crate::billing::PlanAccess::from_status(&status);
+                let tier = status.as_ref().ok().and_then(|status| {
+                    use crate::billing::BillingStatusExt as _;
+                    status.known_tier()
+                });
                 // Only a gated guest needs its sign-in method: the dialog
                 // shows the Account ID it signs in with on the website.
                 let guest = access == crate::billing::PlanAccess::Blocked
                     && backend.account(&account).await.is_ok_and(|account| {
                         account.login_method == maple_agent::maple_api::MapleLoginMethod::Guest
                     });
-                Ok((access, guest))
+                Ok((access, guest, tier))
             },
             cx,
             move |app, result, cx| {
@@ -1483,11 +1572,86 @@ impl MapleApp {
                 }
                 app.plan_check.pending = false;
                 app.plan_check.answered_at = Some(std::time::Instant::now());
-                let (access, guest) =
-                    result.unwrap_or((crate::billing::PlanAccess::Unknown, false));
+                let (access, guest, tier) =
+                    result.unwrap_or((crate::billing::PlanAccess::Unknown, false, None));
+                app.take_plan_answer(crate::billing::PlanReading { tier, asked }, cx);
                 app.apply_plan_reading(access, guest, explicit, cx);
             },
         ));
+    }
+
+    /// The saved look as the plan allows it: Auto in place of a Max theme
+    /// the plan no longer includes, kept saved for when it does again.
+    fn wearable_theme(&self) -> ui::theme::Preference {
+        ui::settings::wearable(
+            ui::theme::Preference::parse(&self.settings.theme),
+            self.plan_check.tier,
+        )
+    }
+
+    /// [`Self::wearable_theme`] with open Settings' newest choice and plan
+    /// reading, which the app has not taken back yet. Never a preview.
+    fn saved_look(&self, cx: &App) -> ui::theme::Preference {
+        match &self.screen {
+            Screen::Settings(settings) => settings.read(cx).shown_theme(),
+            _ => self.wearable_theme(),
+        }
+    }
+
+    /// Keep the plan held only if it was read for `user`, the account the
+    /// store opens as: another account's plan (a replaced store, or one
+    /// that opens signed in as someone else) would wear its theme for this
+    /// one until its own check answers.
+    fn keep_plan_for(&mut self, user: Option<String>) {
+        if self.plan_check.account != user {
+            self.plan_check.restart();
+        }
+    }
+
+    /// Take the store the host opened as the one held. Another store than
+    /// the one held replaced it while it was closed: the old one's cached
+    /// data goes, and so does its account's plan, so the new store wears
+    /// its saved look until its own plan answers. The same store reopening
+    /// keeps the plan for the account it opens as ([`Self::keep_plan_for`]).
+    fn adopt_store_id(&mut self, store_id: Option<String>) {
+        if self.store_id.is_some() && self.store_id != store_id {
+            crate::settings::discard_decrypted_cache();
+            ui::spell::clear_user_words();
+            ui::i18n::clear_saved_preference();
+            self.plan_check.restart();
+        }
+        self.store_id = store_id;
+    }
+
+    /// An answer to the app's own plan check. A failed or unreadable one
+    /// keeps the last tier (an outage or a plan this build cannot name never
+    /// takes a theme away), and so does one whose request started before
+    /// the reading held, here or in Settings. Open Settings gets the answer
+    /// itself, not the app's tier, and settles it against its own.
+    fn take_plan_answer(&mut self, answer: crate::billing::PlanReading, cx: &mut Context<Self>) {
+        self.plan_check.take(answer, self.user_id.clone());
+        if let Screen::Settings(settings) = &self.screen {
+            settings.update(cx, |settings, cx| settings.take_plan_answer(answer, cx));
+            return;
+        }
+        // An answer that names no plan changes nothing the plan allows.
+        if answer.tier.is_some() {
+            self.wear_plan_theme(cx);
+        }
+    }
+
+    /// Wear Auto when the plan held takes the saved Max theme away, and the
+    /// theme again when it gives it back, whatever is on screen; a debug
+    /// look stays on. Until the store opens the saved look is unknown, so
+    /// the plan waits for the store's own apply.
+    fn wear_plan_theme(&mut self, cx: &mut Context<Self>) {
+        let wear = self.wearable_theme();
+        if self.store_ready
+            && ui::settings::debug_look().is_none()
+            && ui::theme::preference() != wear
+        {
+            ui::theme::transition_to(wear, cx);
+        }
     }
 
     fn apply_plan_reading(
@@ -2058,6 +2222,7 @@ impl MapleApp {
                     });
                 }
             }
+            self.retire_settings(cx);
             self.selected_host = request.computer;
             self.screen = Screen::Chat(chat.clone());
             self.parked_chat = None;
@@ -2217,8 +2382,12 @@ impl MapleApp {
                 cx,
             )
         });
+        // Settings starts from the app's plan reading, so the saved look
+        // reads as worn before its own billing load answers.
+        let held = self.plan_check.reading();
         screen.update(cx, |settings, cx| {
-            settings.set_update(self.updater.snapshot(), cx)
+            settings.set_update(self.updater.snapshot(), cx);
+            settings.take_plan_answer(held, cx);
         });
         cx.subscribe(
             &screen,
@@ -2408,11 +2577,33 @@ impl MapleApp {
     }
 
     /// Restore the parked chat screen, applying any changed defaults.
-    fn close_settings(
+    fn close_settings(&mut self, updated: crate::settings::AppSettings, cx: &mut Context<Self>) {
+        self.take_back_settings(updated, cx);
+        if let Some(chat) = self.parked_chat.take() {
+            chat.update(cx, |chat, cx| chat.set_visible(true, cx));
+            self.screen = Screen::Chat(chat);
+        }
+        cx.notify();
+    }
+
+    /// Settings is about to be replaced by another screen (a notification,
+    /// signing out, another account): keep what it changed, as Back does.
+    fn retire_settings(&mut self, cx: &mut Context<Self>) {
+        if let Screen::Settings(settings) = &self.screen {
+            let snapshot = settings.read(cx).settings_snapshot();
+            self.take_back_settings(snapshot, cx);
+        }
+    }
+
+    /// What Settings changed comes back however it is left: its settings,
+    /// its latest plan reading, and the saved look as that plan allows it,
+    /// which also ends a preview.
+    fn take_back_settings(
         &mut self,
         mut updated: crate::settings::AppSettings,
         cx: &mut Context<Self>,
     ) {
+        self.adopt_settings_plan(cx);
         // A close event can have been queued before the owner refreshed mode.
         // Only the authoritative store snapshot may change this derived field.
         updated.store_password_mode = self.settings.store_password_mode;
@@ -2420,7 +2611,11 @@ impl MapleApp {
         // edits are forwarded separately and must not be replaced by that copy.
         updated.remote_sidebars = self.settings.remote_sidebars.clone();
         self.settings = updated;
-        ui::theme::apply_preference(ui::theme::Preference::parse(&self.settings.theme), cx);
+        // Already on screen, the look is left to finish any fade it is in.
+        let wear = self.wearable_theme();
+        if ui::theme::previewing() || ui::theme::preference() != wear {
+            ui::theme::transition_to(wear, cx);
+        }
         ui::typography::apply(
             ui::typography::ChatFontFamily::parse(&self.settings.chat_font_family),
             self.settings.chat_font_size,
@@ -2432,11 +2627,16 @@ impl MapleApp {
         ) {
             chat.update(cx, |chat, cx| chat.apply_defaults(&self.settings, cx));
         }
-        if let Some(chat) = self.parked_chat.take() {
-            chat.update(cx, |chat, cx| chat.set_visible(true, cx));
-            self.screen = Screen::Chat(chat);
+    }
+
+    /// Take Settings' plan reading back if its request is newer than the
+    /// app's: Settings began with the app's and settled every answer since
+    /// against its own billing loads.
+    fn adopt_settings_plan(&mut self, cx: &mut Context<Self>) {
+        if let Screen::Settings(settings) = &self.screen {
+            let held = settings.read(cx).plan_reading();
+            self.plan_check.take(held, self.user_id.clone());
         }
-        cx.notify();
     }
 
     fn apply_shortcut_change(
@@ -2500,6 +2700,12 @@ impl Render for MapleApp {
             self.recheck_plan_on_activation(cx);
         }
         remember_window_state(window, cx);
+        // A preview belongs to Settings, and every way out of Settings ends
+        // it; should one outlive Settings anyway, the saved look comes back.
+        if ui::theme::previewing() && !matches!(self.screen, Screen::Settings(_)) {
+            let wear = self.wearable_theme();
+            cx.defer(move |cx| ui::theme::transition_to(wear, cx));
+        }
         ui::theme::sync_window(window, cx);
         let titlebar = self.titlebar.clone();
         // The screen fades in when it changes kind; the first screen and a
@@ -7421,6 +7627,406 @@ mod tests {
         cx.run_until_parked();
     }
 
+    /// Maintenance keeps the saved look on screen, never a preview, and a
+    /// lock goes back to Standard Maple.
+    #[gpui::test]
+    fn maintenance_keeps_the_saved_look_not_a_preview(cx: &mut gpui::TestAppContext) {
+        let settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = ui::theme::TestThemeGuard::acquire();
+        let app = project_shell_locked(cx, &settings);
+        let steel = ui::theme::Preference::Steel;
+        cx.update(|cx| ui::theme::apply_preference(steel, cx));
+        app.update(cx, |app, cx| {
+            app.settings.theme = steel.as_str().into();
+            // A preview on screen is not what Maintenance keeps.
+            ui::theme::preview(ui::theme::Preference::Olive, cx);
+            let epoch = app.store_load_epoch;
+            app.show_store_state(maple_agent::store::StoreState::Maintenance, cx);
+            // Store handling is unchanged: the open store's UI is cleared.
+            assert!(app.store_load_epoch > epoch);
+            assert!(matches!(app.screen, Screen::StoreGate(_)));
+            assert!(app.user_id.is_none());
+            assert_eq!(
+                ui::theme::preference(),
+                steel,
+                "the saved look, not the preview"
+            );
+            assert!(!ui::theme::previewing());
+            // The host replays Maintenance; the settings are placeholders
+            // now, and the look stays.
+            app.show_store_state(maple_agent::store::StoreState::Maintenance, cx);
+            assert_eq!(
+                ui::theme::preference(),
+                steel,
+                "a second Maintenance keeps it"
+            );
+            app.show_store_state(maple_agent::store::StoreState::Locked, cx);
+            assert_eq!(ui::theme::preference(), standard_look());
+        });
+        cx.run_until_parked();
+    }
+
+    /// The app wearing `saved` as a `tier` plan allows it, with Settings
+    /// open on Appearance.
+    fn theme_shell(
+        cx: &mut gpui::TestAppContext,
+        settings: &parking_lot::ReentrantMutexGuard<'_, ()>,
+        saved: ui::theme::Preference,
+        tier: crate::billing::PlanTier,
+    ) -> (Entity<MapleApp>, Entity<SettingsScreen>) {
+        crate::settings::install_test_settings(crate::settings::AppSettings {
+            theme: saved.as_str().into(),
+            ..Default::default()
+        });
+        let app = project_shell_locked(cx, settings);
+        app.update(cx, |app, cx| {
+            app.settings.theme = saved.as_str().into();
+            let user = app.user_id.clone();
+            app.plan_check
+                .take(crate::billing::PlanReading::now(Some(tier)), user);
+            ui::theme::apply_preference(app.wearable_theme(), cx);
+            app.show_settings(Section::Appearance, cx);
+        });
+        let screen = active_settings(&app, cx);
+        (app, screen)
+    }
+
+    fn back(screen: &Entity<SettingsScreen>, cx: &mut gpui::TestAppContext) {
+        let snapshot = screen.read_with(cx, |screen, _| screen.settings_snapshot());
+        screen.update(cx, |_, cx| cx.emit(SettingsClosed(snapshot)));
+        cx.run_until_parked();
+    }
+
+    /// Settings opens on the plan the app last read and hands back the one
+    /// it read itself: a Steel chosen after upgrading in Settings stays on
+    /// after Back though the app's own reading still said Pro.
+    #[gpui::test]
+    fn back_keeps_a_finish_chosen_after_upgrading_in_settings(cx: &mut gpui::TestAppContext) {
+        use crate::billing::PlanTier;
+        use ui::theme::Preference;
+        let settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = ui::theme::TestThemeGuard::acquire();
+        let (app, screen) = theme_shell(cx, &settings, Preference::Dark, PlanTier::Pro);
+        let steel = Preference::Steel;
+        screen.update(cx, |screen, cx| {
+            assert_eq!(
+                screen.plan_tier(),
+                Some(PlanTier::Pro),
+                "opens on the app's reading"
+            );
+            // Billing in Settings reads Max: the account just upgraded.
+            screen.take_plan_reading(Some(PlanTier::Max), cx);
+            screen.choose_finish(Preference::Steel, cx);
+        });
+        assert_eq!(cx.update(|_| ui::theme::preference()), steel);
+        back(&screen, cx);
+        app.update(cx, |app, _| {
+            assert!(matches!(app.screen, Screen::Chat(_)));
+            assert_eq!(app.settings.theme, "steel");
+            assert_eq!(
+                app.plan_check.tier,
+                Some(PlanTier::Max),
+                "the app takes the newer reading"
+            );
+        });
+        assert_eq!(
+            cx.update(|_| ui::theme::preference()),
+            steel,
+            "Back keeps the finish rather than wearing Auto for the old reading"
+        );
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// Plan answers are ordered by when their request started, the app's and
+    /// Settings' together: a failed recheck, or the app's older request
+    /// answering late, never undoes Settings' newer Max reading, in Settings
+    /// or after Back.
+    #[gpui::test]
+    fn an_older_or_failed_plan_answer_never_undoes_a_newer_one(cx: &mut gpui::TestAppContext) {
+        use crate::billing::{PlanReading, PlanTier};
+        use ui::theme::Preference;
+        let settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = ui::theme::TestThemeGuard::acquire();
+        let steel = Preference::Steel;
+        let (app, screen) = theme_shell(cx, &settings, Preference::Dark, PlanTier::Pro);
+        // The app asks; Settings asks after it and hears Max first.
+        let older = PlanReading::ask();
+        screen.update(cx, |screen, cx| {
+            screen.take_plan_answer(PlanReading::now(Some(PlanTier::Max)), cx);
+            screen.choose_theme(steel, cx);
+        });
+        assert_eq!(cx.update(|_| ui::theme::preference()), steel);
+        app.update(cx, |app, cx| {
+            app.take_plan_answer(PlanReading::now(None), cx);
+            app.take_plan_answer(
+                PlanReading {
+                    tier: Some(PlanTier::Pro),
+                    asked: older,
+                },
+                cx,
+            );
+        });
+        assert_eq!(
+            screen.read_with(cx, |screen, _| screen.plan_tier()),
+            Some(PlanTier::Max)
+        );
+        assert_eq!(
+            cx.update(|_| ui::theme::preference()),
+            steel,
+            "Settings keeps Steel on"
+        );
+        back(&screen, cx);
+        app.update(cx, |app, _| {
+            assert_eq!(app.plan_check.tier, Some(PlanTier::Max));
+        });
+        assert_eq!(
+            cx.update(|_| ui::theme::preference()),
+            steel,
+            "and so does the app after Back"
+        );
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// A store that opens as another account starts without the plan read
+    /// for the last one; the same account keeps it. The same store
+    /// reopening keeps it through the chat opening again, a failed read and
+    /// Settings' Back, so a Pro plan wears Auto for the saved Steel all the
+    /// way, never the Steel an unknown plan would. A store that replaced
+    /// this one starts without it, as Steel until its plan answers.
+    #[gpui::test]
+    fn a_plan_read_for_one_account_is_not_another_s(cx: &mut gpui::TestAppContext) {
+        use crate::billing::{PlanReading, PlanTier};
+        use ui::theme::Preference;
+        let _locale = ui::i18n::TestLocalizationGuard::enable();
+        let settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = ui::theme::TestThemeGuard::acquire();
+        let steel = Preference::Steel;
+        let (app, screen) = theme_shell(cx, &settings, steel, PlanTier::Pro);
+        back(&screen, cx);
+        app.update(cx, |app, _| {
+            let pro = PlanReading::now(Some(PlanTier::Pro));
+            app.plan_check.take(pro, Some("someone else".into()));
+            app.keep_plan_for(Some("user".into()));
+            assert_eq!(app.plan_check.tier, None);
+            app.plan_check.take(pro, Some("user".into()));
+            app.keep_plan_for(Some("user".into()));
+            assert_eq!(app.plan_check.tier, Some(PlanTier::Pro));
+        });
+
+        // The same store opens again for the same account, as the store's
+        // hydration does it, and the chat opens again.
+        app.update(cx, |app, cx| {
+            app.adopt_store_id(Some("store".into()));
+            app.adopt_store_id(Some("store".into()));
+            app.keep_plan_for(Some("user".into()));
+            assert_eq!(
+                app.plan_check.tier,
+                Some(PlanTier::Pro),
+                "the store reopens"
+            );
+            ui::theme::apply_preference(app.wearable_theme(), cx);
+            app.open_chat("user".into(), cx);
+            assert_eq!(app.plan_check.tier, Some(PlanTier::Pro), "the chat reopens");
+            // Billing cannot be reached.
+            app.take_plan_answer(PlanReading::now(None), cx);
+            assert_eq!(app.plan_check.tier, Some(PlanTier::Pro), "a read fails");
+        });
+        assert_eq!(cx.update(|_| ui::theme::preference()), Preference::System);
+        app.update(cx, |app, cx| app.show_settings(Section::Appearance, cx));
+        let screen = active_settings(&app, cx);
+        screen.update(cx, |screen, cx| {
+            assert_eq!(screen.plan_tier(), Some(PlanTier::Pro));
+            assert_eq!(screen.shown_theme(), Preference::System);
+            // Settings' own read fails too.
+            screen.take_plan_answer(PlanReading::now(None), cx);
+        });
+        back(&screen, cx);
+        app.update(cx, |app, _| {
+            assert_eq!(app.settings.theme, "steel", "Steel stays saved");
+            assert_eq!(app.plan_check.tier, Some(PlanTier::Pro));
+        });
+        assert_eq!(
+            cx.update(|_| ui::theme::preference()),
+            Preference::System,
+            "Back keeps Auto for the Pro plan"
+        );
+
+        // A store that replaced this one, even for the same account, does
+        // not inherit its plan.
+        app.update(cx, |app, cx| {
+            app.adopt_store_id(Some("replacement".into()));
+            assert_eq!(app.plan_check.tier, None);
+            app.keep_plan_for(Some("user".into()));
+            ui::theme::apply_preference(app.wearable_theme(), cx);
+            app.open_chat("user".into(), cx);
+            assert_eq!(app.plan_check.tier, None);
+        });
+        assert_eq!(cx.update(|_| ui::theme::preference()), steel);
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// A downgrade read in Settings wears Auto there and after Back, keeps
+    /// Steel saved, and a re-upgrade read in a fresh Settings wears Steel
+    /// again.
+    #[gpui::test]
+    fn a_downgrade_in_settings_wears_auto_until_the_plan_returns(cx: &mut gpui::TestAppContext) {
+        use crate::billing::PlanTier;
+        use ui::theme::Preference;
+        let settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = ui::theme::TestThemeGuard::acquire();
+        let steel = Preference::Steel;
+        let (app, screen) = theme_shell(cx, &settings, steel, PlanTier::Max);
+        assert_eq!(cx.update(|_| ui::theme::preference()), steel);
+        screen.update(cx, |screen, cx| {
+            screen.take_plan_reading(Some(PlanTier::Pro), cx)
+        });
+        assert_eq!(
+            cx.update(|_| ui::theme::preference()),
+            Preference::System,
+            "Settings wears Auto for the downgrade"
+        );
+        back(&screen, cx);
+        app.update(cx, |app, _| {
+            assert_eq!(app.settings.theme, "steel", "Steel stays saved")
+        });
+        assert_eq!(
+            cx.update(|_| ui::theme::preference()),
+            Preference::System,
+            "and Back keeps Auto on"
+        );
+
+        // A fresh Settings starts on the downgrade, then reads the plan back.
+        app.update(cx, |app, cx| app.show_settings(Section::Appearance, cx));
+        let screen = active_settings(&app, cx);
+        assert_eq!(
+            screen.read_with(cx, |screen, _| screen.plan_tier()),
+            Some(PlanTier::Pro)
+        );
+        screen.update(cx, |screen, cx| {
+            screen.take_plan_reading(Some(PlanTier::Max), cx)
+        });
+        assert_eq!(
+            cx.update(|_| ui::theme::preference()),
+            steel,
+            "the re-upgrade wears Steel again"
+        );
+        back(&screen, cx);
+        assert_eq!(cx.update(|_| ui::theme::preference()), steel);
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// Leaving Settings for a notification, signing out or Maintenance
+    /// ends a preview and puts back the look Settings just saved, as the
+    /// plan allows it, never the app's older copy.
+    #[gpui::test]
+    fn every_way_out_of_settings_wears_its_newest_save(cx: &mut gpui::TestAppContext) {
+        use crate::billing::PlanTier;
+        use ui::theme::Preference;
+        let settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = ui::theme::TestThemeGuard::acquire();
+        let dracula = Preference::Dracula;
+        type Leave = fn(&mut MapleApp, &mut Context<MapleApp>);
+        let exits: [(&str, Leave); 3] = [
+            ("a notification", |app, cx| {
+                app.navigate(
+                    Navigate {
+                        computer: None,
+                        destination: Destination::Overview,
+                    },
+                    cx,
+                )
+            }),
+            ("signing out", |app, cx| app.show_login(cx)),
+            ("Maintenance", |app, cx| {
+                app.show_store_state(maple_agent::store::StoreState::Maintenance, cx)
+            }),
+        ];
+        for (exit, leave) in exits {
+            let (app, screen) = theme_shell(cx, &settings, Preference::Dark, PlanTier::Pro);
+            screen.update(cx, |screen, cx| {
+                // Dracula is saved in Settings, then Steel tried on.
+                screen.choose_theme(dracula, cx);
+                screen.choose_finish(Preference::Steel, cx);
+            });
+            assert!(
+                cx.update(|_| ui::theme::previewing()),
+                "{exit}: Steel is previewed"
+            );
+            app.update(cx, leave);
+            assert!(
+                !app.read_with(cx, |app, _| matches!(app.screen, Screen::Settings(_))),
+                "{exit}: Settings is gone"
+            );
+            assert!(
+                !cx.update(|_| ui::theme::previewing()),
+                "{exit}: the preview ends"
+            );
+            assert_eq!(
+                cx.update(|_| ui::theme::preference()),
+                dracula,
+                "{exit}: the fresh save is worn, not the app's older Graphite"
+            );
+            crate::settings::discard_decrypted_cache();
+        }
+
+        // Signing out of a downgraded account keeps Auto for its saved
+        // Steel on Login, rather than Steel for a plan no longer known.
+        let steel = Preference::Steel;
+        let (app, screen) = theme_shell(cx, &settings, steel, PlanTier::Pro);
+        screen.update(cx, |screen, cx| screen.choose_finish(Preference::Olive, cx));
+        app.update(cx, |app, cx| app.show_login(cx));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_| ui::theme::preference()), Preference::System);
+        assert!(!cx.update(|_| ui::theme::previewing()));
+
+        // Signing back in to the same account keeps its plan, and Auto, until
+        // a reading says Max: then Steel comes back.
+        app.update(cx, |app, cx| {
+            app.open_chat("user".into(), cx);
+            assert_eq!(app.plan_check.tier, Some(PlanTier::Pro));
+        });
+        assert_eq!(cx.update(|_| ui::theme::preference()), Preference::System);
+        app.update(cx, |app, cx| {
+            app.take_plan_answer(crate::billing::PlanReading::now(Some(PlanTier::Max)), cx);
+        });
+        assert_eq!(
+            cx.update(|_| ui::theme::preference()),
+            steel,
+            "the plan's return brings the finish back"
+        );
+        crate::settings::discard_decrypted_cache();
+    }
+
+    /// Another account signing in after a downgraded one starts without its
+    /// plan: it wears the saved Steel, which a failed or unnamed reading
+    /// leaves on, as for any plan not known.
+    #[gpui::test]
+    fn another_account_wears_the_saved_look_until_its_plan_is_known(cx: &mut gpui::TestAppContext) {
+        use crate::billing::{PlanReading, PlanTier};
+        use ui::theme::Preference;
+        let settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = ui::theme::TestThemeGuard::acquire();
+        let steel = Preference::Steel;
+        let (app, _) = theme_shell(cx, &settings, steel, PlanTier::Pro);
+        app.update(cx, |app, cx| app.show_login(cx));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_| ui::theme::preference()), Preference::System);
+        app.update(cx, |app, cx| {
+            app.open_chat("someone else".into(), cx);
+            assert_eq!(app.plan_check.tier, None);
+        });
+        assert_eq!(
+            cx.update(|_| ui::theme::preference()),
+            steel,
+            "an account whose plan is not known keeps the saved choice"
+        );
+        app.update(cx, |app, cx| {
+            app.take_plan_answer(PlanReading::now(None), cx)
+        });
+        assert_eq!(cx.update(|_| ui::theme::preference()), steel);
+        crate::settings::discard_decrypted_cache();
+    }
+
     #[gpui::test]
     fn maintenance_after_form_completion_waits_for_authoritative_status(
         cx: &mut gpui::TestAppContext,
@@ -7448,16 +8054,21 @@ mod tests {
         ui::i18n::apply_preference(None);
         let system_locale = ui::i18n::current_locale();
         let settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        let _theme = ui::theme::TestThemeGuard::acquire();
         let app = password_settings_shell_locked(cx, true, &settings);
         ui::i18n::apply_preference(Some(if system_locale == "es" { "en" } else { "es" }));
         app.update(cx, |app, cx| {
             let epoch = app.store_load_epoch;
+            let max = crate::billing::PlanReading::now(Some(crate::billing::PlanTier::Max));
+            app.plan_check.take(max, app.user_id.clone());
             let status = serde_json::from_value(serde_json::json!({"state":{"state":"locked"},"mode":"password","store_id":"replacement"})).unwrap();
             app.apply_store_completion_notice(&status, cx);
             assert!(matches!(app.screen, Screen::StoreGate(_)));
             assert!(app.store_load_epoch > epoch);
             assert!(app.user_id.is_none());
             assert!(app.parked_chat.is_none());
+            assert_eq!(app.plan_check.tier, None, "the replaced account's plan goes");
+            assert_eq!(ui::theme::preference(), standard_look());
             assert_eq!(ui::i18n::current_locale(), system_locale);
             // A replacement store can now hydrate its own saved preference.
             ui::i18n::initialize_saved_preference(Some("es"));

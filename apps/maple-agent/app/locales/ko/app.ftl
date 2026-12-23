@@ -17,8 +17,8 @@ settings-chat-appearance = 채팅 모양
 settings-editing = 편집
 settings-voice = 음성
 settings-appearance = 테마
-settings-appearance-description = 시스템 테마를 따르거나 기본 제공 테마를 선택해요.
-settings-appearance-change-theme = 테마 변경
+settings-theme-change = 변경
+settings-done = 완료
 settings-chat-font = 채팅 글꼴
 settings-text-size = 텍스트 크기
 settings-text-size-description = 대화와 메시지 입력창의 텍스트 크기예요. 사이드바와 버튼은 Manrope로 유지돼요.
@@ -118,6 +118,18 @@ settings-theme-label-steel = Steel
 settings-theme-label-olive = Olive
 settings-theme-label-enamel = 에나멜
 settings-theme-label-gilded = Gilded
+settings-finish-locked = 잠김
+settings-finish-credits-check-failed = 크레딧을 확인하지 못했어요. 다시 시도하세요.
+settings-theme-needs-max = Max
+# $goal is a number of credits, such as 10,000,000, already formatted.
+settings-finish-access-credits = 크레딧을 { $goal } 사용하면 잠금 해제돼요.
+# $used is the credits used so far, such as 312,480, and $goal the credits it takes, such as 10,000,000; both already formatted.
+settings-finish-progress = 크레딧 { $goal } 중 { $used } 사용
+settings-finish-upgrade-max = Max로 업그레이드
+# $finish is a finish name such as Steel, already translated.
+settings-finish-previewing = { $finish } 미리 보는 중
+# $current is the saved look or finish, such as Graphite or Titanium, already translated.
+settings-finish-previewing-description = 다른 곳을 클릭하거나 Esc를 누르면 { $current }(으)로 돌아가요.
 settings-font-label-system = 시스템
 settings-font-label-manrope = Manrope
 settings-font-label-geist = Geist
@@ -332,7 +344,6 @@ settings-api-keys-loading-keys = 키 불러오는 중…
 settings-api-keys-api-credits = API 크레딧
 settings-api-keys-buy-more = 추가 구매
 settings-api-keys-copy-the-key-now-for-your-privacy-it-is-not-stored-anywhere-you-c = 지금 키를 복사하세요. 개인정보 보호를 위해 키는 다시 확인할 수 있는 어떤 곳에도 저장되지 않아요.
-settings-api-keys-done = 완료
 settings-api-keys-deleting = 삭제하는 중…
 settings-api-keys-confirm-delete = 삭제 확인
 settings-api-keys-limits = 한도
