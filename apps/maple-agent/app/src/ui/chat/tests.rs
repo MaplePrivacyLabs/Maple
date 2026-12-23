@@ -2468,7 +2468,28 @@ mod state_tests {
         press(cx, "pause-snow");
         cx.run_until_parked();
         assert!(cx.debug_bounds("resume-snow").is_some());
-        cx.simulate_keystrokes("shift-tab tab enter");
+
+        // Start from the composer so this exercises Tab even on platforms
+        // where clicking a title bar button leaves keyboard focus in place.
+        cx.update(|window, app| {
+            let composer = screen.read(app).composer.as_ref().unwrap().read(app);
+            window.focus(&composer.focus_handle(app), app);
+        });
+        for _ in 0..16 {
+            cx.simulate_keystrokes("tab");
+            if cx.update(|window, app| {
+                window
+                    .focused(app)
+                    .is_some_and(|focus| focus.tab_index == 10)
+            }) {
+                break;
+            }
+        }
+        assert_eq!(
+            cx.update(|window, app| window.focused(app).unwrap().tab_index),
+            10
+        );
+        cx.simulate_keystrokes("enter");
         cx.update(|window, app| {
             window.dispatch_event(
                 gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
