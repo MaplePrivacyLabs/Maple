@@ -144,7 +144,7 @@
                 "wasm_thread-0.3.3" = "sha256-+lRLCIk0S6Y5ORYjDKsYYHia2FtoSoh+rWkQh7mnPBE=";
                 "xim-ctext-0.3.0" = "sha256-pRT4Sz1JU9ros47/7pmIW9kosWOGMOItcnNd+VrvnpE=";
                 "zed-font-kit-0.14.1-zed" = "sha256-KXygi0olNQi5yM8eaJVykNDtbPMDjT+cWPBF8UrtXR4=";
-                "cua-driver-sdk-0.81.1" = "sha256-KkqogxdX/GrENrKMXoDIXVQuIDIPnVRoCdCCkhoah80=";
+                "cua-driver-sdk-0.85.1" = "sha256-sYKZ2zTz4DJp4B8FR0osCF07UR6TflI5YTtXUt0y1IQ=";
                 "tinfoil-verifier-0.3.1" = "sha256-WPFeUkYXNuUctd8gX8gmHJQt9Qbt8FSKxdXEMiHiINg=";
               };
             };
