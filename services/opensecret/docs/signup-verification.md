@@ -78,6 +78,13 @@ within 2 seconds resolves as `unavailable` without making a request.
 | `unavailable` | Transport error, timeout, non-2xx HTTP status, non-JSON or oversized (>16 KiB) body, concurrency permit timeout, or `success: false` with any non-token code (`invalid-input-secret`, `missing-input-secret`, `bad-request`, `internal-error`), an unknown code, an empty code list, or a mix of token and other codes. |
 | `exempt` | Native Apple sign-in (not sent to Cloudflare). |
 
+A 4xx siteverify answer is still `unavailable`, but its body's `error-codes`
+(filtered to the documented set, read within the 16 KiB cap) reach the check
+log line's `error_codes` field, so an operator with the wrong secret key sees
+`invalid-input-secret` instead of a line that looks like a Cloudflare outage.
+A 4xx body that cannot be read or parsed logs no codes, and other non-2xx
+statuses are never read.
+
 Mode handling:
 
 | Outcome | `watch` | `block` |
