@@ -85,7 +85,7 @@ impl ChatScreen {
                         .p_1()
                         .gap_2()
                         .justify_start()
-                        .tab_index(8)
+                        .tab_index(6)
                         .on_key_down(Self::sidebar_button_key_down)
                         .child(
                             gpui::img(if theme::is_light() {
@@ -122,7 +122,7 @@ impl ChatScreen {
                         px(14.),
                         theme::text_muted(),
                     )
-                    .tab_index(9)
+                    .tab_index(7)
                     .on_key_down(Self::sidebar_button_key_down)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(HolidayResponse::Dismiss))),
                 ),

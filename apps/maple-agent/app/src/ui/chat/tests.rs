@@ -2455,6 +2455,42 @@ mod state_tests {
     }
 
     #[gpui::test]
+    fn snow_control_leaves_reconnect_visible_and_respects_reduced_motion(cx: &mut TestAppContext) {
+        let _theme = theme::TestThemeGuard::acquire();
+        let (screen, cx) = chat_window(cx, |this, cx| {
+            cx.set_reduce_motion(false);
+            theme::apply_preference(theme::Preference::Christmas, cx);
+            this.handle_service_event(AgentServiceEvent::HostReconnecting, cx);
+        });
+        let spinner = cx.debug_bounds("host-reconnecting").unwrap();
+        let pause = cx.debug_bounds("pause-snow").unwrap();
+        assert!(pause.right() <= spinner.left());
+        press(cx, "pause-snow");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("resume-snow").is_some());
+        cx.simulate_keystrokes("shift-tab tab enter");
+        cx.update(|window, app| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                }),
+                app,
+            );
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("pause-snow").is_some());
+
+        screen.update(cx, |_, cx| {
+            cx.set_reduce_motion(true);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("pause-snow").is_none());
+        assert!(cx.debug_bounds("resume-snow").is_none());
+        assert!(cx.debug_bounds("host-reconnecting").is_some());
+    }
+
+    #[gpui::test]
     fn reconnecting_shows_only_the_header_spinner(cx: &mut TestAppContext) {
         let (screen, cx) = chat_window(cx, |this, _| {
             this.booting = false;
@@ -10441,18 +10477,23 @@ mod state_tests {
             cx.update(|window, app| window.focus(&composer_focus, app));
             cx.run_until_parked();
             // Walk the real tab order rather than depending on hidden controls.
-            for _ in 0..8 {
+            let mut footer = Vec::new();
+            for _ in 0..12 {
                 cx.simulate_keystrokes("tab");
-                if cx.update(|window, app| {
-                    window
-                        .focused(app)
-                        .is_some_and(|focus| focus.tab_index == 6)
-                }) {
+                let index = cx.update(|window, app| window.focused(app).unwrap().tab_index);
+                if index >= 6 {
+                    footer.push(index);
+                }
+                if index == 8 {
                     break;
                 }
             }
+            if cx.debug_bounds("try-christmas").is_some() {
+                assert_eq!(footer, [6, 7, 8]);
+            } else {
+                assert_eq!(footer, [8]);
+            }
             let settings_focus = cx.update(|window, app| window.focused(app).unwrap());
-            assert_eq!(settings_focus.tab_index, 6);
             cx.simulate_keystrokes("enter");
             cx.update(|window, app| {
                 window.dispatch_event(
@@ -16623,7 +16664,7 @@ mod state_tests {
             for key in ["enter", "space"] {
                 composer.update(cx, |input, cx| input.set_text("Unsent draft", cx));
                 cx.update(|window, app| window.focus(&composer_focus, app));
-                let update_tab_index = if collapsed { 6 } else { 7 };
+                let update_tab_index = if collapsed { 8 } else { 9 };
                 for _ in 0..12 {
                     cx.simulate_keystrokes("tab");
                     if cx.update(|window, app| {

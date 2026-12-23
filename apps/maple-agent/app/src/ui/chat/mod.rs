@@ -8963,8 +8963,13 @@ impl Render for ChatScreen {
                             .child(
                                 // The header is the window's title bar; a wheel
                                 // over it scrolls nothing.
-                                self.render_header(sidebar_expansion, window, cx)
-                                    .on_scroll(|_, _, cx| cx.stop_propagation()),
+                                self.render_header(
+                                    sidebar_expansion,
+                                    snow_control.flatten(),
+                                    window,
+                                    cx,
+                                )
+                                .on_scroll(|_, _, cx| cx.stop_propagation()),
                             )
                             .child(
                                 div()
@@ -8974,8 +8979,7 @@ impl Render for ChatScreen {
                                     .flex_1()
                                     .min_h_0()
                                     .child(main),
-                            )
-                            .children(snow_control.flatten()),
+                            ),
                     ),
             )
             .when_some(self.lightbox.clone(), |root, image| {
@@ -9183,11 +9187,8 @@ impl ChatScreen {
                 column.child(self.render_sidebar_rail(cx))
             })
             .when(expansion > 0., |column| {
-                let invitation = if expansion >= 1. {
-                    self.holiday_notice(chrono::Local::now().date_naive(), cx)
-                } else {
-                    None
-                };
+                // Keep the task list height fixed while the whole column fades.
+                let invitation = self.holiday_notice(chrono::Local::now().date_naive(), cx);
                 column.child(
                     div()
                         .absolute()
@@ -9266,7 +9267,7 @@ impl ChatScreen {
                 .p_0()
                 .size(px(32.))
                 .rounded(theme::RADIUS_SM)
-                .tab_index(if expanded { 7 } else { 6 })
+                .tab_index(if expanded { 9 } else { 8 })
                 .on_key_down(Self::sidebar_button_key_down)
                 .child(update_mark(failed))
                 .when(!failed, |button| {
@@ -9326,7 +9327,7 @@ impl ChatScreen {
             .h(px(40.))
             .px_2()
             .rounded(theme::RADIUS_SM)
-            .tab_index(if stacked { 7 } else { 6 })
+            .tab_index(if stacked { 9 } else { 8 })
             .on_key_down(Self::sidebar_button_key_down)
             .when(open && !inline, |button| {
                 button.bg(gpui::rgb(theme::bg_sidebar_row_hover()))

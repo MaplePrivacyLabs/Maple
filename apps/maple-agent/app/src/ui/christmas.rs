@@ -92,7 +92,7 @@ pub fn sidebar_snow() -> impl IntoElement {
 
 pub struct Scene {
     pub backdrop: Div,
-    pub control: Option<Div>,
+    pub control: Option<motion::HoverBackground>,
 }
 
 pub fn scene(login: bool, window: &mut Window, cx: &mut App) -> Option<Scene> {
@@ -154,15 +154,18 @@ pub fn scene(login: bool, window: &mut Window, cx: &mut App) -> Option<Scene> {
         } else {
             ("snow", tr("christmas-pause"))
         };
-        div().absolute().top_2().right_3().child(
-            widgets::icon_button("toggle-snow", icon, label, px(17.), theme::text_muted())
-                .on_click(move |_, _, cx| {
-                    paused.update(cx, |paused, cx| {
-                        *paused = !*paused;
-                        cx.notify();
-                    })
-                }),
-        )
+        widgets::icon_button("toggle-snow", icon, label, px(17.), theme::text_muted())
+            .debug_selector(|| if still { "resume-snow" } else { "pause-snow" }.to_string())
+            // On login this sits over the drag strip. In chat the title bar
+            // itself is the parent. Neither should see this press.
+            .occlude()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, _, cx| {
+                paused.update(cx, |paused, cx| {
+                    *paused = !*paused;
+                    cx.notify();
+                })
+            })
     });
     Some(Scene { backdrop, control })
 }
