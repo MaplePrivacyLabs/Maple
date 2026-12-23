@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+    width="300" height="228" viewBox="0 0 300 228">
+  <defs>
+    <g id="scales" stroke="#d47a55" stroke-width=".92" fill="none">
+      <path d="M-24 0A24 24 0 0 1 24 0M-18 0A18 18 0 0 1 18 0M-12 0A12 12 0 0 1 12 0M-6 0A6 6 0 0 1 6 0"/>
+      <path d="M-21 0A21 21 0 0 1 21 0M-15 0A15 15 0 0 1 15 0M-9 0A9 9 0 0 1 9 0" stroke="#fff5de"/>
+    </g>
+    <pattern id="waves" width="48" height="24" patternUnits="userSpaceOnUse">
+      <g fill="#f6d1c4">
+        <path d="M0 0H48V12H0Z"/>
+        <use xlink:href="#scales" transform="translate(0 12)"/>
+        <use xlink:href="#scales" transform="translate(48 12)"/>
+        <path d="M0 24A24 24 0 0 1 48 24Z"/>
+        <use xlink:href="#scales" transform="translate(24 24)"/>
+        <path d="M-24 36A24 24 0 0 1 24 36ZM24 36A24 24 0 0 1 72 36Z"/>
+        <use xlink:href="#scales" transform="translate(0 36)"/>
+        <use xlink:href="#scales" transform="translate(48 36)"/>
+      </g>
+    </pattern>
+    <linearGradient id="wash" x2=".3" y2="1">
+      <stop stop-color="#f5b884" stop-opacity="0"/><stop offset=".41" stop-color="#ffc69b" stop-opacity=".18"/>
+      <stop offset=".73" stop-color="#edd1c8" stop-opacity=".55"/><stop offset="1" stop-color="#eabbc1" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="fade" x2=".19" y2=".93">
+      <stop offset=".17" stop-color="black"/><stop offset=".49" stop-color="#bbb"/>
+      <stop offset=".65" stop-color="white"/><stop offset=".89" stop-color="black"/>
+    </linearGradient>
+    <mask id="haze" x="0" y="0" width="300" height="228" maskUnits="userSpaceOnUse">
+      <rect width="300" height="228" fill="url(#fade)"/>
+    </mask>
+    <g id="stream" fill="none" stroke-linejoin="round">
+      <path stroke="#bf6848" stroke-width="1.2" d="M0 0Q49-18 105 4T230-2Q248-8 267-4M62 1Q88 10 119 13M149 20Q180 20 209 9"/>
+      <path stroke="#fffdf2" stroke-width="3" d="M-9-1Q51-22 104 0T221-2M26 2Q58-1 80 5"/>
+    </g>
+    <path id="petal" fill="#e8919f" d="M0 0Q-10-11-2-17L0-13 3-17Q11-10 0 0"/>
+    <g id="stamp">
+      <use xlink:href="#petal"/><use xlink:href="#petal" transform="rotate(72)"/>
+      <use xlink:href="#petal" transform="rotate(144)"/><use xlink:href="#petal" transform="rotate(216)"/>
+      <use xlink:href="#petal" transform="rotate(288)"/>
+      <circle r="4" fill="#bd5368"/><circle r="1.7" fill="#ffdf9c"/>
+    </g>
+  </defs>
+  <g mask="url(#haze)">
+    <path fill="url(#wash)" d="M0 0 300 40V212L0 228Z"/>
+    <path fill="url(#waves)" opacity=".35" d="M-5 62Q50 99 111 77T205 82Q250 100 305 37V205H0Z"/>
+    <use xlink:href="#stream" transform="translate(-53 77) rotate(1)" opacity=".68"/>
+    <use xlink:href="#stream" transform="translate(356 94) scale(-1 1) rotate(-17)" opacity=".86"/>
+    <g opacity=".39">
+      <use xlink:href="#stamp" transform="translate(252 79) rotate(34) scale(1.27)"/>
+      <use xlink:href="#stamp" transform="translate(283 67) rotate(-12) scale(.91)"/>
+      <use xlink:href="#stamp" transform="translate(209 101) rotate(46) scale(.77)"/>
+      <use xlink:href="#stamp" transform="translate(7 128) rotate(16) scale(1.76)"/>
+      <use xlink:href="#stamp" transform="translate(54 137) rotate(-12) scale(1.13)"/>
+    </g>
+  </g>
+</svg>

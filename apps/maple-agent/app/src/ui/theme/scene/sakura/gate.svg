@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+    width="252" height="211" viewBox="0 0 252 211">
+  <defs>
+    <linearGradient id="pillar">
+      <stop stop-color="#a42e32"/><stop offset=".19" stop-color="#ee4939"/><stop offset=".53" stop-color="#fb6939"/>
+      <stop offset=".73" stop-color="#d4332e"/><stop offset="1" stop-color="#862039"/>
+    </linearGradient>
+    <linearGradient id="gold" x2=".25" y2="1">
+      <stop stop-color="#a96131"/><stop offset=".34" stop-color="#ffea95"/><stop offset=".61" stop-color="#edaa53"/><stop offset="1" stop-color="#a34925"/>
+    </linearGradient>
+    <linearGradient id="lacquer" x2=".1" y2="1">
+      <stop stop-color="#7d2633"/><stop offset=".52" stop-color="#b33025"/><stop offset=".72" stop-color="#f55c2e"/><stop offset="1" stop-color="#91253a"/>
+    </linearGradient>
+    <linearGradient id="reflection" x2="0" y2="1">
+      <stop stop-color="#a4313d" stop-opacity=".82"/><stop offset=".34" stop-color="#de4733" stop-opacity=".63"/>
+      <stop offset="1" stop-color="#d95039" stop-opacity="0"/>
+    </linearGradient>
+    <g id="post">
+      <path fill="url(#reflection)" d="M41 155H74L72 166 56 167 76 170 69 187 88 190 49 195 70 199 68 211H38L42 202 30 200 51 197 35 190 48 184 34 182 45 175 28 169 41 167Z"/>
+      <path fill="#2d253c" d="M41 161 46 138 67 137 70 161Z"/>
+      <path fill="url(#pillar)" d="M57 31H74L65 146H44Z"/>
+      <path fill="#ffd196" d="M59 33H61L50 140H47Z"/>
+      <path fill="#8e2732" d="M56 34H74L73 53 58 45ZM53 70H69L68 88 53 77Z"/>
+      <path fill="#482032" d="M50 29H82V39H50ZM44 134H68V142H44Z"/>
+      <path fill="url(#gold)" d="M43 134H69V137H43ZM51 40H79V43H51ZM41 153H70V157H41Z"/>
+      <path fill="#635069" d="M45 145H50L49 152H44ZM54 33H71V36H54Z"/>
+      <path fill="#be3e33" d="M82 124 75 165H65L75 123Z"/>
+      <path fill="#6b2632" d="M75 122H83L81 128H74Z"/>
+      <path fill="url(#gold)" d="M75 126H83V129H75Z"/>
+      <path fill="#c9362d" d="M35 115H86V121H35Z"/>
+      <path fill="#85273b" d="M35 120H86V124H35Z"/>
+      <path fill="#e3472c" d="M37 122H46L40 170H30Z"/>
+      <path fill="#462638" d="M29 157H42L41 170H28ZM65 159H77L75 166H64Z"/>
+      <path fill="url(#gold)" d="M29 157H42V160H29Z"/>
+      <path fill="none" stroke="#ffebb4" stroke-width="1.4" stroke-linecap="round"
+          d="M15 169H49M56 164H85M33 179H53M25 187H68M62 190H79M11 201H59"/>
+      <path fill="none" stroke="#99402f" stroke-width="1.3" d="M49 111H63M49 91H58M51 99H55M55 104H62"/>
+    </g>
+    <g id="paper">
+      <path fill="#9b5251" d="M-1 0H6L0 8 9 6 3 16 11 14 6 24 2 24 5 18-3 20 3 10-6 12Z"/>
+      <path fill="#fff4da" d="M0-1H5L-1 7 8 5 2 15 10 13 5 23H1L4 17-4 19 2 9-7 11Z"/>
+    </g>
+  </defs>
+  <use xlink:href="#post"/>
+  <use xlink:href="#post" transform="translate(252 0) scale(-1 1)"/>
+  <path fill="#772239" d="M18 15Q116 38 234 15L223 39Q126 48 29 39Z"/>
+  <path fill="url(#lacquer)" d="M9 14Q119 38 243 14L232 30Q163 42 108 38L21 30Z"/>
+  <path fill="#4a2a3b" d="M4 8Q105 29 248 8L243 18Q114 43 9 18Z"/>
+  <path fill="#392338" d="M1 2Q114 24 251 2L247 10Q126 34 5 10Z"/>
+  <path fill="#866378" d="M4 4Q126 26 249 3L247 6Q124 30 6 6Z"/>
+  <path fill="none" stroke="#f7c267" stroke-width="2.3" d="M9 15Q122 39 243 15M22 29Q132 47 232 29"/>
+  <path fill="#e25032" d="M20 55H232V70H20Z"/>
+  <path fill="#92273b" d="M20 64H232V71H20Z"/>
+  <path fill="#fee39b" d="M21 54H232V57H21Z"/>
+  <path fill="#532033" d="M18 53H27V72H18ZM226 53H234V72H226Z"/>
+  <path fill="url(#gold)" d="M21 54H24V69H21ZM229 54H232V69H229Z"/>
+  <path fill="url(#lacquer)" d="M113 32H139V68H113Z"/>
+  <rect x="115" y="35" width="22" height="30" rx="1" fill="#462338" stroke="#ecaf51" stroke-width="1.5"/>
+  <path fill="#ffd880" d="M126 39 130 45 134 48 129 51 126 59 123 51 118 48 123 45Z"/>
+  <path fill="#b94938" d="M126 44 129 48 126 53 123 48Z"/>
+  <!-- Twisted straw rope and paper streamers. -->
+  <path fill="none" stroke="#733338" stroke-width="4.7" d="M64 69Q126 106 188 69"/>
+  <path fill="none" stroke="#efb359" stroke-width="3.6" d="M64 68Q126 104 188 68"/>
+  <path fill="none" stroke="#af672b" stroke-width="3.7" stroke-dasharray="1.1 3.3" d="M64 68Q126 104 188 68"/>
+  <use xlink:href="#paper" transform="translate(84 79) rotate(11) scale(.83)"/>
+  <use xlink:href="#paper" transform="translate(108 85) rotate(4) scale(.77)"/>
+  <use xlink:href="#paper" transform="translate(143 85) rotate(-6) scale(.77)"/>
+  <use xlink:href="#paper" transform="translate(165 79) rotate(-13) scale(.84)"/>
+  <circle cx="126" cy="87" r="4.6" fill="url(#gold)"/>
+  <path fill="url(#gold)" d="M123 88 116 108 125 110 127 103 128 110 136 108 129 88Z"/>
+  <path fill="none" stroke="#fff8aa" stroke-width="1.2" d="M126 92 122 104M128 92 131 103"/>
+</svg>

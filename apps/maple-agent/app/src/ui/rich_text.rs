@@ -852,10 +852,7 @@ pub fn code_block(
                         .text_color(gpui::rgb(theme::text_muted()))
                         .child(label),
                 )
-                .when_some(
-                    ctx.scene.and_then(|scene| scene.code_header),
-                    |header, style| style(header),
-                )
+                .when_some(ctx.scene, |header, scene| scene.code_header(header))
                 .child(widgets::copy_button(copy_id, copy_code, None, ctx.view)),
         )
         .child(

@@ -365,9 +365,9 @@ impl ChatScreen {
             )
             .when_some(
                 theme::scene::active(cx)
-                    .filter(|_| self.selected_session.is_some() && !fills)
-                    .and_then(|scene| scene.composer),
-                |frame, trim| frame.child(trim()),
+                    .filter(|_| !fills)
+                    .and_then(|scene| scene.composer(self.selected_session.is_none())),
+                |frame, trim| frame.child(trim),
             )
             .child(self.render_strip(selected, window, cx))
             .child(composer_box)

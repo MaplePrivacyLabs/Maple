@@ -1,15 +1,10 @@
 //! Maple theme system for the gpui frontend.
 //!
-//! Built around Zed's `GlobalTheme` + `ActiveTheme` (`cx.theme()`) architecture
-//! backed by typed `Theme` structs (`palettes.rs`) so built-in finishes and
-//! future custom JSON themes share one rendering path. Cloud and Graphite
-//! preserve `docs/brand.md`'s exact light and dark
-//! palettes; the Maple finishes (`Mecha`, `Carbon`, `Titanium`,
-//! `Dracula`, `Patina`, `Steel`, `Olive`, `Enamel`, `Gilded`, `Christmas`, `Winter Village`) follow the same
-//! 60/30/10 hierarchy and automated WCAG contrast floors. Mecha, Titanium,
-//! Enamel and Gilded also have materials (`materials.rs`). A choice
-//! made on screen goes through [`transition_to`], which eases every color,
-//! and the material, from the one on screen.
+//! The catalog pairs each palette with an appearance, identity, artwork and
+//! optional material. GlobalTheme publishes the resolved look for GPUI views.
+//! Cloud and Graphite keep the light and dark brand colors. All finishes meet
+//! the same contrast floors. A change in Settings eases from the current frame
+//! through [`transition_to`].
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
@@ -20,10 +15,12 @@ use gpui::{Hsla, Pixels, Rgba, px};
 
 use crate::ui::motion;
 
+mod catalog;
 mod materials;
 mod palettes;
 pub(crate) mod scene;
 
+pub use catalog::{PaletteId, Preference};
 pub use materials::{
     Face, Inlaid, Part, SendShape, WornInlay, WornKeys, bubble_inlay, bubble_text, chip_keys,
     chip_tint, chips_raised, coin, groove, inlay, lamp, pill_keys, plate, plate_pill, plated,
@@ -48,227 +45,6 @@ impl Appearance {
         match self {
             Self::Dark => gpui::WindowAppearance::Dark,
             Self::Light => gpui::WindowAppearance::Light,
-        }
-    }
-}
-
-/// Concrete resolved palette identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum PaletteId {
-    Dark = 0,
-    Light = 1,
-    Mecha = 2,
-    Carbon = 3,
-    Titanium = 4,
-    Dracula = 5,
-    Patina = 6,
-    Steel = 7,
-    Olive = 8,
-    Enamel = 9,
-    Gilded = 10,
-    Christmas = 11,
-    ChristmasLight = 12,
-    WinterVillage = 13,
-}
-
-impl PaletteId {
-    #[cfg(test)]
-    pub const ALL: [Self; 14] = [
-        Self::Dark,
-        Self::Light,
-        Self::Mecha,
-        Self::Carbon,
-        Self::Titanium,
-        Self::Dracula,
-        Self::Patina,
-        Self::Steel,
-        Self::Olive,
-        Self::Enamel,
-        Self::Gilded,
-        Self::Christmas,
-        Self::ChristmasLight,
-        Self::WinterVillage,
-    ];
-
-    fn from_u8(value: u8) -> Self {
-        match value {
-            1 => Self::Light,
-            2 => Self::Mecha,
-            3 => Self::Carbon,
-            4 => Self::Titanium,
-            5 => Self::Dracula,
-            6 => Self::Patina,
-            7 => Self::Steel,
-            8 => Self::Olive,
-            9 => Self::Enamel,
-            10 => Self::Gilded,
-            11 => Self::Christmas,
-            12 => Self::ChristmasLight,
-            13 => Self::WinterVillage,
-            _ => Self::Dark,
-        }
-    }
-
-    pub fn theme(self) -> &'static Theme {
-        palettes::lookup(self)
-    }
-}
-
-/// Stable identifiers for palettes and the legacy single-choice setting.
-///
-/// `System`, `Light` (`Cloud`), and `Dark` (`Graphite`) keep their historical
-/// serialized strings (`"system"`, `"light"`, `"dark"`) so existing settings
-/// migrate seamlessly. Unknown strings fall back visually to `System`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Preference {
-    System = 0,
-    Light = 1,
-    Dark = 2,
-    Mecha = 3,
-    Carbon = 4,
-    Titanium = 5,
-    Dracula = 6,
-    Patina = 7,
-    Steel = 8,
-    Olive = 9,
-    Enamel = 10,
-    Gilded = 11,
-    Christmas = 12,
-    ChristmasLight = 13,
-    WinterVillage = 14,
-}
-
-impl Preference {
-    /// All legacy identifiers.
-    #[cfg(test)]
-    pub const ALL: [Self; 15] = [
-        Self::System,
-        Self::Light,
-        Self::Dark,
-        Self::Mecha,
-        Self::Carbon,
-        Self::Titanium,
-        Self::Dracula,
-        Self::Patina,
-        Self::Steel,
-        Self::Olive,
-        Self::Enamel,
-        Self::Gilded,
-        Self::Christmas,
-        Self::ChristmasLight,
-        Self::WinterVillage,
-    ];
-
-    /// `copper` and `brass`, from an earlier lineup, wear the closest look
-    /// that remains: Carbon and Gilded.
-    pub fn parse(value: &str) -> Self {
-        match value {
-            "light" | "cloud" => Self::Light,
-            "dark" | "graphite" => Self::Dark,
-            "mecha" => Self::Mecha,
-            "carbon" | "copper" => Self::Carbon,
-            "titanium" => Self::Titanium,
-            "dracula" => Self::Dracula,
-            "patina" => Self::Patina,
-            "steel" => Self::Steel,
-            "olive" => Self::Olive,
-            "enamel" => Self::Enamel,
-            "gilded" | "brass" => Self::Gilded,
-            "christmas" => Self::Christmas,
-            "christmas-light" => Self::ChristmasLight,
-            "winter-village" => Self::WinterVillage,
-            _ => Self::System,
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::Light => "light",
-            Self::Dark => "dark",
-            Self::Mecha => "mecha",
-            Self::Carbon => "carbon",
-            Self::Titanium => "titanium",
-            Self::Dracula => "dracula",
-            Self::Patina => "patina",
-            Self::Steel => "steel",
-            Self::Olive => "olive",
-            Self::Enamel => "enamel",
-            Self::Gilded => "gilded",
-            Self::Christmas => "christmas",
-            Self::ChristmasLight => "christmas-light",
-            Self::WinterVillage => "winter-village",
-        }
-    }
-
-    pub const fn i18n_key(self) -> &'static str {
-        match self {
-            Self::System => "settings-theme-label-system",
-            Self::Light => "settings-theme-label-light",
-            Self::Dark => "settings-theme-label-dark",
-            Self::Mecha => "settings-theme-label-mecha",
-            Self::Carbon => "settings-theme-label-carbon",
-            Self::Titanium => "settings-theme-label-titanium",
-            Self::Dracula => "settings-theme-label-dracula",
-            Self::Patina => "settings-theme-label-patina",
-            Self::Steel => "settings-theme-label-steel",
-            Self::Olive => "settings-theme-label-olive",
-            Self::Enamel => "settings-theme-label-enamel",
-            Self::Gilded => "settings-theme-label-gilded",
-            Self::Christmas => "settings-theme-label-christmas",
-            Self::ChristmasLight => "settings-theme-label-christmas-light",
-            Self::WinterVillage => "settings-theme-label-winter-village",
-        }
-    }
-
-    /// System is a mode and therefore has no fixed palette.
-    pub const fn fixed_palette(self) -> Option<PaletteId> {
-        match self {
-            Self::System => None,
-            Self::Light => Some(PaletteId::Light),
-            Self::Dark => Some(PaletteId::Dark),
-            Self::Mecha => Some(PaletteId::Mecha),
-            Self::Carbon => Some(PaletteId::Carbon),
-            Self::Titanium => Some(PaletteId::Titanium),
-            Self::Dracula => Some(PaletteId::Dracula),
-            Self::Patina => Some(PaletteId::Patina),
-            Self::Steel => Some(PaletteId::Steel),
-            Self::Olive => Some(PaletteId::Olive),
-            Self::Enamel => Some(PaletteId::Enamel),
-            Self::Gilded => Some(PaletteId::Gilded),
-            Self::Christmas => Some(PaletteId::Christmas),
-            Self::ChristmasLight => Some(PaletteId::ChristmasLight),
-            Self::WinterVillage => Some(PaletteId::WinterVillage),
-        }
-    }
-
-    /// Whether this is a Maple finish rather than a
-    /// standard option (System, Cloud, Graphite).
-    #[cfg(test)]
-    pub const fn is_finish(self) -> bool {
-        !matches!(self, Self::System | Self::Light | Self::Dark)
-    }
-
-    #[cfg(test)]
-    fn from_u8(value: u8) -> Self {
-        match value {
-            1 => Self::Light,
-            2 => Self::Dark,
-            3 => Self::Mecha,
-            4 => Self::Carbon,
-            5 => Self::Titanium,
-            6 => Self::Dracula,
-            7 => Self::Patina,
-            8 => Self::Steel,
-            9 => Self::Olive,
-            10 => Self::Enamel,
-            11 => Self::Gilded,
-            12 => Self::Christmas,
-            13 => Self::ChristmasLight,
-            14 => Self::WinterVillage,
-            _ => Self::System,
         }
     }
 }
@@ -312,27 +88,6 @@ impl Mode {
 
     pub fn current(self, native: gpui::WindowAppearance) -> Appearance {
         self.resolve(native, linux_system_override())
-    }
-}
-
-impl Appearance {
-    pub const fn choices(self) -> &'static [Preference] {
-        use Preference::*;
-        match self {
-            Self::Light => &[Light, Mecha, Titanium, ChristmasLight],
-            Self::Dark => &[
-                Dark,
-                Carbon,
-                Dracula,
-                Patina,
-                Steel,
-                Olive,
-                Enamel,
-                Gilded,
-                Christmas,
-                WinterVillage,
-            ],
-        }
     }
 }
 
@@ -430,6 +185,14 @@ pub struct ChartPalette {
     pub axis: u32,
 }
 
+/// Every gallery choice has a preview. Scenes paint a still using their own
+/// layers. They never need a second, separately maintained wallpaper.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Artwork {
+    Wallpaper(&'static str),
+    Scene(&'static scene::Scene),
+}
+
 /// Complete resolved Maple Work theme.
 #[derive(Debug, Clone)]
 pub struct Theme {
@@ -438,13 +201,19 @@ pub struct Theme {
     /// What the look is made of beyond its colors (`materials.rs`); `None`
     /// for the looks that draw flat.
     material: Option<&'static Material>,
-    /// A built-in illustration can paint only in regions offered by its host.
-    pub(crate) scene: Option<&'static scene::Scene>,
+    pub(crate) artwork: Artwork,
     pub chart: ChartPalette,
     pub colors: ThemeColors,
 }
 
 impl Theme {
+    pub(crate) fn scene(&self) -> Option<&'static scene::Scene> {
+        match self.artwork {
+            Artwork::Wallpaper(_) => None,
+            Artwork::Scene(scene) => Some(scene),
+        }
+    }
+
     pub const fn is_light(&self) -> bool {
         self.appearance.is_light()
     }
@@ -487,7 +256,7 @@ impl ActiveTheme for gpui::App {
 thread_local! {
     static SELECTION: Cell<Selection> = const { Cell::new(Selection::DEFAULT) };
 }
-static ACTIVE_PALETTE: AtomicU8 = AtomicU8::new(0);
+static ACTIVE_PALETTE: AtomicU8 = AtomicU8::new(PaletteId::Dark as u8);
 #[cfg(target_os = "linux")]
 static SYSTEM_APPEARANCE: AtomicU8 = AtomicU8::new(0);
 
@@ -1177,9 +946,9 @@ mod system_appearance_tests {
         let legacy = Selection::read(&settings);
         assert_eq!(legacy.mode, Mode::Dark);
         assert_eq!(legacy.palette(Dark, None), PaletteId::Christmas);
-        assert!(PaletteId::Christmas.theme().scene.is_none());
-        assert!(PaletteId::ChristmasLight.theme().scene.is_none());
-        assert!(PaletteId::WinterVillage.theme().scene.is_some());
+        assert!(PaletteId::Christmas.theme().scene().is_none());
+        assert!(PaletteId::ChristmasLight.theme().scene().is_none());
+        assert!(PaletteId::WinterVillage.theme().scene().is_some());
     }
 
     #[test]
@@ -1218,7 +987,7 @@ mod system_appearance_tests {
 
     #[test]
     fn preference_roundtrips_every_saved_theme() {
-        assert_eq!(Preference::ALL.len(), 15);
+        assert_eq!(Preference::ALL.len(), 17);
         for (index, pref) in Preference::ALL.into_iter().enumerate() {
             assert_eq!(Preference::parse(pref.as_str()), pref);
             assert_eq!(pref as usize, index, "{pref:?} has a stable ID");
@@ -1257,6 +1026,25 @@ mod system_appearance_tests {
             }
         }
         assert_eq!(choices.len(), PaletteId::ALL.len());
+    }
+
+    #[test]
+    fn the_catalog_has_one_preview_and_one_identity_per_palette() {
+        use gpui::AssetSource as _;
+        let mut slugs = std::collections::HashSet::new();
+        for id in PaletteId::ALL {
+            let theme = id.theme();
+            assert!(slugs.insert(theme.id));
+            assert_eq!(Preference::parse(theme.id).fixed_palette(), Some(id));
+            match theme.artwork {
+                Artwork::Wallpaper(path) => assert!(
+                    crate::assets::Assets.load(path).unwrap().is_some(),
+                    "{} is missing {path}",
+                    theme.id
+                ),
+                Artwork::Scene(_) => assert!(theme.material.is_none(), "{}", theme.id),
+            }
+        }
     }
 
     #[test]
@@ -1364,12 +1152,15 @@ mod system_appearance_tests {
                 .into_iter()
                 .filter(|p| p.is_finish())
                 .count(),
-            12
+            14
         );
         for preference in Preference::ALL.into_iter().filter(|p| p.is_finish()) {
             let light = matches!(
                 preference,
-                Preference::Titanium | Preference::Mecha | Preference::ChristmasLight
+                Preference::Titanium
+                    | Preference::Mecha
+                    | Preference::ChristmasLight
+                    | Preference::Sakura
             );
             let theme = preference.fixed_palette().expect("a finish").theme();
             assert_eq!(theme.is_light(), light, "{preference:?}");
@@ -1592,26 +1383,11 @@ mod fade_tests {
 mod contrast_tests {
     use super::*;
 
-    pub(super) fn assert_chat_surfaces(theme: &Theme, message: [u32; 2], header: [u32; 2]) {
-        let p = theme.colors;
-        for fill in message {
-            let selected =
-                u32::from(gpui::rgb(fill).blend(theme.transcript_selection().to_rgb())) >> 8;
-            assert!(contrast(p.text_primary, fill) >= 4.5);
-            assert!(contrast(p.text_primary, selected) >= 4.5);
-        }
-        for fill in header {
-            for ink in [p.text_muted, p.text_secondary, p.status_success] {
-                assert!(contrast(ink, fill) >= 4.5);
-            }
-        }
-    }
-
     #[test]
     fn scene_palettes_keep_caption_and_selected_text_legible() {
         for id in PaletteId::ALL {
             let theme = id.theme();
-            if theme.scene.is_none() {
+            if theme.scene().is_none() {
                 continue;
             }
             let p = theme.colors;
@@ -1650,7 +1426,7 @@ mod contrast_tests {
     fn scene_motion_switch_is_distinguishable_in_both_states() {
         for theme in PaletteId::ALL.map(PaletteId::theme) {
             let p = theme.colors;
-            if theme.scene.is_none() {
+            if theme.scene().is_none() {
                 // Preserve the pre-scene switch styling in the original palettes.
                 assert_eq!(p.switch_track_off, p.bg_sidebar_row_selected);
                 continue;

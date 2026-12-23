@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="120" height="174" viewBox="0 0 120 174">
+  <defs>
+    <radialGradient id="lamp">
+      <stop stop-color="#ffdc76"/>
+      <stop offset=".21" stop-color="#ff755a" stop-opacity=".84"/>
+      <stop offset=".63" stop-color="#ff244e" stop-opacity=".39"/>
+      <stop offset="1" stop-color="#ec245b" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="steel">
+      <stop stop-color="#c01734"/>
+      <stop offset=".21" stop-color="#ff8c37"/>
+      <stop offset=".48" stop-color="#ffe06c"/>
+      <stop offset=".8" stop-color="#fb6632"/>
+      <stop offset="1" stop-color="#93103f"/>
+    </linearGradient>
+    <g id="leg" stroke-linejoin="round">
+      <path d="M57 56Q56 107 20 169h14q19-38 26-92z" fill="#e23727"/>
+      <path d="M58 75 55 84l4 4-7 6 5 6-9 5 8 9-16 5 11 10-16 3 10 10-18 6 11 9-17 4" stroke="#8e1535" stroke-width="2.4" fill="none"/>
+      <path d="M58 75 55 83l4 5-7 6 5 6-9 5 8 8-16 6 11 10-16 3 10 10-18 6 11 9-17 4M56 97l-6-5m5 1-5 7m-8 27 7-4 3 1m-20 18 7-2" stroke="#ffac42" stroke-width="1.2" fill="none"/>
+      <path d="M57 59Q55 105 19 169m41-99q-3 54-26 99" stroke="#ff9c38" stroke-width="2" fill="none"/>
+      <path d="M57 67q-1 14-9 39m-5 13-6 13m-3 6-11 22m36-73-2 15m-5 16-2 10m-6 14-8 18" stroke="#fff8bc" stroke-width="1.45" fill="none"/>
+      <path d="M41 121l9 3-2 5-10-2zM30 145l12 4-2 5-13-3z" fill="#ffdb9e"/>
+      <path d="M57 79l2 1-1 9-4-1z" fill="#fff5bc"/>
+    </g>
+    <path id="braces" d="m-9 0 18 9m-18 0 18-9" stroke="#ff8029" fill="none" stroke-width="1.6"/>
+  </defs>
+  <ellipse cx="60" cy="111" rx="60" ry="62" fill="url(#lamp)" opacity=".67"/>
+  <ellipse cx="60" cy="57" rx="22" ry="54" fill="url(#lamp)" opacity=".72"/>
+  <path d="M24 167q36-59 72 0l-10-25q-26-25-52 0z" fill="url(#steel)" stroke="#b72031" stroke-width="2"/>
+  <path d="M26 162q34-55 68 0M41 135h38M47 122h27" stroke="#ffe188" stroke-width="1.4" fill="none"/>
+  <g stroke-linejoin="round">
+    <use xlink:href="#braces" x="60" y="93"/>
+    <use xlink:href="#braces" x="60" y="101"/>
+    <use xlink:href="#braces" transform="translate(60 117) scale(1.46 .85)"/>
+    <use xlink:href="#braces" transform="translate(60 124) scale(1.86 .98)"/>
+    <path d="M47 124h26m-28 9h30M52 101h16" stroke="#ffcb51" stroke-width="2"/>
+    <use xlink:href="#leg"/>
+    <use xlink:href="#leg" transform="translate(120 0) scale(-1 1)"/>
+  </g>
+  <path d="M55 61l2-33h6l2 33" fill="#fff7c6" stroke="#ff5e2c" stroke-width="1.6"/>
+  <path d="M56 40h8m-8 9h8m-9 8h11" stroke="#ef3931" stroke-width="4.8"/>
+  <path d="M60 7v21" stroke="#ff4729" stroke-width="3"/>
+  <path d="M60 12v6m0 5v4" stroke="#fff4c1" stroke-width="3"/>
+  <path d="M55 29h10m-11 4h12M55 44h10M53 54h14" stroke="#ffbd53" stroke-width="1.6"/>
+  <path d="M51 60h18v6l-4 3H55l-4-3z" fill="url(#steel)" stroke="#e93426"/>
+  <path d="M51 62h18m-16 4h14" stroke="#fffabe" stroke-width="2"/>
+  <path d="M40 106h40l-2 11-8 3H50l-8-3z" fill="url(#steel)" stroke="#fc6732" stroke-width="1.6"/>
+  <path d="M40 108h40m-38 8h36" stroke="#fff0a5" stroke-width="2.3"/>
+  <path d="M42 112h36" stroke="#661334" stroke-width="4"/>
+  <path d="M43 112h35" stroke="#fff4b7" stroke-dasharray="2.4 1.25" stroke-width="2.7"/>
+  <path d="M44 103h32m-30-2h28" stroke="#f95422" stroke-width="1.6"/>
+  <circle cx="60" cy="8" r="8" fill="url(#lamp)"/>
+  <circle cx="60" cy="8" r="1.5" fill="#fff4cf"/>
+</svg>

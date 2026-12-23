@@ -2857,7 +2857,7 @@ mod tests {
         }
         use crate::ui::{
             motion,
-            theme::{Appearance, Mode, Preference},
+            theme::{ActiveTheme as _, Appearance, Mode, Selection},
         };
         for (mode, appearance) in [
             (Mode::Light, Appearance::Light),
@@ -2906,10 +2906,13 @@ mod tests {
                 short_cx.simulate_keystrokes("tab");
                 short_cx.run_until_parked();
                 assert_visible(i + 1, short_cx);
-                if choice == Preference::WinterVillage {
+                if choice.fixed_palette().unwrap().theme().scene().is_some() {
                     press_and_release("enter", short_cx);
-                    short_settings.update(short_cx, |this, _| {
-                        assert_eq!(this.settings.dark_theme.as_deref(), Some("winter-village"));
+                    short_settings.update(short_cx, |this, cx| {
+                        let saved = Selection::read(&this.settings);
+                        assert_eq!(saved.mode, mode);
+                        assert_eq!(saved.selected(appearance), choice);
+                        assert_eq!(cx.theme().id, choice.as_str());
                     });
                 }
             }

@@ -508,7 +508,7 @@ impl SettingsScreen {
         let name = theme_label(preference);
         let illustrated = preference
             .fixed_palette()
-            .is_some_and(|id| id.theme().scene.is_some());
+            .is_some_and(|id| id.theme().scene().is_some());
         let description = illustrated.then(|| {
             tr(if cx.reduce_motion() {
                 "settings-theme-motion-paused"
@@ -722,43 +722,23 @@ fn adjacent_card(index: usize, count: usize, event: &gpui::KeyDownEvent) -> Opti
     }
 }
 
-fn wall(preference: Preference) -> Option<&'static str> {
-    Some(match preference {
-        Preference::Light => "themes/cloud.png",
-        Preference::System | Preference::Dark => "themes/graphite.png",
-        Preference::Mecha => "themes/mecha.png",
-        Preference::Carbon => "themes/carbon.png",
-        Preference::Titanium => "themes/titanium.png",
-        Preference::ChristmasLight => "themes/christmas-light.png",
-        Preference::Christmas => "themes/christmas.png",
-        Preference::Dracula => "themes/dracula.png",
-        Preference::Patina => "themes/patina.png",
-        Preference::Steel => "themes/steel.png",
-        Preference::Olive => "themes/olive.png",
-        Preference::Enamel => "themes/enamel.png",
-        Preference::Gilded => "themes/gilded.png",
-        Preference::WinterVillage => return None,
-    })
-}
-
 fn theme_compact_swatch(preference: Preference) -> Div {
     let radius = px(5.);
     let base = div().w(px(40.)).h(px(25.)).flex_none().rounded(radius);
-    if let Some(path) = wall(preference) {
-        return base.child(
+    let theme = preference.fixed_palette().expect("gallery choice").theme();
+    match theme.artwork {
+        theme::Artwork::Wallpaper(path) => base.child(
             gpui::img(path)
                 .size_full()
                 .rounded(radius)
                 .object_fit(gpui::ObjectFit::Cover),
-        );
+        ),
+        theme::Artwork::Scene(scene) => base
+            .relative()
+            .overflow_hidden()
+            .bg(gpui::rgb(theme.colors.bg_app))
+            .child(scene.portrait()),
     }
-    let palette = preference.fixed_palette().expect("scene palette").theme();
-    base.relative()
-        .overflow_hidden()
-        .bg(gpui::rgb(palette.colors.bg_app))
-        .when_some(palette.scene, |swatch, scene| {
-            swatch.child(scene.portrait())
-        })
 }
 
 fn theme_preview_card(preference: Preference, active: bool) -> Div {
@@ -772,28 +752,30 @@ fn theme_preview_card(preference: Preference, active: bool) -> Div {
         .overflow_hidden()
         .map(|card| {
             let miniature = mini_window(palette, preference.as_str());
-            if let Some(scene) = palette.scene {
-                // The miniature sits above the still landscape. No ambient
-                // surface or animation clock is installed in Settings.
-                card.bg(gpui::rgb(palette.colors.bg_app))
+            match palette.artwork {
+                theme::Artwork::Scene(scene) => {
+                    // The miniature sits above the still landscape. No ambient
+                    // surface or animation clock is installed in Settings.
+                    card.bg(gpui::rgb(palette.colors.bg_app))
+                        .child(
+                            miniature
+                                .left(gpui::relative(0.16))
+                                .right(gpui::relative(0.16))
+                                .top(gpui::relative(0.07))
+                                .bottom(gpui::relative(0.40)),
+                        )
+                        .child(theme::scene::preview(scene))
+                }
+                theme::Artwork::Wallpaper(path) => card
                     .child(
-                        miniature
-                            .left(gpui::relative(0.16))
-                            .right(gpui::relative(0.16))
-                            .top(gpui::relative(0.07))
-                            .bottom(gpui::relative(0.40)),
+                        gpui::img(path)
+                            .absolute()
+                            .inset_0()
+                            .size_full()
+                            .rounded(radius)
+                            .object_fit(gpui::ObjectFit::Cover),
                     )
-                    .child(theme::scene::preview(scene))
-            } else {
-                card.child(
-                    gpui::img(wall(preference).expect("palette wallpaper"))
-                        .absolute()
-                        .inset_0()
-                        .size_full()
-                        .rounded(radius)
-                        .object_fit(gpui::ObjectFit::Cover),
-                )
-                .child(miniature)
+                    .child(miniature),
             }
         })
         .child(

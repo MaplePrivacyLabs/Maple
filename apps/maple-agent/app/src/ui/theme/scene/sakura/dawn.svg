@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="216" viewBox="0 0 840 216">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#fff6f4"/>
+      <stop offset=".09" stop-color="#f9cad2"/>
+      <stop offset=".18" stop-color="#fbd2c6"/>
+      <stop offset=".46" stop-color="#ffe4c6"/>
+      <stop offset=".74" stop-color="#fff0df"/>
+      <stop offset=".94" stop-color="#fff6f4"/>
+      <stop offset=".986" stop-color="#fff6f4" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="halo">
+      <stop stop-color="#fffacc"/>
+      <stop offset=".53" stop-color="#fff0c1" stop-opacity=".85"/>
+      <stop offset="1" stop-color="#ffdcba" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="far" x2="0" y2="1">
+      <stop stop-color="#bd849f" stop-opacity=".5"/>
+      <stop offset=".73" stop-color="#c1819d" stop-opacity=".14"/>
+      <stop offset="1" stop-color="#ffede2" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="cloud">
+      <stop stop-color="#fff2df" stop-opacity=".1"/>
+      <stop offset=".25" stop-color="#fffcec" stop-opacity=".68"/>
+      <stop offset=".77" stop-color="#fff4de" stop-opacity=".97"/>
+      <stop offset="1" stop-color="#fff3c6" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="840" height="216" fill="url(#sky)"/>
+  <ellipse cx="522" cy="89" rx="346" ry="181" fill="url(#halo)"/>
+  <path fill="#ee9c98" opacity=".15" d="M-4 4Q202 72 356 45 516 18 645 25L786 32Q561 32 419 52 273 68 91 52Z"/>
+  <path fill="url(#cloud)" d="M204 42Q261 41 300 36T404 33L335 36Q327 37 333 39H365Q306 41 298 45ZM321 26H460L373 29ZM463 52Q525 44 651 45L607 49H579Q576 50 588 51L699 55Z"/>
+  <path fill="url(#far)" d="M0 85 90 116 121 97 160 120 176 114 207 126 234 123 292 144 335 130 441 152 543 140 575 144 692 96 708 106 762 81 789 91 836 66 850 190H0Z"/>
+  <path fill="url(#far)" opacity=".7" d="M0 100 65 111 87 108 121 129 169 132 215 149 277 158 425 159 475 146 565 160 654 142 687 148 765 114 781 118 850 79V202H0Z"/>
+  <path fill="url(#cloud)" d="M-30 103 123 107 217 115 65 112ZM-17 147 160 151 214 155 92 155ZM628 96 744 88 844 90 778 95ZM608 136Q720 116 838 117L726 124Q695 126 719 129L749 130Z"/>
+  <g fill="none" stroke="#ca804e" stroke-width=".93" opacity=".55" stroke-linecap="round">
+    <path d="M-5 132H72a3 3 0 0 0 0-6H48a2 2 0 0 1 0-4H111M39 137H186M166 141H202M751 116H828M805 111H716a2 2 0 0 1 0-4H772a2.5 2.5 0 0 0 0-5H726M696 106H707"/>
+  </g>
+</svg>
