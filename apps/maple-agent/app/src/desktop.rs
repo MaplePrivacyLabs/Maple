@@ -3690,7 +3690,6 @@ fn show_native_dialog_fixture(kind: &str, cx: &mut App) {
                 NativeDialogButton::accent("native-keep-open-quit", tr("native-quit-maple")),
             ],
         ),
-        "reload" => reload_prompt(2, &ui::i18n::MessageCache::default()),
         _ => return,
     };
     drop(show_native_dialog(headline, body, buttons, 300., cx));
