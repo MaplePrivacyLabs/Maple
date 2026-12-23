@@ -2345,11 +2345,12 @@ impl AppState {
     }
 
     /// Inspects an account's passkey 2FA state and enforces the strict 1:1
-    /// bijection invariant (decisions D-001 and D-002):
+    /// bijection invariant (decisions D-001 and D-002) through the same shared
+    /// validator as the in-transaction credential mutations:
     /// - Zero `user_passkeys` and zero `password_passkey` wraps -> `Disabled`.
-    /// - Any standalone `password` wrap alongside passkey state -> fails closed.
     /// - Any divergence between `user_passkeys` rows and `password_passkey`
-    ///   wraps (count, project, lookup hash, or version) -> fails closed.
+    ///   wraps (standalone password wrap, count, project, lookup hash, or
+    ///   version) -> fails closed.
     pub(crate) fn inspect_account_passkey_state(
         &self,
         user: &User,
@@ -2364,52 +2365,19 @@ impl AppState {
             CredentialKind::Password.as_str(),
         )?;
 
-        let has_any_passkey_state = !passkeys.is_empty() || !passkey_wraps.is_empty();
-        if !has_any_passkey_state {
+        if passkeys.is_empty() && passkey_wraps.is_empty() {
             return Ok(AccountPasskeyState::Disabled);
         }
 
-        if !password_wraps.is_empty() {
-            error!("Mixed standalone password wrap and passkey 2FA state detected");
-            return Err(Error::PasskeyStorageIntegrity);
-        }
-
-        if passkeys.is_empty() || passkeys.len() != passkey_wraps.len() {
-            error!("Passkey row count does not match password_passkey wrap count");
-            return Err(Error::PasskeyStorageIntegrity);
-        }
-
-        let mut remaining_wrap_hashes: HashSet<&[u8]> = passkey_wraps
-            .iter()
-            .filter(|wrap| wrap.wrapping_version == SEED_WRAP_VERSION_V1)
-            .map(|wrap| wrap.credential_lookup_hash.as_slice())
-            .collect();
-        if remaining_wrap_hashes.len() != passkeys.len() {
-            error!("Passkey wrap set is missing v1 lookup hashes");
-            return Err(Error::PasskeyStorageIntegrity);
-        }
-
-        for passkey in &passkeys {
-            if passkey.project_id != user.project_id {
-                error!("Passkey row project does not match account project");
-                return Err(Error::PasskeyStorageIntegrity);
-            }
-            let expected_lookup = seed_wrapping::passkey_credential_lookup_hash(
-                &self.enclave_key,
-                user.project_id,
-                user.uuid,
-                &passkey.rp_id,
-                &passkey.credential_id,
-            )
-            .map_err(|_| Error::PasskeyStorageIntegrity)?;
-            if !remaining_wrap_hashes.remove(expected_lookup.as_bytes().as_slice()) {
-                error!("Passkey row has no matching password_passkey wrap");
-                return Err(Error::PasskeyStorageIntegrity);
-            }
-        }
-
-        if !remaining_wrap_hashes.is_empty() {
-            error!("Orphan password_passkey wrap detected");
+        if let Err(divergence) = crate::db::verify_passkey_wrap_bijection(
+            user.uuid,
+            user.project_id,
+            &self.enclave_key,
+            &passkeys,
+            &passkey_wraps,
+            !password_wraps.is_empty(),
+        ) {
+            error!("Passkey 2FA storage integrity check failed: {divergence:?}");
             return Err(Error::PasskeyStorageIntegrity);
         }
 

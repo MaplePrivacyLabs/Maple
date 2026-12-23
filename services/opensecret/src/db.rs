@@ -200,6 +200,111 @@ pub enum RecoveryResetWrapping<'a> {
     },
 }
 
+/// How a 2FA account's stored passkey state diverged from the strict 1:1
+/// bijection between `user_passkeys` rows and v1 `password_passkey` wraps
+/// (decisions D-001 and D-002). Every variant fails closed.
+#[derive(Debug)]
+pub(crate) enum PasskeyStateDivergence {
+    /// A standalone `password` wrap survived alongside passkey 2FA state.
+    MixedPasswordWrap,
+    /// `user_passkeys` rows and `password_passkey` wraps do not pair 1:1.
+    CountMismatch,
+    /// The wrap set is missing v1 lookup hashes for the enrolled passkeys.
+    MissingV1LookupHash,
+    /// A `user_passkeys` row belongs to a different project than the account.
+    WrongProject,
+    /// A `user_passkeys` row has no matching `password_passkey` wrap.
+    UnmatchedPasskey,
+    /// A `password_passkey` wrap has no matching `user_passkeys` row.
+    OrphanWrap,
+}
+
+/// Validates the strict 1:1 bijection between a 2FA account's `user_passkeys`
+/// rows and its v1 `password_passkey` seed wraps, given the rows already read
+/// from the database. Shared by the in-transaction credential mutations and
+/// the request-time account-state inspection so the invariant cannot drift
+/// between them. Accounts with no passkey state at all are valid here only
+/// when `passkeys` and `passkey_wraps` are empty and `has_password_wrap` is
+/// the single-factor password wrap; callers decide that case before calling.
+pub(crate) fn verify_passkey_wrap_bijection(
+    user_id: Uuid,
+    project_id: i32,
+    enclave_key: &[u8],
+    passkeys: &[UserPasskey],
+    passkey_wraps: &[UserSeedWrapping],
+    has_password_wrap: bool,
+) -> Result<(), PasskeyStateDivergence> {
+    use std::collections::HashSet;
+
+    if has_password_wrap {
+        return Err(PasskeyStateDivergence::MixedPasswordWrap);
+    }
+
+    if passkeys.is_empty() || passkeys.len() != passkey_wraps.len() {
+        return Err(PasskeyStateDivergence::CountMismatch);
+    }
+
+    let mut remaining_wrap_hashes: HashSet<&[u8]> = passkey_wraps
+        .iter()
+        .filter(|wrap| wrap.wrapping_version == SEED_WRAP_VERSION_V1)
+        .map(|wrap| wrap.credential_lookup_hash.as_slice())
+        .collect();
+    if remaining_wrap_hashes.len() != passkeys.len() {
+        return Err(PasskeyStateDivergence::MissingV1LookupHash);
+    }
+
+    for passkey in passkeys {
+        if passkey.project_id != project_id {
+            return Err(PasskeyStateDivergence::WrongProject);
+        }
+        let expected_lookup = passkey_credential_lookup_hash(
+            enclave_key,
+            project_id,
+            user_id,
+            &passkey.rp_id,
+            &passkey.credential_id,
+        )
+        .map_err(|_| PasskeyStateDivergence::UnmatchedPasskey)?;
+        if !remaining_wrap_hashes.remove(expected_lookup.as_bytes().as_slice()) {
+            return Err(PasskeyStateDivergence::UnmatchedPasskey);
+        }
+    }
+
+    if !remaining_wrap_hashes.is_empty() {
+        return Err(PasskeyStateDivergence::OrphanWrap);
+    }
+
+    Ok(())
+}
+
+/// Locks the owning `users` row `FOR UPDATE` and re-checks the credential CAS
+/// snapshot before any passkey credential mutation. Every register/delete
+/// transaction starts here so a concurrent password change, reset, or
+/// recovery fails the whole mutation instead of half-applying.
+fn lock_user_for_passkey_change_in_tx(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    project_id: i32,
+    expected_password_enc: &[u8],
+) -> Result<User, DBError> {
+    use diesel::OptionalExtension;
+
+    let locked_user = users::table
+        .filter(users::uuid.eq(user_id))
+        .for_update()
+        .first::<User>(conn)
+        .optional()?
+        .ok_or(DBError::UserNotFound)?;
+
+    if locked_user.project_id != project_id
+        || locked_user.password_enc.as_deref() != Some(expected_password_enc)
+    {
+        return Err(DBError::StaleCredentialState);
+    }
+
+    Ok(locked_user)
+}
+
 /// Verifies inside an active transaction (with the owning `users` row already
 /// locked `FOR UPDATE`) that a 2FA-enabled account has zero standalone
 /// `password` wraps and a strict 1:1 bijection between `user_passkeys` rows
@@ -211,57 +316,27 @@ fn verify_passkey_bijection_in_tx(
     enclave_key: &[u8],
 ) -> Result<Vec<UserPasskey>, DBError> {
     use crate::models::schema::user_seed_wrappings;
-    use std::collections::HashSet;
 
     let password_wraps: i64 = user_seed_wrappings::table
         .filter(user_seed_wrappings::user_id.eq(user_id))
         .filter(user_seed_wrappings::credential_kind.eq(CredentialKind::Password.as_str()))
         .count()
         .get_result(conn)?;
-    if password_wraps > 0 {
-        return Err(DBError::StaleCredentialState);
-    }
-
     let passkeys = UserPasskey::get_for_user(conn, user_id)?;
     let passkey_wraps = UserSeedWrapping::get_for_user_and_kind(
         conn,
         user_id,
         CredentialKind::PasswordPasskey.as_str(),
     )?;
-    if passkeys.is_empty() || passkeys.len() != passkey_wraps.len() {
-        return Err(DBError::StaleCredentialState);
-    }
-
-    let mut remaining_wrap_hashes: HashSet<&[u8]> = passkey_wraps
-        .iter()
-        .filter(|wrap| wrap.wrapping_version == SEED_WRAP_VERSION_V1)
-        .map(|wrap| wrap.credential_lookup_hash.as_slice())
-        .collect();
-    if remaining_wrap_hashes.len() != passkeys.len() {
-        return Err(DBError::StaleCredentialState);
-    }
-
-    for passkey in &passkeys {
-        if passkey.project_id != project_id {
-            return Err(DBError::StaleCredentialState);
-        }
-        let expected_lookup = passkey_credential_lookup_hash(
-            enclave_key,
-            project_id,
-            user_id,
-            &passkey.rp_id,
-            &passkey.credential_id,
-        )
-        .map_err(|_| DBError::StaleCredentialState)?;
-        if !remaining_wrap_hashes.remove(expected_lookup.as_bytes().as_slice()) {
-            return Err(DBError::StaleCredentialState);
-        }
-    }
-
-    if !remaining_wrap_hashes.is_empty() {
-        return Err(DBError::StaleCredentialState);
-    }
-
+    verify_passkey_wrap_bijection(
+        user_id,
+        project_id,
+        enclave_key,
+        &passkeys,
+        &passkey_wraps,
+        password_wraps > 0,
+    )
+    .map_err(|_| DBError::StaleCredentialState)?;
     Ok(passkeys)
 }
 
@@ -326,11 +401,18 @@ fn verify_passkey_seeds_in_tx(
     Ok(passkeys)
 }
 
+/// The step-up grant's own passkey plus every enrolled passkey, all verified
+/// against their sealed wraps inside the caller's transaction.
+struct VerifiedStepUpPasskeys {
+    grant_passkey: UserPasskey,
+    all_passkeys: Vec<UserPasskey>,
+}
+
 fn verify_passkey_step_up_in_tx(
     conn: &mut PgConnection,
     user: &User,
     proof: &PasskeyStepUpProof<'_>,
-) -> Result<Vec<UserPasskey>, DBError> {
+) -> Result<VerifiedStepUpPasskeys, DBError> {
     let grant = proof.grant;
     if grant.user_id != user.uuid
         || grant.project_id != user.project_id
@@ -339,20 +421,22 @@ fn verify_passkey_step_up_in_tx(
         return Err(DBError::StaleCredentialState);
     }
 
-    let passkeys = verify_passkey_seeds_in_tx(
+    let all_passkeys = verify_passkey_seeds_in_tx(
         conn,
         user,
         proof.enclave_key,
         &grant.verified_password_verifier,
         proof.seed,
     )?;
-    if !passkeys
+    let grant_passkey = all_passkeys
         .iter()
-        .any(|passkey| passkey.id == grant.passkey_id)
-    {
-        return Err(DBError::StaleCredentialState);
-    }
-    Ok(passkeys)
+        .find(|passkey| passkey.id == grant.passkey_id)
+        .cloned()
+        .ok_or(DBError::StaleCredentialState)?;
+    Ok(VerifiedStepUpPasskeys {
+        grant_passkey,
+        all_passkeys,
+    })
 }
 
 fn replace_passkey_wrappings_in_tx(
@@ -1704,22 +1788,10 @@ impl DBConnection for PostgresConnection {
         now: i64,
     ) -> Result<UserPasskey, DBError> {
         use crate::models::schema::{user_oauth_connections, user_passkeys, user_seed_wrappings};
-        use diesel::OptionalExtension;
 
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
         conn.transaction::<_, DBError, _>(|conn| {
-            let locked_user = users::table
-                .filter(users::uuid.eq(user_id))
-                .for_update()
-                .first::<User>(conn)
-                .optional()?
-                .ok_or(DBError::UserNotFound)?;
-
-            if locked_user.project_id != project_id
-                || locked_user.password_enc.as_deref() != Some(expected_password_enc)
-            {
-                return Err(DBError::StaleCredentialState);
-            }
+            lock_user_for_passkey_change_in_tx(conn, user_id, project_id, expected_password_enc)?;
 
             let oauth_connections: i64 = user_oauth_connections::table
                 .filter(user_oauth_connections::user_id.eq(user_id))
@@ -1795,22 +1867,10 @@ impl DBConnection for PostgresConnection {
         enclave_key: &[u8],
     ) -> Result<UserPasskey, DBError> {
         use crate::models::schema::{user_oauth_connections, user_seed_wrappings};
-        use diesel::OptionalExtension;
 
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
         conn.transaction::<_, DBError, _>(|conn| {
-            let locked_user = users::table
-                .filter(users::uuid.eq(user_id))
-                .for_update()
-                .first::<User>(conn)
-                .optional()?
-                .ok_or(DBError::UserNotFound)?;
-
-            if locked_user.project_id != project_id
-                || locked_user.password_enc.as_deref() != Some(expected_password_enc)
-            {
-                return Err(DBError::StaleCredentialState);
-            }
+            lock_user_for_passkey_change_in_tx(conn, user_id, project_id, expected_password_enc)?;
 
             let oauth_connections: i64 = user_oauth_connections::table
                 .filter(user_oauth_connections::user_id.eq(user_id))
@@ -1847,22 +1907,10 @@ impl DBConnection for PostgresConnection {
         now: i64,
     ) -> Result<DeletePasskeyOutcome, DBError> {
         use crate::seed_wrapping::{passkey_credential_lookup_hash, SEED_WRAP_VERSION_V1};
-        use diesel::OptionalExtension;
 
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
         conn.transaction::<_, DBError, _>(|conn| {
-            let locked_user = users::table
-                .filter(users::uuid.eq(user_id))
-                .for_update()
-                .first::<User>(conn)
-                .optional()?
-                .ok_or(DBError::UserNotFound)?;
-
-            if locked_user.project_id != project_id
-                || locked_user.password_enc.as_deref() != Some(expected_password_enc)
-            {
-                return Err(DBError::StaleCredentialState);
-            }
+            lock_user_for_passkey_change_in_tx(conn, user_id, project_id, expected_password_enc)?;
 
             let passkeys = verify_passkey_bijection_in_tx(conn, user_id, project_id, enclave_key)?;
             let step_up_passkey_exists = passkeys.iter().any(|pk| pk.id == step_up_passkey_id);
@@ -1935,22 +1983,10 @@ impl DBConnection for PostgresConnection {
         now: i64,
     ) -> Result<DeletePasskeyOutcome, DBError> {
         use crate::seed_wrapping::{passkey_credential_lookup_hash, SEED_WRAP_VERSION_V1};
-        use diesel::OptionalExtension;
 
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
         conn.transaction::<_, DBError, _>(|conn| {
-            let locked_user = users::table
-                .filter(users::uuid.eq(user_id))
-                .for_update()
-                .first::<User>(conn)
-                .optional()?
-                .ok_or(DBError::UserNotFound)?;
-
-            if locked_user.project_id != project_id
-                || locked_user.password_enc.as_deref() != Some(expected_password_enc)
-            {
-                return Err(DBError::StaleCredentialState);
-            }
+            lock_user_for_passkey_change_in_tx(conn, user_id, project_id, expected_password_enc)?;
 
             let passkeys = verify_passkey_bijection_in_tx(conn, user_id, project_id, enclave_key)?;
             let step_up_passkey_exists = passkeys.iter().any(|pk| pk.id == step_up_passkey_id);
@@ -2284,15 +2320,14 @@ impl DBConnection for PostgresConnection {
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
         let now = Utc::now().timestamp();
         conn.transaction::<_, DBError, _>(|conn| {
-            let current = users::table
-                .filter(users::uuid.eq(user.uuid))
-                .for_update()
-                .first::<User>(conn)?;
-            let passkeys = verify_passkey_step_up_in_tx(conn, &current, &proof)?;
-            let passkey = passkeys
-                .iter()
-                .find(|passkey| passkey.id == proof.grant.passkey_id)
-                .ok_or(DBError::StaleCredentialState)?;
+            let current = lock_user_for_passkey_change_in_tx(
+                conn,
+                user.uuid,
+                user.project_id,
+                &proof.grant.expected_password_enc,
+            )?;
+            let verified = verify_passkey_step_up_in_tx(conn, &current, &proof)?;
+            let passkey = &verified.grant_passkey;
             let (identifier_kind, identifier) =
                 crate::AppState::password_login_identifier_for_user(&current);
             let facts = passkey.password_facts(identifier_kind, &identifier, new_verifier);
@@ -2309,7 +2344,7 @@ impl DBConnection for PostgresConnection {
             replace_passkey_wrappings_in_tx(
                 conn,
                 &current,
-                &passkeys,
+                &verified.all_passkeys,
                 proof.enclave_key,
                 new_verifier,
                 proof.seed,
@@ -2600,6 +2635,23 @@ impl DBConnection for PostgresConnection {
                 _ => return Err(DBError::StaleCredentialState),
             }
 
+            // Verify the stored passkey state for the requested mode before
+            // any credential mutation, mirroring change_passkey_password: a
+            // tampered passkey row or wrap fails the whole completion without
+            // writing anything. The verifications read the locked user's
+            // pre-reset password verifier from the in-memory snapshot, so the
+            // password update below cannot disturb them.
+            let verified_passkeys = match &wrapping {
+                RecoveryResetWrapping::Password(_) => {
+                    require_no_passkey_state_in_tx(conn, user.uuid)?;
+                    Vec::new()
+                }
+                RecoveryResetWrapping::PreservePasskeys { seed, .. }
+                | RecoveryResetWrapping::RecoverPasskeys { seed, .. } => {
+                    verify_reset_passkey_seeds_in_tx(conn, &locked_user, enclave_key, seed)?
+                }
+            };
+
             let updated_user_count = diesel::update(users::table.filter(users::uuid.eq(user.uuid)))
                 .set((
                     users::password_enc.eq(Some(new_password_enc)),
@@ -2612,7 +2664,6 @@ impl DBConnection for PostgresConnection {
 
             let reason = match wrapping {
                 RecoveryResetWrapping::Password(new_wrapping) => {
-                    require_no_passkey_state_in_tx(conn, user.uuid)?;
                     UserSeedWrapping::delete_for_user_and_kind(
                         conn,
                         user.uuid,
@@ -2622,20 +2673,17 @@ impl DBConnection for PostgresConnection {
                     RevocationReason::PasswordChanged
                 }
                 RecoveryResetWrapping::PreservePasskeys { seed, new_verifier } => {
-                    let passkeys =
-                        verify_reset_passkey_seeds_in_tx(conn, &locked_user, enclave_key, seed)?;
                     replace_passkey_wrappings_in_tx(
                         conn,
                         &locked_user,
-                        &passkeys,
+                        &verified_passkeys,
                         enclave_key,
                         new_verifier,
                         seed,
                     )?;
                     RevocationReason::PasswordChanged
                 }
-                RecoveryResetWrapping::RecoverPasskeys { seed, new_wrapping } => {
-                    verify_reset_passkey_seeds_in_tx(conn, &locked_user, enclave_key, seed)?;
+                RecoveryResetWrapping::RecoverPasskeys { new_wrapping, .. } => {
                     UserPasskey::delete_all_for_user(conn, user.uuid)?;
                     UserSeedWrapping::delete_for_user_and_kind(
                         conn,

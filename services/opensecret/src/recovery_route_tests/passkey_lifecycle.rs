@@ -6,11 +6,11 @@ use crate::auth_sessions::{
 use crate::jwt::{issue_durable_user_tokens_with_passkey, validate_jwt};
 use crate::models::{
     auth_sessions::{NewAuthSessionRow, UserSessionIssuanceGuard},
-    schema::{auth_sessions, user_passkeys, user_seed_wrappings},
+    schema::{auth_sessions, user_passkeys, user_seed_wrappings, users},
     user_passkeys::{NewUserPasskey, UserPasskey},
 };
 use crate::passkeys::{
-    canonical_public_key_bytes,
+    canonical_public_key_bytes, cose_algorithm_name,
     test_authenticator::{SoftwareAuthenticator, SoftwareCurve},
     StepUpAction, StepUpGrant,
 };
@@ -64,13 +64,19 @@ impl PasskeyFixture {
                 );
                 let canonical_key =
                     canonical_public_key_bytes(&authenticator.expected_cose_key()).unwrap();
+                let cose_alg = cose_algorithm_name(authenticator.expected_cose_key().type_)
+                    .unwrap()
+                    .to_owned();
                 let passkey = NewUserPasskey {
                     id: Uuid::new_v4(),
                     user_id: user.uuid,
                     project_id: user.project_id,
                     rp_id: authenticator.rp_id,
                     credential_id: authenticator.credential_id,
-                    cose_alg: "ES256".to_owned(),
+                    // Stored exactly as the register route would: the
+                    // lowercase algorithm name from the real producer, which
+                    // credential_from_stored_passkey later compares against.
+                    cose_alg,
                     public_key_data: canonical_key,
                     sign_count: 0,
                     transports: vec![],
@@ -374,6 +380,9 @@ async fn recovery_management_requires_the_grant_for_each_action() {
     let f = PasskeyFixture::new("pk-manage").await;
     let app = &f.account.app_state;
     let user_id = f.account.user.uuid;
+    // Every recovery-code management action must reject a stale or
+    // removed-passkey grant with 409 — the same conflict contract as
+    // change_password — and leave the stored recovery wrap untouched.
     let steps = [
         (
             "POST",
@@ -407,6 +416,16 @@ async fn recovery_management_requires_the_grant_for_each_action() {
                 .await
                 .status(),
             StatusCode::UNAUTHORIZED
+        );
+        // A grant earned with a passkey that is no longer enrolled must fail
+        // closed for every recovery-code management action, without touching
+        // the stored recovery wrap.
+        let removed = f.grant(action, Uuid::new_v4(), REQUEST_SESSION);
+        assert_eq!(
+            f.manage_recovery(method, route, Some(&removed))
+                .await
+                .status(),
+            StatusCode::CONFLICT
         );
         assert_eq!(
             app.db
@@ -629,10 +648,12 @@ enum InvalidPasskeyState {
     DifferentSeed,
     MissingWrap,
     ExtraPasswordWrap,
+    OrphanWrap,
+    SwappedPasswordEnc,
 }
 
 impl InvalidPasskeyState {
-    fn apply(self, f: &PasskeyFixture) {
+    async fn apply(self, f: &PasskeyFixture) {
         let app = &f.account.app_state;
         let user = &f.account.user;
         let [first, second] = &f.passkeys;
@@ -654,6 +675,18 @@ impl InvalidPasskeyState {
                 )
                 .unwrap()
                 .unwrap()
+        };
+        // Sealed under the same enclave key so the substitution is
+        // byte-plausible to any reader; only the plaintext differs.
+        let swapped_password_enc = match self {
+            Self::SwappedPasswordEnc => {
+                let secret_key = secp256k1::SecretKey::from_slice(&TEST_ROOT_KEY).unwrap();
+                Some(
+                    crate::encrypt::encrypt_with_key(&secret_key, b"attacker-password-verifier")
+                        .await,
+                )
+            }
+            _ => None,
         };
         let conn = &mut app.db.get_pool().get().unwrap();
         match self {
@@ -691,6 +724,40 @@ impl InvalidPasskeyState {
                     .unwrap()
                     .insert(conn)
                     .unwrap();
+            }
+            Self::SwappedPasswordEnc => {
+                // A DB attacker replaces users.password_enc with a
+                // ciphertext of their own verifier. Lost-passkey recovery
+                // must not seal the victim's seed to a password the attacker
+                // chose: the pre-rewrap verification decrypts the stored
+                // verifier and fails AEAD against the victim's wraps.
+                diesel::update(users::table.filter(users::uuid.eq(user.uuid)))
+                    .set(users::password_enc.eq(swapped_password_enc))
+                    .execute(conn)
+                    .unwrap();
+            }
+            Self::OrphanWrap => {
+                // A password_passkey wrap whose lookup hash matches no
+                // user_passkeys row: the strict 1:1 bijection must reject
+                // the account before any credential work runs.
+                let copied = get_wrap(first);
+                let orphan_lookup = passkey_credential_lookup_hash(
+                    &TEST_ROOT_KEY,
+                    user.project_id,
+                    user.uuid,
+                    "localhost",
+                    &[0x0F; 64],
+                )
+                .unwrap();
+                NewUserSeedWrapping::new(
+                    user.uuid,
+                    CredentialKind::PasswordPasskey.as_str(),
+                    orphan_lookup.as_bytes().to_vec(),
+                    SEED_WRAP_VERSION_V1,
+                    copied.seed_enc,
+                )
+                .insert(conn)
+                .unwrap();
             }
         }
     }
@@ -759,12 +826,14 @@ async fn credential_lifecycle_rejects_inconsistent_passkey_rows_and_wraps_withou
         InvalidPasskeyState::DifferentSeed,
         InvalidPasskeyState::MissingWrap,
         InvalidPasskeyState::ExtraPasswordWrap,
+        InvalidPasskeyState::OrphanWrap,
+        InvalidPasskeyState::SwappedPasswordEnc,
     ] {
         let f = PasskeyFixture::new("pk-invalid").await;
         let recovery = f.enroll_recovery();
         let (proof, request) = f.reset_proof();
         let router = login_router(f.account.app_state.clone());
-        invalid.apply(&f);
+        invalid.apply(&f).await;
         let before = snapshot(&f, &request);
 
         let grant = f.grant(
@@ -808,4 +877,150 @@ async fn credential_lifecycle_rejects_inconsistent_passkey_rows_and_wraps_withou
         );
         f.cleanup();
     }
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable migrated recovery test database"]
+async fn wrong_password_rejections_match_across_account_states_and_rate_limit_together() {
+    let f = PasskeyFixture::new("pk-parity").await;
+    let app_state = f.account.app_state.clone();
+    let project = first_active_project(&app_state);
+    let router = login_router(app_state.clone());
+    let marker = Uuid::new_v4();
+
+    // A non-2FA password account in the same app.
+    let plain_email = format!("passkey-parity-plain-{marker}@example.com");
+    let plain_user = app_state
+        .register_user(RegisterCredentials {
+            name: Some("Parity Plain".to_owned()),
+            email: Some(plain_email.clone()),
+            password: test_credential("passkey-parity-plain").to_owned(),
+            client_id: project.client_id,
+        })
+        .await
+        .unwrap();
+
+    // An OAuth-only account: a stored user with no password verifier.
+    let oauth_email = format!("passkey-parity-oauth-{marker}@example.com");
+    let oauth_user = app_state
+        .db
+        .create_user(NewUser::new(Some(oauth_email.clone()), None, project.id))
+        .unwrap();
+
+    // A missing account never gets a row.
+    let missing_email = format!("passkey-parity-missing-{marker}@example.com");
+
+    let states: [(&str, String); 4] = [
+        ("2FA", f.account.email.clone()),
+        ("non-2FA", plain_email.clone()),
+        ("OAuth-only", oauth_email.clone()),
+        ("missing", missing_email.clone()),
+    ];
+
+    let wrong_password = |email: &str| {
+        json!({
+            "email": email,
+            "password": "definitely-not-any-accounts-password",
+            "client_id": project.client_id,
+        })
+    };
+
+    // A wrong password must be indistinguishable across all four account
+    // states on both login endpoints: same status, same headers, same body.
+    for endpoint in ["/login", "/login/v2"] {
+        let mut baseline: Option<(StatusCode, axum::http::HeaderMap, serde_json::Value)> = None;
+        for (label, email) in &states {
+            let response = send(
+                router.clone(),
+                v2_request("POST", endpoint, Some(wrong_password(email)), None),
+            )
+            .await;
+            let status = response.status();
+            let headers = response.headers().clone();
+            let body = response_json(response).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "{label} wrong password on {endpoint}: {body}"
+            );
+            match &baseline {
+                None => baseline = Some((status, headers, body)),
+                Some((baseline_status, baseline_headers, baseline_body)) => {
+                    assert_eq!(&status, baseline_status, "{label} status on {endpoint}");
+                    assert_eq!(&headers, baseline_headers, "{label} headers on {endpoint}");
+                    assert_eq!(&body, baseline_body, "{label} body on {endpoint}");
+                }
+            }
+        }
+    }
+
+    // Wrong passwords charge login_attempt for every account state, so all
+    // four must flip to 429 on the same attempt.
+    let mut limited_at = [None; 4];
+    for attempt in 0..40 {
+        let mut all_limited = true;
+        for (idx, (label, email)) in states.iter().enumerate() {
+            let response = send(
+                router.clone(),
+                v2_request("POST", "/login/v2", Some(wrong_password(email)), None),
+            )
+            .await;
+            let status = response.status();
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                if limited_at[idx].is_none() {
+                    limited_at[idx] = Some(attempt);
+                }
+            } else {
+                assert_eq!(
+                    status,
+                    StatusCode::UNAUTHORIZED,
+                    "{label} attempt {attempt}: {status}"
+                );
+                all_limited = false;
+            }
+        }
+        if all_limited {
+            break;
+        }
+    }
+    let flips: Vec<usize> = limited_at
+        .iter()
+        .map(|flip| flip.expect("every account state must hit the login rate limit"))
+        .collect();
+    assert!(
+        flips.iter().all(|flip| *flip == flips[0]),
+        "every account state must hit 429 on the same attempt: {flips:?}"
+    );
+
+    // The 429 itself must also be indistinguishable across account states.
+    // `retry-after` is a per-request countdown to the same shared window, so
+    // it is compared for presence, not for the exact remaining seconds.
+    let mut baseline: Option<(StatusCode, axum::http::HeaderMap, serde_json::Value)> = None;
+    for (label, email) in &states {
+        let response = send(
+            router.clone(),
+            v2_request("POST", "/login/v2", Some(wrong_password(email)), None),
+        )
+        .await;
+        let status = response.status();
+        let mut headers = response.headers().clone();
+        assert!(
+            headers.remove("retry-after").is_some(),
+            "{label} 429 must carry retry-after"
+        );
+        let body = response_json(response).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{label}: {body}");
+        match &baseline {
+            None => baseline = Some((status, headers, body)),
+            Some((baseline_status, baseline_headers, baseline_body)) => {
+                assert_eq!(&status, baseline_status, "{label} 429 status");
+                assert_eq!(&headers, baseline_headers, "{label} 429 headers");
+                assert_eq!(&body, baseline_body, "{label} 429 body");
+            }
+        }
+    }
+
+    let _ = app_state.db.delete_user(&plain_user);
+    let _ = app_state.db.delete_user(&oauth_user);
+    f.cleanup();
 }
