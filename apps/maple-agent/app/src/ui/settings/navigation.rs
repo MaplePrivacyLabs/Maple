@@ -2616,6 +2616,8 @@ mod tests {
         let dracula = cx
             .debug_bounds("setting-appearance-dracula")
             .expect("Dracula theme card renders when expanded");
+        let gilded = cx.debug_bounds("setting-appearance-gilded").unwrap();
+        assert!((gilded.size.width - dracula.size.width).abs() <= px(1.));
         cx.simulate_click(dracula.center(), gpui::Modifiers::default());
         cx.run_until_parked();
         settings.update(cx, |this, _| {
@@ -2727,6 +2729,31 @@ mod tests {
             );
         });
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn mode_arrows_move_focus_and_select_across_both_ends(cx: &mut TestAppContext) {
+        use crate::ui::theme::Mode;
+
+        let _guard = crate::settings::SETTINGS_IO_LOCK.lock();
+        crate::settings::install_test_settings(crate::settings::AppSettings::default());
+        let (settings, cx) = dropdown_window(cx, false);
+        cx.update(|_, app| app.set_reduce_motion(true));
+        settings.update(cx, |this, cx| this.select_section(Section::Appearance, cx));
+        cx.run_until_parked();
+        let system = cx.debug_bounds("setting-mode-system").unwrap();
+        cx.simulate_click(system.center(), gpui::Modifiers::default());
+        for (key, index) in [("left", 2), ("right", 0), ("right", 1)] {
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            cx.update(|window, app| {
+                settings.read_with(app, |this, _| {
+                    assert!(this.mode_focus[index].is_focused(window));
+                    assert_eq!(this.themes.mode, Mode::ALL[index]);
+                });
+            });
+        }
+        crate::settings::discard_decrypted_cache();
     }
 
     /// Without Application Vim, the theme toggle and expanded theme cards are

@@ -158,7 +158,7 @@ pub fn primary_button(id: impl Into<ElementId>) -> HoverBackground {
             .bg(gpui::rgb(theme::accent_fill()))
             .text_color(gpui::rgb(theme::on_accent()))
             .hover(|style| style.cursor_pointer()),
-        theme::send_bottom(),
+        theme::shaded(theme::accent_fill(), theme::on_accent(), true),
     )
     .hover_bg(gpui::rgb(theme::accent_fill_hover()))
 }
