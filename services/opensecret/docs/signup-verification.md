@@ -123,8 +123,9 @@ and `oauth_callback` on OAuth callback pages.
   account there is logged as `exempt`, with Apple's `real_user_status` claim
   when the identity token carries one.
 
-Because the check sits between the account lookup and the insert, two
-signups for the same new email can overlap. When the insert hits the unique
+Nothing holds the email between the check and the insert (`/register` checks
+before it looks up the email; the OAuth callbacks check after their lookup),
+so two signups for the same new email can overlap. When the insert hits the unique
 email constraint, `/register` returns the existing `Email already registered`
 error and the OAuth callbacks rerun the lookup once and answer with what it
 finds: a sign-in when the provider subject is now connected,
@@ -196,3 +197,32 @@ user IDs are never logged.
    `turnstile_secret_key`.
 6. Review outcomes in `watch` mode before updating `turnstile_mode` to `block`
    and restarting.
+
+## Known gaps
+
+- Research web strips the provider `code` and `state` from the callback URL
+  before Cloudflare's script loads, but the browser's navigation-timing entry
+  still holds the original URL. A script on the page can read it. Cloudflare's
+  script is trusted on these pages, so this is accepted rather than defended.
+- Research web does a full page load after a successful signup, so
+  Cloudflare's script does not stay in the signed-in tab. Other ways out of
+  the signup and callback pages (the in-page "Log in" link, "Try Again" on the
+  callback error view, the native handoff confirmation) navigate in place, and
+  the script stays loaded. Whether those paths also need a full load is open.
+- If another script already put a tag for Cloudflare's Turnstile script on the
+  page and that tag failed to load, the Research loader waits for it and the
+  signup never gets a token. This fails closed (`missing` in `block`).
+- Not yet exercised against real widget keys: the `Dev` and `Prod` hostname
+  lists, the enclave's outbound path through the parent-host proxy, and
+  whether Cloudflare ever answers a bad token with a non-2xx status (which
+  would make it `unavailable` and a `503` in `block` instead of a `403`).
+
+## Later work
+
+- Each environment's public site key has to be added to the CI build scripts'
+  `VITE_*` values once the Cloudflare widgets exist.
+- The hosted auth site pins a published `@mapleai/sdk`, so it can send tokens
+  only after SDK `4.5.0` is published. It needs its own loader on its OAuth
+  callback and Apple pages.
+- Native Research signup is undecided. Until it is, native email and guest
+  signups are `missing`, so `block` refuses them.
