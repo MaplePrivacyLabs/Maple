@@ -1469,6 +1469,173 @@ mod state_tests {
         (chat, cx)
     }
 
+    fn village_scene(cx: &mut gpui::App) {
+        // This fixture owns only its app. Leave process-wide color atomics
+        // alone while unrelated rendering tests run on other threads.
+        cx.set_global(theme::GlobalTheme {
+            active: Arc::new(theme::PaletteId::WinterVillage.theme().clone()),
+            preference: theme::Preference::WinterVillage,
+        });
+    }
+
+    #[gpui::test]
+    fn theme_scene_respects_composer_layout_input_and_resize(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (chat, cx) = chat_window(cx, |this, _| this.selected_session = None);
+        let original = cx.debug_bounds("composer-box").unwrap();
+        cx.update(|_, cx| {
+            village_scene(cx);
+            chat.update(cx, |_, cx| cx.notify());
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("composer-box").unwrap(), original);
+        for (w, h) in [(1200., 800.), (900., 560.)] {
+            cx.simulate_resize(gpui::size(px(w), px(h)));
+            cx.run_until_parked();
+            let bounds = cx.debug_bounds("composer-box").unwrap();
+            let quiet = chat.read_with(cx, |this, _| this.composer_frame.get().content);
+            assert!(quiet.top() < bounds.top() && quiet.bottom() > bounds.bottom());
+            assert!(quiet.left() <= bounds.left() && quiet.right() >= bounds.right());
+        }
+        let editor = cx.debug_bounds("composer-box").unwrap();
+        cx.simulate_click(editor.center(), gpui::Modifiers::default());
+        cx.simulate_input("snow");
+        cx.run_until_parked();
+        chat.read_with(cx, |this, cx| {
+            assert_eq!(this.composer.as_ref().unwrap().read(cx).text_ref(), "snow");
+        });
+    }
+
+    #[gpui::test]
+    fn theme_scene_yields_to_the_task_list_and_both_update_layouts(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            village_scene(cx);
+        });
+        let (chat, cx) = chat_window(cx, |chat, _| {
+            chat.replace_timeline(vec![user_item("u", "Check the calendar")]);
+            chat.update.state = crate::update::State::Ready;
+            chat.update.show_banner = true;
+        });
+        for collapsed in [false, true] {
+            chat.update(cx, |chat, cx| chat.set_sidebar_collapsed(collapsed, cx));
+            cx.run_until_parked();
+            let stage = cx.debug_bounds("theme-stage").expect("companion stage");
+            let update = cx.debug_bounds("settings-update").expect("update");
+            let settings = cx.debug_bounds("open-settings").expect("settings");
+            assert!(stage.bottom() <= update.top().min(settings.top()));
+            if !collapsed {
+                let viewport = chat.read_with(cx, |chat, cx| {
+                    chat.sidebar.read(cx).list().viewport_bounds()
+                });
+                assert!(viewport.bottom() <= stage.top() + px(1.));
+            }
+        }
+        cx.simulate_resize(gpui::size(px(900.), px(480.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("theme-stage").is_none());
+        assert!(cx.debug_bounds("settings-update").is_some());
+        assert!(cx.debug_bounds("open-settings").is_some());
+    }
+
+    #[gpui::test]
+    fn theme_scene_keeps_the_margins_interactive(cx: &mut TestAppContext) {
+        use crate::ui::theme::scene::Signal;
+
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (chat, cx) = chat_window(cx, |chat, cx| {
+            village_scene(cx);
+            chat.visible = true;
+            chat.sidebar_collapsed = false;
+            chat.replace_timeline(long_timeline());
+        });
+        let editor = cx.debug_bounds("composer-box").expect("composer");
+        let view = chat.read_with(cx, |chat, _| chat.list_state.viewport_bounds());
+        assert_eq!(editor.left(), view.left());
+        assert_eq!(editor.right(), view.right());
+        assert!(view.left() > SIDEBAR_WIDTH + px(48.));
+        assert!(view.right() < px(1200. - 48.));
+
+        // The rink and the candy cane leave wheel events for the pane,
+        // even directly over an ornament or the skating companion.
+        wheel_at(cx, 600., 300., wheel_pixels(400.));
+        for (x, y) in [(319., 104.), (326., 697.), (1150., 762.), (1195., 300.)] {
+            let ix = reference_row(&chat, cx);
+            let before = row_top(&chat, cx, ix).unwrap();
+            wheel_at(cx, x, y, wheel_pixels(60.));
+            assert_eq!(row_top(&chat, cx, ix), Some(before + px(60.)));
+        }
+        let at = gpui::point(px(1168.), px(123.));
+        cx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+        cx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+        cx.run_until_parked();
+        chat.read_with(cx, |chat, _| {
+            assert_eq!(chat.popup.open_key(), Some(&ChatPopup::Transcript(at)));
+            assert!(matches!(chat.scene_signal(), Signal::Covered));
+        });
+    }
+
+    #[gpui::test]
+    fn theme_scene_follows_only_the_live_foreground_run(cx: &mut TestAppContext) {
+        use crate::ui::theme::scene::Signal;
+        use maple_agent::agent::{
+            AgentRunEvent::{Finished, Started},
+            AgentRunTerminal::{Cancelled, Completed, Failed},
+        };
+
+        let chat = screen(cx);
+        chat.update(cx, |this, cx| {
+            village_scene(cx);
+            cx.set_reduce_motion(false);
+            this.window_active = true;
+            this.visible = false;
+            assert!(matches!(this.scene_signal(), Signal::Covered));
+            this.visible = true;
+            this.handle_run_event("s1", "run", Started, cx);
+            assert!(matches!(this.scene_signal(), Signal::Working));
+            this.host_recovery.unavailable = true;
+            assert!(matches!(this.scene_signal(), Signal::Idle));
+            this.host_recovery.unavailable = false;
+            this.handle_run_event("s1", "stale", Finished(Completed), cx);
+            this.handle_run_event("s2", "other", Started, cx);
+            this.handle_run_event("s2", "other", Finished(Completed), cx);
+            assert!(this.scene_completion.is_none());
+            this.handle_service_event(permission_event("allow", Some("foreground-call")), cx);
+            assert!(matches!(this.scene_signal(), Signal::Waiting));
+            this.handle_run_event("s1", "run", Finished(Completed), cx);
+            assert!(matches!(this.scene_signal(), Signal::Completed(_)));
+            let at = this.scene_completion;
+            this.handle_run_event("s1", "run", Finished(Completed), cx);
+            assert_eq!(
+                at, this.scene_completion,
+                "a duplicate must not restart the gesture"
+            );
+            for (run, terminal) in [("fail", Failed), ("stop", Cancelled)] {
+                this.handle_run_event("s1", run, Started, cx);
+                assert!(this.scene_completion.is_none());
+                this.handle_run_event("s1", run, Finished(terminal), cx);
+                assert!(matches!(this.scene_signal(), Signal::Idle));
+            }
+            this.handle_run_event("s1", "buffered", Started, cx);
+            this.replay_after_reconnect(
+                vec![AgentServiceEvent::Run {
+                    session_id: "s1".into(),
+                    run_id: "buffered".into(),
+                    event: Finished(Completed),
+                }],
+                cx,
+            );
+            assert!(this.scene_completion.is_none());
+            for (run, active, reduced) in [("away", false, false), ("reduced", true, true)] {
+                this.window_active = active;
+                cx.set_reduce_motion(reduced);
+                this.handle_run_event("s1", run, Started, cx);
+                this.handle_run_event("s1", run, Finished(Completed), cx);
+                assert!(this.scene_completion.is_none());
+            }
+        });
+    }
+
     /// The sidebar asks for its saved order as it is built, and the fixture's
     /// backend refuses on a real thread. A late refusal raised a notice that
     /// moved the layout under tests that had already measured it.

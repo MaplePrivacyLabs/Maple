@@ -228,14 +228,17 @@ appearance, including when the device changes while Settings is open.
 
 - Light offers Cloud (default), Mecha, Titanium and Christmas.
 - Dark offers Graphite (default), Carbon, Dracula, Patina, Steel, Olive,
-  Enamel, Gilded and Christmas.
+  Enamel, Gilded, Christmas and Winter Village.
 
 All themes are available year-round on every plan. A Maple Christmas turns
 Maple’s square dots into snow, a tree on New Task and a bell in conversations.
 Its day and night palettes can be selected independently.
 
-In December the expanded sidebar offers Christmas if neither palette is
-selected and no update needs attention. Trying it changes just the active
+Winter Village (`winter-village`) is a separate, opt-in Dark theme with
+a [layered scene](motion.md#theme-scenes). Christmas retains both of its
+existing IDs (`christmas` and `christmas-light`). In December the expanded
+sidebar offers Christmas when neither saved choice is Christmas or Winter
+Village and no update needs attention. Trying it changes just the active
 appearance. Dismissing or accepting it silences the invitation for that year.
 
 Settings has no accent choice; each finish comes with its own. Carbon and
@@ -269,7 +272,10 @@ pin the pairs the app draws, and every finish meets them without exemptions:
 knobs and focus rings. The legacy accent button fills with `accent_fill`
 (`accent_fill_hover` hovered), which equals the accent except where the
 accent suits marks better than a label (Titanium, Enamel, Gilded). The
-slider thumb has its own role, `slider_thumb`. Gallery previews draw a miniature window over each theme’s artwork.
+slider thumb has its own role, `slider_thumb`. The off switch uses
+`switch_track_off` so the knob stays distinct even with a pale row fill.
+Gallery previews draw a miniature window over each theme’s artwork.
+Scene previews show a still and never request animation frames.
 Each chart keeps the
 validated light or dark series with gridlines of its own.
 

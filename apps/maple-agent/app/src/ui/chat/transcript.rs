@@ -104,6 +104,7 @@ impl ChatScreen {
         // pane can report the rows on screen like the list's own wheel.
         self.painted_rows.set(None);
         let painted_rows = self.painted_rows.clone();
+        let scene = theme::scene::active(cx);
         // Only the visible items (plus a small overdraw) are built each
         // frame; the list measures and caches the rest. Everything else is
         // read through the entity so nothing is cloned per frame.
@@ -128,6 +129,7 @@ impl ChatScreen {
             let entrance = chat.row_motion.entrance(&item.id, now, reduced);
             let body = open.then(|| {
                 let render_ctx = RenderCtx {
+                    scene,
                     selection: selection.clone(),
                     base_ordinal: Some(chat.markdown_cache.ordinal_for(&item.id)),
                     focus: transcript_focus.clone(),
@@ -1213,7 +1215,7 @@ pub(super) const ATTACHMENT_THUMBNAIL_SIZE: Pixels = px(72.);
 /// The transcript, the message being sent and a side question all wear
 /// this one, so none drifts from the others. The metal is its first child:
 /// add content after.
-pub(super) fn user_bubble(bubble: Div) -> Div {
+pub(super) fn user_bubble(bubble: Div, scene: Option<&'static theme::scene::Scene>) -> Div {
     bubble
         .relative()
         .map(|bubble| theme::plate(bubble, theme::RADIUS_MD))
@@ -1223,6 +1225,7 @@ pub(super) fn user_bubble(bubble: Div) -> Div {
         .border_color(gpui::rgb(theme::user_bubble_border()))
         .text_color(gpui::rgb(theme::bubble_text()))
         .children(theme::bubble_inlay(theme::RADIUS_MD - px(1.)))
+        .when_some(scene.and_then(|s| s.message), |bubble, paint| paint(bubble))
 }
 
 /// The row of a user message's attachments, above its text. The message
@@ -1457,6 +1460,7 @@ fn render_message(item: &AgentTimelineItem, revision: u64, transcript: &Transcri
         .then(|| copy_message_button(&item.id, &group, display.clone(), transcript.render.view));
     if is_user {
         let user_ctx = RenderCtx {
+            scene: ctx.scene,
             selection: ctx.selection.clone(),
             base_ordinal: ctx.base_ordinal.map(|base| base + 2048),
             focus: ctx.focus.clone(),
@@ -1483,7 +1487,7 @@ fn render_message(item: &AgentTimelineItem, revision: u64, transcript: &Transcri
             })
             .when(!text.trim().is_empty(), |message| {
                 message.child(
-                    user_bubble(typography::chat_reading(div()))
+                    user_bubble(typography::chat_reading(div()), ctx.scene)
                         .debug_selector({
                             let id = item.id.clone();
                             move || format!("message-bubble-{id}")
@@ -2294,6 +2298,7 @@ fn render_tool(
 /// accessibility tree.
 fn readable_ctx(ctx: &RenderCtx) -> RenderCtx {
     RenderCtx {
+        scene: ctx.scene,
         base_ordinal: ctx.base_ordinal,
         ..RenderCtx::default()
     }

@@ -362,6 +362,7 @@ fn text_block(
 }
 
 /// Build elements from a parsed document (no selection context).
+#[cfg(test)]
 pub fn render(document: &Document) -> Div {
     render_with(document, &RenderCtx::default())
 }

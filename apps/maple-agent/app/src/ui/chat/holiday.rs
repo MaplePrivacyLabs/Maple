@@ -61,7 +61,10 @@ impl Invitation {
             answered: settings.holiday_notice_year,
             selected: selection.selected(theme::Appearance::Light)
                 == theme::Preference::ChristmasLight
-                || selection.selected(theme::Appearance::Dark) == theme::Preference::Christmas,
+                || matches!(
+                    selection.selected(theme::Appearance::Dark),
+                    theme::Preference::Christmas | theme::Preference::WinterVillage
+                ),
         }
     }
 
@@ -151,6 +154,18 @@ impl ChatScreen {
 mod tests {
     use super::*;
     use theme::{Appearance, Mode, Preference, Selection};
+
+    #[test]
+    fn an_existing_village_choice_suppresses_the_offer_even_in_light_mode() {
+        let mut settings = AppSettings::default();
+        let mut selection = Selection::read(&settings);
+        selection.mode = Mode::Light;
+        assert!(selection.choose(Appearance::Dark, Preference::WinterVillage));
+        selection.write(&mut settings);
+        let december = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        assert!(!Invitation::read(&settings).visible(december));
+        assert_eq!(settings.holiday_notice_year, None);
+    }
 
     #[test]
     fn dismiss_only_hides_this_decembers_invitation() {

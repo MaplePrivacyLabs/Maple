@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="630" height="138" viewBox="0 0 1260 276">
+  <defs>
+    <linearGradient id="curtain" x1=".31" y1="0" x2=".44" y2="1">
+      <stop stop-color="#326da2" stop-opacity="0"/>
+      <stop offset=".54" stop-color="#5683a9" stop-opacity=".04"/>
+      <stop offset=".85" stop-color="#44afbc" stop-opacity=".22"/>
+      <stop offset=".97" stop-color="#4ac4af" stop-opacity=".3"/>
+      <stop offset="1" stop-color="#8ddfbe" stop-opacity=".27"/>
+    </linearGradient>
+    <linearGradient id="lace" x1=".55" y1="0" x2=".5" y2="1">
+      <stop stop-color="#2f356c" stop-opacity="0"/>
+      <stop offset=".54" stop-color="#2e6793" stop-opacity=".04"/>
+      <stop offset=".84" stop-color="#57c3d0" stop-opacity=".1"/>
+      <stop offset="1" stop-color="#89edcc" stop-opacity=".52"/>
+    </linearGradient>
+    <radialGradient id="azure">
+      <stop stop-color="#30619a" stop-opacity=".49"/>
+      <stop offset="1" stop-color="#203767" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="veil">
+      <stop stop-color="#227e8b" stop-opacity=".53"/>
+      <stop offset="1" stop-color="#165478" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="soft" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#fff" stop-opacity="0"/>
+      <stop offset=".21" stop-color="#fff"/>
+      <stop offset=".56" stop-color="#fff"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="edges"><rect width="1260" height="276" fill="url(#soft)"/></mask>
+  </defs>
+  <g mask="url(#edges)">
+    <ellipse cx="875" cy="94" rx="538" ry="180" fill="url(#azure)"/>
+    <ellipse cx="226" cy="125" rx="420" ry="176" fill="url(#veil)"/>
+    <path d="M0-20h970L809 77Q691 151 462 148T0 225z" fill="url(#curtain)" opacity=".45"/>
+    <path d="M0 0h820Q717 134 478 130C238 127 122 178 0 240z" fill="url(#curtain)" opacity=".65"/>
+    <path d="M0 12h768Q678 121 444 135C216 148 155 171 0 218z" fill="url(#lace)" opacity=".48"/>
+    <path d="M0 0h625L486 91Q354 115 301 125T0 244z" fill="url(#lace)" opacity=".28"/>
+    <path d="M1260 0H379Q550 135 711 112T1002 108Q1139 150 1260 186Z" fill="url(#lace)" opacity=".26"/>
+    <path d="M1260 0H540C618 138 802 84 936 93Q1093 104 1260 200Z" fill="url(#curtain)" opacity=".48"/>
+    <path d="M1260 0H789C904 134 1035 70 1260 215Z" fill="url(#lace)" opacity=".4"/>
+    <path d="M1260 12H884Q894 65 996 91T1260 232Z" fill="url(#curtain)" opacity=".34"/>
+  </g>
+</svg>

@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="280" height="120" viewBox="0 0 280 120">
+  <defs>
+    <radialGradient id="hearth">
+      <stop stop-color="#ffc168" stop-opacity=".56"/>
+      <stop offset="1" stop-color="#ff9154" stop-opacity="0"/>
+    </radialGradient>
+    <g id="cottage">
+      <path fill="#26384a" d="M-18 0v-13l6-11 19-1 11 12V0Z"/>
+      <path fill="#63454d" d="M-2 0v-12l9-11 10 11V0Z"/>
+      <path fill="#96bdd2" d="m-21-12 8-13H8l13 13-3 1L7-21l-8 9Z"/>
+      <path fill="#e4f3f6" d="m-21-12 7-14q4-2 9-1l13 1 12 12L7-23h-20Z"/>
+      <ellipse fill="url(#hearth)" cy="-6" rx="23" ry="14"/>
+      <path fill="#ffcb72" d="M-15-9h4v6h-4Zm7 0h4v6h-4Zm11-1h3v6H3Zm6 0h4v6H9Z"/>
+    </g>
+    <g id="fir">
+      <path fill="#123341" d="M0-36q-2 9-6 15l3-1-6 10 5-2-8 11 11-2v5h2v-5l10 2-6-11 5 2-7-10 3 1Z"/>
+      <path fill="#608897" d="m0-36 4 12-4-3-3 2Zm-2 14-4 6 4-2Zm7 7-4-2 4 6Z"/>
+    </g>
+  </defs>
+  <path fill="#688fa8" d="M0 90q13-4 43-5t37-7q12-4 40 0l43-4q22-7 45 5t72 7q-17 7-53 5l-111-1Z"/>
+  <use xlink:href="#cottage" transform="translate(40 87) scale(.65)"/>
+  <use xlink:href="#fir" transform="translate(57 86) scale(.64 .7)"/>
+  <use xlink:href="#cottage" transform="translate(75 81) scale(-1 .76)"/>
+  <use xlink:href="#cottage" transform="translate(100 80) scale(.85 .89)"/>
+  <use xlink:href="#cottage" transform="translate(184 80) scale(-1.1 1)"/>
+  <use xlink:href="#fir" transform="translate(207 84) scale(.92 1.03)"/>
+  <use xlink:href="#cottage" transform="translate(224 86) scale(.65 .8)"/>
+  <use xlink:href="#cottage" transform="translate(247 87) scale(-.62 .64)"/>
+  <path fill="#2d394d" d="m109 82 1-17 13-15h30l15 15v18Z"/>
+  <path fill="#92b8d0" d="m106 65 15-16h34l14 16Z"/>
+  <path fill="#bcd4e1" d="M106 65q6-12 14-17h35l10 12-12-9h-33Z"/>
+  <path fill="#643f45" d="M126 81V40h20v40Z"/>
+  <path fill="#273447" d="M126 80V40h6v40Z"/>
+  <path fill="#142e43" d="M121 42q12-16 15-35 3 18 15 35Z"/>
+  <path fill="#c0dce7" d="M136 9q4 17 15 31h-6q-7-16-9-31Z"/>
+  <path fill="#aac7d7" d="M121 40h29v3h-29Z"/>
+  <circle fill="#ffd892" cx="136" cy="9" r="2"/>
+  <circle fill="url(#hearth)" cx="136" cy="51" r="21"/>
+  <circle fill="#ffd894" cx="136" cy="51" r="5.8"/>
+  <path stroke="#69403d" stroke-width="1.25" fill="none" d="M136 47v4l3 1"/>
+  <path fill="#ffc87c" d="M115 69h4v6h-4Zm15 0a2 2 0 0 1 4 0v7h-4Zm8 0a2 2 0 0 1 4 0v7h-4Zm11-1h4v7h-4Zm8 0h4v7h-4Z"/>
+  <use xlink:href="#fir" transform="translate(86 85) scale(.62 .76)"/>
+  <use xlink:href="#fir" transform="translate(173 85) scale(.74 .95)"/>
+  <use xlink:href="#fir" transform="translate(18 89) scale(.48 .53)"/>
+  <use xlink:href="#fir" transform="translate(263 90) scale(.42 .49)"/>
+  <path fill="#b5d5dd" d="M1 90q44-1 58-5 10-5 19-2 20 2 37-2 9-3 19-2t19 0q14-2 23 2 46 4 60 7l-32-1q-33-3-54-3t-55 2l-48 4Z"/>
+  <g fill="#ffc97a">
+    <path opacity=".7" d="M30 91h13l-5 1Zm36 2h24l-10 1Zm27-1h8l-6 1Zm25 3h31l-9 1Zm11 3h12l-7 1Zm4 3h8l-5 1Zm44-7h19l-9 1Zm35-1h15l-11 1Zm28 0h11l-5 1Z"/>
+    <path opacity=".43" d="M35 94h7l-4 1Zm36 2h9l-3 1Zm-4 4h10l-5 1Zm46-1h21l-6 1Zm9 6h18l-7 1Zm12 4h6l-4 1Zm46-12h9l-5 2Zm40-1h9l-6 1Z"/>
+  </g>
+</svg>

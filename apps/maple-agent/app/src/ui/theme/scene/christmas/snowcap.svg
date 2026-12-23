@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="132" height="26" viewBox="0 0 132 26">
+  <defs>
+    <linearGradient id="snow" x2="0" y2="1">
+      <stop stop-color="#fffdee"/>
+      <stop offset=".37" stop-color="#f6ffff"/>
+      <stop offset=".74" stop-color="#c5ebff"/>
+      <stop offset="1" stop-color="#79afcd"/>
+    </linearGradient>
+    <linearGradient id="leaf" x2=".6" y2=".9">
+      <stop stop-color="#b2f4d6"/>
+      <stop offset=".38" stop-color="#55bb94"/>
+      <stop offset="1" stop-color="#196955"/>
+    </linearGradient>
+    <radialGradient id="berry" cx=".3" cy=".25" r=".76">
+      <stop stop-color="#ffb69d"/>
+      <stop offset=".37" stop-color="#ff5043"/>
+      <stop offset="1" stop-color="#ac1839"/>
+    </radialGradient>
+  </defs>
+  <path fill="url(#snow)" d="M0 1C10 1 16 0 25 0H118q7 0 9 5c-9-3-18 0-26 .2-4 .1-4-2-9-1-7 1.4-7-1-13 .1-4 .7-8 1.8-12 1-9-2-14-3-25-2-6 1-7-1-13 0C18 5 10 3 0 1"/>
+  <path d="M12 2q6-2 15 0T42 1m11 .4q8-1 16 .5t11-.6m12 .3q4-1 12 0" fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round"/>
+  <path fill="url(#leaf)" d="M126 7q-3-4-7-6l1 1q-6-2-13 0 6 1 10 4V5q7 2 9 2m0 2q-5 5-4 11l2-1-1 7q5-4 5-9l2 3q3-7-4-11"/>
+  <path d="M112 2q8 1 13 5m1 5q1 5-2 11" stroke="#cfffb7" opacity=".68" fill="none" stroke-width=".8"/>
+  <g fill="url(#berry)">
+    <circle cx="125" cy="5.3" r="3.3"/>
+    <circle cx="128.5" cy="9.3" r="3.25"/>
+    <circle cx="123.9" cy="10.1" r="3.25"/>
+  </g>
+  <path fill="#ffcf65" d="m124 10 1 4 3.4 1-3.4 1-1 4-1-4-2.8-1 2.8-1z"/>
+  <path fill="#fffde5" d="m124 11 .5 3.5 3 .5-3 .5-.5 3.5-.5-3.5-3-.5 3-.5z"/>
+</svg>

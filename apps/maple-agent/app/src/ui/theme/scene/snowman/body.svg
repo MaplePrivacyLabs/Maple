@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="140" height="96" viewBox="16 49 70 48">
+  <defs>
+    <radialGradient id="belly" cx=".29" cy=".37" r=".78">
+      <stop stop-color="#fffdea"/>
+      <stop offset=".35" stop-color="#fffefa"/>
+      <stop offset=".61" stop-color="#e1f6ff"/>
+      <stop offset=".82" stop-color="#b0d9ed"/>
+      <stop offset=".96" stop-color="#88b5d9"/>
+      <stop offset="1" stop-color="#a0c6e5"/>
+    </radialGradient>
+    <linearGradient id="edge" x2="1" y2=".4">
+      <stop stop-color="#fff5c4"/>
+      <stop offset=".55" stop-color="#c7edff"/>
+      <stop offset="1" stop-color="#8cbad4"/>
+    </linearGradient>
+    <radialGradient id="shade">
+      <stop stop-color="#3f5d85" stop-opacity=".75"/>
+      <stop offset=".7" stop-color="#566da1" stop-opacity=".39"/>
+      <stop offset="1" stop-color="#749ac0" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="brass" x2=".4" y2="1">
+      <stop stop-color="#ffedaf"/>
+      <stop offset=".55" stop-color="#e99947"/>
+      <stop offset="1" stop-color="#ae612e"/>
+    </linearGradient>
+    <g id="button">
+      <ellipse cx=".6" cy="1.1" rx="3.9" ry="3.8" fill="url(#shade)"/>
+      <circle r="2.7" fill="url(#brass)"/>
+      <circle cy="-.15" r="2.05" fill="#21364b"/>
+      <path d="M-1.2-.75q.55-.85 1.45-.62" stroke="#9fbad0" stroke-width=".6" stroke-linecap="round"/>
+      <path d="M-.57-.35.58.8m0-1.15L-.57.8" stroke="#ffc673" stroke-width=".56" stroke-linecap="round"/>
+    </g>
+  </defs>
+
+  <path d="M27.5 73.3C27.6 60.5 37.2 51 50.8 51c14.5 0 24.9 10.3 24.9 22.6
+           0 11.4-9.1 17.5-24.8 17.5-14.9 0-23.6-5.6-23.4-17.8Z"
+        fill="url(#belly)" stroke="url(#edge)" stroke-width=".95"/>
+  <path d="M29.2 75q3.2 13.3 23.5 13.1 13.8-.1 20.4-7.5-4.9 9.7-22.6 9.6-18.1 0-21.3-15.2Z" fill="#739ecb" opacity=".45"/>
+  <path d="M29.3 76.5c-.9-4.9.3-9.6 3.8-13.8" fill="none" stroke="#fff0b2" stroke-width="1.35" stroke-linecap="round"/>
+  <ellipse cx="51.6" cy="61.4" rx="21.3" ry="7.65" fill="url(#shade)"/>
+  <ellipse cx="33.3" cy="66.5" rx="2.75" ry="2.4" fill="url(#shade)"/>
+  <ellipse cx="70.6" cy="66.5" rx="2.75" ry="2.4" fill="url(#shade)"/>
+  <g fill="#fff">
+    <circle cx="32" cy="74" r=".85"/><circle cx="33.6" cy="71.8" r=".46"/>
+    <circle cx="34.7" cy="76.6" r=".53"/><circle cx="40.2" cy="82.8" r=".62"/>
+    <circle cx="69" cy="82.1" r=".8"/><circle cx="71" cy="79.8" r=".55"/>
+  </g>
+  <use xlink:href="#button" x="47.6" y="70.2"/>
+  <use xlink:href="#button" x="47.1" y="79.4"/>
+
+</svg>
