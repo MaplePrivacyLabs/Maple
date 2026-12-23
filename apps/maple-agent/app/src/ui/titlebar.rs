@@ -108,6 +108,18 @@ pub fn drag_strip() -> gpui::Stateful<gpui::Div> {
 const BAR_HEIGHT: Pixels = px(40.);
 const CONTROL_SIZE: Pixels = px(24.);
 
+/// The height of the page under the app's own bar: the window's, less the
+/// bar when it is drawn. Sidebars fill it, so a sheet behind one lines up
+/// with the pieces its parts draw only when every part measures from here.
+pub fn page_height(window: &Window, cx: &gpui::App) -> Pixels {
+    let height = window.viewport_size().height;
+    if system_draws_titlebar(window, cx) {
+        height
+    } else {
+        height - BAR_HEIGHT
+    }
+}
+
 pub struct TitleBar {
     title: SharedString,
 }

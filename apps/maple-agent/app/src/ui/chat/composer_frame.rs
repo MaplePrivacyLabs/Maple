@@ -319,7 +319,7 @@ fn strip_button(id: &'static str, open: bool) -> motion::HoverBackground {
         .flex()
         .items_center()
         .gap_1p5()
-        .rounded(STRIP_BUTTON_RADIUS)
+        .map(|button| theme::plate(button, STRIP_BUTTON_RADIUS))
         .text_xs()
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(gpui::rgb(theme::text_secondary()))
@@ -349,13 +349,15 @@ impl ChatScreen {
             .mx(-FRAME_INSET)
             .px(FRAME_INSET)
             .pb(FRAME_INSET)
-            .rounded(FRAME_RADIUS)
+            // A material that cuts the box as a plate cuts the frame to
+            // match, so the box's cut corners stay inside it.
+            .map(|frame| theme::plate(frame, FRAME_RADIUS))
             .when(fills, |frame| frame.flex_1().min_h_0())
             .child(
                 div()
                     .absolute()
                     .inset_0()
-                    .rounded(FRAME_RADIUS)
+                    .map(|frame| theme::plate(frame, FRAME_RADIUS))
                     .bg(gpui::rgb(theme::bg_composer_tray()))
                     .border_1()
                     .border_color(gpui::rgb(theme::composer_frame_border()))

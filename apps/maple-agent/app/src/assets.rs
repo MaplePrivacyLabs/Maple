@@ -14,6 +14,15 @@ macro_rules! assets {
 }
 
 assets!(
+    // A material's metal: the sheet behind the sidebars, 300x1100 pt at
+    // its scale (2x brushed, 1x Enamel's glaze); the plate set into bubbles
+    // and the selected row; the send key's coin, three times its size.
+    "materials/enamel-sheet.png",
+    "materials/gilded-coin.png",
+    "materials/gilded-plate.png",
+    "materials/gilded-sheet.png",
+    "materials/titanium-plate.png",
+    "materials/titanium-sheet.png",
     // Each catalog app's own logo; icons/apps/SOURCES.md says where each came from.
     "icons/apps/airtable.png",
     "icons/apps/atlassian.png",
