@@ -2633,9 +2633,13 @@ async fn password_reset_v2_preserving_reset_races_safely_with_disablement() {
 
     let preserving_ok = complete_res.status() == StatusCode::OK;
     let disable_status = disable_res.status();
+    let disable_status_allowed = matches!(
+        disable_status,
+        StatusCode::OK | StatusCode::UNAUTHORIZED | StatusCode::CONFLICT
+    );
     assert!(
-        disable_status == StatusCode::OK || disable_status == StatusCode::CONFLICT,
-        "disablement either runs with its live credential or loses it to the preserving commit: got {disable_status:?}"
+        disable_status_allowed,
+        "disablement either runs with its live credential (200), is rejected after the preserving reset commits (401), or loses the DB credential CAS (409): got {disable_status:?}"
     );
 
     // The password changed exactly when the preserving reset won.
