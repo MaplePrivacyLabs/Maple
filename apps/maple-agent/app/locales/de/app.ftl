@@ -1453,10 +1453,6 @@ native-quit-activity = { $count ->
 }
 # The $api clause of native-quit-activity.
 native-quit-api-clause = , einschließlich der lokalen API,
-native-reload-discard-title = Antwort verwerfen?
-native-reload-discard-detail = Beim Neuladen wird die Antwort gelöscht, die du bei einer Frage begonnen hast. Laufende Aufgaben laufen weiter.
-native-reload-keep-editing = Weiter bearbeiten
-native-reload-discard = Verwerfen und neu laden
 # $version is the app version; $status is the localized updater status.
 native-about-details = Version { $version }
     { $status }

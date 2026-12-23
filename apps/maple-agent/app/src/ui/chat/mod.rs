@@ -295,6 +295,18 @@ pub(super) struct QuestionSelection {
     picked: BTreeSet<usize>,
 }
 
+/// A question card lifted out while a host snapshot starts the card over.
+struct QuestionCard {
+    session_id: String,
+    request_id: String,
+    step: usize,
+    selected: HashMap<usize, QuestionSelection>,
+    step_answers: HashMap<usize, Vec<String>>,
+    collapsed: bool,
+    input: Option<Entity<TextInput>>,
+    focus_pending: bool,
+}
+
 /// The paired computer a new task would run on, as the project chip shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ProjectComputer {
@@ -4148,6 +4160,49 @@ impl ChatScreen {
         }
     }
 
+    /// Lift the shown card out before a snapshot, which starts the card over.
+    fn take_question_card(&mut self) -> Option<QuestionCard> {
+        let question = self.current_question()?;
+        Some(QuestionCard {
+            session_id: question.session_id.clone(),
+            request_id: question.request_id.clone(),
+            step: std::mem::take(&mut self.question_step),
+            selected: std::mem::take(&mut self.question_selected),
+            step_answers: std::mem::take(&mut self.question_step_answers),
+            collapsed: std::mem::take(&mut self.question_collapsed),
+            input: self.pending_question_input.take(),
+            focus_pending: self.question_focus_pending,
+        })
+    }
+
+    /// Put a lifted card back as the user left it while its request is still pending.
+    fn restore_question_card(&mut self, card: QuestionCard) {
+        if !self.is_selected(&card.session_id) {
+            return;
+        }
+        let same_task = |question: &PendingQuestion| question.session_id == card.session_id;
+        let Some(first) = self.pending_questions.iter().position(same_task) else {
+            return;
+        };
+        let Some(offset) = self.pending_questions[first..]
+            .iter()
+            .position(|question| same_task(question) && question.request_id == card.request_id)
+        else {
+            return;
+        };
+        // The host lists pending questions in no order; the one being answered stays shown.
+        self.pending_questions[first..=first + offset].rotate_right(1);
+        self.question_step = card.step;
+        self.question_selected = card.selected;
+        self.question_step_answers = card.step_answers;
+        self.question_collapsed = card.collapsed;
+        if card.input.is_some() {
+            self.pending_question_input = card.input;
+        }
+        // The user's focus stays where it was: this card is not a new one.
+        self.question_focus_pending = card.focus_pending;
+    }
+
     /// Look up what the catalog says about the selected model once.
     fn refresh_model_catalog(&mut self, cx: &mut Context<Self>) {
         let Some(model) = self.selected_model.clone() else {
@@ -7799,23 +7854,6 @@ impl ChatScreen {
         true
     }
 
-    /// Whether [`Self::reload`] would start now, for asking before it does.
-    pub(crate) fn can_reload(&self) -> bool {
-        !self.reload_would_interrupt() && self.recovery.can_reload(std::time::Instant::now())
-    }
-
-    /// The snapshot restarts the question card, so a reload asks before it
-    /// clears an answer the user has begun.
-    pub(crate) fn has_begun_answer(&self, cx: &gpui::App) -> bool {
-        self.current_question().is_some()
-            && (self.question_step > 0
-                || !self.question_selected.is_empty()
-                || self
-                    .pending_question_input
-                    .as_ref()
-                    .is_some_and(|input| !input.read(cx).text_ref().is_empty()))
-    }
-
     /// The snapshot supersedes navigation in flight, so a reload waits for a
     /// task or folder being opened and a message being admitted.
     fn reload_would_interrupt(&self) -> bool {
@@ -8067,6 +8105,8 @@ impl ChatScreen {
         self.finished_runs.clear();
         self.active_runs = snapshot.status.active_runs;
         self.reconcile_compacting_sessions(&snapshot.status.compacting_sessions);
+        // An answer begun on a request the snapshot still lists is put back below.
+        let card = self.take_question_card();
         self.pending_questions.clear();
         self.question_selected.clear();
         self.sessions = snapshot.bootstrap.sessions;
@@ -8100,6 +8140,9 @@ impl ChatScreen {
                     self.fill_empty_composer(&text, cx);
                 }
             }
+        }
+        if let Some(card) = card {
+            self.restore_question_card(card);
         }
         self.sync_sidebar(cx);
         if self.draft {

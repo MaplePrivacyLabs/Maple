@@ -1402,10 +1402,6 @@ native-quit-activity = { $count ->
 }
 # The $api clause of native-quit-activity.
 native-quit-api-clause = (로컬 API 포함)
-native-reload-discard-title = 답변을 버릴까요?
-native-reload-discard-detail = 다시 불러오면 질문에 작성하던 답변이 지워져요. 실행 중인 작업은 계속 실행돼요.
-native-reload-keep-editing = 계속 작성
-native-reload-discard = 버리고 다시 불러오기
 # $version is the app version; $status is the localized updater status.
 native-about-details = 버전 { $version }
     { $status }

@@ -208,7 +208,7 @@ impl RecoverySupervisor {
     }
 
     /// Whether a reload requested now would start a snapshot.
-    pub(super) fn can_reload(&self, now: Instant) -> bool {
+    fn can_reload(&self, now: Instant) -> bool {
         !(self.is_terminal_ended()
             || self.store_maintenance
             || self.recovery_in_flight

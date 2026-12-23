@@ -253,7 +253,6 @@ struct MapleApp {
     settings: crate::settings::AppSettings,
     updater: crate::update::Controller,
     restart_prompt_pending: bool,
-    reload_prompt_pending: bool,
     /// The complete live shortcut map. Settings mutations prepare a full
     /// replacement before this runtime clears GPUI's process-wide bindings.
     shortcuts: crate::shortcuts::ShortcutRuntime,
@@ -1642,42 +1641,6 @@ impl MapleApp {
                 });
             }
         });
-    }
-
-    /// Reload stops nothing, so it asks only before the one thing it would
-    /// lose: an answer begun on a question card.
-    fn request_reload(&mut self, cx: &mut Context<Self>) {
-        // One prompt at a time: Quit's and the update restart's come first.
-        if self.reload_prompt_pending
-            || self.restart_prompt_pending
-            || cx
-                .try_global::<DesktopLifecycle>()
-                .is_some_and(|state| state.closing.get())
-        {
-            return;
-        }
-        let discards_answer = self
-            .computer_chats()
-            .filter(|chat| !self.awaits_navigation(chat, cx))
-            .map(|chat| chat.read(cx))
-            .any(|chat| chat.can_reload() && chat.has_begun_answer(cx));
-        if !discards_answer {
-            self.reload(cx);
-            return;
-        }
-        self.reload_prompt_pending = true;
-        let (headline, body, buttons) = reload_prompt();
-        let answer = show_native_dialog(headline, body, buttons, 300., cx);
-        let bridge = cx.spawn(async move |this, cx| {
-            let confirmed = answer.await == Ok(1);
-            let _ = this.update(cx, |this, cx| {
-                this.reload_prompt_pending = false;
-                if confirmed {
-                    this.reload(cx);
-                }
-            });
-        });
-        ui::task::retain(&self.remote_bridges, bridge);
     }
 
     /// Reload reads what Maple shows again from its owners: every connected
@@ -4820,27 +4783,11 @@ fn show_update_about(cx: &mut App) {
     }
 }
 
-/// What Reload asks before it clears an answer begun on a question card.
-fn reload_prompt() -> (
-    gpui::SharedString,
-    gpui::SharedString,
-    Vec<NativeDialogButton>,
-) {
-    (
-        tr("native-reload-discard-title"),
-        tr("native-reload-discard-detail"),
-        vec![
-            NativeDialogButton::calm("reload-keep-editing", tr("native-reload-keep-editing")),
-            NativeDialogButton::accent("reload-discard", tr("native-reload-discard")),
-        ],
-    )
-}
-
 fn reload_app(cx: &mut App) {
     for window in cx.windows() {
         let _ = window.update(cx, |root, _window, cx| {
             if let Ok(app) = root.downcast::<MapleApp>() {
-                app.update(cx, |app, cx| app.request_reload(cx));
+                app.update(cx, |app, cx| app.reload(cx));
             }
         });
     }
@@ -5162,7 +5109,6 @@ pub fn run() {
                             settings: root_settings,
                             updater: root_updater,
                             restart_prompt_pending: false,
-                            reload_prompt_pending: false,
                             shortcuts: shortcut_runtime,
                             titlebar: cx.new(|_| TitleBar::new(ui::titlebar::WINDOW_TITLE)),
                             plan_check: PlanCheck::default(),
@@ -7052,7 +6998,6 @@ mod tests {
                 settings,
                 updater: crate::update::Controller::new(true),
                 restart_prompt_pending: false,
-                reload_prompt_pending: false,
                 shortcuts,
                 titlebar: cx.new(|_| TitleBar::new(ui::titlebar::WINDOW_TITLE)),
                 plan_check: PlanCheck::default(),
@@ -7212,65 +7157,12 @@ mod tests {
                 chat.update(cx, |chat, _| chat.mark_navigation_ready_for_test());
                 assert!(chat.read(cx).project_names_available());
             }
-            // A running task is no reason to ask: reloading does not stop it.
-            chats[1].update(cx, |chat, cx| {
-                chat.handle_service_events(
-                    vec![maple_agent::agent::AgentServiceEvent::Run {
-                        session_id: "task".into(),
-                        run_id: "run".into(),
-                        event: maple_agent::agent::AgentRunEvent::Started,
-                    }],
-                    cx,
-                )
-            });
-            app.request_reload(cx);
+            app.reload(cx);
             // A host being read again holds its project names until it answers.
             for chat in &chats {
                 assert!(!chat.read(cx).project_names_available());
             }
         });
-        cx.run_until_parked();
-        assert!(
-            cx.windows().is_empty(),
-            "nothing would be lost to ask about"
-        );
-    }
-
-    #[gpui::test]
-    fn reload_asks_before_clearing_a_begun_answer(cx: &mut gpui::TestAppContext) {
-        fn reloading(app: &MapleApp, cx: &App) -> usize {
-            app.computer_chats()
-                .filter(|chat| !chat.read(cx).can_reload())
-                .count()
-        }
-        let app = project_shell(cx);
-        app.update(cx, |app, cx| {
-            let east = app.remote_computers["east"].chat.clone().unwrap();
-            east.update(cx, |chat, cx| chat.begin_answer_for_test(cx));
-            app.request_reload(cx);
-            // A held key repeats the request; one prompt answers them all.
-            app.request_reload(cx);
-            assert_eq!(reloading(app, cx), 0);
-        });
-        cx.run_until_parked();
-        assert_eq!(cx.windows().len(), 1);
-        let mut dialog = native_dialog_window(cx);
-        dialog.update(|window, cx| {
-            let dialog = window.root::<NativeDialog>().flatten().unwrap();
-            assert_eq!(dialog.read(cx).headline.as_ref(), "Discard your answer?");
-        });
-        // Escape answers the calm pill: nothing is read again.
-        dialog.simulate_keystrokes("escape");
-        cx.run_until_parked();
-        app.update(cx, |app, cx| {
-            assert_eq!(reloading(app, cx), 0);
-            app.request_reload(cx);
-        });
-        cx.run_until_parked();
-        let mut dialog = native_dialog_window(cx);
-        dialog.simulate_keystrokes("tab enter");
-        cx.run_until_parked();
-        app.update(cx, |app, cx| assert_eq!(reloading(app, cx), 3));
     }
 
     #[gpui::test]

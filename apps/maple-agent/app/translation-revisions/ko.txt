@@ -718,10 +718,6 @@ native-quit-not-stopped 5e850a01db579ca3
 native-quit-unknown-title c3c35dcadb997c00
 native-redo fde55386dab4c9e4
 native-reload 7bf1e7a3e886f306
-native-reload-discard 0ae6ab02a0d051f2
-native-reload-discard-detail 1f97c67d1862dd9d
-native-reload-discard-title 3ee368ad0e7940cf
-native-reload-keep-editing 0f18aed3de674cb1
 native-remote-off ea502246dd9c6398
 native-remote-on d6609a53ab45b4ea
 native-remote-update-required b02afcdc041ab5c1

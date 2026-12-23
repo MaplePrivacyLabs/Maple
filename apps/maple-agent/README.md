@@ -407,8 +407,8 @@ Previous and next task are Command-Option-Up/Down on macOS, and Alt-Up/Down
 on Linux and Windows. Reload is Command-R on macOS, and Ctrl-R or F5 on Linux
 and Windows (Ctrl-R stays Vim's redo in composer Normal mode). It reads tasks
 again from every connected computer's host and shows the open task's latest
-messages; running tasks and unsent text stay as they are. It asks first only
-before clearing an answer begun on a question card.
+messages; running tasks, unsent text and an answer begun on a question card
+stay as they are.
 
 Open **Keyboard Shortcuts** in Settings to search, record, disable, or reset
 the bindings Maple ships in this preview. Recording accepts sequences of up to

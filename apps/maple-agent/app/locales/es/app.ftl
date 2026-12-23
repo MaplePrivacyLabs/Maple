@@ -1353,10 +1353,6 @@ native-quit-activity = { $count ->
 }
 # The $api clause of native-quit-activity.
 native-quit-api-clause = , incluida la API local,
-native-reload-discard-title = ¿Descartar tu respuesta?
-native-reload-discard-detail = Al recargar se borra la respuesta que empezaste en una pregunta. Las tareas en ejecución siguen en ejecución.
-native-reload-keep-editing = Seguir editando
-native-reload-discard = Descartar y recargar
 # $version is the app version; $status is the localized updater status.
 native-about-details = Versión { $version }
     { $status }
