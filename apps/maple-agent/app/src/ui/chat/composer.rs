@@ -1158,18 +1158,21 @@ impl ChatScreen {
             menu = menu.items(models.into_iter().map(|model| {
                 let pick = model.to_string();
                 let label = self.model_label(model).to_string();
-                let popular = self.model_sections.is_popular(model);
-                let new = self.model_sections.is_new(model);
+                let badge = self.model_sections.badge(model);
                 // The badge is drawn content; the row's name carries it for
                 // assistive technology.
-                let name: SharedString = if new {
-                    self.messages
-                        .get("chat-model-new-row", [("model", label.clone().into())])
-                } else if popular {
-                    self.messages
-                        .get("chat-model-popular-row", [("model", label.clone().into())])
-                } else {
-                    label.clone().into()
+                let name: SharedString = match badge {
+                    Some(ModelBadge::Experimental) => self.messages.get(
+                        "chat-model-experimental-row",
+                        [("model", label.clone().into())],
+                    ),
+                    Some(ModelBadge::New) => self
+                        .messages
+                        .get("chat-model-new-row", [("model", label.clone().into())]),
+                    Some(ModelBadge::Popular) => self
+                        .messages
+                        .get("chat-model-popular-row", [("model", label.clone().into())]),
+                    None => label.clone().into(),
                 };
                 let row = MenuItem::new(
                     SharedString::from(format!("model-{model}")),
@@ -1179,12 +1182,13 @@ impl ChatScreen {
                     },
                 )
                 .current(selected == Some(model));
-                if popular || new {
-                    let badge = if new {
-                        tr("chat-model-new")
-                    } else {
-                        tr("chat-model-popular")
+                if let Some(badge) = badge {
+                    let (badge_kind, badge_label) = match badge {
+                        ModelBadge::Experimental => ("experimental", tr("chat-model-experimental")),
+                        ModelBadge::New => ("new", tr("chat-model-new")),
+                        ModelBadge::Popular => ("popular", tr("chat-model-popular")),
                     };
+                    let badge_selector = format!("model-badge-{badge_kind}-{model}");
                     row.content(
                         div()
                             .min_w_0()
@@ -1192,7 +1196,10 @@ impl ChatScreen {
                             .items_center()
                             .gap_2()
                             .child(div().min_w_0().truncate().child(label))
-                            .child(model_badge(badge)),
+                            .child(
+                                model_badge(badge_label)
+                                    .debug_selector(move || badge_selector.clone()),
+                            ),
                     )
                 } else {
                     row
@@ -2639,18 +2646,29 @@ fn model_badge(label: SharedString) -> Div {
         .child(label)
 }
 
+/// Catalog badge displayed on a model row, in display precedence order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ModelBadge {
+    Experimental,
+    New,
+    Popular,
+}
+
 /// How the catalog presents the models: the panel's sections in display
-/// order, each model's section, and its New/Popular model badges. The server
-/// owns all three, so a model deployed without an app release lists where
-/// its release put it.
+/// order, each model's section, and its Experimental/New/Popular model badges.
+/// The server owns all three, so a model deployed without an app release lists
+/// where its release put it.
 #[derive(Clone, Debug, Default)]
 pub(super) struct ModelSections {
     groups: Vec<maple_sdk::CatalogGroup>,
     group_of: HashMap<String, String>,
+    experimental: HashSet<String>,
     popular: HashSet<String>,
     new: HashSet<String>,
 }
 
+/// The badge string the catalog marks an experimental model with.
+const EXPERIMENTAL_BADGE: &str = "Experimental";
 /// The badge string the catalog marks a popular model with.
 const POPULAR_BADGE: &str = "Popular";
 /// The badge string the catalog marks a newly launched model with.
@@ -2664,6 +2682,12 @@ impl ModelSections {
                 .data
                 .iter()
                 .filter_map(|model| Some((model.id.clone(), model.group.clone()?)))
+                .collect(),
+            experimental: catalog
+                .data
+                .iter()
+                .filter(|model| model.badges.iter().any(|badge| badge == EXPERIMENTAL_BADGE))
+                .map(|model| model.id.clone())
                 .collect(),
             new: catalog
                 .data
@@ -2680,12 +2704,28 @@ impl ModelSections {
         }
     }
 
+    pub(super) fn is_experimental(&self, model: &str) -> bool {
+        self.experimental.contains(model)
+    }
+
     pub(super) fn is_popular(&self, model: &str) -> bool {
         self.popular.contains(model)
     }
 
     pub(super) fn is_new(&self, model: &str) -> bool {
         self.new.contains(model)
+    }
+
+    pub(super) fn badge(&self, model: &str) -> Option<ModelBadge> {
+        if self.is_experimental(model) {
+            Some(ModelBadge::Experimental)
+        } else if self.is_new(model) {
+            Some(ModelBadge::New)
+        } else if self.is_popular(model) {
+            Some(ModelBadge::Popular)
+        } else {
+            None
+        }
     }
 
     /// `models` in their sections: the catalog's groups in its order, each

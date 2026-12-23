@@ -1589,6 +1589,9 @@ chat-model-group-capable = Most capable
 chat-model-group-uncensored = Uncensored
 chat-model-group-fast = Fast & cheap
 chat-model-group-more = More models
+chat-model-experimental = Experimental
+# $model is the model display name; include its catalog badge in the accessible row name.
+chat-model-experimental-row = { $model }, Experimental
 chat-model-new = New
 # $model is the model display name; include its catalog badge in the accessible row name.
 chat-model-new-row = { $model }, New

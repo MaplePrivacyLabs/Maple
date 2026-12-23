@@ -185,6 +185,8 @@ chat-mode-read-only-note dcae1dab04125c66
 chat-mode-wait-before-send dbb6d00efa9a394f
 chat-model b4a11238c0c9b1e5
 chat-model-effort-chip 135d28e0079ffd0d
+chat-model-experimental d747bd0b7ad1ee5b
+chat-model-experimental-row 411febbd2765cf35
 chat-model-group-capable d87fa4070b26156c
 chat-model-group-fast c376ca3537291602
 chat-model-group-more da7bd78ff9ff2a0f
