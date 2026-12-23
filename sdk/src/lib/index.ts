@@ -2,6 +2,7 @@
 export type {
   LoginResponse,
   UserResponse,
+  SignupVerificationOptions,
   PasswordResetOptions,
   PasswordResetCompletion,
   CompletePasswordResetResponse,
@@ -98,6 +99,9 @@ export type {
   RevokeOtherSessionsRequest,
   RevokeOtherSessionsResponse
 } from "./api";
+
+// Export signup verification error codes
+export { SIGNUP_VERIFICATION_FAILED_CODE, SIGNUP_VERIFICATION_UNAVAILABLE_CODE } from "./api";
 
 // Export API key management functions
 export { createApiKey, listApiKeys, deleteApiKey } from "./api";
