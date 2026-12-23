@@ -1,3 +1,4 @@
+import type { SignupVerificationOptions } from "@mapleai/sdk";
 import { isTauri } from "@/utils/platform";
 
 /**
@@ -132,6 +133,25 @@ export function createTurnstileLoader(
     return createInertHandle("native_webview");
   }
   return createActiveHandle(container, options, siteKey);
+}
+
+/**
+ * Run the widget and turn its result into SDK signup verification options.
+ * Omit options only when the build has no site key (`not_configured`); every
+ * other token-less result — including `native_webview` — still sends its
+ * status so the backend can record why no token arrived.
+ */
+export async function runTurnstileVerification(
+  loader: TurnstileHandle | null
+): Promise<SignupVerificationOptions | undefined> {
+  if (!loader) {
+    return undefined;
+  }
+  const result = await loader.run();
+  if (result.status === "not_configured") {
+    return undefined;
+  }
+  return { turnstileToken: result.token, turnstileClientStatus: result.status };
 }
 
 function createActiveHandle(

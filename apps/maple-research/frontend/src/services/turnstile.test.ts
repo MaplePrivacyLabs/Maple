@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
 
-import type { TurnstileRunResult } from "@/services/turnstile";
+import type { TurnstileHandle, TurnstileRunResult } from "@/services/turnstile";
 
 let platformIsTauri = false;
 const platform = await import("@/utils/platform");
-const { createTurnstileLoader } = await import("@/services/turnstile");
+const { createTurnstileLoader, runTurnstileVerification } = await import("@/services/turnstile");
 
 // spyOn keeps the replacement scoped to this file; a module mock would leak
 // into every other test file in the same run.
@@ -482,5 +482,41 @@ describe("createTurnstileLoader", () => {
     widgets[0].options.callback("early-token");
     expect(turnstileStub.execute).not.toHaveBeenCalled();
     expect(await loader.run()).toEqual({ token: "early-token", status: "ok" });
+  });
+});
+
+describe("runTurnstileVerification", () => {
+  function stubHandle(result: TurnstileRunResult): TurnstileHandle {
+    return {
+      run: () => Promise.resolve(result),
+      reset: () => {},
+      dispose: () => {},
+      addedScript: false
+    };
+  }
+
+  test("returns undefined when no loader is present", async () => {
+    expect(await runTurnstileVerification(null)).toBeUndefined();
+  });
+
+  test("omits SDK options when the build is not_configured", async () => {
+    const loader = stubHandle({ status: "not_configured" });
+    expect(await runTurnstileVerification(loader)).toBeUndefined();
+  });
+
+  test("sends both token and status when the widget resolves ok", async () => {
+    const loader = stubHandle({ token: "token-one", status: "ok" });
+    expect(await runTurnstileVerification(loader)).toEqual({
+      turnstileToken: "token-one",
+      turnstileClientStatus: "ok"
+    });
+  });
+
+  test("sends the status without a token for token-less outcomes like native_webview", async () => {
+    const loader = stubHandle({ status: "native_webview" });
+    expect(await runTurnstileVerification(loader)).toEqual({
+      turnstileToken: undefined,
+      turnstileClientStatus: "native_webview"
+    });
   });
 });
