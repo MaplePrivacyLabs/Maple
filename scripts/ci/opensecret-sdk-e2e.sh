@@ -7,6 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 export APP_MODE=local
+export BILLING_API_KEY=sdk-ci-billing-key
 export DATABASE_URL=postgres://opensecret_user:password@127.0.0.1:5432/opensecret
 export ENCLAVE_SECRET_MOCK=1111111111111111111111111111111111111111111111111111111111111111
 export JWT_SECRET=2222222222222222222222222222222222222222222222222222222222222222
@@ -36,9 +37,12 @@ finish() {
   if [[ $status -ne 0 ]]; then
     tail -n 300 "${RUNNER_TEMP}/opensecret.log" || true
   fi
-  # Stop OpenSecret
+  # Stop OpenSecret and the local CI billing stub
   if [[ -f "${RUNNER_TEMP}/opensecret.pid" ]]; then
     kill "$(cat "${RUNNER_TEMP}/opensecret.pid")" 2>/dev/null || true
+  fi
+  if [[ -f "${RUNNER_TEMP}/billing_stub.pid" ]]; then
+    kill "$(cat "${RUNNER_TEMP}/billing_stub.pid")" 2>/dev/null || true
   fi
 }
 trap finish EXIT
@@ -60,6 +64,22 @@ nix develop --no-update-lock-file './services/opensecret?submodules=1#ci' -c bas
   cd services/opensecret
   bash ../../.agents/skills/validate-opensecret/scripts/disposable_db_tests.sh
 '
+
+# Loopback paid-plan stub (can_use=false keeps providerless CI inference on 403).
+python3 - "${RUNNER_TEMP}/billing_stub.port" <<'PY' &
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        body = b'{"api_can_use":false,"frontend_can_use":false,"is_free":false}' if self.path.startswith("/v2/") else b'{"can_use":false,"is_free":false}'
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+open(sys.argv[1], "w").write(str(s.server_address[1]))
+s.serve_forever()
+PY
+echo "$!" > "${RUNNER_TEMP}/billing_stub.pid"
+until [[ -s "${RUNNER_TEMP}/billing_stub.port" ]]; do sleep 0.1; done
+export BILLING_SERVER_URL="http://127.0.0.1:$(cat "${RUNNER_TEMP}/billing_stub.port")"
 
 # Start and verify OpenSecret
 (
