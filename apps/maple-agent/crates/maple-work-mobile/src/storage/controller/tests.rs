@@ -1,6 +1,7 @@
 use super::*;
 use crate::storage::tests::{FakeItem, slot};
 
+const STORE: Uuid = Uuid::from_u128(49);
 const USER: Uuid = Uuid::from_u128(3);
 const HOST: &str = "abababababababababababababababababababababababababababababababab";
 const OTHER: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
@@ -101,7 +102,7 @@ fn restart_never_reuses_a_window_or_promotes_unconfirmed_authority() {
     assert_eq!(store.peers()[HOST].host_grant, None);
     assert!(
         store
-            .begin_send(HOST, window, SESSION, Uuid::new_v4())
+            .begin_send(HOST, window, SESSION, STORE, Uuid::new_v4())
             .is_err()
     );
     assert!(store.reserve_attempt(HOST, [3; 16]).is_err());
@@ -131,18 +132,18 @@ fn one_unresolved_send_per_host_survives_restart_until_exact_acknowledgement() {
     pair(&mut store, OTHER);
     assert!(
         store
-            .begin_send(HOST, [2; 16], SESSION, Uuid::new_v4())
+            .begin_send(HOST, [2; 16], SESSION, STORE, Uuid::new_v4())
             .is_err()
     );
     for invalid in ["", "a title", "/private/example", &SESSION.replace('-', "")] {
         assert!(
             store
-                .begin_send(HOST, GRANT, invalid, Uuid::new_v4())
+                .begin_send(HOST, GRANT, invalid, STORE, Uuid::new_v4())
                 .is_err()
         );
     }
     let first = store
-        .begin_send(HOST, GRANT, SESSION, Uuid::new_v4())
+        .begin_send(HOST, GRANT, SESSION, STORE, Uuid::new_v4())
         .unwrap();
     assert_eq!(first.get_version_num(), 4);
     drop(store);
@@ -155,19 +156,19 @@ fn one_unresolved_send_per_host_survives_restart_until_exact_acknowledgement() {
     assert_eq!(saved.session_id, SESSION);
     assert!(
         store
-            .begin_send(HOST, GRANT, SESSION, Uuid::new_v4())
+            .begin_send(HOST, GRANT, SESSION, STORE, Uuid::new_v4())
             .is_err()
     );
     assert!(store.reserve_attempt(HOST, [2; 16]).is_err());
     assert!(store.forget(HOST).is_err());
     let other = store
-        .begin_send(OTHER, GRANT, SESSION, Uuid::new_v4())
+        .begin_send(OTHER, GRANT, SESSION, STORE, Uuid::new_v4())
         .unwrap();
     assert!(store.resolve_send(HOST, other).is_err());
     assert!(store.resolve_send(OTHER, first).is_err());
     store.resolve_send(HOST, first).unwrap();
     let second = store
-        .begin_send(HOST, GRANT, SESSION, Uuid::new_v4())
+        .begin_send(HOST, GRANT, SESSION, STORE, Uuid::new_v4())
         .unwrap();
     assert_ne!(first, second);
     assert!(store.resolve_send(HOST, first).is_err());
@@ -204,13 +205,13 @@ fn failed_writes_never_publish_a_transition_or_recreate_a_missing_slot() {
     lock(Some(Issue::Locked));
     assert_eq!(store.forget(HOST), Err(Issue::Locked));
     assert_eq!(
-        store.begin_send(HOST, GRANT, SESSION, Uuid::new_v4()),
+        store.begin_send(HOST, GRANT, SESSION, STORE, Uuid::new_v4()),
         Err(Issue::Locked)
     );
     assert!(store.uncertain(HOST).is_none());
     lock(None);
     let id = store
-        .begin_send(HOST, GRANT, SESSION, Uuid::new_v4())
+        .begin_send(HOST, GRANT, SESSION, STORE, Uuid::new_v4())
         .unwrap();
     item.delete().unwrap();
     assert_eq!(store.resolve_send(HOST, id), Err(Issue::Storage));
@@ -231,7 +232,7 @@ fn corrupt_or_locked_records_are_never_replaced() {
     let mut store = open(&storage, &item);
     pair(&mut store, HOST);
     store
-        .begin_send(HOST, GRANT, SESSION, Uuid::new_v4())
+        .begin_send(HOST, GRANT, SESSION, STORE, Uuid::new_v4())
         .unwrap();
     let original = store.record;
     let reject = |bytes: &[u8]| {
@@ -301,7 +302,7 @@ fn full_attempt_history_fails_closed_but_leaves_room_for_confirmations_and_sends
     for host in &hosts {
         store.confirm_host(host, grant).unwrap();
         store
-            .begin_send(host, grant, SESSION, Uuid::new_v4())
+            .begin_send(host, grant, SESSION, STORE, Uuid::new_v4())
             .unwrap();
     }
     drop(store);

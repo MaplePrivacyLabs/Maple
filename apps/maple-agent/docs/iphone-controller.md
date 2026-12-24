@@ -39,6 +39,12 @@ the phone app does not stop a run.
   The controller never retries a mutation on reconnect. Check the task on
   the Mac before submitting another message after an interruption.
 
+Unsent messages stay in memory when switching between tasks or computers.
+They belong to the current sign-in, computer, host store session and task.
+Forgetting the computer or signing out clears its drafts. After a restart
+the phone can confirm delivery from a matching receipt. Without that
+receipt, check the conversation before sending again.
+
 ## Hosted Dev relay
 
 Use a dedicated simulator and an isolated **unpackaged** Mac profile. Both

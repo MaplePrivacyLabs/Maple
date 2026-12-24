@@ -4,7 +4,7 @@ use gpui::{Context, Div, FontWeight, SharedString, Window, div, prelude::*, px, 
 use maple_work_mobile::{AccountInfo, Computer, Issue, Request, remote::PairState};
 use maple_work_ui::ios::{Label, Palette};
 
-use super::{Screen, Work};
+use super::{Screen, Work, remote::SessionDrafts};
 
 enum Results {
     Ready,
@@ -14,6 +14,7 @@ enum Results {
 }
 
 pub(super) struct Discovery {
+    pub(super) drafts: SessionDrafts,
     info: AccountInfo,
     reveal: bool,
     results: Results,
@@ -27,6 +28,7 @@ pub(super) struct Discovery {
 impl Discovery {
     pub fn new(info: AccountInfo, window: &Window) -> Self {
         Self {
+            drafts: SessionDrafts::default(),
             info,
             reveal: false,
             results: Results::Ready,

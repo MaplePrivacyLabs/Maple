@@ -25,6 +25,25 @@ macro_rules! icon {
 }
 use icon;
 
+// UIKit may query a control between two GPUI frames. A fresh accessibility
+// element has no bounds until paint. Keep the element across token updates
+// and number controls separately from the growing transcript.
+#[derive(Default)]
+pub(super) struct Elements {
+    text: RefCell<Vec<Label>>,
+    buttons: RefCell<Vec<Label>>,
+}
+
+fn reuse(pool: &RefCell<Vec<Label>>, index: &Cell<usize>, make: impl FnOnce() -> Label) -> Label {
+    let i = index.get();
+    let mut items = pool.borrow_mut();
+    if i == items.len() {
+        items.push(make());
+    }
+    index.set(i + 1);
+    items[i].clone()
+}
+
 struct View<'a, 'cx> {
     app: &'a Work,
     remote: &'a Remote,
@@ -33,6 +52,8 @@ struct View<'a, 'cx> {
     cx: &'a Context<'cx, Work>,
     labels: RefCell<Vec<Label>>,
     input: Cell<Option<usize>>,
+    text_index: Cell<usize>,
+    button_index: Cell<usize>,
 }
 
 impl Work {
@@ -51,6 +72,8 @@ impl Work {
             cx,
             labels: RefCell::new(Vec::new()),
             input: Cell::new(None),
+            text_index: Cell::new(0),
+            button_index: Cell::new(0),
         };
         let body = match (&remote.pane, remote.snapshot.as_ref()) {
             (Pane::Work, Some(state)) => match &state.page {
@@ -90,6 +113,16 @@ impl View<'_, '_> {
     }
 
     fn expose(&self) {
+        self.remote
+            .accessible
+            .text
+            .borrow_mut()
+            .truncate(self.text_index.get());
+        self.remote
+            .accessible
+            .buttons
+            .borrow_mut()
+            .truncate(self.button_index.get());
         let labels = self.labels.borrow();
         let order = labels.iter().collect::<Vec<_>>();
         if let Some(field) = &self.remote.field
@@ -117,7 +150,9 @@ impl View<'_, '_> {
     }
 
     fn text(&self, text: impl Into<SharedString>) -> Div {
-        let label = Label::text(self.window);
+        let label = reuse(&self.remote.accessible.text, &self.text_index, || {
+            Label::text(self.window)
+        });
         let text = text.into();
         let node = div().child(label.marker(&text)).child(gpui::text!(text));
         self.labels.borrow_mut().push(label);
@@ -131,8 +166,10 @@ impl View<'_, '_> {
         command: Press,
     ) -> Stateful<Div> {
         let label = label.into();
-        let button = Label::button(self.window);
-        let index = self.labels.borrow().len();
+        let index = self.button_index.get();
+        let button = reuse(&self.remote.accessible.buttons, &self.button_index, || {
+            Label::button(self.window)
+        });
         let element = element
             .id(("remote-action", index))
             .role(Role::Button)

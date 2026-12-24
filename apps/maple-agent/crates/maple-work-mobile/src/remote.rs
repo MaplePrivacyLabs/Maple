@@ -5,7 +5,7 @@ mod display;
 #[cfg(test)]
 mod tests;
 mod work;
-pub use display::Paint;
+pub use display::{Drafts, Paint};
 
 use std::{
     future::ready,
@@ -492,7 +492,15 @@ impl Controller {
         link.check(&self.saved)?;
         let notice = link.recover(&mut self.saved).await?;
         let state = match reopen {
-            Some(task) => link.open(&self.saved, task, notice).await?,
+            Some(task) => match link.open(&self.saved, task, notice).await {
+                // The desktop can archive or remove a task while the phone
+                // is suspended. A stale selection must not strand the user.
+                Err(Issue::Remote(Problem::Changed | Problem::Refused)) => {
+                    link.overview(&self.saved, notice.or(Some(Notice::Changed)))
+                        .await?
+                }
+                other => other?,
+            },
             None => link.overview(&self.saved, notice).await?,
         };
         link.check(&self.saved)?;

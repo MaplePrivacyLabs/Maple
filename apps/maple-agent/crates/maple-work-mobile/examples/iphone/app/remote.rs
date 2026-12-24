@@ -4,18 +4,22 @@ mod controls;
 mod live;
 mod view;
 
-use std::{rc::Rc, time::Duration};
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use gpui::{Context, ListAlignment, ListState, Task, Window, px};
 use maple_work_mobile::{
     Computer, Issue, Request,
-    remote::{Action, LinkId, Notice, Operation, Page, PairState, Problem, Snapshot, Update},
+    remote::{
+        Action, Drafts, LinkId, Notice, Operation, Page, PairState, Problem, Snapshot, Update,
+    },
     tasks::{Event, PermissionMode},
 };
 use maple_work_ui::ios::Field;
 use zeroize::Zeroizing;
 
 use super::{Screen, Work};
+
+pub(super) type SessionDrafts = Rc<RefCell<Drafts>>;
 
 struct Review {
     request: String,
@@ -57,20 +61,19 @@ pub(super) struct Remote {
     busy: Wait,
     list: ListState,
     rows: Rc<Vec<live::Row>>,
+    accessible: view::Elements,
     feed: Option<Task<()>>,
     heartbeat: Option<Task<()>>,
     reconnect: Option<Task<()>>,
     dirty: bool,
     attempts: u8,
     reopen: Option<String>,
-    // Kept only while the original task is selected. Never persisted, never
-    // automatically replayed after an uncertain delivery.
-    draft: Option<String>,
+    drafts: SessionDrafts,
     sending: Option<String>,
 }
 
 impl Remote {
-    fn new(peer: &Computer, suffix: String, window: &Window) -> Self {
+    fn new(peer: &Computer, suffix: String, drafts: SessionDrafts, window: &Window) -> Self {
         let pair = peer.state == PairState::New;
         Self {
             peer: peer.clone(),
@@ -83,28 +86,26 @@ impl Remote {
             busy: Wait::Idle,
             list: ListState::new(0, ListAlignment::Bottom, px(350.)),
             rows: Rc::default(),
+            accessible: view::Elements::default(),
             feed: None,
             heartbeat: None,
             reconnect: None,
             dirty: false,
             attempts: 0,
             reopen: None,
-            draft: None,
+            drafts,
             sending: None,
         }
     }
 
-    fn task(&self) -> Option<&str> {
-        self.snapshot.as_ref()?.task()
-    }
-
     fn capture_draft(&mut self) {
         if let Some(field) = self.field.take()
-            && self.task().is_some()
+            && let Some(snapshot) = &self.snapshot
             && matches!(self.pane, Pane::Work)
         {
-            let text = field.take();
-            self.draft = (!text.is_empty()).then_some(text);
+            self.drafts
+                .borrow_mut()
+                .save(self.peer.endpoint(), snapshot, field.take());
         }
     }
 
@@ -126,7 +127,11 @@ impl Remote {
             self.field.get_or_insert_with(|| Field::composer(window));
         } else if entry {
             let field = self.field.get_or_insert_with(|| Field::composer(window));
-            if let Some(text) = self.draft.take() {
+            if let Some(text) = self
+                .snapshot
+                .as_ref()
+                .and_then(|s| self.drafts.borrow_mut().take(self.peer.endpoint(), s))
+            {
                 field.restore_draft(&text);
             }
         } else if matches!(self.pane, Pane::Pair) {
@@ -153,10 +158,15 @@ impl Remote {
 
     fn install(&mut self, mut state: Snapshot, wait: Wait, window: &Window) {
         let next = state.task().map(str::to_owned);
-        let switched = self.reopen != next;
+        let switched = self.reopen != next
+            || self
+                .snapshot
+                .as_ref()
+                .and_then(Snapshot::chat)
+                .zip(state.chat())
+                .is_some_and(|(a, b)| a.store_incarnation != b.store_incarnation);
         if switched {
-            self.field = None;
-            self.draft = None;
+            self.capture_draft();
             self.sending = None;
         }
         if let Some(text) = self.sending.take()
@@ -165,19 +175,35 @@ impl Remote {
                 Some(Notice::Changed | Notice::Refused | Notice::NotSent)
             )
         {
-            self.draft = Some(text);
+            self.drafts
+                .borrow_mut()
+                .save(self.peer.endpoint(), &state, text);
         }
         if wait == Wait::Refresh && !switched {
             if state.notice.is_none() {
                 state.notice = self.snapshot.as_ref().and_then(|s| s.notice);
             }
-            if let Pane::Review(review) = &self.pane
-                && !matches!(state.question(),Some(Event::Question {request_id,..}) if &review.request==request_id)
-            {
-                self.set_pane(Pane::Work, window);
+            let stale = match &self.pane {
+                Pane::Review(review) => {
+                    !matches!(state.question(), Some(Event::Question {request_id,questions,..}) if &review.request==request_id && review.selections.len() == questions.len())
+                }
+                Pane::Modes | Pane::ConfirmFull => !self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|old| old.same_settings(&state)),
+                _ => false,
+            };
+            if stale {
+                self.field = None;
+                self.pane = Pane::Work;
                 state.notice = Some(Notice::Changed);
             }
         } else {
+            if !matches!(self.pane, Pane::Work) {
+                // A question field may contain input typed while waiting for
+                // a reply. Never turn it into the next task message.
+                self.field = None;
+            }
             self.pane = Pane::Work;
         }
         self.update_list(&state, switched, window);
@@ -195,11 +221,14 @@ impl Work {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(self.screen, Screen::Connect(_)) || self.remote.is_some() {
+        let Screen::Connect(discovery) = &self.screen else {
+            return;
+        };
+        if self.remote.is_some() {
             return;
         }
         self.expiry = None;
-        self.remote = Some(Remote::new(peer, suffix, window));
+        self.remote = Some(Remote::new(peer, suffix, discovery.drafts.clone(), window));
         if peer.state != PairState::New {
             self.join(None, window, cx);
         }
@@ -275,7 +304,10 @@ impl Work {
         };
         let wait = std::mem::take(&mut remote.busy);
         match result.map(|update| *update) {
-            Ok(Update::Left | Update::Forgotten) => {
+            Ok(update @ (Update::Left | Update::Forgotten)) => {
+                if matches!(update, Update::Forgotten) {
+                    remote.drafts.borrow_mut().forget(remote.peer.endpoint());
+                }
                 self.remote = None;
                 return self.send(Request::Discover, window, cx);
             }

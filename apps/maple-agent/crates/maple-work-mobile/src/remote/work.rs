@@ -27,6 +27,16 @@ fn decision_notice(decision: SendDecision) -> Notice {
     }
 }
 
+// A host restart, restore or unlock can change the authority incarnation.
+// Never infer non-delivery from the absence of a receipt in a different store.
+pub(super) fn missing_send(previous: Option<Uuid>, current: Option<&str>) -> Notice {
+    if previous.is_some_and(|id| !id.is_nil() && current == Some(&id.to_string())) {
+        Notice::NotSent
+    } else {
+        Notice::Interrupted
+    }
+}
+
 impl Link {
     pub(super) fn check(&self, store: &ControllerStore) -> Result<(), Issue> {
         if store.peers().get(&self.host).and_then(|p| p.host_grant) != Some(self.grant) {
@@ -79,7 +89,13 @@ impl Link {
         // This seals a missing receipt. Only an explicit new action can send.
         let notice = match self.client.request(resolve).await? {
             SendOutcome::Pending => return Ok(Some(Notice::Pending)),
-            SendOutcome::Missing => Notice::NotSent,
+            SendOutcome::Missing => {
+                let nav = self
+                    .client
+                    .request(tasks::navigation_bootstrap(&self.account))
+                    .await?;
+                missing_send(saved.incarnation, nav.store_incarnation.as_deref())
+            }
             SendOutcome::Interrupted => Notice::Interrupted,
             SendOutcome::Finished(Ok(result)) => decision_notice(result),
             SendOutcome::Finished(Err(_)) => Notice::Refused,
@@ -302,7 +318,13 @@ impl Link {
         )
         .map_err(task_error)?;
         self.check(store)?;
-        store.begin_send(&self.host, self.grant, &task, id)?;
+        let incarnation = chat
+            .store_incarnation
+            .as_deref()
+            .and_then(|s| Uuid::try_parse(s).ok())
+            .filter(|i| !i.is_nil())
+            .ok_or(Problem::Changed)?;
+        store.begin_send(&self.host, self.grant, &task, incarnation, id)?;
         let notice = match self.client.request(send).await {
             Ok(decision) => decision_notice(decision),
             Err(_) => {

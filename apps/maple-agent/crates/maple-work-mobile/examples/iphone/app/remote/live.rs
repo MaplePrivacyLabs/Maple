@@ -117,15 +117,21 @@ impl Remote {
     ) {
         self.feed = Some(cx.spawn_in(window, async move |this, cx| {
             while let Some(first) = feed.next().await {
-                // One render per batch even if the model emits thousands of
-                // short text deltas. Bound main-thread work on a busy host.
-                cx.background_executor()
-                    .timer(Duration::from_millis(100))
-                    .await;
-                let batch = std::iter::once(first)
-                    .chain(std::iter::from_fn(|| feed.pending()))
-                    .take(128)
-                    .collect::<Vec<_>>();
+                // Drain while waiting for the frame. Sleeping on the first
+                // token would overflow an eight-event feed at just 80 Hz.
+                let timer = cx.background_executor().timer(Duration::from_millis(64));
+                tokio::pin!(timer);
+                let mut batch = vec![first];
+                while batch.len() < 128 {
+                    tokio::select! {
+                        biased;
+                        _ = &mut timer => break,
+                        change = feed.next() => match change {
+                            Some(change) => batch.push(change),
+                            None => break,
+                        }
+                    }
+                }
                 if this
                     .update_in(cx, |this, window, cx| this.observe(id, batch, window, cx))
                     .ok()

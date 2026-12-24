@@ -194,3 +194,76 @@ fn dev_relay_is_pinned_and_never_dials_ip_hints() {
     assert!(addr.ip_addrs().next().is_none());
     assert_eq!(addr.relay_urls().count(), 1);
 }
+
+#[test]
+fn missing_receipts_need_same_store_before_reporting_non_delivery() {
+    let original = Uuid::new_v4();
+    let same = original.to_string();
+    let replacement = Uuid::new_v4().to_string();
+    assert!(matches!(
+        work::missing_send(Some(original), Some(&same)),
+        Notice::NotSent
+    ));
+    for (prior, actual) in [
+        (None, Some(same.as_str())),
+        (Some(original), None),
+        (Some(original), Some(replacement.as_str())),
+    ] {
+        assert!(matches!(
+            work::missing_send(prior, actual),
+            Notice::Interrupted
+        ));
+    }
+}
+
+#[test]
+fn drafts_never_cross_hosts_tasks_or_replaced_stores() {
+    let mut drafts = Drafts::default();
+    let mut view = detail();
+    drafts.save("first", &view, "not sent".into());
+    assert!(drafts.take("second", &view).is_none());
+    drafts.save("second", &view, "separate".into());
+    let Page::Chat(chat) = &mut view.page else {
+        unreachable!()
+    };
+    Arc::make_mut(chat).session.id = "different".into();
+    assert!(drafts.take("first", &view).is_none());
+    let mut view = detail();
+    let Page::Chat(chat) = &mut view.page else {
+        unreachable!()
+    };
+    Arc::make_mut(chat).store_incarnation = Some("restored".into());
+    assert!(drafts.take("first", &view).is_none());
+    drafts.forget("second");
+    assert!(drafts.take("second", &detail()).is_none());
+    assert_eq!(
+        drafts.take("first", &detail()).unwrap().as_str(),
+        "not sent"
+    );
+    assert!(drafts.take("first", &detail()).is_none());
+}
+
+#[test]
+fn review_cannot_be_rebased_on_a_different_store_or_permission_revision() {
+    let mut before = detail();
+    let mut after = detail();
+    for view in [&mut before, &mut after] {
+        let Page::Chat(chat) = &mut view.page else {
+            unreachable!()
+        };
+        Arc::make_mut(chat).session.config_revision = Some(7);
+    }
+    assert!(before.same_settings(&after));
+    let Page::Chat(chat) = &mut after.page else {
+        unreachable!()
+    };
+    Arc::make_mut(chat).session.config_revision = Some(8);
+    assert!(!before.same_settings(&after));
+    let Page::Chat(chat) = &mut after.page else {
+        unreachable!()
+    };
+    let chat = Arc::make_mut(chat);
+    chat.session.config_revision = Some(7);
+    chat.store_incarnation = Some("restored".into());
+    assert!(!before.same_settings(&after));
+}

@@ -26,6 +26,9 @@ pub struct UncertainSend {
     pub host: String,
     pub grant: Window,
     pub session_id: String,
+    // Older records cannot prove continuity after a lost connection.
+    #[serde(default)]
+    pub incarnation: Option<Uuid>,
     pub id: Uuid,
 }
 
@@ -94,6 +97,7 @@ impl Record {
                 && (send.host != *host
                     || peer.host_grant != Some(send.grant)
                     || !valid_task(&send.session_id)
+                    || send.incarnation.is_some_and(|i| i.is_nil())
                     || send.id.get_version_num() != 4
                     || send.id.get_variant() != Variant::RFC4122)
             {
@@ -307,6 +311,7 @@ impl ControllerStore {
         host: &str,
         grant: Window,
         session_id: &str,
+        incarnation: Uuid,
         id: Uuid,
     ) -> Result<Uuid, Issue> {
         if !valid_task(session_id) {
@@ -321,6 +326,7 @@ impl ControllerStore {
                 host: host.to_owned(),
                 grant,
                 session_id: session_id.to_owned(),
+                incarnation: Some(incarnation),
                 id,
             });
             Ok(())

@@ -6,7 +6,42 @@ use crate::{
     Change,
     tasks::{Event, RunEvent, TaskDetail, TimelineChange},
 };
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
+use zeroize::Zeroizing;
+
+/// One in-memory cache per verified UI session. Only ordinary, unsent text
+/// belongs here. A review answer and a pairing code never become a draft.
+#[derive(Default)]
+pub struct Drafts(BTreeMap<(String, String, String), Zeroizing<String>>);
+
+impl Drafts {
+    fn key(host: &str, view: &Snapshot) -> Option<(String, String, String)> {
+        let chat = view.chat()?;
+        let store = chat
+            .store_incarnation
+            .as_deref()
+            .filter(|v| !v.is_empty())?;
+        Some((host.to_owned(), store.to_owned(), chat.session.id.clone()))
+    }
+    pub fn save(&mut self, host: &str, view: &Snapshot, text: String) {
+        let text = Zeroizing::new(text);
+        if let Some(key) = Self::key(host, view) {
+            if text.is_empty() {
+                self.0.remove(&key);
+            } else {
+                self.0.insert(key, text);
+            }
+        }
+    }
+
+    pub fn take(&mut self, host: &str, view: &Snapshot) -> Option<Zeroizing<String>> {
+        self.0.remove(&Self::key(host, view)?)
+    }
+
+    pub fn forget(&mut self, host: &str) {
+        self.0.retain(|(key, _, _), _| key != host);
+    }
+}
 
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Paint {
@@ -42,6 +77,19 @@ impl Snapshot {
             .active_runs
             .get(self.task()?)
             .map(String::as_str)
+    }
+
+    /// A mode picker or confirmation applies to precisely the snapshot the
+    /// user reviewed. A refresh must not silently rebase a decision.
+    pub fn same_settings(&self, next: &Self) -> bool {
+        self.chat().zip(next.chat()).is_some_and(|(a, b)| {
+            a.session.id == b.session.id
+                && a.store_incarnation.is_some()
+                && a.store_incarnation == b.store_incarnation
+                && a.session.config_revision.is_some()
+                && a.session.config_revision == b.session.config_revision
+                && a.session.permission_mode == b.session.permission_mode
+        })
     }
 
     /// Call once per bounded batch. Stop applying deltas as soon as the
