@@ -227,7 +227,7 @@ updating that computer locally.
 
 ## Transport and recovery
 
-Iroh 1.3.0 supplies authenticated QUIC, direct connectivity and relay fallback.
+Iroh 1.7.0 supplies authenticated QUIC, direct connectivity and relay fallback.
 Maple explicitly clears public address lookup and builds Iroh without its
 port-mapping feature. The Minimal preset alone is not the port-mapping policy.
 There is no second encryption tunnel or custom routing layer. The remote

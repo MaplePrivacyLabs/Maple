@@ -1,0 +1,40 @@
+--- a/src/system_config.rs
++++ b/src/system_config.rs
+@@ -8,11 +8,13 @@
+
+ use tracing::warn;
+
+-use super::{DnsProtocol, Nameserver, config::Config};
++use super::config::Config;
++#[cfg(not(target_os = "ios"))]
++use super::{DnsProtocol, Nameserver};
+
+ #[cfg(any(target_os = "android", doc))]
+ mod android;
+-#[cfg(target_vendor = "apple")]
++#[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
+ mod apple;
+ mod hosts;
+ #[cfg(all(unix, not(any(target_os = "android", target_vendor = "apple"))))]
+@@ -24,13 +26,20 @@
+ pub use android::install_android_jni_context;
+ #[cfg(target_os = "android")]
+ use android::read_system_dns;
+-#[cfg(target_vendor = "apple")]
++#[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
+ use apple::read_system_dns;
+ pub(crate) use hosts::Hosts;
+ #[cfg(all(unix, not(any(target_os = "android", target_vendor = "apple"))))]
+ use unix::read_system_dns;
+ #[cfg(windows)]
+ use windows::read_system_dns;
++
++// Work supplies its own OS-backed address resolver for iOS. The
++// SystemConfiguration dynamic store is unavailable on this platform.
++#[cfg(target_os = "ios")]
++fn read_system_dns() -> Result<Config, std::io::Error> {
++    Err(std::io::ErrorKind::Unsupported.into())
++}
+
+ /// Reads the host system's DNS configuration using the platform-specific reader.
+ ///

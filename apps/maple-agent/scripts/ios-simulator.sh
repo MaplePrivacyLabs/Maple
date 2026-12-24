@@ -59,9 +59,16 @@ if [[ "$binary" == ios-local ]]; then
 </plist>
 PLIST
     /usr/bin/derq query -f xml -i "$xml" -o "$xml.der" --raw
-    cargo rustc --locked -p "$package" --example "$binary" --target "$target" -- \
+    # Cargo's paths override keeps the locked dependency graph intact.
+    : "${MAPLE_IOS_DNS:?Use the ios-simulator shell for Work Local}"
+    cargo --config "paths=['$MAPLE_IOS_DNS']" rustc --locked -p "$package" --example "$binary" --target "$target" -- \
         -C link-arg="-Wl,-sectcreate,__TEXT,__entitlements,$xml" \
         -C link-arg="-Wl,-sectcreate,__TEXT,__ents_der,$xml.der"
+    imports="$(xcrun nm -u "$out/examples/$binary")"
+    if grep -Eq ' _(k)?SCDynamicStore|^_(k)?SCDynamicStore' <<<"$imports"; then
+        echo "Work Local imports macOS-only dynamic store APIs." >&2
+        exit 1
+    fi
 else
     cargo build --locked -p "$package" --example "$binary" --target "$target"
 fi

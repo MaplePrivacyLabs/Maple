@@ -382,7 +382,32 @@
           default = workShell (toolchainFor [ ]);
         }
         // pkgs.lib.optionalAttrs isDarwin {
-          ios-simulator = workShell (toolchainFor [ "aarch64-apple-ios-sim" ]);
+          # Keep the upstream source and graph locked. iOS cannot import
+          # SystemConfiguration's macOS dynamic store, even if Work injects
+          # its own system resolver. Remove the reader only in this shell.
+          ios-simulator =
+            let
+              dns = pkgs.lib.findSingle
+                (p: p.name == "n0-dns-resolver" && p.version == "0.1.2")
+                (throw "Recheck the simulator DNS patch against Cargo.lock")
+                (throw "Ambiguous DNS dependency")
+                (builtins.fromTOML (builtins.readFile ./Cargo.lock)).package;
+              archive = pkgs.fetchurl {
+                url = "https://static.crates.io/crates/${dns.name}/${dns.name}-${dns.version}.crate";
+                sha256 = dns.checksum;
+              };
+              iosDns = pkgs.runCommand "work-ios-dns-${dns.version}" {
+                nativeBuildInputs = [ pkgs.gnutar pkgs.gzip pkgs.patch ];
+              } ''
+                mkdir "$out"
+                tar -xzf ${archive} -C "$out" --strip-components=1
+                cd "$out"
+                patch -p1 < ${./scripts/ios-system-dns.patch}
+              '';
+            in
+            (workShell (toolchainFor [ "aarch64-apple-ios-sim" ])).overrideAttrs (_: {
+              MAPLE_IOS_DNS = iosDns;
+            });
         }
       );
     };
