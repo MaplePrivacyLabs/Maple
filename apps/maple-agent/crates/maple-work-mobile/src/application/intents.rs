@@ -98,6 +98,7 @@ impl Model {
                 }
                 Intent::BackToLive => {
                     self.history = None;
+                    self.read_visible();
                     return Ok(None);
                 }
                 Intent::Refresh => Operation::Refresh,
@@ -116,6 +117,7 @@ impl Model {
                         },
                     )
                 }
+                Intent::OpenActivity { id } => return self.jump(id),
                 Intent::OpenTask { id } => {
                     let Page::Projects(page) = &self.snapshot.as_ref().ok_or(changed)?.page else {
                         return Err(changed);
@@ -195,7 +197,6 @@ impl Model {
             return Err(Problem::Offline.into());
         }
         self.selected = Some(Peer::new(host, &self.peers));
-        self.peers.clear();
         self.reopen = None;
         self.attempts = 0;
         Ok(self.join(code))

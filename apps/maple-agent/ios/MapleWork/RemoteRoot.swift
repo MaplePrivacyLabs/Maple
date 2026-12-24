@@ -46,6 +46,7 @@ struct RemoteRoot: View {
           }
         }
     }
+    .overlay(alignment: .top) { ActivityBanner(state: state) }
     .sheet(item: $pairing) { host in
       PairComputer(peer: host, state: state)
         .presentationDetents([.medium, .large])
@@ -117,6 +118,15 @@ struct RemoteRoot: View {
             VStack(alignment: .leading, spacing: 3) {
               if peer.name.isEmpty { Text("Saved computer") } else { Text(verbatim: peer.name) }
               Text(verbatim: peer.suffix).font(.caption.monospaced()).foregroundStyle(.secondary)
+              if state.connected.contains(peer.endpoint) {
+                let unread = state.activity.filter { $0.endpoint == peer.endpoint && $0.unread }
+                  .count
+                HStack(spacing: 5) {
+                  Circle().fill(.green).frame(width: 7, height: 7)
+                  Text("Connected")
+                  if unread > 0 { Text("· \(unread) unread").foregroundStyle(.workTint) }
+                }.font(.caption).foregroundStyle(.secondary)
+              }
             }
             Spacer(minLength: 0)
             if peer.listed {
@@ -163,8 +173,12 @@ struct RemoteRoot: View {
     .navigationTitle("Computers")
     .toolbar {
       ToolbarItem(placement: .topBarTrailing) {
-        Image("MapleMark").resizable().scaledToFit().frame(width: 26, height: 26)
-          .foregroundStyle(.workTint).accessibilityLabel("Maple Work")
+        if state.computers.contains(where: { $0.pairing == .paired }) {
+          ActivityButton(state: state)
+        } else {
+          Image("MapleMark").resizable().scaledToFit().frame(width: 26, height: 26)
+            .foregroundStyle(.workTint).accessibilityLabel("Maple Work")
+        }
       }
     }
   }

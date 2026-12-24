@@ -372,7 +372,7 @@ mod tests {
             },
             retry_after: Some(Instant::now() + Duration::from_secs(60)),
         };
-        assert!(matches!(session.discover().await, Err(Issue::RateLimited)));
+        assert!(matches!(session.listed().await, Err(Issue::RateLimited)));
     }
 
     #[test]

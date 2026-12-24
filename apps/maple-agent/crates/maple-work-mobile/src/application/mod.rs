@@ -1,6 +1,8 @@
 //! One typed, foreground application for native clients. The Tokio runtime
 //! hosts both the presentation loop and the serialized account worker.
 //! UniFFI futures wait on a watch channel. They never drive network IO.
+mod activity;
+pub use activity::ActivityItem;
 mod frames;
 mod intents;
 mod model;
@@ -296,7 +298,16 @@ impl Driver {
                 let deadline = self
                     .model
                     .retry_at
-                    .or_else(|| self.model.link.map(|_| heartbeat));
+                    .or_else(|| self.model.link.map(|_| heartbeat))
+                    .or_else(|| {
+                        (self.model.stage == Stage::Computers
+                            && self
+                                .model
+                                .peers
+                                .iter()
+                                .any(|p| p.state == crate::remote::PairState::Paired))
+                        .then_some(heartbeat)
+                    });
                 tokio::select! {
                     biased;
                     status = self.lifecycle.changed() => {
@@ -315,7 +326,18 @@ impl Driver {
                         self.capture();
                         job = if self.model.retry_at.is_some() {
                             self.model.join(None)
+                        } else if self.model.stage == Stage::Computers {
+                            Some(Request::Discover)
                         } else { self.model.on_link(Operation::Refresh) };
+                    }
+                    _ = self.model.activity.changed() => {
+                        self.capture();
+                        self.model.activity.refresh();
+                        self.model.read_visible();
+                        // An unrelated task must never invalidate a focused approval
+                        // button, consume a pending command, or change the editor.
+                        Publication::publish(&self.out, Some(self.model.state(false)), self.model.rows());
+                        continue;
                     }
                     first = next_change(&mut self.model.feed) => {
                         self.capture();
@@ -352,7 +374,7 @@ async fn wait_until(deadline: Option<Instant>) {
 
 async fn next_change(feed: &mut Option<Feed>) -> Option<Change> {
     match feed {
-        Some(feed) => feed.next().await,
+        Some(feed) => feed.recv().await,
         None => pending().await,
     }
 }

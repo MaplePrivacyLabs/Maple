@@ -34,6 +34,7 @@ struct ComputerView: View {
     }
     .navigationTitle("Tasks")
     .toolbar {
+      ToolbarItem(placement: .topBarTrailing) { ActivityButton(state: state) }
       if state.stage == .projects {
         ToolbarItem(placement: .topBarTrailing) {
           Button("Refresh", systemImage: "arrow.clockwise") { store.send(.refresh, from: state) }
@@ -84,7 +85,11 @@ struct ComputerView: View {
             Button {
               store.send(.openTask(id: task.id), from: state)
             } label: {
-              TaskLine(task: task)
+              TaskLine(
+                task: task,
+                marker: state.activity.first {
+                  $0.unread && $0.endpoint == peer.endpoint && $0.task == task.id
+                }?.kind)
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("open-task")
@@ -129,6 +134,7 @@ struct ComputerView: View {
 
 private struct TaskLine: View {
   let task: TaskSummary
+  let marker: ActivityKind?
   var body: some View {
     HStack(spacing: 10) {
       VStack(alignment: .leading, spacing: 6) {
@@ -138,6 +144,10 @@ private struct TaskLine: View {
             Label("Needs review", systemImage: "hand.raised.fill").foregroundStyle(.workTint)
           } else if task.working {
             Label("Working", systemImage: "waveform").foregroundStyle(.green)
+          } else if marker == .completed {
+            Label("Finished", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+          } else if marker == .failed {
+            Label("Failed", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
           } else if let model = task.model {
             Text(verbatim: model).lineLimit(1).truncationMode(.middle)
           }

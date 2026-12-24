@@ -125,10 +125,6 @@ pub(super) fn failure(status: Option<u16>, has_session: bool, verified: bool) ->
 }
 
 impl Session {
-    pub(super) async fn discover(&mut self) -> Result<Vec<Computer>, Issue> {
-        Ok(self.listed().await?.0)
-    }
-
     pub(super) async fn listed(&mut self) -> Result<(Vec<Computer>, Vec<RemoteDevice>), Issue> {
         if self
             .retry_after

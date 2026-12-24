@@ -421,3 +421,128 @@ async fn native_handle_rejects_double_taps_and_closes_the_stream() {
     .await
     .unwrap();
 }
+
+#[test]
+fn matching_titles_and_task_ids_stay_separate_when_switching_computers() {
+    use crate::{
+        Computer,
+        remote::{
+            Action, ActivityKind,
+            activity::{Entry, Summary},
+        },
+    };
+    let mut model = model(chat());
+    let task = model.reopen.clone().unwrap();
+    let a = "a".repeat(64);
+    let b = "b".repeat(64);
+    for endpoint in [&a, &b] {
+        model
+            .peers
+            .push(Computer::saved(endpoint.clone(), PairState::Paired));
+    }
+    let host = Summary {
+        store: Some("store".into()),
+        entries: vec![Entry {
+            task: task.clone(),
+            title: "Same title".into(),
+            key: "one".into(),
+            kind: ActivityKind::Completed,
+            when: std::time::Instant::now(),
+        }],
+    };
+    let board = std::collections::BTreeMap::from([(a.clone(), host.clone()), (b.clone(), host)]);
+    model.activity.update(board.clone());
+    model.read_visible();
+    let rows = model.state(false).activity;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].endpoint, b);
+    assert!(rows[0].unread);
+    let id = rows[0].id;
+    assert!(model.edit(model.editor, Zeroizing::new("mine".into())));
+    model.activity.update(board);
+    assert!(matches!(model.accept(Intent::OpenActivity{id}),
+        Some(Request::Remote(Action::Join{host,code:None,reopen:Some(selected)}))
+            if host==b && selected==task));
+    model.install(chat(), false);
+    assert!(model.text.is_empty());
+    assert!(model.state(false).activity.is_empty());
+    assert!(model.accept(Intent::OpenActivity { id }).is_none());
+    assert_eq!(model.issue, Some(Issue::Remote(Problem::Changed)));
+    assert_eq!(model.drafts.take(&a, &chat()).unwrap().as_str(), "mine");
+}
+
+#[test]
+fn replaced_requests_offline_hosts_and_sign_out_expire_notification_targets() {
+    use crate::{
+        Computer,
+        remote::{
+            ActivityKind,
+            activity::{Entry, Summary},
+        },
+    };
+    let mut model = model(chat());
+    let host = "b".repeat(64);
+    model
+        .peers
+        .push(Computer::saved(host.clone(), PairState::Paired));
+    let update = |id: &str| {
+        std::collections::BTreeMap::from([(
+            host.clone(),
+            Summary {
+                store: Some("store".into()),
+                entries: vec![Entry {
+                    task: "other".into(),
+                    title: "Example".into(),
+                    key: id.into(),
+                    kind: ActivityKind::Permission,
+                    when: std::time::Instant::now(),
+                }],
+            },
+        )])
+    };
+    model.activity.update(update("first"));
+    let id = model.state(false).activity[0].id;
+    model.activity.update(update("second"));
+    assert!(model.jump(id).is_err());
+    let second = model.state(false).activity[0].id;
+    model.activity.update(Default::default());
+    assert!(model.jump(second).is_err());
+    model.activity.update(update("third"));
+    model.suspend();
+    assert!(model.state(true).activity.is_empty());
+    model.clear_session(Stage::SignedOut, None);
+    assert!(model.state(false).connected.is_empty());
+    assert!(model.activity.inbox.is_none());
+}
+
+#[test]
+fn another_task_starting_or_asking_does_not_reload_the_open_conversation() {
+    let mut state = chat();
+    let mut status = state.navigation.runtime_status.clone();
+    status.active_runs.insert("other".into(), "run".into());
+    let mut event = |event| state.fold([Change::Event(Box::new(event))]);
+    assert_eq!(event(Event::RuntimeStatus(status)), Paint::Unchanged);
+    assert_eq!(
+        event(Event::Question {
+            session_id: "other".into(),
+            request_id: "question".into(),
+            questions: vec![]
+        }),
+        Paint::Unchanged
+    );
+    assert_eq!(
+        event(Event::QuestionResolved {
+            request_id: "question".into()
+        }),
+        Paint::Refresh
+    );
+    let id = state.task().unwrap().to_owned();
+    assert_eq!(
+        state.fold([Change::Event(Box::new(Event::Question {
+            session_id: id,
+            request_id: "visible".into(),
+            questions: vec![],
+        }))]),
+        Paint::Refresh
+    );
+}

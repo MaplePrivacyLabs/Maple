@@ -34,6 +34,9 @@ pub enum Intent {
         root: String,
         active: bool,
     },
+    OpenActivity {
+        id: u64,
+    },
     OpenTask {
         id: String,
     },
@@ -139,6 +142,8 @@ pub struct WorkState {
     pub busy: bool,
     pub account: Option<User>,
     pub computers: Vec<Peer>,
+    pub connected: Vec<String>,
+    pub activity: Vec<super::ActivityItem>,
     pub selected: Option<Peer>,
     pub retrying: bool,
     pub projects: Vec<Project>,

@@ -17,9 +17,28 @@ the phone app does not stop a run.
    attempt within five minutes. If interrupted during confirmation, try
    **Finish pairing** before opening a new window.
 3. Go back from **Tasks** to **Computers** to switch. Repeat pairing for each Mac.
-   Selection follows the endpoint ID. The phone subscribes to one computer
-   and one foreground task at a time. A saved entry can be managed even
+   Selection follows the endpoint ID. A saved entry can be managed even
    when the computer no longer advertises itself.
+
+## Follow work across computers
+
+Open **Activity** with the bell on Computers, Tasks or a conversation.
+While Work is open, each available paired computer has its own authenticated
+connection. Those connections receive task summaries. Only the foreground
+conversation receives detailed transcript updates. Looking at activity
+doesn't start an agent or confirm a pending pairing.
+
+- Each computer lists running tasks, questions and permission requests.
+  The bell and a short in-app banner flag requests and completed or failed
+  turns away from the open task. Stopping a run clears its marker.
+- Tap an entry to open the task on that computer. Opening a completed
+  task clears its marker. A request stays in the list until the host
+  resolves it. Review the action inside the task before deciding.
+- The list is live, not a persistent notification history. On suspension,
+  Work drops the connections. Returning to the app checks the account,
+  reconnects available paired computers and restores outstanding requests
+  from the hosts. A turn that ended while disconnected won't produce a
+  completion alert. Use **Find computers** to retry an unavailable host.
 
 ## Work with a task
 
@@ -135,11 +154,18 @@ Check that the other phone sees the same reply. Background a phone with a
 draft, bring it back and confirm that it returns to the same task without
 resending anything. Revoke one device and verify the other still works.
 
+To check multiple hosts on one Mac, use separate temporary profiles with
+distinct home, configuration, data and temporary directories. Pair both
+phones with both hosts. Start tasks with identical titles in each profile,
+check **Activity** on both phones and review a write on one host. Verify
+that the other host still awaits review. Queue a follow-up on one phone
+and steer it from the other while that same turn is running.
+
 ## Identity and recovery
 
 The [shared controller](../crates/maple-work-remote/src) handles the
 remote protocol. The [mobile account worker](../crates/maple-work-mobile/src)
-owns the SDK session, controller identity, live connection and task commands.
+owns the SDK session, controller identity, live connections and task commands.
 The phone connects directly without local IPC. Host credentials and desktop
 store files stay on the Mac.
 

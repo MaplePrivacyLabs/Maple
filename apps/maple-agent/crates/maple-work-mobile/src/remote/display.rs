@@ -218,9 +218,21 @@ impl Snapshot {
                     ..
                 }
                 | Event::SideQuestion { .. } => {}
+                // Activity handles the rest of this host. Don't reload a
+                // conversation (and disable its controls) for an unrelated turn.
+                Event::Question { session_id, .. }
+                    if self.task().is_some_and(|id| id != session_id) => {}
+                // A resolution has no task ID. Re-read host authority even
+                // if this client never saw the corresponding question.
+                Event::QuestionResolved { .. } => return Paint::Refresh,
                 Event::RuntimeStatus(status)
-                    if status.active_runs == self.navigation.runtime_status.active_runs
-                        && status.compacting_sessions.is_empty()
+                    if self.task().map_or_else(
+                        || status.active_runs == self.navigation.runtime_status.active_runs,
+                        |id| {
+                            status.active_runs.get(id)
+                                == self.navigation.runtime_status.active_runs.get(id)
+                        },
+                    ) && status.compacting_sessions.is_empty()
                         && self
                             .navigation
                             .runtime_status

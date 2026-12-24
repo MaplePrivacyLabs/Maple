@@ -1,6 +1,10 @@
 //! Account-scoped mobile controller. The account worker serializes changes to
-//! its Keychain records. Selecting a computer replaces the visible connection,
+//! its Keychain records. Selecting a computer moves the detailed subscription,
 //! never its siblings' grants, task identities, or uncertain send receipts.
+pub(crate) mod activity;
+mod connections;
+pub use activity::ActivityKind;
+pub use connections::Directory;
 mod display;
 mod history;
 #[cfg(test)]
@@ -22,7 +26,7 @@ use maple_sdk::{
     remote::{RemoteAddresses, RemoteAdmissionRequest, RemoteDevice},
 };
 use maple_work_remote::{
-    client::{Client, Failure, Feed},
+    client::Failure,
     controller::{Checkpoint, Scope},
     network, pairing, tasks,
 };
@@ -31,7 +35,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{
-    Computer, DEV_RELAY, Issue, Profile, Route, Session, Storage,
+    Computer, DEV_RELAY, Feed, Issue, Profile, Route, Session, Storage,
     storage::controller::ControllerStore,
 };
 
@@ -205,6 +209,7 @@ pub(super) struct Controller {
     project: String,
     route: Route,
     link: Option<Link>,
+    connections: connections::Connections,
     endpoint: Option<Endpoint>,
     registered: Option<Instant>,
 }
@@ -213,10 +218,9 @@ struct Link {
     id: LinkId,
     host: String,
     grant: [u8; 16],
-    client: Client,
+    client: connections::Focus,
     peer: Option<tasks::PeerInfo>,
     account: String,
-    intent: u64,
     runtime_ready: bool,
     chat: Option<Arc<tasks::TaskDetail>>,
     questions: Vec<tasks::Event>,
@@ -235,6 +239,36 @@ impl Session {
         Ok(self.remote.as_mut().unwrap())
     }
 
+    pub(super) async fn directory(&mut self, storage: &Storage) -> Result<Directory, Issue> {
+        let (mut peers, devices) = self.listed().await?;
+        self.controller(storage)?;
+        let ctrl = self.remote.as_mut().unwrap();
+        ctrl.link = None;
+        ctrl.mark_saved(&mut peers);
+        if peers
+            .iter()
+            .any(|p| p.state == PairState::Paired && !p.remaining().is_zero())
+        {
+            ctrl.prepare(&self.client).await?;
+            self.rotation.check()?;
+            for device in &devices {
+                if let Some(grant) = ctrl
+                    .saved
+                    .peers()
+                    .get(&device.endpoint)
+                    .and_then(|p| p.host_grant)
+                    && let Ok((_, address)) = destination(device, ctrl.route)
+                {
+                    ctrl.watch(address, grant);
+                }
+            }
+        }
+        Ok(Directory {
+            peers,
+            inbox: ctrl.connections.inbox(),
+        })
+    }
+
     pub(super) async fn perform(
         &mut self,
         storage: &Storage,
@@ -245,6 +279,7 @@ impl Session {
         }
         self.rotation.check()?;
         let listed = if matches!(action, Action::Join { .. }) {
+            self.controller(storage)?.link = None;
             Some(self.listed().await?)
         } else {
             None
@@ -280,6 +315,7 @@ impl Session {
                 if let Some(pending) = ctrl.saved.uncertain(&host) {
                     ctrl.saved.resolve_send(&host, pending.id)?;
                 }
+                ctrl.connections.remove(&host);
                 ctrl.saved.forget(&host)?;
                 Ok(Update::Forgotten)
             }
@@ -308,6 +344,7 @@ impl Controller {
             project: profile.project.to_string(),
             route: profile.route,
             link: None,
+            connections: connections::Connections::default(),
             endpoint: None,
             registered: None,
         }
@@ -394,6 +431,26 @@ impl Controller {
         Ok(())
     }
 
+    async fn prepare(&mut self, client: &OpenSecretClient) -> Result<(), Issue> {
+        self.renew(client).await?;
+        if self.endpoint.is_none() {
+            let key = SecretKey::from_bytes(self.saved.key());
+            self.endpoint = Some(bind_controller(key, self.route).await?);
+        }
+        Ok(())
+    }
+
+    fn watch(&mut self, destination: EndpointAddr, grant: [u8; 16]) {
+        self.connections.watch(connections::Target {
+            account: self.account.clone(),
+            project: self.project.clone(),
+            route: self.route,
+            endpoint: self.endpoint.as_ref().unwrap().clone(),
+            destination,
+            grant,
+        });
+    }
+
     async fn join(
         &mut self,
         client: &OpenSecretClient,
@@ -401,13 +458,8 @@ impl Controller {
         code: Option<Zeroizing<String>>,
         reopen: Option<String>,
     ) -> Result<Update, Issue> {
-        self.link = None;
         let (host, destination) = destination(&device, self.route)?;
-        self.renew(client).await?;
-        if self.endpoint.is_none() {
-            let key = SecretKey::from_bytes(self.saved.key());
-            self.endpoint = Some(bind_controller(key, self.route).await?);
-        }
+        self.prepare(client).await?;
         let endpoint = self.endpoint.as_ref().unwrap();
         let scope = Scope {
             account: &self.account,
@@ -498,7 +550,8 @@ impl Controller {
             .get(&host)
             .and_then(|peer| peer.host_grant)
             .ok_or(Problem::Revoked)?;
-        let (mut client, feed) = Client::connect(scope, endpoint, destination).await?;
+        self.watch(destination, grant);
+        let (client, feed) = self.connections.focus(&host, grant).await?;
         let peer = match timeout(Duration::from_secs(5), client.request(tasks::peer_info())).await {
             Ok(Ok(info)) => Some(info),
             Ok(Err(Failure::Rejected)) => None,
@@ -513,7 +566,6 @@ impl Controller {
             client,
             peer,
             account: self.account.clone(),
-            intent: 0,
             runtime_ready: false,
             chat: None,
             questions: Vec::new(),

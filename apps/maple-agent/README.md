@@ -8,7 +8,7 @@ The same binary also runs as an Agent Client Protocol (ACP) agent and as an
 OpenAI-compatible proxy. See "Command line" below.
 
 The [iPhone simulator app](docs/iphone-controller.md) uses SwiftUI to control
-a running Work host. It shares the Rust remote controller with the desktop app.
+paired Work hosts. It shares the Rust remote controller with the desktop app.
 
 ## Layout
 

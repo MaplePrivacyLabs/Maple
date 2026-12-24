@@ -6,10 +6,8 @@ uniffi::setup_scaffolding!();
 pub mod application;
 mod discovery;
 pub mod remote;
-pub use maple_work_remote::{
-    client::{Change, Feed},
-    tasks,
-};
+pub use maple_work_remote::{client::Change, tasks};
+pub type Feed = mpsc::Receiver<Change>;
 mod storage;
 
 use storage::{Rotation, Storage};
@@ -187,7 +185,7 @@ pub enum Request {
 pub enum Reply {
     Blocked(Issue),
     SignedIn(AccountInfo),
-    Computers(Result<Vec<Computer>, Issue>),
+    Computers(Result<remote::Directory, Issue>),
     Remote(Result<Box<remote::Update>, Issue>),
     SignedOut(Option<Issue>),
 }
@@ -282,12 +280,12 @@ impl Worker {
                     let listing = tokio::select! {
                         biased;
                         _ = reply.closed() => return Reply::Blocked(Issue::Unavailable),
-                        result = current.discover() => result,
+                        result = current.directory(&storage) => result,
                     };
-                    Reply::Computers(listing.and_then(|mut peers| {
-                        current.controller(&storage)?.mark_saved(&mut peers);
-                        Ok(peers)
-                    }))
+                    if listing.is_err() {
+                        current.remote = None;
+                    }
+                    Reply::Computers(listing)
                 }
                 Request::Remote(action) => {
                     // A dropped UI response cancels networking. Any pending

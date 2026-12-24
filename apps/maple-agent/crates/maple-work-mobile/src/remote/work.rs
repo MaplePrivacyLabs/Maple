@@ -128,11 +128,7 @@ impl Link {
     }
 
     async fn subscribe(&mut self, task: Option<&str>) -> Result<(), Issue> {
-        self.intent = self.intent.checked_add(1).ok_or(Problem::Changed)?;
-        self.client
-            .request(tasks::subscribe(&self.account, self.intent, task))
-            .await?;
-        Ok(())
+        self.client.subscribe(task).await
     }
 
     pub(super) async fn open(

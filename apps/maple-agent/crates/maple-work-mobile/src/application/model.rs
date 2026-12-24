@@ -28,6 +28,7 @@ pub(super) struct Model {
     pub dev_relay: bool,
     pub account: Option<AccountInfo>,
     pub peers: Vec<Computer>,
+    pub activity: super::activity::Activity,
     pub selected: Option<Peer>,
     pub link: Option<LinkId>,
     pub feed: Option<Feed>,
@@ -53,6 +54,7 @@ impl Model {
             dev_relay,
             account: None,
             peers: vec![],
+            activity: Default::default(),
             selected: None,
             link: None,
             feed: None,
@@ -127,6 +129,8 @@ impl Model {
                 .iter()
                 .map(|p| Peer::new(p, &self.peers))
                 .collect(),
+            connected: self.activity.connected.clone(),
+            activity: self.activity.items(),
             selected: self.selected.clone().filter(|_| self.account.is_some()),
             retrying: self.retry_at.is_some(),
             projects: page
@@ -207,6 +211,7 @@ impl Model {
         self.issue = None;
         self.account = None;
         self.peers.clear();
+        self.activity = Default::default();
         // Preserve only the target identity for the same verified account.
         if let Some(host) = &mut self.selected {
             host.name.clear();
@@ -314,6 +319,7 @@ impl Model {
             Stage::Projects
         };
         self.snapshot = Some(state);
+        self.read_visible();
     }
 
     pub fn received(&mut self, reply: Reply, refresh: bool, sending: bool) -> Option<Request> {
@@ -333,8 +339,11 @@ impl Model {
                 self.stage = Stage::Computers;
                 self.peers.clear();
                 match result {
-                    Ok(peers) => {
-                        self.peers = peers;
+                    Ok(directory) => {
+                        self.peers = directory.peers;
+                        self.activity.inbox = Some(directory.inbox);
+                        self.activity.refresh();
+                        self.issue = None;
                         if let Some(previous) = self.selected.take()
                             && previous.pairing == PairState::Paired
                             && let Some(host) = self.peers.iter().find(|p| {
@@ -342,11 +351,13 @@ impl Model {
                             })
                         {
                             self.selected = Some(Peer::new(host, &self.peers));
-                            self.peers.clear();
                             return self.join(None);
                         }
                     }
-                    Err(issue) => self.issue = Some(issue),
+                    Err(issue) => {
+                        self.issue = Some(issue);
+                        self.activity = Default::default();
+                    }
                 }
                 self.selected = None;
                 self.reopen = None;
@@ -358,6 +369,13 @@ impl Model {
                     self.attempts = 0;
                     if let Some(host) = &mut self.selected {
                         host.pairing = PairState::Paired;
+                        if let Some(row) = self
+                            .peers
+                            .iter_mut()
+                            .find(|p| p.endpoint() == host.endpoint)
+                        {
+                            row.state = PairState::Paired;
+                        }
                     }
                     self.install(state, false);
                 }

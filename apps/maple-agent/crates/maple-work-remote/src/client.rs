@@ -3,7 +3,10 @@
 //! Dropping this object closes the QUIC connection. A lost connection is never
 //! sufficient reason to replay a call. The owner must resolve any pending send
 //! on a new link to the same account, host and grant.
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use iroh::{
     Endpoint, EndpointAddr,
@@ -74,7 +77,7 @@ impl Feed {
 
 pub struct Client {
     connection: Connection,
-    next: u64,
+    next: AtomicU64,
     reader: tokio::task::JoinHandle<()>,
 }
 
@@ -108,7 +111,7 @@ impl Client {
         Ok((
             Self {
                 connection,
-                next: 1,
+                next: AtomicU64::new(1),
                 reader,
             },
             Feed(feed),
@@ -119,12 +122,16 @@ impl Client {
         self.connection.close_reason().is_none() && !self.reader.is_finished()
     }
 
-    pub async fn request<T: DeserializeOwned>(&mut self, input: Request<T>) -> Result<T, Failure> {
+    /// Each call gets an independent bidirectional stream. Summary reads and
+    /// file transfers can overlap interactive requests without sharing an ID.
+    pub async fn request<T: DeserializeOwned>(&self, input: Request<T>) -> Result<T, Failure> {
         if !self.is_open() {
             return Err(Failure::Offline);
         }
-        let id = self.next;
-        self.next = id.checked_add(1).ok_or(Failure::Invalid)?;
+        let id = self
+            .next
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| Failure::Invalid)?;
         let command = Command {
             id,
             method: input.method,

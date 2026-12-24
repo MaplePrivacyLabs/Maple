@@ -47,6 +47,7 @@ struct ConversationView: View {
             }.font(.caption2).foregroundStyle(.secondary)
           }.accessibilityElement(children: .combine)
         }
+        ToolbarItem(placement: .topBarTrailing) { ActivityButton(state: state) }
         ToolbarItem(placement: .topBarTrailing) {
           Button("Task details", systemImage: "info.circle") { store.send(.inspect, from: state) }
             .accessibilityIdentifier("task-details")
@@ -254,7 +255,7 @@ private struct QueueSheet: View {
                 Button("Steer") {
                   store.send(
                     .steerQueued(id: item.id, run: run, revision: chat.queueRevision), from: state)
-                }
+                }.accessibilityIdentifier("steer-queued")
               }
               Button("Remove", role: .destructive) {
                 store.send(.removeQueued(id: item.id, revision: chat.queueRevision), from: state)
