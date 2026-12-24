@@ -5941,14 +5941,17 @@ name = "maple-work-mobile"
 version = "0.0.35"
 dependencies = [
  "iroh",
+ "libc",
  "maple-sdk",
  "maple-work-remote",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "objc2-security",
+ "pulldown-cmark",
  "rand 0.8.7",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "uniffi",
  "uuid",
@@ -5959,6 +5962,7 @@ dependencies = [
 name = "maple-work-remote"
 version = "0.0.35"
 dependencies = [
+ "base64 0.22.1",
  "iroh",
  "maple-sdk",
  "n0-error",
@@ -5967,6 +5971,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "uuid",
  "zeroize",

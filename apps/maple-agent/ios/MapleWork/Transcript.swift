@@ -73,13 +73,15 @@ private struct TranscriptLine: View {
     VStack(alignment: row.kind == .user ? .trailing : .leading, spacing: 6) {
       switch row.kind {
       case .user:
-        Text(verbatim: row.text)
-          .textSelection(.enabled)
-          .padding(.horizontal, 15).padding(.vertical, 11)
-          .background(
-            .maple.opacity(0.19), in: RoundedRectangle(cornerRadius: 19, style: .continuous)
-          )
-          .padding(.leading, 28)
+        if !row.text.isEmpty {
+          Text(verbatim: row.text)
+            .textSelection(.enabled)
+            .padding(.horizontal, 15).padding(.vertical, 11)
+            .background(
+              .maple.opacity(0.19), in: RoundedRectangle(cornerRadius: 19, style: .continuous)
+            )
+            .padding(.leading, 28)
+        }
       case .assistant:
         HStack(spacing: 6) {
           Image("MapleMark").resizable().frame(width: 16, height: 16).accessibilityHidden(true)
@@ -121,6 +123,7 @@ private struct TranscriptLine: View {
         .background(
           Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
       }
+      ForEach(row.files, id: \.key) { file in FileChip(file: file, row: row.id) }
       if row.shortened { Text("Shortened by the host").font(.caption).foregroundStyle(.secondary) }
     }
     .frame(maxWidth: .infinity, alignment: row.kind == .user ? .trailing : .leading)

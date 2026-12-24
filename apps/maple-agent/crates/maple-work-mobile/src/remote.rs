@@ -6,6 +6,7 @@ mod connections;
 pub use activity::ActivityKind;
 pub use connections::Directory;
 mod display;
+pub mod files;
 mod history;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -62,6 +63,7 @@ pub enum Problem {
     PendingSend,
     CannotSend,
     UnsupportedCommand,
+    FilesUnsupported,
 }
 
 impl From<Problem> for Issue {
@@ -129,8 +131,22 @@ pub enum Operation {
         model: String,
         level: String,
     },
+    Upload {
+        task: String,
+        picked: Vec<Arc<files::PickedFile>>,
+        notify: Arc<tokio::sync::Notify>,
+    },
+    Discard {
+        task: String,
+        operation: String,
+    },
+    Download {
+        task: String,
+        file: files::FileReference,
+    },
     Send {
         task: String,
+        attachments: Vec<String>,
         next_model: Option<String>,
         text: String,
         action: tasks::MessageAction,
@@ -183,6 +199,9 @@ pub enum Update {
         state: Snapshot,
     },
     Viewed(Snapshot),
+    Uploading(Vec<files::Transfer>),
+    Discarded,
+    Downloading(files::Download),
     Models(Vec<String>),
     Details(Box<Details>),
     History(Box<History>),

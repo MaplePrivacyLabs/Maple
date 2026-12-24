@@ -9,4 +9,5 @@ pub mod network;
 pub mod pairing;
 pub mod streams;
 pub mod tasks;
+pub mod uploads;
 pub mod wire;

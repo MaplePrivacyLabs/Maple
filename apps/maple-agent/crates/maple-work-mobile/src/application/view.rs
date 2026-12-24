@@ -54,6 +54,17 @@ pub enum Intent {
     Earlier,
     Newer,
     BackToLive,
+    Attach {
+        editor: u64,
+        picked: Vec<std::sync::Arc<crate::remote::files::PickedFile>>,
+    },
+    DiscardFile {
+        operation: String,
+    },
+    OpenFile {
+        row: String,
+        file: crate::remote::files::FileReference,
+    },
     Submit {
         text: String,
         delivery: Delivery,
@@ -266,6 +277,7 @@ pub struct Chat {
     pub review: Option<Review>,
     pub editor: u64,
     pub draft: String,
+    pub attachments: Vec<crate::remote::files::DraftFile>,
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -283,6 +295,9 @@ pub struct WaitingMessage {
 
 #[derive(Clone, uniffi::Enum)]
 pub enum Panel {
+    Preview {
+        stream: std::sync::Arc<crate::remote::files::FileStream>,
+    },
     Models {
         project: Option<String>,
         choices: Vec<String>,

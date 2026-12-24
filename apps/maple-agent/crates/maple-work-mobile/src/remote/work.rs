@@ -267,6 +267,7 @@ impl Link {
         store: &mut ControllerStore,
         task: String,
         text: String,
+        attachments: Vec<String>,
         action: tasks::MessageAction,
         next_model: Option<String>,
     ) -> Result<Notice, Issue> {
@@ -301,6 +302,7 @@ impl Link {
             id,
             tasks::Message {
                 text: &text,
+                attachments: &attachments,
                 action: &action,
                 catalog: catalog.as_ref(),
                 next_model: next_model.as_deref(),
@@ -438,13 +440,47 @@ impl Link {
                 }
                 return self.details(task, Some(model)).await;
             }
+            Operation::Upload {
+                task,
+                picked,
+                notify,
+            } => {
+                self.active(&task)?;
+                return Ok(Update::Uploading(super::files::start_uploads(
+                    self.client.transport(),
+                    &self.account,
+                    &task,
+                    picked,
+                    notify,
+                )?));
+            }
+            Operation::Discard { task, operation } => {
+                self.active(&task)?;
+                self.client
+                    .request(tasks::files::cancel(&self.account, &task, &operation))
+                    .await?;
+                return Ok(Update::Discarded);
+            }
+            Operation::Download { task, file } => {
+                self.active(&task)?;
+                let reader = file.reader(self.peer.as_ref())?;
+                return Ok(Update::Downloading(super::files::Download::start(
+                    self.client.transport(),
+                    self.account.clone(),
+                    task,
+                    reader,
+                )));
+            }
             Operation::Send {
                 task,
+                attachments,
                 text,
                 action,
                 next_model,
             } => {
-                let notice = self.send(store, task, text, action, next_model).await?;
+                let notice = self
+                    .send(store, task, text, attachments, action, next_model)
+                    .await?;
                 // After dispatch a failed read cannot authorize restoring and
                 // sending the message again. Drop this link and read afresh.
                 self.refresh(store, Some(notice))

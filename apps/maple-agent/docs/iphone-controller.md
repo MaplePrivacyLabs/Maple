@@ -84,6 +84,26 @@ Forgetting the computer or signing out clears its drafts. After a restart
 the phone can confirm delivery from a matching receipt. Without that
 receipt, check the conversation before sending again.
 
+## Send and open files
+
+- Use the paperclip for **Photo Library** or **Choose Files**. The phone
+  starts transferring the selection to the current task when you pick it.
+  Each message can include ten files of up to 30 MiB each, or 10 MiB per
+  image. Wait for **Ready** before sending, queuing or steering. An
+  attachment can be the whole message. Use the × to discard one.
+- Switching computers keeps the draft and transfer with its original task.
+  Leaving the app interrupts unfinished uploads. Remove an interrupted
+  selection and choose the file again. Work never resends a prompt to
+  recover an upload. A cancelled or abandoned upload can leave an unclaimed
+  file on the Mac until the host cleans it up.
+- Tap an attachment, a saved reply image or a linked project file. The Mac
+  resolves links inside that task's project folder. Work reads up to 1 MiB
+  at a time and verifies the version and digest of project files up to
+  100 MiB. It never fetches web pages to make previews. Use **Share** to
+  save a copy. Images, PDFs and small UTF-8 files have native previews.
+  The phone removes its temporary copy when the preview closes and clears
+  leftovers at the next launch.
+
 ## Hosted Dev relay
 
 Use a dedicated simulator and an isolated **unpackaged** Mac profile. Both
@@ -185,5 +205,5 @@ settings cannot accept a send through this client.
 
 This is a development simulator target. It does not run a local agent or
 deliver background push notifications. It currently covers the main task
-loop. File attachments, desktop slash commands, MCP administration and
+loop. Desktop slash commands, MCP administration and
 full desktop transcript rendering still require the desktop UI.

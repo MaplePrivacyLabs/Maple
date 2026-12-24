@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 pub struct Drafts(BTreeMap<(String, String, String), Zeroizing<String>>);
 
 impl Drafts {
-    fn key(host: &str, view: &Snapshot) -> Option<(String, String, String)> {
+    pub(crate) fn key(host: &str, view: &Snapshot) -> Option<(String, String, String)> {
         let chat = view.chat()?;
         let store = chat
             .store_incarnation

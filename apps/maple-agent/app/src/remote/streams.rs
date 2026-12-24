@@ -6,12 +6,12 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use maple_work_remote::streams as rpc;
 pub(crate) use rpc::{
     Header, IO_TIMEOUT, MAX_BULK_REQUESTS, MAX_ORDINARY_REQUESTS, MAX_PENDING_HEADERS,
-    MAX_RANGE_REQUESTS, MAX_REQUEST_TASKS, MAX_URGENT_REQUESTS, TRANSFER_TIMEOUT, finish_reply,
+    MAX_RANGE_REQUESTS, MAX_REQUEST_TASKS, MAX_URGENT_REQUESTS, TRANSFER_TIMEOUT,
 };
 #[cfg(test)]
 pub(crate) use rpc::{
     MAX_BIDI_STREAMS, MAX_CONTROL, MAX_REQUESTS, REFRESH_REPLY_TIMEOUT, await_response, body_limit,
-    transport_config,
+    finish_reply, transport_config,
 };
 
 use std::{sync::Arc, time::Duration};

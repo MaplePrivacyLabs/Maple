@@ -16,6 +16,7 @@ struct WorkPanel: ViewModifier {
         NavigationStack {
           Group {
             switch current.panel {
+            case .preview(let stream): FilePreview(stream: stream)
             case .models(let project, let choices):
               ModelPicker(state: current, project: project, choices: choices)
             case .details(let info):

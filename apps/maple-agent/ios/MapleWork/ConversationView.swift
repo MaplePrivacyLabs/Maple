@@ -108,6 +108,7 @@ struct ConversationView: View {
       }
       .buttonStyle(PrimaryAction()).accessibilityIdentifier("review-request")
     } else if chat.canSend {
+      if !chat.attachments.isEmpty { AttachmentTray(chat: chat, state: state) }
       Composer(state: state, chat: chat)
         .id(chat.editor)
     }
@@ -178,6 +179,7 @@ private struct Composer: View {
   let state: WorkState
   let chat: Chat
   @State private var draft: String
+  @State private var preparing = false
   @FocusState private var focus: Bool
   @Environment(WorkStore.self) private var store
 
@@ -189,6 +191,7 @@ private struct Composer: View {
 
   var body: some View {
     HStack(alignment: .bottom, spacing: 6) {
+      AttachmentPicker(chat: chat, preparing: $preparing)
       TextField(
         "Message Maple",
         text: Binding(
@@ -200,7 +203,7 @@ private struct Composer: View {
       )
       .focused($focus)
       .lineLimit(1...6)
-      .padding(.leading, 15).padding(.vertical, 13)
+      .padding(.vertical, 13)
       .accessibilityIdentifier("composer")
       if let run = chat.run {
         Button("Steer") { submit(.steer(run: run)) }
@@ -222,7 +225,9 @@ private struct Composer: View {
   }
 
   private var canSubmit: Bool {
-    !state.busy && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    !state.busy && !preparing && chat.attachments.allSatisfy { $0.phase == .ready }
+      && (!chat.attachments.isEmpty
+        || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
   }
 
   private func submit(_ delivery: Delivery) {

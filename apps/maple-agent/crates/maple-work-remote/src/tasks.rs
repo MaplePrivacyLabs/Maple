@@ -13,6 +13,7 @@ use crate::wire::Method;
 
 mod actions;
 mod events;
+pub mod files;
 mod navigation;
 mod timeline;
 
@@ -82,6 +83,10 @@ impl PeerInfo {
     /// Match desktop's semantic version and explicit capability checks.
     /// Failed probes should be retried; they aren't negative capability replies.
     pub fn supports_task_settings(&self) -> bool {
+        self.supports("task_settings_v1")
+    }
+
+    fn supports(&self, capability: &str) -> bool {
         let valid = |s: &str| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control);
         let protocol = &self.protocol;
         valid(&protocol.version)
@@ -89,10 +94,7 @@ impl PeerInfo {
                 .is_ok_and(|v| v.major == u64::from(crate::wire::VERSION))
             && protocol.capabilities.len() <= 32
             && protocol.capabilities.iter().all(|s| valid(s))
-            && protocol
-                .capabilities
-                .iter()
-                .any(|s| s == "task_settings_v1")
+            && protocol.capabilities.iter().any(|s| s == capability)
             && valid(&self.running.version)
             && valid(&self.running.source_sha)
             && valid(&self.running.platform)

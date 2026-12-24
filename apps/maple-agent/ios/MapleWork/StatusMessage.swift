@@ -70,6 +70,7 @@ extension Problem {
     case .noModel: "No compatible model is available on this computer."
     case .pendingSend: "Check the original delivery before sending another message."
     case .cannotSend: "Answer any open questions before sending a message."
+    case .filesUnsupported: "Update Maple Work on the computer to open project files."
     case .unsupportedCommand: "Use the desktop app for this slash command."
     }
   }

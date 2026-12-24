@@ -21,6 +21,7 @@ final class WorkStore {
 
   func run() async {
     guard core == nil else { return }
+    WorkFiles.clear()
     guard let client = startClient() else {
       stopped = true
       return

@@ -31,7 +31,7 @@ fn user(n: u128) -> AccountInfo {
 
 fn model(state: Snapshot) -> Model {
     let mut model = Model::new(false);
-    let _ = model.received(Reply::SignedIn(user(1)), false, false);
+    let _ = model.received(Reply::SignedIn(user(1)), false, false, false);
     model.selected = Some(Peer {
         name: "Mac".into(),
         endpoint: "a".repeat(64),
@@ -319,13 +319,13 @@ fn draft_reappears_only_for_the_same_user_host_store_and_task() {
     let hidden = m.state(true);
     assert!(hidden.chat.is_none() && hidden.account.is_none() && hidden.selected.is_none());
     assert!(m.rows().is_empty());
-    m.received(Reply::SignedIn(user(1)), false, false);
+    m.received(Reply::SignedIn(user(1)), false, false, false);
     m.install(chat(), false);
     assert_eq!(m.text.as_str(), "first");
     m.edit(editor, Zeroizing::new("stale".into()));
     assert_eq!(m.text.as_str(), "first");
     m.suspend();
-    m.received(Reply::SignedIn(user(2)), false, false);
+    m.received(Reply::SignedIn(user(2)), false, false, false);
     assert!(m.selected.is_none() && m.reopen.is_none());
     m.selected = model(chat()).selected;
     m.install(chat(), false);
@@ -347,6 +347,7 @@ fn receipt_lookup_is_the_only_delivery_action_until_resolved() {
         Reply::Remote(Ok(Box::new(Update::Viewed(state)))),
         false,
         true,
+        false,
     );
     assert!(m.text.is_empty());
     assert!(m.accept(submit()).is_none());
@@ -545,4 +546,97 @@ fn another_task_starting_or_asking_does_not_reload_the_open_conversation() {
         }))]),
         Paint::Refresh
     );
+}
+
+#[test]
+fn previews_are_tied_to_visible_rows_and_markdown_images_are_host_owned() {
+    let mut snapshot = chat();
+    let Page::Chat(page) = &mut snapshot.page else {
+        unreachable!()
+    };
+    let row = &mut Arc::make_mut(page).timeline[0];
+    row.text = Some(
+        concat!(
+            "![img](copy.png) [save](brief.pdf) [duplicate](brief.pdf) ",
+            "[web](https://example.org/) [no](data:text/plain,abc) [fragment](#here) ",
+            "\u{60}[inline](skipped)\u{60}\n\n    [code](ignored)\n"
+        )
+        .into(),
+    );
+    row.input = Some(
+        json!({"markdownImages":[{"id":"a".repeat(32),"name":"img.png","source":"copy.png","size":2,"mimeType":"image/png"}]}),
+    );
+    let files = files::references(row);
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].key, "a".repeat(32));
+    let key = TranscriptRow::key(0, row);
+    let mut m = model(snapshot);
+    let open = |row: &str, file| Intent::OpenFile {
+        row: row.into(),
+        file,
+    };
+    assert!(m.accept(open("wrong", files[0].clone())).is_none());
+    let mut replacement = files[1].clone();
+    replacement.key = "/not/on/this/row".into();
+    assert!(m.accept(open(&key, replacement)).is_none());
+    assert!(matches!(
+        m.accept(open(&key, files[1].clone())),
+        Some(Request::Remote(Action::On(_, Operation::Download { .. })))
+    ));
+}
+
+#[tokio::test]
+async fn an_upload_allows_stop_but_a_partial_selection_is_never_sent() {
+    use crate::remote::files::{UploadPhase, fixture};
+    let mut active = chat();
+    active
+        .navigation
+        .runtime_status
+        .active_runs
+        .insert(active.task().unwrap().into(), "current".into());
+    let mut m = model(active);
+    m.files.active.extend([fixture(true), fixture(false)]);
+    assert!(
+        m.accept(Intent::Submit {
+            delivery: Delivery::Queue {
+                run: "current".into()
+            },
+            text: "both".into()
+        })
+        .is_none()
+    );
+    assert!(matches!(
+        m.accept(Intent::Stop {
+            run: "current".into()
+        }),
+        Some(Request::Remote(Action::On(_, Operation::Cancel { .. })))
+    ));
+    m.suspend();
+    tokio::task::yield_now().await;
+    m.install(chat(), false);
+    assert!(m.files.active[0].view().phase == UploadPhase::Ready);
+    assert!(m.files.active[1].view().phase == UploadPhase::Failed);
+    let submit = || Intent::Submit {
+        delivery: Delivery::Send,
+        text: String::new(),
+    };
+    assert!(m.accept(submit()).is_none());
+    m.link = Some(LinkId(Uuid::new_v4()));
+    let operation = m.files.active[1].operation().to_owned();
+    assert!(matches!(
+        m.accept(Intent::DiscardFile { operation }),
+        Some(Request::Remote(Action::On(_, Operation::Discard { .. })))
+    ));
+    assert!(
+        matches!(m.accept(submit()),Some(Request::Remote(Action::On(_,Operation::Send{attachments,..}))) if attachments==["a".repeat(32)])
+    );
+    let mut posted = chat();
+    posted.notice = Some(Notice::Sent);
+    m.received(
+        Reply::Remote(Ok(Box::new(Update::Viewed(posted)))),
+        false,
+        true,
+        false,
+    );
+    assert!(m.files.active.is_empty());
 }

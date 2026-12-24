@@ -12,7 +12,7 @@ fn id() -> Uuid {
     Uuid::parse_str("d0c0caaa-90f4-46eb-b78a-747130b56187").unwrap()
 }
 
-fn peer() -> PeerInfo {
+pub(super) fn peer() -> PeerInfo {
     peer_info().decode(json!({
         "protocol": {"version": "7.2.0", "capabilities": ["task_settings_v1", "future_feature"]},
         "running": {"version":"0.0.35","source_sha":"fixture","platform":"darwin-aarch64"}
@@ -469,6 +469,7 @@ fn queue_and_steering_share_the_guarded_send_protocol() {
             task,
             id(),
             Message {
+                attachments: &[],
                 text,
                 action,
                 catalog: None,
@@ -530,6 +531,7 @@ fn model_effort_and_context_requests_target_only_the_selected_task() {
             &detail,
             id(),
             Message {
+                attachments: &[],
                 text: "New turn",
                 action,
                 next_model: Some("next"),
@@ -560,4 +562,32 @@ fn model_effort_and_context_requests_target_only_the_selected_task() {
         .decode(json!({"levels":["off","low"],"current":"low","recommended":"off"}))
         .unwrap();
     assert_eq!(info.current, "low");
+}
+
+#[test]
+fn prompts_only_reference_host_attachment_ids_and_keep_a_send_receipt() {
+    let detail = detail();
+    let attachment = "a".repeat(32);
+    let send = |files: &[String], text: &str| {
+        prepare_message(
+            ACCOUNT,
+            &peer(),
+            &detail,
+            id(),
+            Message {
+                attachments: files,
+                text,
+                action: &MessageAction::Send,
+                next_model: None,
+                catalog: None,
+            },
+        )
+    };
+    let call = send(std::slice::from_ref(&attachment), "").unwrap();
+    assert_eq!(call.params[1]["attachments"], json!([attachment]));
+    assert_eq!(call.send_id, Some(id().to_string()));
+    assert!(send(&[], "").is_err());
+    assert!(send(&["/private/file.png".into()], "send").is_err());
+    assert!(send(&[attachment.clone(), attachment.clone()], "send").is_err());
+    assert!(send(&[attachment], "/btw keep it separate").is_err());
 }

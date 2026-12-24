@@ -216,6 +216,19 @@ impl Model {
             };
             return Ok(Operation::History(page.ok_or(changed)?));
         }
+        if let Intent::OpenFile { row, file } = intent {
+            let item = self
+                .rows()
+                .iter()
+                .enumerate()
+                .find(|(i, item)| super::TranscriptRow::key(*i, item) == row)
+                .ok_or(changed)?
+                .1;
+            if !super::files::references(item).contains(&file) {
+                return Err(changed);
+            }
+            return Ok(Operation::Download { task, file });
+        }
         if self.history.is_some() {
             return Err(changed);
         }
@@ -252,7 +265,38 @@ impl Model {
                     level,
                 }
             }
-            Intent::Submit { text, delivery } if can_send && !text.trim().is_empty() => {
+            Intent::Attach { editor, picked }
+                if editor == self.editor
+                    && can_send
+                    && !picked.is_empty()
+                    && self.files.active.len() + picked.len() <= tasks::files::MAX_FILES =>
+            {
+                Operation::Upload {
+                    task,
+                    picked,
+                    notify: self.files.notify.clone(),
+                }
+            }
+            Intent::DiscardFile { operation } if editable => {
+                let index = self
+                    .files
+                    .active
+                    .iter()
+                    .position(|file| file.operation() == operation)
+                    .ok_or(changed)?;
+                self.files.active.remove(index);
+                Operation::Discard { task, operation }
+            }
+            Intent::Submit { text, delivery }
+                if can_send && (!text.trim().is_empty() || !self.files.active.is_empty()) =>
+            {
+                let attachments = self
+                    .files
+                    .active
+                    .iter()
+                    .map(|file| file.id())
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(Problem::CannotSend)?;
                 let action = match delivery {
                     Delivery::Send if state.run().is_none() => MessageAction::Send,
                     Delivery::Queue { run } if state.run() == Some(&run) => MessageAction::Enqueue,
@@ -264,6 +308,7 @@ impl Model {
                 self.text = Zeroizing::new(text.clone());
                 Operation::Send {
                     task,
+                    attachments,
                     next_model: self.next_model.clone(),
                     text,
                     action,
@@ -278,6 +323,7 @@ impl Model {
             {
                 Operation::Send {
                     task,
+                    attachments: Vec::new(),
                     next_model: None,
                     text: String::new(),
                     action: MessageAction::SteerQueued {

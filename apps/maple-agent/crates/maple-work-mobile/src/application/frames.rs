@@ -42,18 +42,22 @@ pub struct TranscriptRow {
     pub title: Option<String>,
     pub status: Option<String>,
     pub shortened: bool,
+    pub files: Vec<crate::remote::files::FileReference>,
 }
 
 impl TranscriptRow {
-    fn from_item(index: usize, item: &TimelineItem) -> Self {
+    pub(super) fn key(index: usize, item: &TimelineItem) -> String {
         // The legacy item ID can repeat for tool invocations.
-        let id = if let Some(live) = &item.live {
+        if let Some(live) = &item.live {
             format!("run:{}:{}", live.run_id, live.occurrence)
         } else if let Some(stored) = &item.persisted {
             format!("row:{}:{}", stored.rows_epoch, stored.row_seq)
         } else {
             format!("legacy:{index}:{}", item.id)
-        };
+        }
+    }
+    fn from_item(index: usize, item: &TimelineItem) -> Self {
+        let id = Self::key(index, item);
         let kind = RowKind::identify(item);
         Self {
             id,
@@ -66,6 +70,7 @@ impl TranscriptRow {
             title: item.title.clone().or_else(|| item.role.clone()),
             status: item.status.clone(),
             shortened: item.truncated.is_some(),
+            files: super::files::references(item),
         }
     }
 }

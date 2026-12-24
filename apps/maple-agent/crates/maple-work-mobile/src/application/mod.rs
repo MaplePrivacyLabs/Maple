@@ -3,6 +3,7 @@
 //! UniFFI futures wait on a watch channel. They never drive network IO.
 mod activity;
 pub use activity::ActivityItem;
+mod files;
 mod frames;
 mod intents;
 mod model;
@@ -216,7 +217,7 @@ impl Driver {
 
     fn received(&mut self, reply: Reply, refresh: bool, sending: bool) -> Option<Request> {
         let edited = self.capture();
-        self.model.received(reply, refresh, sending && !edited)
+        self.model.received(reply, refresh, sending, edited)
     }
 
     fn publish(&mut self, busy: bool) {
@@ -261,7 +262,7 @@ impl Driver {
         loop {
             if let Some(request) = job.take() {
                 self.publish(true);
-                let sending = matches!(&request, Request::Remote(Action::On(_, Operation::Send { text, .. })) if !text.is_empty());
+                let sending = matches!(&request, Request::Remote(Action::On(_, Operation::Send { action, .. })) if !matches!(action, crate::tasks::MessageAction::SteerQueued{..}));
                 let refresh = matches!(request, Request::Remote(Action::On(_, Operation::Refresh)));
                 let signing_out = matches!(request, Request::SignOut);
                 let response = self.account.request(request);
@@ -270,7 +271,10 @@ impl Driver {
                     status = self.lifecycle.changed(), if !signing_out => {
                         if status.is_err() { return; }
                         let edited = self.capture();
-                        if sending && !edited { self.model.text = Zeroizing::default(); }
+                        if sending {
+                            if !edited { self.model.text = Zeroizing::default(); }
+                            self.model.files.active.clear();
+                        }
                         // Drop the waiter before scheduling Suspend on this same worker.
                         None
                     }
@@ -329,6 +333,11 @@ impl Driver {
                         } else if self.model.stage == Stage::Computers {
                             Some(Request::Discover)
                         } else { self.model.on_link(Operation::Refresh) };
+                    }
+                    _ = self.model.files.notify.notified() => {
+                        self.capture();
+                        Publication::publish(&self.out, Some(self.model.state(false)), self.model.rows());
+                        continue;
                     }
                     _ = self.model.activity.changed() => {
                         self.capture();

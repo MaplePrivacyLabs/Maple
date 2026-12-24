@@ -20,6 +20,7 @@ pub(super) enum PanelState {
     Choosing(Option<String>),
     Models(Option<String>, Vec<String>),
     Details(Box<Details>),
+    Preview(crate::remote::files::Download),
 }
 
 pub(super) struct Model {
@@ -43,6 +44,7 @@ pub(super) struct Model {
     pub editor: u64,
     pub text: Zeroizing<String>,
     pub drafts: Drafts,
+    pub files: super::files::Transfers,
     pub signed_in_as: Option<Uuid>,
 }
 
@@ -69,6 +71,7 @@ impl Model {
             editor: 1,
             text: Zeroizing::default(),
             drafts: Drafts::default(),
+            files: Default::default(),
             signed_in_as: None,
         }
     }
@@ -116,6 +119,7 @@ impl Model {
                 review: Review::current(state),
                 editor: self.editor,
                 draft: self.text.to_string(),
+                attachments: self.files.active.iter().map(|file| file.view()).collect(),
             })
         });
         WorkState {
@@ -140,6 +144,9 @@ impl Model {
             chat,
             panel: self.panel.as_ref().and_then(|panel| match panel {
                 PanelState::Choosing(_) => None,
+                PanelState::Preview(file) => Some(Panel::Preview {
+                    stream: file.stream.clone(),
+                }),
                 PanelState::Models(project, choices) => Some(Panel::Models {
                     project: project.clone(),
                     choices: choices.clone(),
@@ -187,6 +194,7 @@ impl Model {
 
     fn save_draft(&mut self) {
         if let Some((host, view)) = self.selected.as_ref().zip(self.snapshot.as_ref()) {
+            self.files.save(&host.endpoint, view);
             self.drafts
                 .save(&host.endpoint, view, std::mem::take(&mut *self.text));
         }
@@ -207,6 +215,7 @@ impl Model {
 
     pub fn suspend(&mut self) {
         self.detach();
+        self.files.interrupt();
         self.stage = Stage::Suspended;
         self.issue = None;
         self.account = None;
@@ -267,6 +276,7 @@ impl Model {
         if switched {
             self.save_draft();
             if let Some(host) = &self.selected {
+                self.files.restore(&host.endpoint, &state);
                 self.text = self.drafts.take(&host.endpoint, &state).unwrap_or_default();
             }
             self.panel = None;
@@ -322,7 +332,13 @@ impl Model {
         self.read_visible();
     }
 
-    pub fn received(&mut self, reply: Reply, refresh: bool, sending: bool) -> Option<Request> {
+    pub fn received(
+        &mut self,
+        reply: Reply,
+        refresh: bool,
+        sending: bool,
+        edited: bool,
+    ) -> Option<Request> {
         match reply {
             Reply::SignedOut(reason) => self.clear_session(Stage::SignedOut, reason),
             Reply::Blocked(issue) => self.clear_session(Stage::Blocked, Some(issue)),
@@ -386,8 +402,11 @@ impl Model {
                             Some(Notice::Changed | Notice::Refused | Notice::NotSent)
                         )
                     {
-                        self.text = Zeroizing::default();
-                        self.editor += 1;
+                        self.files.active.clear();
+                        if !edited {
+                            self.text = Zeroizing::default();
+                            self.editor += 1;
+                        }
                     }
                     self.install(state, refresh);
                 }
@@ -400,6 +419,9 @@ impl Model {
                         }
                     }
                 }
+                Update::Uploading(files) => self.files.active.extend(files),
+                Update::Discarded => (),
+                Update::Downloading(file) => self.panel = Some(PanelState::Preview(file)),
                 Update::Details(info) => self.panel = Some(PanelState::Details(info)),
                 Update::History(page) => {
                     if self.snapshot.as_ref().is_some_and(|s| page.is_current(s)) {
@@ -413,6 +435,7 @@ impl Model {
                         && let Some(host) = &self.selected
                     {
                         self.drafts.forget(&host.endpoint);
+                        self.files.forget(&host.endpoint);
                     }
                     self.selected = None;
                     self.reopen = None;
@@ -440,7 +463,10 @@ impl Model {
                     )
                 {
                     if sending {
-                        self.text = Zeroizing::default();
+                        self.files.active.clear();
+                        if !edited {
+                            self.text = Zeroizing::default();
+                        }
                     }
                     self.lose(issue);
                 } else {

@@ -19,7 +19,11 @@ use tokio::{sync::mpsc, time::timeout};
 use crate::{
     controller::Scope,
     streams,
-    tasks::{Event, Request},
+    tasks::{
+        Event, Request,
+        files::{self, Metadata, Receipt, Stored},
+    },
+    uploads::{self, Outcome, Upload},
     wire::{self, Command},
 };
 
@@ -79,6 +83,7 @@ pub struct Client {
     connection: Connection,
     next: AtomicU64,
     reader: tokio::task::JoinHandle<()>,
+    bulk: tokio::sync::Semaphore,
 }
 
 impl Drop for Client {
@@ -112,6 +117,7 @@ impl Client {
             Self {
                 connection,
                 next: AtomicU64::new(1),
+                bulk: tokio::sync::Semaphore::new(streams::MAX_BULK_REQUESTS),
                 reader,
             },
             Feed(feed),
@@ -122,16 +128,66 @@ impl Client {
         self.connection.close_reason().is_none() && !self.reader.is_finished()
     }
 
-    /// Each call gets an independent bidirectional stream. Summary reads and
-    /// file transfers can overlap interactive requests without sharing an ID.
-    pub async fn request<T: DeserializeOwned>(&self, input: Request<T>) -> Result<T, Failure> {
+    fn allocate(&self) -> Result<u64, Failure> {
         if !self.is_open() {
             return Err(Failure::Offline);
         }
-        let id = self
-            .next
+        self.next
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| Failure::Invalid)?;
+            .map_err(|_| Failure::Invalid)
+    }
+
+    /// An upload can be interrupted without stalling a Stop or question
+    /// response. Recover a missing acknowledgement only via this receipt.
+    pub async fn upload(
+        &self,
+        upload: Upload<Metadata>,
+        source: impl tokio::io::AsyncRead + Unpin,
+        progress: impl FnMut(u64),
+    ) -> Result<Stored, Failure> {
+        let _slot = self.bulk.acquire().await.map_err(|_| Failure::Offline)?;
+        let id = self.allocate()?;
+        let state = files::status(&upload.user, &upload.session_id, &upload.operation_id);
+        let size = upload.metadata.size;
+        let mime = upload.metadata.mime_type.clone();
+        let result = uploads::transfer::<_, Stored, Frame>(
+            &self.connection,
+            id,
+            upload,
+            size,
+            source,
+            progress,
+        )
+        .await;
+        let stored = match result {
+            Ok(Outcome::Complete(stored)) => stored,
+            Ok(Outcome::Response(Frame::Response { id: ack, result })) if id == ack => {
+                serde_json::from_value(result.map_err(|_| Failure::Rejected)?)
+                    .map_err(|_| Failure::Invalid)?
+            }
+            Ok(_) => return Err(Failure::Invalid),
+            Err(_) => match self.request(state).await? {
+                Receipt::Complete(stored) => stored,
+                _ => return Err(Failure::Rejected),
+            },
+        };
+        if !self.is_open() {
+            return Err(Failure::Offline);
+        }
+        if stored.size != size
+            || stored.mime_type != mime
+            || !files::valid_id(&stored.id)
+            || !files::valid_leaf(&stored.name)
+        {
+            return Err(Failure::Invalid);
+        }
+        Ok(stored)
+    }
+
+    /// Each call gets an independent bidirectional stream. Summary reads and
+    /// file transfers can overlap interactive requests without sharing an ID.
+    pub async fn request<T: DeserializeOwned>(&self, input: Request<T>) -> Result<T, Failure> {
+        let id = self.allocate()?;
         let command = Command {
             id,
             method: input.method,

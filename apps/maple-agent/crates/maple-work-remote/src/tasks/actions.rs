@@ -133,6 +133,7 @@ pub fn send_message(
         send_id,
         Message {
             text,
+            attachments: &[],
             action: &MessageAction::Send,
             catalog,
             next_model: None,
@@ -144,6 +145,7 @@ pub fn send_message(
 /// only to a new turn. A queued or steered message joins the existing model.
 pub struct Message<'a> {
     pub text: &'a str,
+    pub attachments: &'a [String],
     pub action: &'a MessageAction,
     pub next_model: Option<&'a str>,
     pub catalog: Option<&'a CatalogEntry>,
@@ -159,6 +161,7 @@ pub fn prepare_message(
     let (incarnation, revision) = version(peer, detail)?;
     let Message {
         text,
+        attachments,
         action,
         catalog,
         next_model,
@@ -181,7 +184,16 @@ pub fn prepare_message(
         _ => return Err(TaskError::InvalidTarget),
     };
     let first = text.split_whitespace().next().unwrap_or_default();
-    if first.is_empty() && queue_id.is_none() {
+    if attachments.len() > super::files::MAX_FILES
+        || (!attachments.is_empty() && queue_id.is_some())
+        || attachments
+            .iter()
+            .enumerate()
+            .any(|(i, a)| !super::files::valid_id(a) || attachments[..i].contains(a))
+    {
+        return Err(TaskError::InvalidTarget);
+    }
+    if first.is_empty() && queue_id.is_none() && attachments.is_empty() {
         return Err(TaskError::EmptyMessage);
     }
     // This controller has no command palette or project skill resolver. In
@@ -199,7 +211,7 @@ pub fn prepare_message(
             "sessionId": detail.session.id, "text": text, "model": model,
             "contextLimit": catalog.and_then(|entry| entry.context_window),
             "visionCapable": catalog.and_then(|entry| entry.vision).unwrap_or(false),
-            "steer": steer, "queueId": queue_id, "attachments": [], "action": action,
+            "steer": steer, "queueId": queue_id, "attachments": attachments, "action": action,
             "expectedSettings": {
                 "incarnation": incarnation, "revision": revision,
                 "permissionMode": detail.session.permission_mode

@@ -138,6 +138,9 @@ impl Deref for Focus {
 }
 
 impl Focus {
+    pub fn transport(&self) -> Arc<Client> {
+        self.client.clone()
+    }
     pub async fn subscribe(&self, task: Option<&str>) -> Result<(), Issue> {
         let (ack, reply) = oneshot::channel();
         self.select
