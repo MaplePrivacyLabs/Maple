@@ -34,8 +34,9 @@ macos_create_dmg() {
     local image="$1" attempt
     shift
     for attempt in 1 2 3 4; do
-        macos_native hdiutil create "$@" -ov "$image" >/dev/null && return 0
-        echo "hdiutil create failed (attempt $attempt of 4)" >&2
+        # Files dmgbuild adds beside the app must be readable by every user.
+        (umask 022 && dmgbuild "$@" "$image" >/dev/null) && return 0
+        echo "dmgbuild failed (attempt $attempt of 4)" >&2
         rm -f -- "$image"
         ((attempt == 4)) || sleep $((attempt * 10))
     done
@@ -240,14 +241,8 @@ print(matches[0])' "$APPLE_TEAM_ID")"
     # process umask. Make every final public app member readable again.
     chmod -R a+rX "$app"
 
-    local image_root="$macos_release_staging/image"
-    mkdir "$image_root"
-    chmod 0755 "$image_root"
-    macos_native ditto "$app" "$image_root/$bundle_name.app"
-    ln -s /Applications "$image_root/Applications"
-    # hdiutil's own -srcfolder size estimate can come up short and fail with
-    # "No space left on device". Size the image from the payload with headroom,
-    # as create-dmg and Tauri do, and report free space if creation still fails.
+    # Size the image from the payload with headroom, so creation does not fail
+    # with "No space left on device", and report free space if it still does.
     local payload_mb image_mb
     payload_mb="$(python3 -c '
 import os,sys
@@ -255,11 +250,12 @@ total=0
 for root,dirs,files in os.walk(sys.argv[1]):
     for name in dirs+files:
         total+=os.lstat(os.path.join(root,name)).st_size
-print(-(-total//(1024*1024)))' "$image_root")"
+print(-(-total//(1024*1024)))' "$app")"
     image_mb=$((payload_mb + payload_mb / 5 + 64))
-    if ! macos_create_dmg "$output_dir/$basename.dmg" -volname "$app_name" -srcfolder "$image_root" \
-        -fs HFS+ -size "${image_mb}m" -format UDZO; then
-        echo "hdiutil could not create a ${image_mb} MB disk image for ${payload_mb} MB of content" >&2
+    local artwork="$component/app/packaging/dmg"
+    if ! macos_create_dmg "$output_dir/$basename.dmg" -s "$artwork/settings.py" \
+        -D app="$app" -D artwork="$artwork" -D size="${image_mb}m" "$app_name"; then
+        echo "dmgbuild could not create a ${image_mb} MB disk image for ${payload_mb} MB of content" >&2
         macos_native /bin/df -h "$output_dir" "${TMPDIR:-/tmp}" >&2 || true
         return 1
     fi
