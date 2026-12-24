@@ -1,3 +1,6 @@
+mod connect;
+
+use connect::Discovery;
 use gpui::{Context, Render, SharedString, Task, Window, div, prelude::*, rgb};
 use maple_work_mobile::{Account, Credentials, Issue, LocalProfile, Reply, Request};
 use maple_work_ui::{
@@ -21,6 +24,7 @@ pub fn run() {
             screen: Screen::Stopped,
             account: account.ok(),
             task: None,
+            expiry: None,
             generation: 0,
         };
         if app.account.is_some() {
@@ -39,13 +43,14 @@ struct Work {
     screen: Screen,
     account: Option<Account>,
     task: Option<Task<()>>,
+    expiry: Option<Task<()>>,
     generation: u64,
 }
 
 enum Screen {
     Login(Form, Option<Issue>),
     SigningIn,
-    SignedIn,
+    Connect(Box<Discovery>),
     SigningOut,
     Stopped,
 }
@@ -68,10 +73,24 @@ impl Work {
         let Some(account) = self.account.as_ref() else {
             return;
         };
-        self.screen = match request {
-            Request::SignIn(_) => Screen::SigningIn,
-            Request::SignOut => Screen::SigningOut,
-        };
+        match request {
+            Request::SignIn(_) if matches!(self.screen, Screen::Login(..)) => {
+                self.screen = Screen::SigningIn
+            }
+            Request::Discover => {
+                let Screen::Connect(view) = &mut self.screen else {
+                    return;
+                };
+                if !view.begin() {
+                    return;
+                }
+            }
+            Request::SignOut if matches!(self.screen, Screen::SigningIn | Screen::Connect(_)) => {
+                self.screen = Screen::SigningOut
+            }
+            _ => return,
+        }
+        self.expiry = None;
         self.update_labels(window);
         let response = account.request(request);
         self.generation += 1;
@@ -82,13 +101,21 @@ impl Work {
                 if this.generation != generation {
                     return;
                 }
-                this.screen = match result {
-                    Ok(Reply::SignedIn) => Screen::SignedIn,
-                    Ok(Reply::SignedOut(issue)) => {
-                        Screen::Login(Form::password_only(window), issue)
+                match result {
+                    Ok(Reply::SignedIn(info)) => {
+                        this.screen = Screen::Connect(Box::new(Discovery::new(info, window)))
                     }
-                    Err(_) => Screen::Stopped,
-                };
+                    Ok(Reply::Computers(result)) => {
+                        if let Screen::Connect(view) = &mut this.screen {
+                            view.finish(result, window);
+                            this.schedule_expiry(window, cx);
+                        }
+                    }
+                    Ok(Reply::SignedOut(issue)) => {
+                        this.screen = Screen::Login(Form::password_only(window), issue);
+                    }
+                    Err(_) => this.screen = Screen::Stopped,
+                }
                 this.update_labels(window);
                 cx.notify();
             });
@@ -99,9 +126,8 @@ impl Work {
     fn update_labels(&self, window: &Window) {
         match self.screen {
             Screen::Login(..) => {}
-            Screen::SigningIn | Screen::SignedIn => {
-                Label::show(window, &[&self.notice, &self.button])
-            }
+            Screen::Connect(ref view) => view.expose(window, &self.notice, &self.button),
+            Screen::SigningIn => Label::show(window, &[&self.notice, &self.button]),
             Screen::SigningOut | Screen::Stopped => Label::show(window, &[&self.notice]),
         }
     }
@@ -116,6 +142,11 @@ impl Work {
             Some(Issue::Unavailable) => "ios-local-unavailable",
             Some(Issue::Identity) => "ios-local-identity",
             Some(Issue::LocalSignOut) => "ios-local-cleared",
+            Some(Issue::Expired) => "ios-local-expired",
+            Some(Issue::VerifyEmail) => "ios-local-verify",
+            Some(Issue::Plan) => "ios-local-plan",
+            Some(Issue::EligibilityUnavailable) => "ios-local-check",
+            Some(Issue::InvalidListing) => "ios-local-invalid-list",
         })
     }
 }
@@ -127,7 +158,11 @@ impl Render for Work {
         let title = self.messages.label(match self.screen {
             Screen::Login(..) => "flows-login-destination",
             Screen::SigningIn => "flows-login-signing-in",
-            Screen::SignedIn => "ios-local-signed-in",
+            Screen::Connect(ref view) => {
+                return self
+                    .connect_page(view, &palette, window, cx)
+                    .into_any_element();
+            }
             Screen::SigningOut => "flows-plan-signing-out",
             Screen::Stopped if self.account.is_none() => "ios-local-invalid",
             Screen::Stopped => "ios-local-stopped",
@@ -164,20 +199,14 @@ impl Render for Work {
                 .child(gpui::text!(notice));
         } else {
             card = card.child(self.notice.marker(&title));
-            if matches!(self.screen, Screen::SigningIn | Screen::SignedIn) {
-                let label = if matches!(self.screen, Screen::SigningIn) {
-                    "flows-store-cancel"
-                } else {
-                    "settings-account-sign-out"
-                };
+            if matches!(self.screen, Screen::SigningIn) {
+                let label = "flows-store-cancel";
                 card = card.child(
                     palette
                         .button(&self.button, "exit", self.messages.label(label), false)
                         .bg(rgb(palette.pill))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            if matches!(this.screen, Screen::SigningIn | Screen::SignedIn) {
-                                this.send(Request::SignOut, window, cx);
-                            }
+                            this.send(Request::SignOut, window, cx);
                         })),
                 );
             }
@@ -190,5 +219,6 @@ impl Render for Work {
                     form.password.dismiss();
                 }
             }))
+            .into_any_element()
     }
 }

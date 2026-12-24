@@ -1,0 +1,259 @@
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use maple_sdk::remote::RemoteDevice;
+use tokio::time::timeout;
+
+use super::{Issue, Session};
+
+/// Account-private discovery metadata. Retain neither routing information
+/// nor pairing windows. A lease says nothing about current reachability.
+pub struct Computer {
+    pub name: String,
+    endpoint: String,
+    expires_at: i64,
+}
+
+impl Computer {
+    /// Extend the suffix until it distinguishes even identically named hosts.
+    pub fn suffix<'a>(&'a self, peers: &[Self]) -> &'a str {
+        let mut start = self.endpoint.len() - 8;
+        while start > 0
+            && peers.iter().any(|other| {
+                other.endpoint != self.endpoint && other.endpoint[start..] == self.endpoint[start..]
+            })
+        {
+            start -= 4;
+        }
+        &self.endpoint[start..]
+    }
+
+    pub fn remaining(&self) -> Duration {
+        let expiry = Duration::from_secs(self.expires_at as u64);
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(Duration::ZERO, |now| expiry.saturating_sub(now))
+    }
+}
+
+fn computers(devices: Vec<RemoteDevice>, now: i64) -> Result<Vec<Computer>, Issue> {
+    if devices.len() > 64 {
+        return Err(Issue::InvalidListing);
+    }
+    let mut list = Vec::new();
+    let mut seen = HashSet::new();
+    for d in devices {
+        if d.channel != "unpackaged" || !d.accepting_connections || d.expires_at <= now {
+            continue;
+        }
+        // This Local client is only for the same-machine qualification.
+        if !d.addresses.relays.is_empty()
+            || d.addresses.direct.iter().any(|s| {
+                !s.parse::<SocketAddr>()
+                    .is_ok_and(|a| a.ip().is_loopback() && a.port() != 0)
+            })
+        {
+            continue;
+        }
+        if d.endpoint.len() != 64
+            || !d.endpoint.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !seen.insert(d.endpoint.clone())
+            || d.addresses.direct.len() > 16
+            || d.name.len() > 128
+            || d.name.trim().is_empty()
+            || d.name.chars().any(|ch| ch.is_control() || matches!(ch,
+                '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        {
+            return Err(Issue::InvalidListing);
+        }
+        list.push(Computer {
+            name: d.name.trim().to_owned(),
+            endpoint: d.endpoint,
+            expires_at: d.expires_at,
+        });
+    }
+    list.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.endpoint.cmp(&b.endpoint))
+    });
+    Ok(list)
+}
+
+fn failure(status: Option<u16>, has_session: bool, verified: bool) -> Issue {
+    match status {
+        _ if !has_session => Issue::Expired,
+        Some(401) => Issue::Expired,
+        Some(403) if !verified => Issue::VerifyEmail,
+        Some(403) => Issue::Plan,
+        Some(429) => Issue::RateLimited,
+        Some(503) => Issue::EligibilityUnavailable,
+        _ => Issue::Unavailable,
+    }
+}
+
+impl Session {
+    pub(super) async fn discover(&mut self) -> Result<Vec<Computer>, Issue> {
+        if self
+            .retry_after
+            .is_some_and(|deadline| Instant::now() < deadline)
+        {
+            return Err(Issue::RateLimited);
+        }
+        let response = timeout(Duration::from_secs(20), self.client.list_remote_devices())
+            .await
+            .map_err(|_| Issue::Unavailable)?;
+        let listing = match response {
+            Ok(listing) => listing,
+            Err(err) => {
+                let issue = failure(
+                    err.api_status(),
+                    self.client
+                        .get_tokens()
+                        .is_ok_and(|tokens| tokens.is_some()),
+                    self.info.verified,
+                );
+                if issue == Issue::RateLimited {
+                    // The SDK exposes the status but drops the headers. Wait
+                    // out the complete Local remote-enrollment rate window.
+                    self.retry_after = Some(Instant::now() + Duration::from_secs(60));
+                }
+                return Err(issue);
+            }
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Issue::Unavailable)?
+            .as_secs() as i64;
+        computers(listing.devices, now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maple_sdk::remote::RemoteAddresses;
+
+    fn mac() -> RemoteDevice {
+        RemoteDevice {
+            name: "Mac".into(),
+            endpoint: "ab".repeat(32),
+            channel: "unpackaged".into(),
+            addresses: RemoteAddresses {
+                direct: vec!["127.0.0.1:1234".into()],
+                relays: vec![],
+            },
+            accepting_connections: true,
+            window: None,
+            expires_at: 101,
+        }
+    }
+
+    #[test]
+    fn only_current_accepting_local_peers_in_our_channel() {
+        let mut public = mac();
+        public.addresses.direct.push("192.0.2.1:9000".into());
+        let mut relay = mac();
+        relay
+            .addresses
+            .relays
+            .push("https://example.invalid".into());
+        let list = computers(
+            vec![
+                RemoteDevice {
+                    channel: "dev".into(),
+                    ..mac()
+                },
+                RemoteDevice {
+                    accepting_connections: false,
+                    ..mac()
+                },
+                RemoteDevice {
+                    expires_at: 100,
+                    ..mac()
+                },
+                public,
+                relay,
+                mac(),
+            ],
+            100,
+        )
+        .unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Mac");
+        assert!(list[0].remaining().is_zero());
+    }
+
+    #[test]
+    fn same_name_and_same_short_suffix_still_have_distinct_identities() {
+        let list = computers(
+            vec![
+                mac(),
+                RemoteDevice {
+                    endpoint: "cd".repeat(28) + "abababab",
+                    ..mac()
+                },
+            ],
+            100,
+        )
+        .unwrap();
+        assert_eq!(list.len(), 2);
+        assert_ne!(list[0].suffix(&list), list[1].suffix(&list));
+        assert!(list.iter().all(|item| item.suffix(&list).len() == 12));
+    }
+
+    #[test]
+    fn reject_unbounded_ambiguous_or_malformed_metadata() {
+        for devices in [
+            vec![mac(); 65],
+            vec![mac(), mac()],
+            vec![RemoteDevice {
+                endpoint: "ab".repeat(31),
+                ..mac()
+            }],
+            vec![RemoteDevice {
+                endpoint: "zz".repeat(32),
+                ..mac()
+            }],
+            vec![RemoteDevice {
+                name: "mac\nname".into(),
+                ..mac()
+            }],
+            vec![RemoteDevice {
+                name: "name\u{202e}".into(),
+                ..mac()
+            }],
+            vec![RemoteDevice {
+                name: "a".repeat(129),
+                ..mac()
+            }],
+            vec![RemoteDevice {
+                name: " ".into(),
+                ..mac()
+            }],
+        ] {
+            assert!(matches!(
+                computers(devices, 100),
+                Err(Issue::InvalidListing)
+            ));
+        }
+    }
+
+    #[test]
+    fn eligibility_is_distinct_from_session_failure() {
+        for (status, session, verified, expected) in [
+            (401, true, true, Issue::Expired),
+            (403, false, true, Issue::Expired),
+            (403, true, false, Issue::VerifyEmail),
+            (403, true, true, Issue::Plan),
+            (429, true, true, Issue::RateLimited),
+            (503, true, true, Issue::EligibilityUnavailable),
+            (502, true, true, Issue::Unavailable),
+        ] {
+            assert_eq!(failure(Some(status), session, verified), expected);
+        }
+    }
+}

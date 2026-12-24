@@ -1,7 +1,13 @@
 //! Single-account foreground client. The UI gets a bounded set of states.
 //! Only the worker thread owns the SDK client and its credentials.
 
-use std::{num::NonZeroU16, time::Duration};
+mod discovery;
+
+pub use discovery::Computer;
+use std::{
+    num::NonZeroU16,
+    time::{Duration, Instant},
+};
 
 use maple_sdk::{ClientApp, OpenSecretClient, Pcr0Environment};
 use tokio::{
@@ -20,6 +26,11 @@ pub enum Issue {
     RateLimited,
     Identity,
     LocalSignOut,
+    Expired,
+    VerifyEmail,
+    Plan,
+    EligibilityUnavailable,
+    InvalidListing,
 }
 
 #[derive(Clone, Copy)]
@@ -71,13 +82,22 @@ impl Credentials {
     }
 }
 
+/// Display data for the authenticated account, never the submitted form.
+#[derive(Clone)]
+pub struct AccountInfo {
+    pub email: Option<String>,
+    pub verified: bool,
+}
+
 pub enum Request {
     SignIn(Credentials),
+    Discover,
     SignOut,
 }
 
 pub enum Reply {
-    SignedIn,
+    SignedIn(AccountInfo),
+    Computers(Result<Vec<Computer>, Issue>),
     SignedOut(Option<Issue>),
 }
 
@@ -103,9 +123,9 @@ impl Account {
                     while let Some((request, mut reply)) = jobs.recv().await {
                         match request {
                             Request::SignIn(credentials) => {
-                                if session.is_some() {
+                                if let Some(current) = &session {
                                     // Switching users requires an explicit sign-out.
-                                    let _ = reply.send(Reply::SignedIn);
+                                    let _ = reply.send(Reply::SignedIn(current.info.clone()));
                                     continue;
                                 }
                                 let result = tokio::select! {
@@ -115,10 +135,11 @@ impl Account {
                                 };
                                 match result {
                                     Ok(current) => {
-                                        if reply.send(Reply::SignedIn).is_ok() {
+                                        if reply.send(Reply::SignedIn(current.info.clone())).is_ok()
+                                        {
                                             session = Some(current);
                                         } else {
-                                            current.sign_out().await;
+                                            revoke(current.client).await;
                                         }
                                     }
                                     Err(issue) => {
@@ -126,9 +147,27 @@ impl Account {
                                     }
                                 }
                             }
+                            Request::Discover => {
+                                let Some(current) = &mut session else {
+                                    let _ = reply.send(Reply::SignedOut(Some(Issue::Expired)));
+                                    continue;
+                                };
+                                let result = tokio::select! {
+                                    biased;
+                                    _ = reply.closed() => continue,
+                                    result = current.discover() => result,
+                                };
+                                if matches!(result, Err(Issue::Expired)) {
+                                    let _ = current.client.clear_tokens().await;
+                                    session = None;
+                                    let _ = reply.send(Reply::SignedOut(Some(Issue::Expired)));
+                                } else {
+                                    let _ = reply.send(Reply::Computers(result));
+                                }
+                            }
                             Request::SignOut => {
                                 let problem = match session.take() {
-                                    Some(current) => current.sign_out().await,
+                                    Some(current) => revoke(current.client).await,
                                     None => None,
                                 };
                                 let _ = reply.send(Reply::SignedOut(problem));
@@ -152,17 +191,17 @@ impl Account {
 
 struct Session {
     client: OpenSecretClient,
+    info: AccountInfo,
+    retry_after: Option<Instant>,
 }
 
-impl Session {
-    async fn sign_out(self) -> Option<Issue> {
-        let revoked = matches!(
-            timeout(Duration::from_secs(5), self.client.logout()).await,
-            Ok(Ok(()))
-        );
-        let _ = self.client.clear_tokens().await;
-        (!revoked).then_some(Issue::LocalSignOut)
-    }
+async fn revoke(client: OpenSecretClient) -> Option<Issue> {
+    let revoked = matches!(
+        timeout(Duration::from_secs(5), client.logout()).await,
+        Ok(Ok(()))
+    );
+    let _ = client.clear_tokens().await;
+    (!revoked).then_some(Issue::LocalSignOut)
 }
 
 fn login_failure(error: maple_sdk::Error) -> Issue {
@@ -189,24 +228,32 @@ async fn sign_in(profile: LocalProfile, mut credentials: Credentials) -> Result<
             .await
             .map_err(login_failure)?
             .id;
-        let actual = client
+        let user = client
             .get_user()
             .await
             .map_err(|_| Issue::Unavailable)?
-            .user
-            .id;
-        verify_account(expected, actual)
+            .user;
+        verify_account(expected, user.id)?;
+        Ok(AccountInfo {
+            email: user.email,
+            verified: user.email_verified,
+        })
     })
     .await
     .unwrap_or(Err(Issue::Unavailable));
-    let session = Session { client };
-    if let Err(issue) = result {
-        if session.client.get_tokens().ok().flatten().is_some() {
-            session.sign_out().await;
+    match result {
+        Ok(info) => Ok(Session {
+            client,
+            info,
+            retry_after: None,
+        }),
+        Err(issue) => {
+            if client.get_tokens().ok().flatten().is_some() {
+                let _ = revoke(client).await;
+            }
+            Err(issue)
         }
-        return Err(issue);
     }
-    Ok(session)
 }
 
 #[cfg(test)]
