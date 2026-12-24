@@ -12,9 +12,10 @@ use objc2_foundation::{NSArray, NSString};
 use objc2_ui_kit::{
     NSObjectUIAccessibility, NSObjectUIAccessibilityContainer, UIAccessibilityElement,
     UIAccessibilityIdentification, UIAccessibilityTraitButton, UIAccessibilityTraitStaticText,
-    UIAction, UIColor, UIControlEvents, UIKeyboardType, UIReturnKeyType,
-    UITextAutocapitalizationType, UITextAutocorrectionType, UITextField, UITextInputTraits,
-    UITextSpellCheckingType, UIView,
+    UIAction, UIColor, UIControlEvents, UIKeyInput, UIKeyboardType, UIReturnKeyType,
+    UITextAutocapitalizationType, UITextAutocorrectionType, UITextField, UITextInput,
+    UITextInputTraits, UITextSmartDashesType, UITextSmartQuotesType, UITextSpellCheckingType,
+    UIView,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -40,6 +41,7 @@ fn with_host<T>(window: &Window, f: impl FnOnce(&UIView) -> T) -> T {
 
 /// This GPUI revision does not expose its button roles to UIKit. Publish
 /// metadata at the painted bounds without adding views that intercept taps.
+#[derive(Clone)]
 pub struct Label(Retained<UIAccessibilityElement>);
 
 impl Label {
@@ -104,33 +106,14 @@ pub struct Form {
 impl Form {
     pub fn new(window: &Window) -> Self {
         let form = with_host(window, |view| Self {
-            account: Field::new(view, "login-identifier", false),
-            password: Field::new(view, "login-password", true),
+            account: Field::new(view, Purpose::Account),
+            password: Field::new(view, Purpose::Password),
             submit: Label::new(view, true),
             providers: std::array::from_fn(|_| Label::new(view, true)),
             switch: Label::new(view, true),
             notice: Label::new(view, false),
         });
-        // Next moves to the password. Done just closes the keyboard.
-        // UIControl retains the action, so keep the captured field weak.
-        for (field, next) in [(&form.account, true), (&form.password, false)] {
-            let password = Weak::new(&*form.password.0);
-            let handler = RcBlock::new(move |_: NonNull<UIAction>| {
-                if let Some(password) = password.load() {
-                    if next {
-                        password.becomeFirstResponder();
-                    } else {
-                        password.resignFirstResponder();
-                    }
-                }
-            });
-            // SAFETY: UIKit copies this correctly typed block before it returns.
-            let action =
-                unsafe { UIAction::actionWithHandler(RcBlock::as_ptr(&handler), field.0.mtm()) };
-            field
-                .0
-                .addAction_forControlEvents(&action, UIControlEvents::EditingDidEndOnExit);
-        }
+        form.account.on_return(Some(&form.password));
         form.show(window, false);
         form
     }
@@ -171,25 +154,92 @@ fn set_accessibility(window: &Window, elements: &[&AnyObject]) {
     });
 }
 
-pub struct Field(Retained<UITextField>);
+#[derive(PartialEq, Eq)]
+enum Purpose {
+    Account,
+    Password,
+    PairingCode,
+    Composer,
+}
+
+/// Keep one field for the lifetime of its screen. UIKit owns the text,
+/// selection and marked input across GPUI repaints.
+pub struct Field(Retained<UITextField>, Purpose);
 
 impl Field {
-    fn new(view: &UIView, id: &'static str, secure: bool) -> Self {
+    pub fn pairing_code(window: &Window) -> Self {
+        with_host(window, |view| Self::new(view, Purpose::PairingCode))
+    }
+
+    pub fn composer(window: &Window) -> Self {
+        with_host(window, |view| Self::new(view, Purpose::Composer))
+    }
+
+    fn new(view: &UIView, purpose: Purpose) -> Self {
         let mtm = view.mtm();
         let field = UITextField::new(mtm);
+        let id = match purpose {
+            Purpose::Account => "login-identifier",
+            Purpose::Password => "login-password",
+            Purpose::PairingCode => "pairing-code",
+            Purpose::Composer => "message-composer",
+        };
         field.setAccessibilityIdentifier(Some(&NSString::from_str(id)));
-        field.setSecureTextEntry(secure);
-        field.setAutocapitalizationType(UITextAutocapitalizationType::None);
+        field.setSecureTextEntry(matches!(purpose, Purpose::Password | Purpose::PairingCode));
+        if purpose == Purpose::PairingCode {
+            field.setKeyboardType(UIKeyboardType::ASCIICapable);
+            field.setAutocapitalizationType(UITextAutocapitalizationType::AllCharacters);
+        } else {
+            field.setAutocapitalizationType(UITextAutocapitalizationType::None);
+        }
+        if matches!(purpose, Purpose::PairingCode | Purpose::Composer) {
+            field.setSmartDashesType(UITextSmartDashesType::No);
+            field.setSmartQuotesType(UITextSmartQuotesType::No);
+        }
         field.setAutocorrectionType(UITextAutocorrectionType::No);
         field.setSpellCheckingType(UITextSpellCheckingType::No);
-        field.setReturnKeyType(if secure {
-            UIReturnKeyType::Done
-        } else {
+        field.setReturnKeyType(if purpose == Purpose::Account {
             UIReturnKeyType::Next
+        } else {
+            UIReturnKeyType::Done
         });
 
         view.addSubview(&field);
-        Self(field)
+        let input = Self(field, purpose);
+        if input.1 != Purpose::Account {
+            input.on_return(None);
+        }
+        input
+    }
+
+    // Next moves to the password. Done dismisses without submitting.
+    fn on_return(&self, next: Option<&Self>) {
+        // UIControl retains the action, so keep the captured field weak.
+        let target = Weak::new(&*next.unwrap_or(self).0);
+        let advance = next.is_some();
+        let handler = RcBlock::new(move |_: NonNull<UIAction>| {
+            if let Some(target) = target.load() {
+                if advance {
+                    target.becomeFirstResponder();
+                } else {
+                    target.resignFirstResponder();
+                }
+            }
+        });
+        // SAFETY: UIKit copies this correctly typed block before it returns.
+        let action =
+            unsafe { UIAction::actionWithHandler(RcBlock::as_ptr(&handler), self.0.mtm()) };
+        self.0
+            .addAction_forControlEvents(&action, UIControlEvents::EditingDidEndOnExit);
+    }
+
+    /// Publish a single-field screen in its visual reading order.
+    pub fn show(&self, window: &Window, before: &[&Label], after: &[&Label]) {
+        let mut elements = Vec::with_capacity(before.len() + 1 + after.len());
+        elements.extend(before.iter().map(|label| &*label.0 as &AnyObject));
+        elements.push(&self.0);
+        elements.extend(after.iter().map(|label| &*label.0 as &AnyObject));
+        set_accessibility(window, &elements);
     }
 
     fn email_keyboard(&self, email: bool) {
@@ -204,12 +254,27 @@ impl Field {
         self.0.resignFirstResponder();
     }
 
-    /// Called only on explicit submit. Never copy field text into GPUI state.
+    /// Explicit button taps commit any marked input before reading the field.
     pub fn take(&self) -> String {
+        if self.0.markedTextRange().is_some() {
+            self.0.unmarkText();
+        }
         self.dismiss();
-        let text = self.0.text().map(|v| v.to_string()).unwrap_or_default();
+        let mut text = self.0.text().map(|v| v.to_string()).unwrap_or_default();
         self.0.setText(None);
+        if self.1 == Purpose::PairingCode {
+            // Pasted codes and hardware keyboards can bypass autocapitalization.
+            // Keep the optional hyphen for the shared pairing parser.
+            text.make_ascii_uppercase();
+        }
         text
+    }
+
+    /// Restore after review or validation, without overwriting newer edits.
+    pub fn restore_draft(&self, text: &str) {
+        if self.1 == Purpose::Composer && !self.0.hasText() {
+            self.0.setText(Some(&NSString::from_str(text)));
+        }
     }
 
     pub fn clear(&self) {
@@ -226,7 +291,11 @@ impl Field {
     ) -> impl IntoElement + use<> {
         let field = self.0.clone();
         let mtm = field.mtm();
-        field.setAccessibilityLabel(Some(&NSString::from_str(label)), mtm);
+        let label = NSString::from_str(label);
+        field.setAccessibilityLabel(Some(&label), mtm);
+        if matches!(self.1, Purpose::Composer | Purpose::PairingCode) {
+            field.setPlaceholder(Some(&label));
+        }
         let component = |shift: u32| f64::from((foreground >> shift) & 0xff) / 255.;
         field.setTextColor(Some(&UIColor::colorWithRed_green_blue_alpha(
             component(16),
@@ -260,6 +329,8 @@ impl Field {
 
 impl Drop for Field {
     fn drop(&mut self) {
+        // The host accessibility array may retain the view through navigation.
+        self.clear();
         self.0.removeFromSuperview();
     }
 }

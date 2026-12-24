@@ -27,6 +27,6 @@ objc2-ui-kit = { version = "0.3", default-features = false, features = [
     "UIAccessibility", "UIAccessibilityConstants", "UIAccessibilityContainer",
     "UIAccessibilityElement", "UIAccessibilityIdentification", "UIColor", "UIControl",
     "UIAction", "UIMenuElement", "block2",
-    "UIResponder", "UITextField", "UITextInputTraits", "UIView", "objc2-core-foundation",
+    "UIResponder", "UITextField", "UITextInput", "UITextInputTraits", "UIView", "objc2-core-foundation",
 ] }
 raw-window-handle = "0.6"

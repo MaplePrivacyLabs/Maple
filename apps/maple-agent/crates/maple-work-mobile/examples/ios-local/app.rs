@@ -1,4 +1,6 @@
 mod connect;
+mod remote;
+use remote::Remote;
 
 use connect::Discovery;
 use gpui::{Context, Render, SharedString, Task, Window, div, prelude::*, rgb};
@@ -16,6 +18,12 @@ pub fn run() {
         option_env!("WORK_SIMULATOR_PROJECT").unwrap_or_default(),
     );
     ios::run(move |window, cx| {
+        cx.observe_window_activation(window, |this: &mut Work, window, cx| {
+            if window.is_window_active() {
+                this.refresh_remote(window, cx);
+            }
+        })
+        .detach();
         let account = profile.and_then(Account::start);
         let mut app = Work {
             messages: Messages::new(include_str!("local.ftl")),
@@ -23,6 +31,7 @@ pub fn run() {
             button: Label::button(window),
             retry: Label::button(window),
             screen: Screen::Stopped,
+            remote: None,
             account: account.ok(),
             task: None,
             expiry: None,
@@ -43,6 +52,7 @@ struct Work {
     button: Label,
     retry: Label,
     screen: Screen,
+    remote: Option<Remote>,
     account: Option<Account>,
     task: Option<Task<()>>,
     expiry: Option<Task<()>>,
@@ -84,7 +94,8 @@ impl Work {
             Request::SignIn(_) if matches!(self.screen, Screen::Login(..)) => {
                 self.screen = Screen::SigningIn
             }
-            Request::Discover => {
+            Request::Remote(_) if self.remote.is_some() => {}
+            Request::Discover if self.remote.is_none() => {
                 let Screen::Connect(view) = &mut self.screen else {
                     return;
                 };
@@ -98,6 +109,7 @@ impl Work {
                     Screen::SigningIn | Screen::Connect(_) | Screen::Restoring | Screen::Blocked(_)
                 ) =>
             {
+                self.remote = None;
                 self.screen = Screen::SigningOut
             }
             _ => return,
@@ -113,7 +125,11 @@ impl Work {
                 if this.generation != generation {
                     return;
                 }
+                if !matches!(result, Ok(Reply::Remote(_))) {
+                    this.remote = None;
+                }
                 match result {
+                    Ok(Reply::Remote(result)) => this.received(result, window, cx),
                     Ok(Reply::Blocked(issue)) => this.screen = Screen::Blocked(issue),
                     Ok(Reply::SignedIn(info)) => {
                         this.screen = Screen::Connect(Box::new(Discovery::new(info, window)))
@@ -127,7 +143,7 @@ impl Work {
                     Ok(Reply::SignedOut(issue)) => {
                         this.screen = Screen::Login(Form::password_only(window), issue);
                     }
-                    Ok(Reply::Remote(_)) | Err(_) => this.screen = Screen::Stopped,
+                    Err(_) => this.screen = Screen::Stopped,
                 }
                 this.update_labels(window);
                 cx.notify();
@@ -137,6 +153,9 @@ impl Work {
     }
 
     fn update_labels(&self, window: &Window) {
+        if self.remote.is_some() {
+            return;
+        }
         match self.screen {
             Screen::Login(..) => {}
             Screen::Connect(ref view) => view.expose(window, &self.notice, &self.button),
@@ -151,11 +170,12 @@ impl Work {
     fn status(&self, issue: Option<Issue>) -> SharedString {
         self.messages.label(match issue {
             None => "ios-local-only",
+            Some(Issue::Remote(issue)) => remote::problem_label(issue),
             Some(Issue::Configuration) => "ios-local-invalid",
             Some(Issue::Required) => "flows-login-empty-credentials",
             Some(Issue::Credentials) => "ios-local-invalid-login",
             Some(Issue::RateLimited) => "ios-local-rate-limit",
-            Some(Issue::Unavailable | Issue::Remote(_)) => "ios-local-unavailable",
+            Some(Issue::Unavailable) => "ios-local-unavailable",
             Some(Issue::Identity) => "ios-local-identity",
             Some(Issue::LocalSignOut) => "ios-local-cleared",
             Some(Issue::Expired) => "ios-local-expired",
@@ -174,6 +194,11 @@ impl Work {
 impl Render for Work {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::new(window.appearance());
+        if let Some(remote) = &self.remote {
+            return self
+                .remote_page(remote, &palette, window, cx)
+                .into_any_element();
+        }
         let style = &palette.card;
         let title = match self.screen {
             Screen::Restoring => self.messages.label("ios-local-restoring"),

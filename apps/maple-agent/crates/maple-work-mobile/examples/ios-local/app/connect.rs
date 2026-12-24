@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use gpui::{Context, Div, FontWeight, SharedString, Window, div, prelude::*, px, rgb, svg};
-use maple_work_mobile::{AccountInfo, Computer, Issue, Request};
+use maple_work_mobile::{AccountInfo, Computer, Issue, Request, remote::PairState};
 use maple_work_ui::ios::{Label, Palette};
 
 use super::{Screen, Work};
@@ -57,14 +57,18 @@ impl Discovery {
 
     fn prune(&mut self, window: &Window) {
         if let Results::Listed(rows) = &mut self.results {
-            rows.retain(|row| !row.remaining().is_zero());
-            self.rows = rows.iter().map(|_| Label::text(window)).collect();
+            rows.retain(|row| row.state != PairState::New || !row.remaining().is_zero());
+            self.rows = rows.iter().map(|_| Label::button(window)).collect();
         }
     }
 
     fn next_expiry(&self) -> Option<Duration> {
         match &self.results {
-            Results::Listed(list) => list.iter().map(Computer::remaining).min(),
+            Results::Listed(list) => list
+                .iter()
+                .map(Computer::remaining)
+                .filter(|d| !d.is_zero())
+                .min(),
             _ => None,
         }
     }
@@ -174,8 +178,29 @@ impl Work {
                 )
             });
         if let Results::Listed(items) = &view.results {
-            for (item, metadata) in items.iter().zip(&view.rows) {
-                block = block.child(computer_row(palette, item, items, metadata));
+            for (n, (item, metadata)) in items.iter().zip(&view.rows).enumerate() {
+                let mut peer = item.clone();
+                if peer.name.is_empty() {
+                    peer.name = label("ios-host-saved").to_string();
+                }
+                let badge = if peer.remaining().is_zero() {
+                    label("ios-host-manage")
+                } else {
+                    label(match item.state {
+                        PairState::New => "ios-host-pair",
+                        PairState::Paired => "ios-host-open",
+                        PairState::Pending => "ios-host-finish",
+                    })
+                };
+                let suffix = item.suffix(items).to_owned();
+                block = block.child(
+                    computer_row(palette, &peer, &suffix, metadata, badge)
+                        .id(("host", n))
+                        .active(|el| el.opacity(0.65))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_host(&peer, suffix.clone(), window, cx)
+                        })),
+                );
             }
         }
         block = block.child(
@@ -300,9 +325,14 @@ fn monitor(size: f32) -> gpui::Svg {
         .size(px(size))
 }
 
-fn computer_row(palette: &Palette, item: &Computer, peers: &[Computer], metadata: &Label) -> Div {
-    let suffix = item.suffix(peers);
-    let id = format!("{} · {suffix}", item.name);
+fn computer_row(
+    palette: &Palette,
+    item: &Computer,
+    suffix: &str,
+    metadata: &Label,
+    badge: SharedString,
+) -> Div {
+    let id = format!("{badge} {} · {suffix}", item.name);
     div()
         .flex()
         .items_center()
@@ -323,6 +353,7 @@ fn computer_row(palette: &Palette, item: &Computer, peers: &[Computer], metadata
                 .flex()
                 .flex_col()
                 .min_w_0()
+                .flex_1()
                 .gap_1()
                 .child(div().text_sm().truncate().child(item.name.clone()))
                 .child(
@@ -331,5 +362,16 @@ fn computer_row(palette: &Palette, item: &Computer, peers: &[Computer], metadata
                         .text_color(rgb(palette.card.muted))
                         .child(suffix.to_owned()),
                 ),
+        )
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0x171717))
+                .bg(rgb(0xff9771))
+                .rounded_full()
+                .px_3()
+                .py_1()
+                .child(gpui::text!(badge)),
         )
 }

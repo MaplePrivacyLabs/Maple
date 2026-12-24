@@ -1,4 +1,4 @@
-//! Local password sign-in, built only for the Apple Silicon simulator.
+//! Local sign-in and loopback remote control for the Apple Silicon simulator.
 #[cfg(all(target_os = "ios", target_env = "sim"))]
 mod app;
 

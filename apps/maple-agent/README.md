@@ -528,7 +528,7 @@ and exposes the GPUI controls to accessibility. Use sample data only.
 notice. There is no account service, browser handoff, credential store or
 agent host in this example.
 
-### Sign in and discover a Mac in Work Local
+### Control a Mac from Work Local on the iPhone Simulator
 
 Use the same iOS shell and a dedicated simulator. Start a **Local** Maple API
 and billing server, and select their test project. The simulator uses the
@@ -567,14 +567,22 @@ target/debug/maple-agent remote enable
 target/debug/maple-agent remote status
 ```
 
-Wait for `enabled` and `ready`, then search on the phone. Check the
-endpoint suffix against the host’s status. The phone displays current
-registrations from the unpackaged channel and excludes non-loopback and
-relay addresses. A registration can outlive a stopped host. The simulator
-does not pair, contact the computer or run tasks. Refresh is manual.
+Wait for `enabled` and `ready`. Open a project in that desktop profile.
+On the Mac, choose **Settings → Remote computers → Show pairing code**.
+On the simulator, choose **Find computers** and match the endpoint suffix
+to the one in the host’s status. Choose **Pair**, enter the eight characters
+and tap **Pair**. Keep the code out of scripts, screenshots and logs.
 
-Sign out in the simulator. Disable access and stop only the disposable
-desktop profile that you started.
+Work Local accepts only unpackaged peers on loopback. A registration can
+outlive a stopped host. Open an existing task on that Mac or use **+** on a
+project and choose a model. To try a handoff, start a task in the desktop
+app, open it on the phone and send a follow-up. See
+[iPhone remote control](docs/iphone-controller.md) for authority, pairing
+lifetime and recovery.
+
+For cleanup, choose **Tasks → Forget computer** and confirm, then sign out
+on the phone. Revoke that device on the Mac under **Remote computers**.
+Disable access and stop only the disposable desktop profile that you started.
 
 ```sh
 target/debug/maple-agent remote disable

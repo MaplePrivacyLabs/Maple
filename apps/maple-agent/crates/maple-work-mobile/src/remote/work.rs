@@ -88,6 +88,23 @@ impl Link {
         Ok(Some(notice))
     }
 
+    /// Listing a computer does not start an agent. A cold desktop daemon
+    /// needs the same bootstrap as its own UI before model or task commands.
+    /// TaskBootstrap takes no client-supplied folder or model overrides.
+    async fn ensure_runtime(&mut self) -> Result<(), Issue> {
+        if !self.runtime_ready {
+            let status = self
+                .client
+                .request(tasks::task_bootstrap(&self.account))
+                .await?;
+            if !status.running {
+                return Err(Problem::Refused.into());
+            }
+            self.runtime_ready = true;
+        }
+        Ok(())
+    }
+
     async fn subscribe(&mut self, task: Option<&str>) -> Result<(), Issue> {
         self.intent = self.intent.checked_add(1).ok_or(Problem::Changed)?;
         self.client
@@ -139,6 +156,7 @@ impl Link {
             .client
             .request(tasks::navigation_bootstrap(&self.account))
             .await?;
+        self.runtime_ready = navigation.runtime_status.running;
         self.questions = navigation.pending_questions.clone();
         let page = match &self.chat {
             Some(chat) => {
@@ -268,6 +286,7 @@ impl Link {
             return Err(Problem::CannotSend.into());
         }
         let model = chat.session.model.as_deref().ok_or(Problem::NoModel)?;
+        self.ensure_runtime().await?;
         let catalog = self
             .client
             .request(tasks::model_catalog_entry(&self.account, model))
@@ -430,6 +449,7 @@ impl Link {
                 self.refresh(store, Some(notice)).await?
             }
             Operation::Models => {
+                self.ensure_runtime().await?;
                 let models = self
                     .client
                     .request(tasks::available_model_ids(&self.account))
@@ -444,6 +464,7 @@ impl Link {
                 }) {
                     return Err(Problem::Changed.into());
                 }
+                self.ensure_runtime().await?;
                 let entry = self
                     .client
                     .request(tasks::model_catalog_entry(&self.account, &model))
