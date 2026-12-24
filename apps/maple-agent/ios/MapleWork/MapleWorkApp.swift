@@ -27,7 +27,7 @@ final class WorkStore {
     }
     core = client
     defer {
-      client.close()
+      client.shutdown()
       core = nil
       state = nil
       rows = []
@@ -58,7 +58,7 @@ final class WorkStore {
         sequence = frame.sequence
       }
     } onCancel: {
-      client.close()
+      client.shutdown()
     }
   }
 

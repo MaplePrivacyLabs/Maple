@@ -135,7 +135,10 @@ impl WorkCore {
         frames::next(self.frames.clone(), after).await
     }
 
-    pub fn close(&self) {
+    /// Stop the session and finish the frame stream. Safe to call again
+    /// during cancellation. Keep this separate from the native wrapper's
+    /// lifetime. UniFFI's Kotlin AutoCloseable already owns close().
+    pub fn shutdown(&self) {
         self.lifecycle.send_replace(Lifecycle::Closed);
     }
 }

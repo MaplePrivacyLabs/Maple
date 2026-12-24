@@ -99,7 +99,7 @@ async fn a_sign_out_accepted_just_before_background_or_close_reaches_the_worker_
         // No yield between the button press and the lifecycle callbacks.
         assert!(client.dispatch(ticket, Intent::SignOut));
         client.foreground(false);
-        client.close();
+        client.shutdown();
         let (command, reply) = jobs.recv().await.unwrap();
         assert!(matches!(command, Request::SignOut));
         assert!(reply.send(Reply::SignedOut(None)).is_ok());
@@ -410,7 +410,10 @@ async fn native_handle_rejects_double_taps_and_closes_the_stream() {
         };
         assert!(core.dispatch(ticket, Intent::Restore));
         assert!(!core.dispatch(ticket, Intent::SignOut));
-        core.close();
+        core.shutdown();
+        core.foreground(true);
+        core.shutdown();
+        assert!(!core.dispatch(ticket, Intent::Restore));
         while let Some(frame) = core.next_frame(sequence).await {
             sequence = frame.sequence;
         }
