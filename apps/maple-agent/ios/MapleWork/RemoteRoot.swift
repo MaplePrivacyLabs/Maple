@@ -64,7 +64,7 @@ struct RemoteRoot: View {
       Button("Cancel", role: .cancel) {}
       Button("Forget computer", role: .destructive) {
         store.send(.forget(endpoint: host.endpoint), from: state)
-      }
+      }.accessibilityIdentifier("confirm-forget")
     } message: { host in
       Text(
         "Remove the pairing and unresolved receipt for \(host.suffix) from this iPhone. Tasks keep running. Revoke this iPhone on the computer to remove its access."
@@ -127,6 +127,7 @@ struct RemoteRoot: View {
                   store.send(.connect(endpoint: peer.endpoint), from: state)
                 }
               }.buttonStyle(.bordered).accessibilityIdentifier("open-computer")
+                .accessibilityHint(Text(verbatim: peer.name + " · " + peer.suffix))
             } else {
               Text("Offline").font(.caption).foregroundStyle(.secondary)
             }
@@ -137,6 +138,7 @@ struct RemoteRoot: View {
                 Image(systemName: "ellipsis.circle")
               }
               .accessibilityLabel("Manage computer")
+              .accessibilityHint(Text(verbatim: peer.name + " · " + peer.suffix))
             }
           }.padding(.vertical, 5)
         }

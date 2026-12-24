@@ -78,6 +78,127 @@ async fn swift_receives_bounded_edits_and_one_full_frame_after_a_gap() {
     assert_eq!(patch.insert[0].text, "First delta delta delta");
 }
 
+#[tokio::test]
+async fn a_sign_out_accepted_just_before_background_or_close_reaches_the_worker_once() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (client, driver, mut jobs) = WorkCore::channels(false);
+        let actor = tokio::spawn(driver.run());
+        let (restore, reply) = jobs.recv().await.unwrap();
+        assert!(matches!(restore, Request::Restore));
+        assert!(reply.send(Reply::Blocked(Issue::Locked)).is_ok());
+        let mut sequence = 0;
+        let ticket = loop {
+            let frame = client.next_frame(sequence).await.unwrap();
+            sequence = frame.sequence;
+            if let Some(state) = frame.state
+                && !state.busy
+            {
+                break state.ticket;
+            }
+        };
+        // No yield between the button press and the lifecycle callbacks.
+        assert!(client.dispatch(ticket, Intent::SignOut));
+        client.foreground(false);
+        client.close();
+        let (command, reply) = jobs.recv().await.unwrap();
+        assert!(matches!(command, Request::SignOut));
+        assert!(reply.send(Reply::SignedOut(None)).is_ok());
+        while let Some((command, reply)) = jobs.recv().await {
+            assert!(matches!(command, Request::Suspend));
+            let _ = reply.send(Reply::SignedOut(None));
+        }
+        actor.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn a_backgrounded_screen_cannot_enqueue_actions_on_a_fast_resume() {
+    let (client, mut driver, _) = WorkCore::channels(false);
+    driver.model = model(chat());
+    driver.publish(false);
+    let ticket = driver.model.ticket;
+    client.foreground(false);
+    assert!(!client.dispatch(ticket, Intent::Projects));
+    client.foreground(true);
+    assert!(!client.dispatch(ticket, Intent::Projects));
+    assert!(driver.commands.try_recv().is_err());
+}
+
+#[test]
+fn a_mislinked_client_cannot_start_the_other_deployment() {
+    assert!(Deployment::DevRelay.profile("local").is_none());
+    assert!(Deployment::Local.profile("dev-relay").is_none());
+    assert!(Deployment::Local.profile("prod").is_none());
+    assert!(
+        Deployment::DevRelay
+            .profile("dev-relay")
+            .unwrap()
+            .is_dev_relay()
+    );
+}
+
+#[tokio::test]
+async fn a_stop_is_one_notice_but_other_errors_survive_even_with_matching_prose() {
+    let m = model(chat());
+    let mut cancelled = m.rows()[0].clone();
+    cancelled.item_type = "error".into();
+    cancelled.text = Some("Maple request cancelled".into());
+    cancelled.label = Some(json!({"kind":"error-agent","name":"cancelled"}));
+    let mut stop = cancelled.clone();
+    stop.item_type = "system".into();
+    stop.label = Some(json!({"kind":"stopped"}));
+    stop.text = Some("Stopped by user".into());
+    stop.live.as_mut().unwrap().occurrence = 2;
+    let (tx, rx) = watch::channel(None);
+    Publication::publish(&tx, Some(m.state(false)), std::slice::from_ref(&cancelled));
+    let first = frames::next(rx.clone(), 0).await.unwrap();
+    assert_eq!(first.rows.unwrap().insert[0].kind, RowKind::Cancelled);
+    Publication::publish(&tx, None, &[cancelled.clone(), stop.clone()]);
+    let edit = frames::next(rx.clone(), first.sequence)
+        .await
+        .unwrap()
+        .rows
+        .unwrap();
+    assert_eq!(
+        (edit.remove, edit.insert.len(), edit.insert[0].kind),
+        (1, 1, RowKind::Stopped)
+    );
+    cancelled.label = None;
+    Publication::publish(&tx, None, &[cancelled, stop]);
+    let full = frames::next(rx, 0).await.unwrap().rows.unwrap();
+    assert_eq!(full.insert.len(), 2);
+    assert_eq!(full.insert[0].kind, RowKind::Error);
+}
+
+#[test]
+fn a_late_acknowledgement_only_clears_the_submitted_draft() {
+    for next in [None, Some("next thought")] {
+        let (client, mut driver, _) = WorkCore::channels(false);
+        driver.model = model(chat());
+        let editor = driver.model.editor;
+        let send = driver.model.accept(Intent::Submit {
+            text: "message".into(),
+            delivery: Delivery::Send,
+        });
+        assert!(send.is_some());
+        driver.publish(true);
+        if let Some(text) = next {
+            client.edit_draft(editor, text.into());
+        }
+        let mut snapshot = chat();
+        snapshot.notice = Some(Notice::Sent);
+        driver.received(
+            Reply::Remote(Ok(Box::new(Update::Viewed(snapshot)))),
+            false,
+            true,
+        );
+        assert_eq!(driver.model.text.as_str(), next.unwrap_or_default());
+        assert_eq!(driver.model.editor == editor, next.is_some());
+    }
+}
+
 #[test]
 fn replacement_run_cannot_receive_a_steer_queue_or_stop() {
     let mut s = chat();

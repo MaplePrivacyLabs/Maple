@@ -12,6 +12,26 @@ pub enum RowKind {
     Assistant,
     Thinking,
     Tool,
+    Notice,
+    Error,
+    Stopped,
+    Cancelled,
+}
+
+impl RowKind {
+    fn identify(item: &TimelineItem) -> Self {
+        let label = |key: &str| item.label.as_ref()?.get(key)?.as_str();
+        match item.item_type.as_str() {
+            "message" if item.role.as_deref() == Some("user") => Self::User,
+            "message" => Self::Assistant,
+            "thinking" => Self::Thinking,
+            "tool" => Self::Tool,
+            "system" if label("kind") == Some("stopped") => Self::Stopped,
+            "error" if label("name") == Some("cancelled") => Self::Cancelled,
+            "error" => Self::Error,
+            _ => Self::Notice,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
@@ -34,12 +54,7 @@ impl TranscriptRow {
         } else {
             format!("legacy:{index}:{}", item.id)
         };
-        let kind = match item.item_type.as_str() {
-            "message" if item.role.as_deref() == Some("user") => RowKind::User,
-            "message" => RowKind::Assistant,
-            "thinking" => RowKind::Thinking,
-            _ => RowKind::Tool,
-        };
+        let kind = RowKind::identify(item);
         Self {
             id,
             kind,
@@ -99,6 +114,13 @@ impl Publication {
         let rows: Vec<_> = items
             .iter()
             .enumerate()
+            // The Mac can report both the provider cancellation and the
+            // user's stop. Collapse only an adjacent, explicitly labeled
+            // pair. Keep standalone cancellations and every other error.
+            .filter(|(i, item)| {
+                RowKind::identify(item) != RowKind::Cancelled
+                    || items.get(i + 1).map(RowKind::identify) != Some(RowKind::Stopped)
+            })
             .map(|(i, item)| TranscriptRow::from_item(i, item))
             .collect();
         let last = tx.borrow().clone();

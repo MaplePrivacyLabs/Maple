@@ -11,9 +11,17 @@ final class WorkStore {
   private(set) var stopped = false
   @ObservationIgnored private var core: WorkCore?
 
+  private func startClient() -> WorkCore? {
+    switch Bundle.main.bundleIdentifier {
+    case "cloud.opensecret.maple.agent.native-local-simulator": startWork(expected: .local)
+    case "cloud.opensecret.maple.agent.native-dev-relay-simulator": startWork(expected: .devRelay)
+    default: nil
+    }
+  }
+
   func run() async {
     guard core == nil else { return }
-    guard let client = startWork() else {
+    guard let client = startClient() else {
       stopped = true
       return
     }
@@ -29,10 +37,6 @@ final class WorkStore {
       var sequence: UInt64 = 0
       while !Task.isCancelled, let frame = await client.nextFrame(after: sequence) {
         if let next = frame.state {
-          let lane = next.devRelay ? "dev-relay" : "local"
-          guard
-            Bundle.main.bundleIdentifier == "cloud.opensecret.maple.agent.native-\(lane)-simulator"
-          else { return }
           state = next
         }
         if let edit = frame.rows {

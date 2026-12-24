@@ -48,20 +48,32 @@ pub struct WorkCore {
     frames: Receiver,
 }
 
-/// Only the selected build may choose the deployment. There is no production
-/// route, arbitrary URL or configuration over the native bridge.
-#[uniffi::export]
-pub fn start_work() -> Option<Arc<WorkCore>> {
-    let profile = match option_env!("WORK_SIMULATOR_PROFILE")? {
-        "local" => Profile::local(
-            option_env!("WORK_SIMULATOR_API")?,
-            option_env!("WORK_SIMULATOR_PROJECT")?,
-        ),
-        "dev-relay" => Profile::dev_relay(),
-        _ => return None,
+#[derive(uniffi::Enum)]
+pub enum Deployment {
+    Local,
+    DevRelay,
+}
+
+impl Deployment {
+    fn profile(&self, compiled: &str) -> Option<Profile> {
+        match (self, compiled) {
+            (Self::Local, "local") => Profile::local(
+                option_env!("WORK_SIMULATOR_API")?,
+                option_env!("WORK_SIMULATOR_PROJECT")?,
+            )
+            .ok(),
+            (Self::DevRelay, "dev-relay") => Profile::dev_relay().ok(),
+            _ => None,
+        }
     }
-    .ok()?;
-    WorkCore::start(profile)
+}
+
+/// A stale archive or a misconfigured app must fail before the worker can
+/// touch the Keychain or restore a session. The client can assert its build
+/// identity but cannot supply a server, relay or project.
+#[uniffi::export]
+pub fn start_work(expected: Deployment) -> Option<Arc<WorkCore>> {
+    WorkCore::start(expected.profile(option_env!("WORK_SIMULATOR_PROFILE")?)?)
 }
 
 #[uniffi::export]
@@ -69,7 +81,11 @@ impl WorkCore {
     /// Backpressure and double taps are synchronous refusals. The actor
     /// validates again against the current host, run, queue and request.
     pub fn dispatch(&self, ticket: u64, intent: Intent) -> bool {
-        if ticket == 0
+        // Changing the lifecycle and accepting an action are ordered. If
+        // suspension wins, nothing can be queued against the old screen.
+        let activity = self.lifecycle.borrow();
+        if *activity != Lifecycle::Active
+            || ticket == 0
             || self
                 .active_ticket
                 .compare_exchange(ticket, 0, Ordering::AcqRel, Ordering::Acquire)
@@ -107,6 +123,9 @@ impl WorkCore {
             if *current == Lifecycle::Closed || *current == next {
                 return false;
             }
+            if next == Lifecycle::Background {
+                self.active_ticket.store(0, Ordering::Release);
+            }
             *current = next;
             true
         });
@@ -122,7 +141,7 @@ impl WorkCore {
 }
 
 impl WorkCore {
-    fn start(profile: Profile) -> Option<Arc<Self>> {
+    fn channels(dev_relay: bool) -> (Self, Driver, mpsc::Receiver<crate::Job>) {
         let (commands, incoming) = mpsc::channel(1);
         let (lifecycle, activity) = watch::channel(Lifecycle::Active);
         let edits = Arc::new(Mutex::new(None));
@@ -131,13 +150,25 @@ impl WorkCore {
         let (sender, jobs) = mpsc::channel(2);
         let driver = Driver {
             account: Account(sender),
-            model: Model::new(profile.is_dev_relay()),
+            model: Model::new(dev_relay),
             commands: incoming,
             ticket: active_ticket.clone(),
             lifecycle: activity,
             drafts: edits.clone(),
             out,
         };
+        let client = Self {
+            commands,
+            active_ticket,
+            edits,
+            lifecycle,
+            frames,
+        };
+        (client, driver, jobs)
+    }
+
+    fn start(profile: Profile) -> Option<Arc<Self>> {
+        let (client, driver, jobs) = Self::channels(profile.is_dev_relay());
         std::thread::Builder::new()
             .name("work-mobile".into())
             .spawn(move || {
@@ -153,13 +184,7 @@ impl WorkCore {
                 });
             })
             .ok()?;
-        Some(Arc::new(Self {
-            commands,
-            active_ticket,
-            edits,
-            lifecycle,
-            frames,
-        }))
+        Some(Arc::new(client))
     }
 }
 
@@ -174,10 +199,19 @@ struct Driver {
 }
 
 impl Driver {
-    fn capture(&mut self) {
-        if let Some((editor, text)) = self.drafts.lock().ok().and_then(|mut slot| slot.take()) {
-            self.model.edit(editor, text);
-        }
+    /// A late keyboard edit belongs to the next draft. The reply can only
+    /// consume the text that was actually sent.
+    fn capture(&mut self) -> bool {
+        self.drafts
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .is_some_and(|(editor, text)| self.model.edit(editor, text))
+    }
+
+    fn received(&mut self, reply: Reply, refresh: bool, sending: bool) -> Option<Request> {
+        let edited = self.capture();
+        self.model.received(reply, refresh, sending && !edited)
     }
 
     fn publish(&mut self, busy: bool) {
@@ -188,8 +222,20 @@ impl Driver {
     }
 
     async fn suspend(&mut self) -> Option<Request> {
+        // The lifecycle branch wins select! even if dispatch already
+        // accepted a sign-out. Finish that specific job on its own account.
+        // All other queued commands expire with this screen.
+        let sign_out = match self.commands.try_recv() {
+            Ok((ticket, Intent::SignOut)) if ticket == self.model.ticket => {
+                self.model.accept(Intent::SignOut)
+            }
+            _ => None,
+        };
         self.model.suspend();
         self.publish(true);
+        if let Some(request) = sign_out {
+            let _ = self.account.request(request).await;
+        }
         let _ = self.account.request(Request::Suspend).await;
         loop {
             let activity = *self.lifecycle.borrow_and_update();
@@ -218,8 +264,8 @@ impl Driver {
                     biased;
                     status = self.lifecycle.changed(), if !signing_out => {
                         if status.is_err() { return; }
-                        self.capture();
-                        if sending { self.model.text = Zeroizing::default(); }
+                        let edited = self.capture();
+                        if sending && !edited { self.model.text = Zeroizing::default(); }
                         // Drop the waiter before scheduling Suspend on this same worker.
                         None
                     }
@@ -232,8 +278,7 @@ impl Driver {
                     }
                     continue;
                 };
-                self.capture();
-                job = self.model.received(
+                job = self.received(
                     reply.unwrap_or(Reply::Blocked(Issue::Unavailable)),
                     refresh,
                     sending,

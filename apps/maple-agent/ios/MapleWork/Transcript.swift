@@ -11,7 +11,9 @@ struct Transcript: View {
   var body: some View {
     ScrollViewReader { proxy in
       ScrollView {
-        LazyVStack(alignment: .leading, spacing: 18) {
+        // The host pages the timeline. Measure one page exactly. Estimating
+        // a long reply's height can open a task on a blank viewport.
+        VStack(alignment: .leading, spacing: 18) {
           Color.clear.frame(height: 1).id(Anchor.top)
           if chat.history == nil && chat.earlier {
             Button("Earlier messages") { store.send(.earlier, from: state) }
@@ -24,12 +26,22 @@ struct Transcript: View {
             TranscriptLine(row: row)
           }
           Color.clear.frame(height: 1).id(Anchor.end)
-            .onAppear { following = true }.onDisappear { following = false }
         }
         .padding(.horizontal, 17).padding(.bottom, 12)
       }
       .scrollDismissesKeyboard(.interactively)
-      .defaultScrollAnchor(.bottom)
+      .defaultScrollAnchor(chat.history == nil ? .bottom : .top, for: .initialOffset)
+      .defaultScrollAnchor(following && chat.history == nil ? .bottom : nil, for: .sizeChanges)
+      .defaultScrollAnchor(.bottom, for: .alignment)
+      .onScrollPhaseChange { _, phase, context in
+        // Only user scrolling turns off follow mode. A growing response,
+        // the keyboard or a larger font can also move the last row.
+        if phase == .interacting {
+          following = false
+        } else if phase == .idle {
+          following = context.geometry.contentSize.height - context.geometry.visibleRect.maxY < 42
+        }
+      }
       .onChange(of: store.rowVersion) { _, _ in
         if chat.history != nil {
           proxy.scrollTo(Anchor.top, anchor: .top)
@@ -76,6 +88,23 @@ private struct TranscriptLine: View {
         Text(verbatim: row.text).textSelection(.enabled).lineSpacing(3)
       case .thinking:
         Label("Thinking", systemImage: "brain").font(.subheadline).foregroundStyle(.secondary)
+      case .stopped:
+        Label("Stopped by user", systemImage: "stop.circle")
+          .font(.subheadline).foregroundStyle(.secondary)
+      case .cancelled:
+        Label("Request cancelled", systemImage: "xmark.circle")
+          .font(.subheadline).foregroundStyle(.secondary)
+      case .notice, .error:
+        Label {
+          VStack(alignment: .leading, spacing: 5) {
+            if let title = row.title { Text(verbatim: title).fontWeight(.medium) }
+            if !row.text.isEmpty { Text(verbatim: row.text).textSelection(.enabled) }
+          }
+        } icon: {
+          Image(systemName: row.kind == .error ? "exclamationmark.triangle" : "info.circle")
+            .foregroundStyle(row.kind == .error ? Color.red : Color.secondary)
+        }
+        .font(.subheadline)
       case .tool:
         VStack(alignment: .leading, spacing: 6) {
           HStack {

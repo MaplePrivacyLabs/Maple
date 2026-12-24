@@ -19,7 +19,10 @@ struct ComputerView: View {
           StatusMessage(state: state)
         } actions: {
           if state.retrying { ProgressView("Reconnecting…") }
-          if peer.pairing != .new {
+          if case .remote(.revoked) = state.issue {
+            Button("Forget computer", role: .destructive) { forget = peer }
+              .accessibilityIdentifier("forget-revoked")
+          } else if peer.pairing != .new {
             Button("Try again") { store.send(.reconnect, from: state) }.buttonStyle(
               .borderedProminent)
           }

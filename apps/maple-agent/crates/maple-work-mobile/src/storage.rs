@@ -328,6 +328,7 @@ mod tests {
             profile: store.profile,
             storage: Some(store),
             session: None,
+            clear_pending: false,
         };
         *item.failure.lock().unwrap() = Some(Issue::Locked);
         assert!(matches!(
@@ -335,6 +336,13 @@ mod tests {
             Reply::Blocked(Issue::ClearFailed)
         ));
         *item.failure.lock().unwrap() = None;
+        // Returning to the foreground after unlocking the device cannot
+        // restore the account that we just tried to remove.
+        let (mut sender, _receiver) = tokio::sync::oneshot::channel();
+        assert!(matches!(
+            worker.handle(crate::Request::Restore, &mut sender).await,
+            Reply::Blocked(Issue::ClearFailed)
+        ));
         // No valid session for server logout. Local deletion is still required.
         item.update(b"invalid").unwrap();
         assert!(matches!(
@@ -342,6 +350,7 @@ mod tests {
             Reply::SignedOut(Some(Issue::LocalSignOut))
         ));
         assert!(item.read().unwrap().is_none());
+        assert!(!worker.clear_pending);
     }
 
     #[tokio::test]

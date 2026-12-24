@@ -172,9 +172,12 @@ impl Model {
         };
     }
 
-    pub fn edit(&mut self, editor: u64, text: Zeroizing<String>) {
-        if self.editor == editor && self.stage == Stage::Conversation {
+    pub fn edit(&mut self, editor: u64, text: Zeroizing<String>) -> bool {
+        if self.editor == editor && self.stage == Stage::Conversation && self.text != text {
             self.text = text;
+            true
+        } else {
+            false
         }
     }
 

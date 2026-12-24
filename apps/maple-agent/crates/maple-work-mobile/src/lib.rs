@@ -56,7 +56,7 @@ pub struct Profile {
     project: Uuid,
 }
 
-/// Each example selects exactly one profile. Neither discovery metadata
+/// Each build selects exactly one profile. Neither discovery metadata
 /// nor a runtime environment variable can change an account's deployment.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Route {
@@ -205,6 +205,7 @@ impl Account {
             profile,
             storage: None,
             session: None,
+            clear_pending: false,
         };
         while let Some((request, mut reply)) = jobs.recv().await {
             if matches!(request, Request::Suspend) {
@@ -252,6 +253,9 @@ struct Worker {
     profile: Profile,
     storage: Option<Storage>,
     session: Option<Session>,
+    // An unlock or foreground callback must never turn a failed deletion
+    // into an automatic login. Only a successful sign-out clears this.
+    clear_pending: bool,
 }
 
 impl Worker {
@@ -265,6 +269,9 @@ impl Worker {
     }
 
     async fn handle(&mut self, request: Request, reply: &mut oneshot::Sender<Reply>) -> Reply {
+        if self.clear_pending {
+            return Reply::Blocked(Issue::ClearFailed);
+        }
         let storage = match self.storage() {
             Ok(storage) => storage,
             Err(issue) => return Reply::Blocked(issue),
@@ -346,6 +353,7 @@ impl Worker {
     }
 
     async fn sign_out(&mut self, reason: Option<Issue>) -> Reply {
+        self.clear_pending = true;
         let Ok(storage) = self.storage() else {
             return Reply::Blocked(Issue::ClearFailed);
         };
@@ -366,7 +374,10 @@ impl Worker {
         };
         match deleted {
             Err(error) => Reply::Blocked(error),
-            Ok(()) => Reply::SignedOut(reason.or(warning)),
+            Ok(()) => {
+                self.clear_pending = false;
+                Reply::SignedOut(reason.or(warning))
+            }
         }
     }
 }
