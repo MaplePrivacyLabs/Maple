@@ -86,6 +86,9 @@ impl Work {
             (Pane::Details(info), Some(state)) => view.details(state, info.as_deref()),
             (Pane::Review(review), Some(state)) => view.review(state, review),
             (Pane::Queue, Some(state)) => view.queue(state),
+            (Pane::History { page, rows, list }, Some(state)) => {
+                view.history(state, page, rows, list)
+            }
             _ => view.host(),
         };
         view.expose();

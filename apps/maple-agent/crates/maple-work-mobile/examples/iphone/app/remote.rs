@@ -10,8 +10,8 @@ use gpui::{Context, ListAlignment, ListState, Task, Window, px};
 use maple_work_mobile::{
     Computer, Issue, Request,
     remote::{
-        Action, Details, Drafts, LinkId, Notice, Operation, Page, PairState, Problem, Snapshot,
-        Update,
+        Action, Details, Drafts, History, HistoryRequest, LinkId, Notice, Operation, Page,
+        PairState, Problem, Snapshot, Update,
     },
     tasks::{Event, PermissionMode},
 };
@@ -38,6 +38,11 @@ enum Pane {
     ConfirmFull,
     Review(Review),
     Queue,
+    History {
+        page: Box<History>,
+        list: ListState,
+        rows: Rc<Vec<live::Row>>,
+    },
     Details(Option<Box<Details>>),
     Models {
         target: ModelTarget,
@@ -218,6 +223,7 @@ impl Remote {
                 Pane::Review(review) => {
                     !matches!(state.question(), Some(Event::Question {request_id,questions,..}) if &review.request==request_id && review.selections.len() == questions.len())
                 }
+                Pane::History { page, .. } => !page.is_current(&state),
                 Pane::Details(Some(info)) => !self.snapshot.as_ref().is_some_and(|previous| {
                     info.is_current(previous, &state, self.next_model.as_deref())
                 }),
@@ -357,6 +363,21 @@ impl Work {
                 remote.listen(id, feed, window, cx);
             }
             Ok(Update::Viewed(state)) => remote.install(state, wait, window),
+            Ok(Update::History(page)) => {
+                if remote.snapshot.as_ref().is_some_and(|s| page.is_current(s)) {
+                    let rows = Rc::new(
+                        page.items
+                            .iter()
+                            .map(|item| live::Row::new(item, window))
+                            .collect(),
+                    );
+                    let list = ListState::new(page.items.len(), ListAlignment::Bottom, px(350.));
+                    remote.set_pane(Pane::History { page, rows, list }, window);
+                } else {
+                    remote.issue = Some(Problem::Changed.into());
+                    remote.dirty = true;
+                }
+            }
             Ok(Update::Details(info)) => {
                 if let Pane::Details(pending) = &mut remote.pane
                     && remote.snapshot.as_ref().and_then(Snapshot::task) == Some(info.task.as_str())

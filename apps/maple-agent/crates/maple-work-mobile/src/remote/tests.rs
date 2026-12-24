@@ -64,6 +64,54 @@ fn model_preview_is_distinct_from_an_effort_change_on_the_host() {
     assert!(!info.is_current(&before, &after, None));
 }
 
+#[test]
+fn reading_older_messages_preserves_the_live_conversation() {
+    let mut view = detail();
+    let Page::Chat(chat) = &mut view.page else {
+        unreachable!()
+    };
+    Arc::make_mut(chat).before = Some("one".into());
+    let id = view.task().unwrap().to_owned();
+    let page = |sequence: i64, next: Option<&str>| -> tasks::HistoryPage {
+        serde_json::from_value(json!({
+            "rowsEpoch": 1, "next": next,
+            "rows": [{"rowsEpoch":1,"rowSeq":sequence,"updateSeq":sequence,"item":{
+                "id":"turn","itemType":"message","role":"user","merge":"replace",
+                "text":"Earlier", "createdMs":1
+            }}]
+        }))
+        .unwrap()
+    };
+    let first = HistoryRequest::first(&view).unwrap();
+    assert_eq!(view.fold([token(&id, " reply", 3)]), Paint::Timeline);
+    let past = first.finish(page(4, Some("two"))).unwrap();
+    assert!(past.is_current(&view));
+    assert_eq!(past.items[0].persisted.as_ref().unwrap().task_id, id);
+    assert!(past.newer().is_none());
+    let more = past.older().unwrap();
+    assert_eq!(more.cursor, "two");
+    assert!(more.clone().finish(page(3, Some("one"))).is_err());
+    let oldest = more.finish(page(3, None)).unwrap();
+    assert!(oldest.older().is_none());
+    assert_eq!(oldest.newer().unwrap().cursor, "one");
+    assert_eq!(
+        view.chat().unwrap().timeline[0].text.as_deref(),
+        Some("First reply")
+    );
+    assert_eq!(view.chat().unwrap().before.as_deref(), Some("one"));
+    let Page::Chat(chat) = &mut view.page else {
+        unreachable!()
+    };
+    Arc::make_mut(chat).rows_epoch += 1;
+    assert!(!past.is_current(&view));
+    let Page::Chat(chat) = &mut view.page else {
+        unreachable!()
+    };
+    Arc::make_mut(chat).rows_epoch = 1;
+    Arc::make_mut(chat).store_incarnation = Some("replacement".into());
+    assert!(!past.is_current(&view));
+}
+
 fn token(task: &str, text: &str, revision: u64) -> Change {
     let item: TimelineItem = serde_json::from_value(json!({
         "id":"turn","itemType":"message","role":"assistant","merge":"append","text":text,

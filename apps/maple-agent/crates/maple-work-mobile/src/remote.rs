@@ -2,10 +2,12 @@
 //! its Keychain records. Selecting a computer replaces the visible connection,
 //! never its siblings' grants, task identities, or uncertain send receipts.
 mod display;
+mod history;
 #[cfg(test)]
 mod tests;
 mod work;
 pub use display::{Drafts, Paint};
+pub use history::{History, HistoryRequest};
 
 use std::{
     future::ready,
@@ -97,7 +99,7 @@ pub enum Operation {
     Refresh,
     Projects,
     Open(String),
-    Older,
+    History(HistoryRequest),
     NextProjects,
     MoreTasks(String, tasks::Section),
     Cancel {
@@ -178,6 +180,7 @@ pub enum Update {
     Viewed(Snapshot),
     Models(Vec<String>),
     Details(Box<Details>),
+    History(Box<History>),
     Left,
     Forgotten,
 }

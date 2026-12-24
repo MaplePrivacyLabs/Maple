@@ -17,7 +17,7 @@ pub(super) struct Row {
 }
 
 impl Row {
-    fn new(item: &TimelineItem, window: &Window) -> Self {
+    pub(super) fn new(item: &TimelineItem, window: &Window) -> Self {
         Self {
             label: Label::text(window),
             text: item.text.clone().unwrap_or_default().into(),

@@ -32,6 +32,10 @@ the phone app does not stop a run.
   send in this conversation. Leaving the task or losing contact with the
   computer clears that preview. A queued message or a steer stays on the
   current model.
+- **Earlier messages** opens one page at a time. Use **Older** and **Newer**
+  to browse. **Back to task** returns to the live conversation and your
+  draft. The phone keeps the live subscription separate from the history
+  page and drops that page if the host replaces the history or store.
 - A paired iPhone has the same authority as a paired desktop. **Auto**,
   **Read only** and **Full access** configure the agent for that task.
   They apply on the Mac and to the same task on every client. Full access

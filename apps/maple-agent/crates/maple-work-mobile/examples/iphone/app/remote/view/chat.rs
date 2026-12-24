@@ -2,6 +2,11 @@ use super::*;
 use maple_work_mobile::tasks::{TaskDetail, TimelineItem};
 use std::sync::Arc;
 
+enum Transcript {
+    Live(Arc<TaskDetail>),
+    Earlier(Arc<[TimelineItem]>),
+}
+
 impl View<'_, '_> {
     pub(super) fn chat(&self, state: &Snapshot, detail: &Arc<TaskDetail>) -> Div {
         let p = self.palette;
@@ -88,7 +93,12 @@ impl View<'_, '_> {
         }
         header = header.child(labels);
         let mut page = self.page().child(bar).child(header);
-        if detail.before.is_some() {
+        if detail.before.is_some()
+            && detail
+                .store_incarnation
+                .as_ref()
+                .is_some_and(|id| !id.is_empty())
+        {
             page = page.child(
                 div()
                     .flex()
@@ -111,7 +121,11 @@ impl View<'_, '_> {
                     .child(self.hint("ios-task-empty")),
             );
         } else {
-            page = page.child(self.timeline(detail));
+            page = page.child(self.timeline(
+                Transcript::Live(detail.clone()),
+                &self.remote.rows,
+                &self.remote.list,
+            ));
         }
         let mut footer = div()
             .flex()
@@ -288,8 +302,52 @@ impl View<'_, '_> {
             .child(self.scroll("remote-queue").child(body))
     }
 
-    fn timeline(&self, detail: &Arc<TaskDetail>) -> Stateful<Div> {
-        let detail = detail.clone();
+    pub(super) fn history(
+        &self,
+        state: &Snapshot,
+        page: &History,
+        rows: &Rc<Vec<live::Row>>,
+        list: &ListState,
+    ) -> Div {
+        let mut bar = self.bar().child(self.back("ios-task-live", Press::Back));
+        if state.question().is_some() {
+            bar = bar.child(self.hint("ios-task-waiting"));
+        } else if state.run().is_some() {
+            bar = bar.child(self.hint("ios-task-running"));
+        }
+        let mut body = self.page().child(bar).child(
+            div()
+                .flex()
+                .flex_col()
+                .px_4()
+                .py_2()
+                .gap_1()
+                .child(
+                    self.text(self.label("ios-task-earlier"))
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(self.host_name()),
+        );
+        if let Some(alert) = self.alert() {
+            body = body.child(alert);
+        }
+        let mut controls = self.bar();
+        if page.has_older() {
+            controls = controls.child(self.button("ios-task-older", Press::Older, false));
+        }
+        if page.has_newer() {
+            controls = controls.child(self.button("ios-task-newer", Press::Newer, false));
+        }
+        body.child(self.timeline(Transcript::Earlier(page.items.clone()), rows, list))
+            .child(controls)
+    }
+
+    fn timeline(
+        &self,
+        source: Transcript,
+        rows: &Rc<Vec<live::Row>>,
+        list: &ListState,
+    ) -> Stateful<Div> {
         let p = self.palette;
         let styles = RowStyle {
             user: p.pill,
@@ -300,12 +358,16 @@ impl View<'_, '_> {
             tool: self.label("ios-task-tool"),
             shortened: self.label("ios-task-shortened"),
         };
-        let rows = self.remote.rows.clone();
+        let rows = rows.clone();
         self.labels
             .borrow_mut()
             .extend(rows.iter().map(|row| row.label.clone()));
-        let list = gpui::list(self.remote.list.clone(), move |ix, _, _| {
-            let (Some(item), Some(row)) = (detail.timeline.get(ix), rows.get(ix)) else {
+        let list = gpui::list(list.clone(), move |ix, _, _| {
+            let items = match &source {
+                Transcript::Live(detail) => detail.timeline.as_slice(),
+                Transcript::Earlier(items) => items.as_ref(),
+            };
+            let (Some(item), Some(row)) = (items.get(ix), rows.get(ix)) else {
                 return div().into_any_element();
             };
             styles

@@ -233,30 +233,6 @@ impl Link {
         self.show(store, notice).await
     }
 
-    async fn older(&mut self) -> Result<(), Issue> {
-        let chat = self.chat.as_mut().ok_or(Problem::Changed)?;
-        let cursor = chat.before.as_deref().ok_or(Problem::Changed)?;
-        let history = self
-            .client
-            .request(tasks::history_before(
-                &self.account,
-                &chat.session.id,
-                cursor,
-            ))
-            .await?;
-        if history.rows_epoch != chat.rows_epoch {
-            return Err(Problem::Changed.into());
-        }
-        let chat = Arc::make_mut(chat);
-        let earlier = history
-            .rows
-            .into_iter()
-            .map(|r| r.into_item(&chat.session.id));
-        chat.timeline.splice(0..0, earlier);
-        chat.before = history.next;
-        Ok(())
-    }
-
     async fn more(&mut self, root: String, section: tasks::Section) -> Result<(), Issue> {
         let group = self
             .groups
@@ -404,9 +380,20 @@ impl Link {
             Operation::Refresh => self.refresh(store, None).await?,
             Operation::Projects => self.overview(store, None).await?,
             Operation::Open(task) => self.open(store, task, None).await?,
-            Operation::Older => {
-                self.older().await?;
-                self.show(store, None).await?
+            Operation::History(request) => {
+                let chat = self.active(&request.task)?;
+                if !request.matches(&chat) {
+                    return Err(Problem::Changed.into());
+                }
+                let page = self
+                    .client
+                    .request(tasks::history_before(
+                        &self.account,
+                        &request.task,
+                        &request.cursor,
+                    ))
+                    .await?;
+                return Ok(Update::History(Box::new(request.finish(page)?)));
             }
             Operation::NextProjects => {
                 let groups = self.groups.as_mut().ok_or(Problem::Changed)?;

@@ -17,6 +17,7 @@ pub(super) enum Press {
     More(String, Section),
     Open(String),
     Older,
+    Newer,
     Send,
     Steer(String),
     Queue,
@@ -109,7 +110,17 @@ impl Work {
             Press::More(root, section) => op = Some(Operation::MoreTasks(root, section)),
             Press::Next => op = Some(Operation::NextProjects),
             Press::Resolve => op = Some(Operation::Resolve),
-            Press::Older => op = Some(Operation::Older),
+            Press::Older | Press::Newer => {
+                let request = match (&remote.pane, press) {
+                    (Pane::Work, Press::Older) => {
+                        remote.snapshot.as_ref().and_then(HistoryRequest::first)
+                    }
+                    (Pane::History { page, .. }, Press::Older) => page.older(),
+                    (Pane::History { page, .. }, Press::Newer) => page.newer(),
+                    _ => None,
+                };
+                op = request.map(Operation::History);
+            }
             command => {
                 let Some(state) = &remote.snapshot else {
                     return;
