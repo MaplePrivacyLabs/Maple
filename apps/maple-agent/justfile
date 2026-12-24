@@ -199,7 +199,13 @@ bump-patch:
     assert count == 1, f"failed to update [workspace.package].version from {current}"
     toml_path.write_text(new_toml)
 
-    members = {tomllib.loads((Path(m) / "Cargo.toml").read_text())["package"]["name"] for m in data["workspace"]["members"]}
+    members = {
+        pkg["name"]
+        for m in data["workspace"]["members"]
+        for pkg in (tomllib.loads((Path(m) / "Cargo.toml").read_text())["package"],)
+        if pkg.get("version") == {"workspace": True}
+    }
+    assert members, "no workspace-versioned members found"
     lock_path = Path("Cargo.lock")
     lines = lock_path.read_text().splitlines(keepends=True)
     updated = set()
