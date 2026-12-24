@@ -83,6 +83,7 @@ impl Work {
             (Pane::Modes | Pane::ConfirmFull, Some(state)) => view.modes(state),
             (Pane::Models { root, models }, _) => view.models(root, models),
             (Pane::Review(review), Some(state)) => view.review(state, review),
+            (Pane::Queue, Some(state)) => view.queue(state),
             _ => view.host(),
         };
         view.expose();

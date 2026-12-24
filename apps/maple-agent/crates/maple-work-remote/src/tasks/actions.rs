@@ -18,6 +18,7 @@ pub enum TaskError {
     UnsupportedCommand,
     InvalidQuestion,
     InvalidDecision,
+    InvalidTarget,
 }
 
 impl std::fmt::Display for TaskError {
@@ -29,6 +30,7 @@ impl std::fmt::Display for TaskError {
             Self::EmptyMessage => "Enter a message.",
             Self::UnsupportedCommand => "Open this task on desktop to run a slash command.",
             Self::InvalidQuestion => "Refresh this task to check the question.",
+            Self::InvalidTarget => "Refresh this task to check the current run and queue.",
             Self::InvalidDecision => "Review this action on the execution computer.",
         })
     }
@@ -74,6 +76,45 @@ fn version<'a>(peer: &PeerInfo, task: &'a TaskDetail) -> Result<(&'a str, u64), 
         .ok_or(TaskError::MissingSettings)
 }
 
+/// Intent is fixed at the tap. Steering never targets an unspecified run.
+/// A queued steering operation moves the host's existing message by ID
+/// without replacing its text, even if somebody has since edited it.
+#[derive(Clone, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum MessageAction {
+    Send,
+    Enqueue,
+    Steer { run_id: String },
+    SteerQueued { run_id: String, queue_id: String },
+}
+
+fn queued(detail: &TaskDetail, id: &str) -> bool {
+    !id.is_empty()
+        && detail
+            .queue
+            .items
+            .iter()
+            .any(|item| item.session_id == detail.session.id && item.queue_id == id)
+}
+
+pub fn cancel_queued_message(
+    account: &str,
+    detail: &TaskDetail,
+    queue_id: &str,
+) -> Result<Request<QueueSnapshot>, TaskError> {
+    if !queued(detail, queue_id) {
+        return Err(TaskError::InvalidTarget);
+    }
+    Ok(request(
+        Method::CancelQueuedMessage,
+        json!([account, detail.session.id, queue_id]),
+    ))
+}
+
 /// Capture the original operation ID and confirmed settings *before* dispatch.
 /// The caller owns the protected journal, same-grant checks and pending state.
 /// A busy host can queue an ordinary send. Do not infer delivery from admission.
@@ -85,6 +126,26 @@ pub fn send_message(
     text: &str,
     catalog: Option<&CatalogEntry>,
 ) -> Result<Request<SendDecision>, TaskError> {
+    send_with_action(
+        account,
+        peer,
+        detail,
+        send_id,
+        text,
+        catalog,
+        &MessageAction::Send,
+    )
+}
+
+pub fn send_with_action(
+    account: &str,
+    peer: &PeerInfo,
+    detail: &TaskDetail,
+    send_id: Uuid,
+    text: &str,
+    catalog: Option<&CatalogEntry>,
+    action: &MessageAction,
+) -> Result<Request<SendDecision>, TaskError> {
     let (incarnation, revision) = version(peer, detail)?;
     let model = detail
         .session
@@ -92,9 +153,20 @@ pub fn send_message(
         .as_deref()
         .filter(|m| !m.trim().is_empty())
         .ok_or(TaskError::MissingModel)?;
-    let Some(first) = text.split_whitespace().next() else {
-        return Err(TaskError::EmptyMessage);
+    let (steer, queue_id) = match action {
+        MessageAction::Send | MessageAction::Enqueue => (false, None),
+        MessageAction::Steer { run_id } if !run_id.is_empty() => (true, None),
+        MessageAction::SteerQueued { run_id, queue_id }
+            if !run_id.is_empty() && text.is_empty() && queued(detail, queue_id) =>
+        {
+            (true, Some(queue_id))
+        }
+        _ => return Err(TaskError::InvalidTarget),
     };
+    let first = text.split_whitespace().next().unwrap_or_default();
+    if first.is_empty() && queue_id.is_none() {
+        return Err(TaskError::EmptyMessage);
+    }
     // This controller has no command palette or project skill resolver. In
     // particular, /btw is private to a side conversation on desktop. Preserve
     // the draft instead of leaking it into the task as an ordinary message.
@@ -110,7 +182,7 @@ pub fn send_message(
             "sessionId": detail.session.id, "text": text, "model": model,
             "contextLimit": catalog.and_then(|entry| entry.context_window),
             "visionCapable": catalog.and_then(|entry| entry.vision).unwrap_or(false),
-            "steer": false, "queueId": null, "attachments": [], "action": {"kind": "send"},
+            "steer": steer, "queueId": queue_id, "attachments": [], "action": action,
             "expectedSettings": {
                 "incarnation": incarnation, "revision": revision,
                 "permissionMode": detail.session.permission_mode

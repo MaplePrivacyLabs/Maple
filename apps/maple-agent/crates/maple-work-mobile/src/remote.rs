@@ -117,6 +117,11 @@ pub enum Operation {
     Send {
         task: String,
         text: String,
+        action: tasks::MessageAction,
+    },
+    RemoveQueued {
+        task: String,
+        id: String,
     },
     Mode {
         task: String,
@@ -134,6 +139,8 @@ pub enum Operation {
 pub enum Notice {
     Sent,
     Queued,
+    Steered,
+    Removed,
     Changed,
     Pending,
     NotSent,

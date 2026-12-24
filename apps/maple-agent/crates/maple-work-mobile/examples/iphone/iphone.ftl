@@ -96,3 +96,12 @@ ios-dev-label = Dev relay
 ios-dev-only = Dev relay · Use the Dev test account only
 ios-dev-unavailable = Couldn’t reach the Dev service. Try again.
 ios-config-invalid = Work couldn’t load the simulator profile. Check your build settings.
+
+ios-task-steer = Steer
+ios-task-enqueue = Queue
+ios-task-queue = Queued messages
+ios-task-queue-empty = No messages waiting
+ios-task-queued-files = Includes attachments
+ios-task-remove = Remove
+ios-task-removed = Removed from queue
+ios-task-steered = Sent to current turn

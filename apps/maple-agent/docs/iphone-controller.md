@@ -34,6 +34,12 @@ the phone app does not stop a run.
   before deciding. A path alone does not describe the contents of a write.
   If you need more detail, inspect the action on the Mac. Ordinary questions
   use their own options and answer field.
+- While the Mac is working, **Queue** schedules a follow-up and **Steer**
+  asks the current run to use the message at its next opportunity. Under
+  **Queued messages**, remove a waiting message or steer it into this run.
+  If the run stops first, an unconsumed message can return to the queue.
+  Update both clients and the Mac host together. Older v7 hosts can ignore
+  the run ID that protects a steer from reaching a replacement run.
 - Send a follow-up or use **Stop** on the active run. If delivery is
   uncertain, use **Check delivery** to look up the original send ID.
   The controller never retries a mutation on reconnect. Check the task on

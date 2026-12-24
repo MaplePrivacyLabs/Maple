@@ -126,36 +126,29 @@ impl View<'_, '_> {
             };
             footer = footer.child(self.button(key, Press::Review(request_id.clone()), true));
         } else if state.can_send {
-            if !detail.queue.items.is_empty() {
-                footer = footer.child(
-                    self.text(format!(
-                        "{}  ·  {}",
-                        self.label("ios-task-queued"),
-                        detail.queue.items.len()
-                    ))
-                    .text_xs(),
+            let field = self.field("ios-task-message");
+            let mut controls = div().flex().items_center().gap_2().child(field);
+            if let Some(run) = state.run() {
+                controls = controls
+                    .child(self.button("ios-task-steer", Press::Steer(run.into()), false))
+                    .child(self.button("ios-task-enqueue", Press::Send, true));
+            } else {
+                controls = controls.child(
+                    self.action(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(rgb(ACCENT))
+                            .text_color(rgb(INK))
+                            .child(icon!("arrow-up", 21.).text_color(rgb(INK))),
+                        self.label("chat-send"),
+                        Press::Send,
+                    ),
                 );
             }
-            let send = self.action(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(rgb(ACCENT))
-                    .text_color(rgb(INK))
-                    .child(icon!("arrow-up", 21.).text_color(rgb(INK))),
-                self.label("chat-send"),
-                Press::Send,
-            );
-            footer = footer.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(self.field("ios-task-message"))
-                    .child(send),
-            );
+            footer = footer.child(controls);
         } else {
             footer = footer.child(self.hint("ios-host-incompatible"));
         }
@@ -182,6 +175,26 @@ impl View<'_, '_> {
                 ),
             );
         }
+        if !detail.queue.items.is_empty() {
+            let queue: SharedString = format!(
+                "{} · {}",
+                self.label("ios-task-queued"),
+                detail.queue.items.len()
+            )
+            .into();
+            tools = tools.child(
+                self.action(
+                    div()
+                        .flex()
+                        .items_center()
+                        .text_sm()
+                        .text_color(rgb(ACCENT))
+                        .child(gpui::text!(queue.clone())),
+                    queue,
+                    Press::Queue,
+                ),
+            );
+        }
         if let Some(run) = state.run() {
             tools = tools.child(self.button("chat-stop", Press::Stop(run.into()), false));
         } else if let Some(notice) = state.notice
@@ -195,6 +208,67 @@ impl View<'_, '_> {
             );
         }
         page.child(footer.child(tools))
+    }
+
+    pub(super) fn queue(&self, state: &Snapshot) -> Div {
+        let bar = self
+            .bar()
+            .child(self.back("settings-back", Press::Back))
+            .child(self.refresh());
+        let mut body = self
+            .stack()
+            .child(self.heading("ios-task-queue"))
+            .child(self.host_name());
+        if let Some(alert) = self.alert() {
+            body = body.child(alert);
+        }
+        if let Some(detail) = state.chat() {
+            let revision = detail.queue.revision;
+            if detail.queue.items.is_empty() {
+                body = body.child(self.hint("ios-task-queue-empty"));
+            }
+            for item in &detail.queue.items {
+                if item.session_id != detail.session.id {
+                    continue;
+                }
+                let id = &item.queue_id;
+                let mut card = self.card().child(self.text(item.text.clone()));
+                if detail.queue_previews.contains(id) {
+                    card = card.child(self.hint("ios-task-shortened"));
+                }
+                if !item.attachments.is_empty() {
+                    card = card.child(self.hint("ios-task-queued-files"));
+                }
+                if state.can_send && !state.unresolved {
+                    let mut row = div().flex().items_center().gap_2();
+                    if let Some(run) = state.run()
+                        && state.question().is_none()
+                    {
+                        row = row.child(self.button(
+                            "ios-task-steer",
+                            Press::SteerQueued {
+                                id: id.clone(),
+                                run: run.into(),
+                                revision,
+                            },
+                            true,
+                        ));
+                    }
+                    card = card.child(row.child(self.button(
+                        "ios-task-remove",
+                        Press::RemoveQueued {
+                            id: id.clone(),
+                            revision,
+                        },
+                        false,
+                    )));
+                }
+                body = body.child(card);
+            }
+        }
+        self.page()
+            .child(bar)
+            .child(self.scroll("remote-queue").child(body))
     }
 
     fn timeline(&self, detail: &Arc<TaskDetail>) -> Stateful<Div> {
@@ -339,6 +413,8 @@ fn notice_label(notice: Notice) -> &'static str {
     match notice {
         Notice::Sent => "ios-task-sent",
         Notice::Queued => "ios-task-queued",
+        Notice::Steered => "ios-task-steered",
+        Notice::Removed => "ios-task-removed",
         Notice::Changed => "ios-task-changed",
         Notice::NotSent => "ios-task-unsent",
         Notice::Interrupted => "ios-task-interrupted",

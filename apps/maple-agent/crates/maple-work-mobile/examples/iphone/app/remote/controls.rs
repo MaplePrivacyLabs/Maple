@@ -1,5 +1,5 @@
 use super::*;
-use maple_work_mobile::tasks::{PermissionDecision, Section};
+use maple_work_mobile::tasks::{MessageAction, PermissionDecision, Section};
 
 #[derive(Clone)]
 pub(super) enum Press {
@@ -18,6 +18,17 @@ pub(super) enum Press {
     Open(String),
     Older,
     Send,
+    Steer(String),
+    Queue,
+    SteerQueued {
+        id: String,
+        run: String,
+        revision: u64,
+    },
+    RemoveQueued {
+        id: String,
+        revision: u64,
+    },
     Resolve,
     Stop(String),
     Modes,
@@ -103,11 +114,58 @@ impl Work {
                     return;
                 };
                 match command {
-                    Press::Send
+                    Press::Queue => remote.set_pane(Pane::Queue, window),
+                    Press::RemoveQueued { ref id, revision }
+                    | Press::SteerQueued {
+                        ref id, revision, ..
+                    } if matches!(remote.pane, Pane::Queue)
+                        && state.can_send
+                        && !state.unresolved =>
+                    {
+                        let Some(chat) = state.chat() else { return };
+                        if chat.queue.revision != revision
+                            || !chat
+                                .queue
+                                .items
+                                .iter()
+                                .any(|m| m.session_id == task && &m.queue_id == id)
+                        {
+                            remote.issue = Some(Problem::Changed.into());
+                            cx.notify();
+                            return;
+                        }
+                        if let Press::SteerQueued { run, .. } = command {
+                            if state.run() != Some(&run) || state.question().is_some() {
+                                return;
+                            }
+                            op = Some(Operation::Send {
+                                task,
+                                text: String::new(),
+                                action: MessageAction::SteerQueued {
+                                    run_id: run,
+                                    queue_id: id.clone(),
+                                },
+                            });
+                        } else {
+                            op = Some(Operation::RemoveQueued {
+                                task,
+                                id: id.clone(),
+                            });
+                        }
+                    }
+                    Press::Send | Press::Steer(_)
                         if matches!(remote.pane, Pane::Work)
                             && state.question().is_none()
                             && !state.unresolved =>
                     {
+                        let action = match command {
+                            Press::Steer(run) if state.run() == Some(&run) => {
+                                MessageAction::Steer { run_id: run }
+                            }
+                            Press::Steer(_) => return,
+                            _ if state.run().is_some() => MessageAction::Enqueue,
+                            _ => MessageAction::Send,
+                        };
                         let Some(field) = remote.field.as_ref() else {
                             return;
                         };
@@ -115,7 +173,7 @@ impl Work {
                         if text.trim().is_empty() {
                             return;
                         }
-                        op = Some(Operation::Send { task, text })
+                        op = Some(Operation::Send { task, text, action })
                     }
                     Press::Stop(run) if state.run() == Some(&run) => {
                         op = Some(Operation::Cancel { task, run })

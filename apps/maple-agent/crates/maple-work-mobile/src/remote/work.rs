@@ -22,6 +22,10 @@ fn decision_notice(decision: SendDecision) -> Notice {
             disposition: SendDisposition::Queued | SendDisposition::UpdatedQueued,
             ..
         } => Notice::Queued,
+        SendDecision::Admitted {
+            disposition: SendDisposition::Steered,
+            ..
+        } => Notice::Steered,
         SendDecision::Admitted { .. } => Notice::Sent,
         SendDecision::Rejected { .. } => Notice::Changed,
     }
@@ -289,6 +293,7 @@ impl Link {
         store: &mut ControllerStore,
         task: String,
         text: String,
+        action: tasks::MessageAction,
     ) -> Result<Notice, Issue> {
         let chat = self.active(&task)?;
         if store.uncertain(&self.host).is_some() {
@@ -308,13 +313,14 @@ impl Link {
             .request(tasks::model_catalog_entry(&self.account, model))
             .await?;
         let id = Uuid::new_v4();
-        let send = tasks::send_message(
+        let send = tasks::send_with_action(
             &self.account,
             self.peer()?,
             &chat,
             id,
             &text,
             catalog.as_ref(),
+            &action,
         )
         .map_err(task_error)?;
         self.check(store)?;
@@ -373,8 +379,30 @@ impl Link {
                 self.more(root, section).await?;
                 self.show(store, None).await?
             }
-            Operation::Send { task, text } => {
-                let notice = self.send(store, task, text).await?;
+            Operation::Send { task, text, action } => {
+                let notice = self.send(store, task, text, action).await?;
+                // After dispatch a failed read cannot authorize restoring and
+                // sending the message again. Drop this link and read afresh.
+                self.refresh(store, Some(notice))
+                    .await
+                    .map_err(|err| match err {
+                        Issue::Remote(Problem::Refused | Problem::Changed) => {
+                            Issue::Remote(Problem::Offline)
+                        }
+                        other => other,
+                    })?
+            }
+            Operation::RemoveQueued { task, id } => {
+                let chat = self.active(&task)?;
+                let command =
+                    tasks::cancel_queued_message(&self.account, &chat, &id).map_err(task_error)?;
+                let updated = self.client.request(command).await?;
+                let removed = !updated.items.iter().any(|item| item.queue_id == id);
+                let notice = if removed {
+                    Notice::Removed
+                } else {
+                    Notice::Changed
+                };
                 self.refresh(store, Some(notice)).await?
             }
             Operation::Resolve => {

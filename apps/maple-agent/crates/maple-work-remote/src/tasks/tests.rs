@@ -446,3 +446,60 @@ fn only_an_explicit_choice_can_populate_the_approval_slot() {
         ])
     );
 }
+
+#[test]
+fn queue_and_steering_share_the_guarded_send_protocol() {
+    let mut task = detail();
+    task.queue = serde_json::from_value(json!({"revision":1,"items":[
+        {"queueId":"q","messageId":"m","sessionId":TASK,"createdMs":11,"text":"latest","attachments":[]}
+    ]})).unwrap();
+    let peer = peer();
+    let run_id = "r".to_string();
+    let steer = MessageAction::Steer {
+        run_id: run_id.clone(),
+    };
+    let queued = MessageAction::SteerQueued {
+        run_id,
+        queue_id: "q".into(),
+    };
+    let check = |action: &MessageAction, text: &str| {
+        send_with_action(ACCOUNT, &peer, &task, id(), text, None, action)
+    };
+    for (action, body, intent) in [
+        (&MessageAction::Enqueue, "later", json!({"kind":"enqueue"})),
+        (&steer, "now", json!({"kind":"steer","runId":"r"})),
+        (
+            &queued,
+            "",
+            json!({"kind":"steerQueued","runId":"r","queueId":"q"}),
+        ),
+    ] {
+        let call = check(action, body).unwrap();
+        assert_eq!(call.send_id, Some(id().to_string()));
+        let params = &call.params[1];
+        assert_eq!(params["action"], intent);
+        assert_eq!(params["steer"], intent["runId"].is_string());
+        assert_eq!(params["queueId"], intent["queueId"]);
+        assert_eq!(params["text"], body);
+        assert_eq!(params["expectedSettings"]["incarnation"], "store");
+        assert_eq!(params["expectedSettings"]["permissionMode"], "fullAccess");
+    }
+    assert!(check(&queued, "stale text").is_err());
+    assert!(
+        check(
+            &MessageAction::Steer {
+                run_id: String::new()
+            },
+            "bad"
+        )
+        .is_err()
+    );
+    assert!(check(&MessageAction::Enqueue, " ").is_err());
+    assert_eq!(
+        cancel_queued_message(ACCOUNT, &task, "q").unwrap().params,
+        json!([ACCOUNT, TASK, "q"])
+    );
+    task.queue.items[0].session_id = "different".into();
+    assert!(send_with_action(ACCOUNT, &peer, &task, id(), "", None, &queued).is_err());
+    assert!(cancel_queued_message(ACCOUNT, &task, "q").is_err());
+}

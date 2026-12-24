@@ -36,6 +36,7 @@ enum Pane {
     Modes,
     ConfirmFull,
     Review(Review),
+    Queue,
     Models { root: String, models: Vec<String> },
 }
 
@@ -285,7 +286,7 @@ impl Work {
         remote.busy = match op {
             Operation::Refresh => Wait::Refresh,
             Operation::Send { ref text, .. } => {
-                remote.sending = Some(text.clone());
+                remote.sending = (!text.is_empty()).then(|| text.clone());
                 Wait::Sending
             }
             _ => Wait::Command,
