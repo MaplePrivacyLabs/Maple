@@ -1,6 +1,9 @@
 //! Single-account foreground client. The UI gets a bounded set of states.
 //! Only the worker thread owns the SDK client and its credentials.
 
+uniffi::setup_scaffolding!();
+
+pub mod application;
 mod discovery;
 pub mod remote;
 pub use maple_work_remote::{
@@ -26,7 +29,7 @@ use tokio::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum Issue {
     Configuration,
     Required,
@@ -167,11 +170,13 @@ impl Credentials {
 /// Display data for the authenticated account, never the submitted form.
 #[derive(Clone)]
 pub struct AccountInfo {
+    id: Uuid,
     pub email: Option<String>,
     pub verified: bool,
 }
 
 pub enum Request {
+    Suspend,
     Restore,
     SignIn(Credentials),
     Discover,
@@ -196,7 +201,7 @@ pub struct Account(mpsc::Sender<Job>);
 
 impl Account {
     pub fn start(profile: Profile) -> Result<Self, Issue> {
-        let (sender, mut jobs) = mpsc::channel::<Job>(2);
+        let (sender, jobs) = mpsc::channel::<Job>(2);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -205,31 +210,44 @@ impl Account {
             .name("work-account".into())
             .spawn(move || {
                 runtime.block_on(async move {
-                    let mut worker = Worker {
-                        profile,
-                        storage: None,
-                        session: None,
-                    };
-                    while let Some((request, mut reply)) = jobs.recv().await {
-                        if matches!(request, Request::SignOut) {
-                            let _ = reply.send(worker.sign_out(None).await);
-                            continue;
-                        }
-                        if reply.is_closed() {
-                            continue;
-                        }
-                        let fresh =
-                            matches!(request, Request::SignIn(_)) && worker.session.is_none();
-                        let result = worker.handle(request, &mut reply).await;
-                        if matches!(reply.send(result), Err(Reply::SignedIn(_))) && fresh {
-                            // Cancellation won the race after the Keychain write.
-                            worker.sign_out(None).await;
-                        }
-                    }
+                    Self::run(profile, jobs).await;
                 })
             })
             .map_err(|_| Issue::Unavailable)?;
         Ok(Self(sender))
+    }
+
+    async fn run(profile: Profile, mut jobs: mpsc::Receiver<Job>) {
+        let mut worker = Worker {
+            profile,
+            storage: None,
+            session: None,
+        };
+        while let Some((request, mut reply)) = jobs.recv().await {
+            if matches!(request, Request::Suspend) {
+                // Close the subscription and old rotation writer. A resume
+                // must recheck the Keychain and the verified account.
+                if let Some(session) = worker.session.take() {
+                    session.rotation.close();
+                    let _ = session.client.clear_on_tokens_updated();
+                }
+                let _ = reply.send(Reply::SignedOut(None));
+                continue;
+            }
+            if matches!(request, Request::SignOut) {
+                let _ = reply.send(worker.sign_out(None).await);
+                continue;
+            }
+            if reply.is_closed() {
+                continue;
+            }
+            let fresh = matches!(request, Request::SignIn(_)) && worker.session.is_none();
+            let result = worker.handle(request, &mut reply).await;
+            if matches!(reply.send(result), Err(Reply::SignedIn(_))) && fresh {
+                // Cancellation won the race after the Keychain write.
+                worker.sign_out(None).await;
+            }
+        }
     }
 
     pub fn request(
@@ -487,6 +505,7 @@ async fn verify(client: &OpenSecretClient, expected: Uuid) -> Result<AccountInfo
         .user;
     verify_account(expected, user.id)?;
     Ok(AccountInfo {
+        id: expected,
         email: user.email,
         verified: user.email_verified,
     })

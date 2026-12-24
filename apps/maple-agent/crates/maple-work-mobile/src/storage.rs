@@ -357,6 +357,7 @@ mod tests {
             client,
             rotation,
             info: AccountInfo {
+                id: Uuid::from_u128(1),
                 email: None,
                 verified: true,
             },

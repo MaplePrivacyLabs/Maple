@@ -1,0 +1,443 @@
+//! Stateful application decisions live here. The native shell owns focus,
+//! sheet presentation and scrolling, never remote addressing or recovery.
+use std::time::Duration;
+
+use tokio::time::Instant;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use super::view::*;
+use crate::{
+    AccountInfo, Computer, Feed, Issue, Reply, Request,
+    remote::{
+        Action, Details, Drafts, History, LinkId, Notice, Operation, Page, PairState, Problem,
+        Snapshot, Update,
+    },
+    tasks::TimelineItem,
+};
+
+pub(super) enum PanelState {
+    Choosing(Option<String>),
+    Models(Option<String>, Vec<String>),
+    Details(Box<Details>),
+}
+
+pub(super) struct Model {
+    pub stage: Stage,
+    pub ticket: u64,
+    pub dev_relay: bool,
+    pub account: Option<AccountInfo>,
+    pub peers: Vec<Computer>,
+    pub selected: Option<Peer>,
+    pub link: Option<LinkId>,
+    pub feed: Option<Feed>,
+    pub snapshot: Option<Snapshot>,
+    pub issue: Option<Issue>,
+    pub panel: Option<PanelState>,
+    pub history: Option<Box<History>>,
+    pub next_model: Option<String>,
+    pub retry_at: Option<Instant>,
+    pub attempts: u8,
+    pub reopen: Option<String>,
+    pub editor: u64,
+    pub text: Zeroizing<String>,
+    pub drafts: Drafts,
+    pub signed_in_as: Option<Uuid>,
+}
+
+impl Model {
+    pub fn new(dev_relay: bool) -> Self {
+        Self {
+            stage: Stage::Restoring,
+            ticket: 0,
+            dev_relay,
+            account: None,
+            peers: vec![],
+            selected: None,
+            link: None,
+            feed: None,
+            snapshot: None,
+            issue: None,
+            panel: None,
+            history: None,
+            next_model: None,
+            retry_at: None,
+            attempts: 0,
+            reopen: None,
+            editor: 1,
+            text: Zeroizing::default(),
+            drafts: Drafts::default(),
+            signed_in_as: None,
+        }
+    }
+
+    pub fn state(&self, busy: bool) -> WorkState {
+        let snapshot = self.snapshot.as_ref();
+        let page = snapshot.and_then(|state| match &state.page {
+            Page::Projects(groups) => Some((state, groups)),
+            _ => None,
+        });
+        let chat = snapshot.and_then(|state| {
+            let detail = state.chat()?;
+            let can_edit = state.can_send && !state.unresolved && self.history.is_none();
+            let can_send = can_edit && state.question().is_none();
+            Some(Chat {
+                id: detail.session.id.clone(),
+                title: detail.session.title.clone(),
+                model: detail.session.model.clone(),
+                next_model: self.next_model.clone(),
+                run: state.run().map(String::from),
+                mode: detail.session.permission_mode.into(),
+                settings_revision: detail
+                    .session
+                    .config_revision
+                    .filter(|_| can_edit && detail.store_incarnation.is_some()),
+                can_send,
+                can_choose_model: can_send && state.run().is_none(),
+                earlier: detail.before.is_some(),
+                history: self.history.as_ref().map(|h| HistoryPosition {
+                    older: h.has_older(),
+                    newer: h.has_newer(),
+                }),
+                queue_revision: detail.queue.revision,
+                queued: detail
+                    .queue
+                    .items
+                    .iter()
+                    .filter(|item| item.session_id == detail.session.id)
+                    .map(|item| WaitingMessage {
+                        id: item.queue_id.clone(),
+                        text: item.text.clone(),
+                        attachments: !item.attachments.is_empty(),
+                    })
+                    .collect(),
+                review: Review::current(state),
+                editor: self.editor,
+                draft: self.text.to_string(),
+            })
+        });
+        WorkState {
+            ticket: self.ticket,
+            stage: self.stage,
+            dev_relay: self.dev_relay,
+            busy,
+            account: self.account.as_ref().map(User::from),
+            computers: self
+                .peers
+                .iter()
+                .map(|p| Peer::new(p, &self.peers))
+                .collect(),
+            selected: self.selected.clone().filter(|_| self.account.is_some()),
+            retrying: self.retry_at.is_some(),
+            projects: page
+                .map(|(state, p)| p.groups.iter().map(|g| Project::new(g, state)).collect())
+                .unwrap_or_default(),
+            more_projects: page.is_some_and(|(_, p)| p.next_cursor.is_some()),
+            chat,
+            panel: self.panel.as_ref().and_then(|panel| match panel {
+                PanelState::Choosing(_) => None,
+                PanelState::Models(project, choices) => Some(Panel::Models {
+                    project: project.clone(),
+                    choices: choices.clone(),
+                }),
+                PanelState::Details(details) => Some(Panel::Details {
+                    info: Inspection::from(details.as_ref()),
+                }),
+            }),
+            issue: self.issue,
+            notice: snapshot.and_then(|s| s.notice),
+            unresolved: snapshot.is_some_and(|s| s.unresolved),
+        }
+    }
+
+    pub fn rows(&self) -> &[TimelineItem] {
+        if let Some(page) = &self.history {
+            return &page.items;
+        }
+        self.snapshot
+            .as_ref()
+            .and_then(Snapshot::chat)
+            .map(|chat| chat.timeline.as_slice())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_session(&mut self, stage: Stage, issue: Option<Issue>) {
+        // Invalidate every existing action and editor, even on the same account.
+        *self = Self {
+            ticket: self.ticket,
+            editor: self.editor + 1,
+            stage,
+            issue,
+            ..Self::new(self.dev_relay)
+        };
+    }
+
+    pub fn edit(&mut self, editor: u64, text: Zeroizing<String>) {
+        if self.editor == editor && self.stage == Stage::Conversation {
+            self.text = text;
+        }
+    }
+
+    fn save_draft(&mut self) {
+        if let Some((host, view)) = self.selected.as_ref().zip(self.snapshot.as_ref()) {
+            self.drafts
+                .save(&host.endpoint, view, std::mem::take(&mut *self.text));
+        }
+        self.text = Zeroizing::default();
+        self.editor += 1;
+    }
+
+    pub fn detach(&mut self) {
+        self.save_draft();
+        self.link = None;
+        self.feed = None;
+        self.snapshot = None;
+        self.next_model = None;
+        self.panel = None;
+        self.history = None;
+        self.retry_at = None;
+    }
+
+    pub fn suspend(&mut self) {
+        self.detach();
+        self.stage = Stage::Suspended;
+        self.issue = None;
+        self.account = None;
+        self.peers.clear();
+        // Preserve only the target identity for the same verified account.
+        if let Some(host) = &mut self.selected {
+            host.name.clear();
+            host.listed = false;
+        }
+    }
+
+    pub fn lose(&mut self, issue: Issue) {
+        self.detach();
+        self.issue = Some(issue);
+        self.stage = Stage::Disconnected;
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|host| host.pairing == PairState::Paired)
+            && self.attempts < 3
+            && matches!(issue, Issue::Remote(Problem::Offline) | Issue::Unavailable)
+        {
+            self.retry_at = Some(Instant::now() + Duration::from_secs(2 << self.attempts));
+            self.attempts += 1;
+        }
+    }
+
+    pub fn join(&mut self, code: Option<Zeroizing<String>>) -> Option<Request> {
+        let host = self.selected.as_ref()?.endpoint.clone();
+        self.stage = Stage::Connecting;
+        self.issue = None;
+        self.retry_at = None;
+        Some(Request::Remote(Action::Join {
+            host,
+            code,
+            reopen: self.reopen.clone(),
+        }))
+    }
+
+    pub fn on_link(&self, operation: Operation) -> Option<Request> {
+        Some(Request::Remote(Action::On(self.link?, operation)))
+    }
+
+    pub fn install(&mut self, mut state: Snapshot, refresh: bool) {
+        let old = self.snapshot.as_ref();
+        let switched = old.is_none_or(|previous| {
+            previous.task() != state.task()
+                || previous
+                    .chat()
+                    .zip(state.chat())
+                    .is_some_and(|(a, b)| a.store_incarnation != b.store_incarnation)
+        });
+        let model_changed = old
+            .and_then(Snapshot::chat)
+            .zip(state.chat())
+            .is_some_and(|(a, b)| a.session.model != b.session.model);
+        if switched {
+            self.save_draft();
+            if let Some(host) = &self.selected {
+                self.text = self.drafts.take(&host.endpoint, &state).unwrap_or_default();
+            }
+            self.panel = None;
+            self.history = None;
+        } else if let Some(old) = old {
+            if refresh && state.notice.is_none() {
+                state.notice = old.notice;
+            }
+            if old.question().is_some() && state.question().is_none() && refresh {
+                state.notice = Some(Notice::RequestClosed);
+            }
+            if self.history.as_ref().is_some_and(|p| !p.is_current(&state)) {
+                self.history = None;
+                state.notice = Some(Notice::Changed);
+            }
+            let stale = match &self.panel {
+                Some(PanelState::Details(info)) => {
+                    !info.is_current(old, &state, self.next_model.as_deref())
+                }
+                Some(PanelState::Models(None, _)) => {
+                    model_changed
+                        || state.run().is_some()
+                        || state.unresolved
+                        || state.question().is_some()
+                }
+                Some(PanelState::Models(Some(root), _)) => {
+                    !matches!(&state.page, Page::Projects(page) if page.groups.iter().any(|g| g.project.root == *root && !g.project.truncated))
+                }
+                _ => false,
+            };
+            if stale {
+                self.panel = None;
+            }
+        }
+        if switched
+            || model_changed
+            || state.run().is_some()
+            || (!refresh
+                && matches!(
+                    state.notice,
+                    Some(Notice::Sent | Notice::Queued | Notice::Steered)
+                ))
+        {
+            self.next_model = None;
+        }
+        self.reopen = state.task().map(String::from);
+        self.stage = if state.chat().is_some() {
+            Stage::Conversation
+        } else {
+            Stage::Projects
+        };
+        self.snapshot = Some(state);
+    }
+
+    pub fn received(&mut self, reply: Reply, refresh: bool, sending: bool) -> Option<Request> {
+        match reply {
+            Reply::SignedOut(reason) => self.clear_session(Stage::SignedOut, reason),
+            Reply::Blocked(issue) => self.clear_session(Stage::Blocked, Some(issue)),
+            Reply::SignedIn(info) => {
+                if self.signed_in_as != Some(info.id) {
+                    self.clear_session(Stage::Computers, None);
+                }
+                self.signed_in_as = Some(info.id);
+                self.account = Some(info);
+                self.stage = Stage::Computers;
+                return Some(Request::Discover);
+            }
+            Reply::Computers(result) => {
+                self.stage = Stage::Computers;
+                self.peers.clear();
+                match result {
+                    Ok(peers) => {
+                        self.peers = peers;
+                        if let Some(previous) = self.selected.take()
+                            && previous.pairing == PairState::Paired
+                            && let Some(host) = self.peers.iter().find(|p| {
+                                p.endpoint() == previous.endpoint && p.state == PairState::Paired
+                            })
+                        {
+                            self.selected = Some(Peer::new(host, &self.peers));
+                            self.peers.clear();
+                            return self.join(None);
+                        }
+                    }
+                    Err(issue) => self.issue = Some(issue),
+                }
+                self.selected = None;
+                self.reopen = None;
+            }
+            Reply::Remote(Ok(update)) => match *update {
+                Update::Connected { id, feed, state } => {
+                    self.link = Some(id);
+                    self.feed = Some(feed);
+                    self.attempts = 0;
+                    if let Some(host) = &mut self.selected {
+                        host.pairing = PairState::Paired;
+                    }
+                    self.install(state, false);
+                }
+                Update::Viewed(state) => {
+                    if sending
+                        && !matches!(
+                            state.notice,
+                            Some(Notice::Changed | Notice::Refused | Notice::NotSent)
+                        )
+                    {
+                        self.text = Zeroizing::default();
+                        self.editor += 1;
+                    }
+                    self.install(state, refresh);
+                }
+                Update::Models(models) => {
+                    if let Some(PanelState::Choosing(project)) = self.panel.take() {
+                        if models.is_empty() {
+                            self.issue = Some(Problem::NoModel.into());
+                        } else {
+                            self.panel = Some(PanelState::Models(project, models));
+                        }
+                    }
+                }
+                Update::Details(info) => self.panel = Some(PanelState::Details(info)),
+                Update::History(page) => {
+                    if self.snapshot.as_ref().is_some_and(|s| page.is_current(s)) {
+                        self.history = Some(page);
+                    } else {
+                        self.issue = Some(Problem::Changed.into());
+                    }
+                }
+                Update::Left | Update::Forgotten => {
+                    if matches!(*update, Update::Forgotten)
+                        && let Some(host) = &self.selected
+                    {
+                        self.drafts.forget(&host.endpoint);
+                    }
+                    self.selected = None;
+                    self.reopen = None;
+                    self.stage = Stage::Computers;
+                    return Some(Request::Discover);
+                }
+            },
+            Reply::Remote(Err(issue)) => {
+                if self.link.is_none()
+                    || matches!(
+                        issue,
+                        Issue::Remote(
+                            Problem::Offline
+                                | Problem::Revoked
+                                | Problem::Invalid
+                                | Problem::Incompatible
+                        ) | Issue::Plan
+                            | Issue::VerifyEmail
+                            | Issue::Expired
+                            | Issue::Locked
+                            | Issue::Storage
+                            | Issue::Unavailable
+                            | Issue::RateLimited
+                            | Issue::EligibilityUnavailable
+                    )
+                {
+                    if sending {
+                        self.text = Zeroizing::default();
+                    }
+                    self.lose(issue);
+                } else {
+                    self.issue = Some(issue);
+                    if matches!(self.panel, Some(PanelState::Choosing(_))) {
+                        self.panel = None;
+                    }
+                    if !refresh
+                        && matches!(
+                            issue,
+                            Issue::Remote(Problem::Changed | Problem::PendingSend)
+                        )
+                    {
+                        return self.on_link(Operation::Refresh);
+                    }
+                }
+            }
+        }
+        None
+    }
+}

@@ -28,3 +28,10 @@ objc2-security = { version = "0.3", default-features = false, features = ["std",
 [target.'cfg(all(target_os = "ios", target_env = "sim"))'.dev-dependencies]
 gpui.workspace = true
 maple-work-ui = { path = "../maple-work-ui" }
+
+[dependencies.uniffi]
+version = "=0.31.0"
+default-features = false
+
+[dev-dependencies]
+uniffi = { version = "=0.31.0", default-features = false, features = ["bindgen"] }

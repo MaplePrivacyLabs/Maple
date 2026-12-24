@@ -227,14 +227,8 @@ pub enum PermissionDecision {
     Deny,
 }
 
-/// Invoke only for a deliberate selection on the still-current card, never
-/// from keyboard input. The caller verifies account, grant, task and request
-/// at activation and withholds Allow if the tool context is insufficient.
-pub fn answer_permission(
-    account: &str,
-    request: &Event,
-    decision: PermissionDecision,
-) -> Result<Request<bool>, TaskError> {
+/// Only a canonical permission card may be presented and answered as such.
+pub fn permission_prompt(request: &Event) -> Result<(&str, &PermissionPrompt), TaskError> {
     let Event::Question {
         request_id,
         questions,
@@ -260,6 +254,18 @@ pub fn answer_permission(
     {
         return Err(TaskError::InvalidQuestion);
     }
+    Ok((request_id, prompt))
+}
+
+/// Invoke only for a deliberate selection on the still-current card, never
+/// from keyboard input. The caller verifies account, grant, task and request
+/// at activation and withholds Allow if the tool context is insufficient.
+pub fn answer_permission(
+    account: &str,
+    request: &Event,
+    decision: PermissionDecision,
+) -> Result<Request<bool>, TaskError> {
+    let (request_id, prompt) = permission_prompt(request)?;
     let choice = match decision {
         PermissionDecision::AllowOnce => {
             if !prompt.has_reviewable_action() {

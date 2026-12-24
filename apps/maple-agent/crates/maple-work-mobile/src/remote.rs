@@ -4,7 +4,7 @@
 mod display;
 mod history;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod work;
 pub use display::{Drafts, Paint};
 pub use history::{History, HistoryRequest};
@@ -35,14 +35,14 @@ use super::{
     storage::controller::ControllerStore,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum PairState {
     New,
     Pending,
     Paired,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum Problem {
     Offline,
     Revoked,
@@ -80,7 +80,7 @@ impl From<Failure> for Issue {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct LinkId(Uuid);
+pub struct LinkId(pub(crate) Uuid);
 
 pub enum Action {
     Join {
@@ -147,7 +147,7 @@ pub enum Operation {
     Models,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum Notice {
     Sent,
     Queued,

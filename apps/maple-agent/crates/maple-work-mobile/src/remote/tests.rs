@@ -9,7 +9,7 @@ fn fixture() -> Value {
     serde_json::from_str(include_str!("../../../../app/src/remote/wire_v7.json")).unwrap()
 }
 
-fn detail() -> Snapshot {
+pub(crate) fn detail() -> Snapshot {
     let mut fixture = fixture();
     let session = fixture["events"][0]["Event"]["SessionUpdated"]["session"].take();
     let chat = serde_json::from_value(json!({
@@ -178,7 +178,7 @@ fn approval_preview_never_guesses_the_contents_of_a_write() {
     }
 }
 
-fn token(task: &str, text: &str, revision: u64) -> Change {
+pub(crate) fn token(task: &str, text: &str, revision: u64) -> Change {
     let item: TimelineItem = serde_json::from_value(json!({
         "id":"turn","itemType":"message","role":"assistant","merge":"append","text":text,
         "revision":revision,"createdMs":2,"live":{"runId":"one","occurrence":0}
