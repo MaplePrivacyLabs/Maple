@@ -528,6 +528,69 @@ and exposes the GPUI controls to accessibility. Use sample data only.
 notice. There is no account service, browser handoff, credential store or
 agent host in this example.
 
+### Sign in and discover a Mac in Work Local
+
+Use the same iOS shell and a dedicated simulator. Start a **Local** Maple API
+and billing server, and select their test project. The simulator uses the
+Mac’s loopback interface. Only the API origin and project UUID go into
+the app. Rebuild if either changes. This target rejects hosted origins.
+
+```sh
+# MAPLE_API_URL must be http://127.0.0.1:<port>.
+# MAPLE_CLIENT_ID must be the same Local project UUID used by the Mac.
+just ios-local "$udid"
+# On a signed-out simulator with the local API running
+just ios-local-test "$udid"
+```
+
+The [Local client](crates/maple-work-mobile) uses the shared GPUI form
+and the in-tree SDK. The test recipe uses synthetic input to check empty and
+invalid credentials. Use only test accounts. Never type real credentials in
+an XCTest or put them in a build setting. This example supports email and
+password. It installs a separate, simulator-only bundle
+(`cloud.opensecret.maple.agent.local-simulator`).
+
+After login, tap **Find computers**. A verified account on a paid plan is
+required for discovery. A free account can sign in and see the eligibility
+message. To register the Mac for this local exercise, use a separate
+[desktop profile](#check-host-ownership) with the same Local API and project,
+local billing and flags URLs and no running host. In its **desktop** shell
+from `apps/maple-agent`, keep the following settings for the entire run.
+
+```sh
+export MAPLE_REMOTE_BIND_LOOPBACK=1 MAPLE_REMOTE_RELAYS=none
+export MAPLE_DISABLE_UPDATE_CHECK=1
+unset MAPLE_REMOTE_RELAY_ONLY
+just build
+target/debug/maple-agent login
+target/debug/maple-agent remote enable
+target/debug/maple-agent remote status
+```
+
+Wait for `enabled` and `ready`, then search on the phone. Check the
+endpoint suffix against the host’s status. The phone displays current
+registrations from the unpackaged channel and excludes non-loopback and
+relay addresses. A registration can outlive a stopped host. The simulator
+does not pair, contact the computer or run tasks. Refresh is manual.
+
+Sign out in the simulator. Disable access and stop only the disposable
+desktop profile that you started.
+
+```sh
+target/debug/maple-agent remote disable
+target/debug/maple-agent logout
+target/debug/maple-agent host stop
+```
+
+The simulator stores a rotating token pair in its own nonsynchronizing
+Keychain item, accessible while unlocked. The record is bound to the
+installation, API origin, project, build channel and user. A cold launch
+checks the account again before showing discovery. A service outage leaves
+the saved session available for retry. Sign-out removes the local record
+first and reports if the server could not confirm revocation. Sign out before
+uninstalling to revoke the server session. No desktop profile or
+simulator password is copied into the bundle.
+
 ### Check host ownership
 
 `just run`, root `just agent-dev` and wrappers that delegate to them run

@@ -2,10 +2,14 @@
 //! Only the worker thread owns the SDK client and its credentials.
 
 mod discovery;
+mod storage;
+
+use storage::{Rotation, Storage};
 
 pub use discovery::Computer;
 use std::{
     num::NonZeroU16,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -31,6 +35,10 @@ pub enum Issue {
     Plan,
     EligibilityUnavailable,
     InvalidListing,
+    Locked,
+    Storage,
+    ClearFailed,
+    SaveFailed,
 }
 
 #[derive(Clone, Copy)]
@@ -90,12 +98,14 @@ pub struct AccountInfo {
 }
 
 pub enum Request {
+    Restore,
     SignIn(Credentials),
     Discover,
     SignOut,
 }
 
 pub enum Reply {
+    Blocked(Issue),
     SignedIn(AccountInfo),
     Computers(Result<Vec<Computer>, Issue>),
     SignedOut(Option<Issue>),
@@ -119,59 +129,25 @@ impl Account {
             .name("work-account".into())
             .spawn(move || {
                 runtime.block_on(async move {
-                    let mut session: Option<Session> = None;
+                    let mut worker = Worker {
+                        profile,
+                        storage: None,
+                        session: None,
+                    };
                     while let Some((request, mut reply)) = jobs.recv().await {
-                        match request {
-                            Request::SignIn(credentials) => {
-                                if let Some(current) = &session {
-                                    // Switching users requires an explicit sign-out.
-                                    let _ = reply.send(Reply::SignedIn(current.info.clone()));
-                                    continue;
-                                }
-                                let result = tokio::select! {
-                                    biased;
-                                    _ = reply.closed() => continue,
-                                    result = sign_in(profile, credentials) => result,
-                                };
-                                match result {
-                                    Ok(current) => {
-                                        if reply.send(Reply::SignedIn(current.info.clone())).is_ok()
-                                        {
-                                            session = Some(current);
-                                        } else {
-                                            revoke(current.client).await;
-                                        }
-                                    }
-                                    Err(issue) => {
-                                        let _ = reply.send(Reply::SignedOut(Some(issue)));
-                                    }
-                                }
-                            }
-                            Request::Discover => {
-                                let Some(current) = &mut session else {
-                                    let _ = reply.send(Reply::SignedOut(Some(Issue::Expired)));
-                                    continue;
-                                };
-                                let result = tokio::select! {
-                                    biased;
-                                    _ = reply.closed() => continue,
-                                    result = current.discover() => result,
-                                };
-                                if matches!(result, Err(Issue::Expired)) {
-                                    let _ = current.client.clear_tokens().await;
-                                    session = None;
-                                    let _ = reply.send(Reply::SignedOut(Some(Issue::Expired)));
-                                } else {
-                                    let _ = reply.send(Reply::Computers(result));
-                                }
-                            }
-                            Request::SignOut => {
-                                let problem = match session.take() {
-                                    Some(current) => revoke(current.client).await,
-                                    None => None,
-                                };
-                                let _ = reply.send(Reply::SignedOut(problem));
-                            }
+                        if matches!(request, Request::SignOut) {
+                            let _ = reply.send(worker.sign_out(None).await);
+                            continue;
+                        }
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        let fresh =
+                            matches!(request, Request::SignIn(_)) && worker.session.is_none();
+                        let result = worker.handle(request, &mut reply).await;
+                        if matches!(reply.send(result), Err(Reply::SignedIn(_))) && fresh {
+                            // Cancellation won the race after the Keychain write.
+                            worker.sign_out(None).await;
                         }
                     }
                 })
@@ -180,12 +156,117 @@ impl Account {
         Ok(Self(sender))
     }
 
-    pub fn request(&self, request: Request) -> oneshot::Receiver<Reply> {
-        let (send, receive) = oneshot::channel();
-        // At most one active operation and its cancelling sign-out can coexist.
-        // A stopped worker drops the sender and the UI fails closed.
-        let _ = self.0.try_send((request, send));
-        receive
+    pub fn request(
+        &self,
+        request: Request,
+    ) -> impl Future<Output = Result<Reply, oneshot::error::RecvError>> + use<> {
+        let jobs = self.0.clone();
+        async move {
+            let (send, receive) = oneshot::channel();
+            // Wait for capacity so a queued sign-out is always delivered.
+            // A stopped worker drops the sender and the UI fails closed.
+            let _ = jobs.send((request, send)).await;
+            receive.await
+        }
+    }
+}
+
+struct Worker {
+    profile: LocalProfile,
+    storage: Option<Storage>,
+    session: Option<Session>,
+}
+
+impl Worker {
+    fn storage(&mut self) -> Result<Storage, Issue> {
+        if let Some(storage) = &self.storage {
+            return Ok(storage.clone());
+        }
+        let storage = Storage::open(self.profile)?;
+        self.storage = Some(storage.clone());
+        Ok(storage)
+    }
+
+    async fn handle(&mut self, request: Request, reply: &mut oneshot::Sender<Reply>) -> Reply {
+        let storage = match self.storage() {
+            Ok(storage) => storage,
+            Err(issue) => return Reply::Blocked(issue),
+        };
+        if let Some(current) = &mut self.session {
+            if !matches!(request, Request::Discover) {
+                // Switching users requires an explicit sign-out.
+                return Reply::SignedIn(current.info.clone());
+            }
+            let listing = tokio::select! {
+                biased;
+                _ = reply.closed() => return Reply::Blocked(Issue::Unavailable),
+                result = current.discover() => result,
+            };
+            if let Err(issue) = current.rotation.check() {
+                return self.sign_out(Some(issue)).await;
+            }
+            if matches!(listing, Err(Issue::Expired)) {
+                return self.sign_out(Some(Issue::Expired)).await;
+            }
+            return Reply::Computers(listing);
+        }
+        let restoring = matches!(request, Request::Restore);
+        let result = match request {
+            Request::SignIn(credentials) => {
+                sign_in(self.profile, credentials, &storage, reply).await
+            }
+            Request::Restore => match storage.load() {
+                Ok(Some((id, client))) => tokio::select! {
+                    biased;
+                    _ = reply.closed() => return Reply::Blocked(Issue::Unavailable),
+                    result = restore(client, id, &storage) => result,
+                },
+                Ok(None) => return Reply::SignedOut(None),
+                Err(issue) => Err(issue),
+            },
+            _ => return Reply::SignedOut(Some(Issue::Expired)),
+        };
+        match result {
+            Ok(current) => {
+                let info = current.info.clone();
+                self.session = Some(current);
+                Reply::SignedIn(info)
+            }
+            Err(issue @ (Issue::Identity | Issue::Expired | Issue::SaveFailed)) => {
+                // Never reuse a rejected, mismatched, or incompletely rotated pair.
+                if let Err(error) = storage.forget() {
+                    return Reply::Blocked(error);
+                }
+                Reply::SignedOut(Some(issue))
+            }
+            Err(issue @ (Issue::Locked | Issue::Storage)) => Reply::Blocked(issue),
+            Err(issue) if restoring => Reply::Blocked(issue),
+            Err(issue) => Reply::SignedOut(Some(issue)),
+        }
+    }
+
+    async fn sign_out(&mut self, reason: Option<Issue>) -> Reply {
+        let Ok(storage) = self.storage() else {
+            return Reply::Blocked(Issue::ClearFailed);
+        };
+        let client = if let Some(current) = self.session.take() {
+            current.rotation.close();
+            let _ = current.client.clear_on_tokens_updated();
+            Ok(Some(current.client))
+        } else {
+            // An offline restore may still have an account to sign out.
+            storage.load().map(|saved| saved.map(|(_, client)| client))
+        };
+        let deleted = storage.forget();
+        let warning = match client {
+            Ok(Some(client)) => revoke(&client).await,
+            Ok(None) => None,
+            Err(_) => Some(Issue::LocalSignOut),
+        };
+        match deleted {
+            Err(error) => Reply::Blocked(error),
+            Ok(()) => Reply::SignedOut(reason.or(warning)),
+        }
     }
 }
 
@@ -193,9 +274,10 @@ struct Session {
     client: OpenSecretClient,
     info: AccountInfo,
     retry_after: Option<Instant>,
+    rotation: Arc<Rotation>,
 }
 
-async fn revoke(client: OpenSecretClient) -> Option<Issue> {
+async fn revoke(client: &OpenSecretClient) -> Option<Issue> {
     let revoked = matches!(
         timeout(Duration::from_secs(5), client.logout()).await,
         Ok(Ok(()))
@@ -219,41 +301,89 @@ fn verify_account(expected: Uuid, actual: Uuid) -> Result<(), Issue> {
     Ok(())
 }
 
-async fn sign_in(profile: LocalProfile, mut credentials: Credentials) -> Result<Session, Issue> {
+async fn sign_in(
+    profile: LocalProfile,
+    mut credentials: Credentials,
+    storage: &Storage,
+    reply: &mut oneshot::Sender<Reply>,
+) -> Result<Session, Issue> {
     let client = profile.client()?;
-    let result = timeout(Duration::from_secs(30), async {
-        let password = std::mem::take(&mut *credentials.password);
-        let expected = client
-            .login(credentials.email, password, profile.project)
-            .await
-            .map_err(login_failure)?
-            .id;
-        let user = client
-            .get_user()
-            .await
-            .map_err(|_| Issue::Unavailable)?
-            .user;
-        verify_account(expected, user.id)?;
-        Ok(AccountInfo {
-            email: user.email,
-            verified: user.email_verified,
-        })
-    })
+    let password = std::mem::take(&mut *credentials.password);
+    // Once sent, await the bounded login even if cancelled. The server
+    // may already have issued a session we need to revoke.
+    let id = timeout(
+        Duration::from_secs(20),
+        client.login(credentials.email, password, profile.project),
+    )
     .await
-    .unwrap_or(Err(Issue::Unavailable));
-    match result {
-        Ok(info) => Ok(Session {
-            client,
-            info,
-            retry_after: None,
-        }),
-        Err(issue) => {
-            if client.get_tokens().ok().flatten().is_some() {
-                let _ = revoke(client).await;
-            }
-            Err(issue)
-        }
+    .map_err(|_| Issue::Unavailable)?
+    .map_err(login_failure)?
+    .id;
+    let validate = async {
+        let info = verify(&client, id).await?;
+        let rotation = Rotation::attach(storage, id, &client)?;
+        storage.save(id, &client)?;
+        Ok((info, rotation))
+    };
+    let (info, rotation) = finish_login(reply, validate, revoke(&client)).await?;
+    Ok(Session {
+        client,
+        info,
+        retry_after: None,
+        rotation,
+    })
+}
+
+async fn finish_login<T>(
+    reply: &mut oneshot::Sender<Reply>,
+    validate: impl Future<Output = Result<T, Issue>>,
+    revoke: impl Future<Output = Option<Issue>>,
+) -> Result<T, Issue> {
+    let result = tokio::select! {
+        biased;
+        _ = reply.closed() => Err(Issue::Unavailable),
+        result = validate => result,
+    };
+    if result.is_err() {
+        revoke.await;
     }
+    result
+}
+
+async fn restore(client: OpenSecretClient, id: Uuid, storage: &Storage) -> Result<Session, Issue> {
+    // A restored access token can need rotation on the very first request.
+    let rotation = Rotation::attach(storage, id, &client)?;
+    let info = verify(&client, id).await;
+    if let Err(issue) = rotation.check() {
+        rotation.close();
+        let _ = client.clear_on_tokens_updated();
+        revoke(&client).await;
+        return Err(issue);
+    }
+    Ok(Session {
+        client,
+        info: info?,
+        retry_after: None,
+        rotation,
+    })
+}
+
+async fn verify(client: &OpenSecretClient, expected: Uuid) -> Result<AccountInfo, Issue> {
+    let user = timeout(Duration::from_secs(15), client.get_user())
+        .await
+        .map_err(|_| Issue::Unavailable)?
+        .map_err(|error| match error.api_status() {
+            Some(401 | 403) => Issue::Expired,
+            Some(429) => Issue::RateLimited,
+            _ if client.get_tokens().is_ok_and(|p| p.is_none()) => Issue::Expired,
+            _ => Issue::Unavailable,
+        })?
+        .user;
+    verify_account(expected, user.id)?;
+    Ok(AccountInfo {
+        email: user.email,
+        verified: user.email_verified,
+    })
 }
 
 #[cfg(test)]
@@ -309,6 +439,51 @@ mod tests {
             verify_account(Uuid::nil(), Uuid::nil()),
             Err(Issue::Identity)
         );
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_verification_revokes_the_fresh_session() {
+        let (mut reply, receive) = oneshot::channel();
+        let (started, waiting) = oneshot::channel();
+        let mut saved = false;
+        let mut revoked = false;
+        let validating = async {
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+            saved = true;
+            Ok(())
+        };
+        let cancel = async {
+            waiting.await.unwrap();
+            drop(receive);
+        };
+        let cleanup = async {
+            revoked = true;
+            None
+        };
+        let (result, ()) = tokio::join!(finish_login(&mut reply, validating, cleanup), cancel);
+        assert!(result.is_err());
+        assert!(revoked);
+        assert!(!saved);
+    }
+
+    #[tokio::test]
+    async fn a_queued_sign_out_waits_for_capacity() {
+        let (jobs, mut receiver) = mpsc::channel(1);
+        let account = Account(jobs);
+        let (tx, _rx) = oneshot::channel();
+        assert!(account.0.try_send((Request::Restore, tx)).is_ok());
+        let queue = async {
+            let (Request::Restore, _) = receiver.recv().await.unwrap() else {
+                panic!()
+            };
+            let (Request::SignOut, tx) = receiver.recv().await.unwrap() else {
+                panic!()
+            };
+            assert!(tx.send(Reply::SignedOut(None)).is_ok());
+        };
+        let (result, ()) = tokio::join!(biased; account.request(Request::SignOut), queue);
+        assert!(matches!(result, Ok(Reply::SignedOut(None))));
     }
 
     #[test]

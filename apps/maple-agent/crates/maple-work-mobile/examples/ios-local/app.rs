@@ -15,12 +15,13 @@ pub fn run() {
         option_env!("WORK_SIMULATOR_API").unwrap_or_default(),
         option_env!("WORK_SIMULATOR_PROJECT").unwrap_or_default(),
     );
-    ios::run(move |window, _| {
+    ios::run(move |window, cx| {
         let account = profile.and_then(Account::start);
         let mut app = Work {
             messages: Messages::new(include_str!("local.ftl")),
             notice: Label::text(window),
             button: Label::button(window),
+            retry: Label::button(window),
             screen: Screen::Stopped,
             account: account.ok(),
             task: None,
@@ -28,7 +29,7 @@ pub fn run() {
             generation: 0,
         };
         if app.account.is_some() {
-            app.screen = Screen::Login(Form::password_only(window), None);
+            app.send(Request::Restore, window, cx);
         } else {
             Label::show(window, &[&app.notice]);
         }
@@ -40,6 +41,7 @@ struct Work {
     messages: Messages,
     notice: Label,
     button: Label,
+    retry: Label,
     screen: Screen,
     account: Option<Account>,
     task: Option<Task<()>>,
@@ -48,6 +50,8 @@ struct Work {
 }
 
 enum Screen {
+    Restoring,
+    Blocked(Issue),
     Login(Form, Option<Issue>),
     SigningIn,
     Connect(Box<Discovery>),
@@ -74,6 +78,9 @@ impl Work {
             return;
         };
         match request {
+            Request::Restore if matches!(self.screen, Screen::Stopped | Screen::Blocked(_)) => {
+                self.screen = Screen::Restoring
+            }
             Request::SignIn(_) if matches!(self.screen, Screen::Login(..)) => {
                 self.screen = Screen::SigningIn
             }
@@ -85,7 +92,12 @@ impl Work {
                     return;
                 }
             }
-            Request::SignOut if matches!(self.screen, Screen::SigningIn | Screen::Connect(_)) => {
+            Request::SignOut
+                if matches!(
+                    self.screen,
+                    Screen::SigningIn | Screen::Connect(_) | Screen::Restoring | Screen::Blocked(_)
+                ) =>
+            {
                 self.screen = Screen::SigningOut
             }
             _ => return,
@@ -102,6 +114,7 @@ impl Work {
                     return;
                 }
                 match result {
+                    Ok(Reply::Blocked(issue)) => this.screen = Screen::Blocked(issue),
                     Ok(Reply::SignedIn(info)) => {
                         this.screen = Screen::Connect(Box::new(Discovery::new(info, window)))
                     }
@@ -127,7 +140,10 @@ impl Work {
         match self.screen {
             Screen::Login(..) => {}
             Screen::Connect(ref view) => view.expose(window, &self.notice, &self.button),
-            Screen::SigningIn => Label::show(window, &[&self.notice, &self.button]),
+            Screen::SigningIn | Screen::Restoring | Screen::Blocked(Issue::ClearFailed) => {
+                Label::show(window, &[&self.notice, &self.button])
+            }
+            Screen::Blocked(_) => Label::show(window, &[&self.notice, &self.retry, &self.button]),
             Screen::SigningOut | Screen::Stopped => Label::show(window, &[&self.notice]),
         }
     }
@@ -147,6 +163,10 @@ impl Work {
             Some(Issue::Plan) => "ios-local-plan",
             Some(Issue::EligibilityUnavailable) => "ios-local-check",
             Some(Issue::InvalidListing) => "ios-local-invalid-list",
+            Some(Issue::Locked) => "ios-local-locked",
+            Some(Issue::Storage) => "ios-local-storage",
+            Some(Issue::ClearFailed) => "ios-local-clear-failed",
+            Some(Issue::SaveFailed) => "ios-local-save-failed",
         })
     }
 }
@@ -155,18 +175,20 @@ impl Render for Work {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::new(window.appearance());
         let style = &palette.card;
-        let title = self.messages.label(match self.screen {
-            Screen::Login(..) => "flows-login-destination",
-            Screen::SigningIn => "flows-login-signing-in",
+        let title = match self.screen {
+            Screen::Restoring => self.messages.label("ios-local-restoring"),
+            Screen::Blocked(issue) => self.status(Some(issue)),
+            Screen::Login(..) => self.messages.label("flows-login-destination"),
+            Screen::SigningIn => self.messages.label("flows-login-signing-in"),
             Screen::Connect(ref view) => {
                 return self
                     .connect_page(view, &palette, window, cx)
                     .into_any_element();
             }
-            Screen::SigningOut => "flows-plan-signing-out",
-            Screen::Stopped if self.account.is_none() => "ios-local-invalid",
-            Screen::Stopped => "ios-local-stopped",
-        });
+            Screen::SigningOut => self.messages.label("flows-plan-signing-out"),
+            Screen::Stopped if self.account.is_none() => self.messages.label("ios-local-invalid"),
+            Screen::Stopped => self.messages.label("ios-local-stopped"),
+        };
         let mut card = style.card(palette.wordmark(), title.clone());
         let mut footer = div().text_xs().text_color(rgb(style.muted)).text_center();
         if let Screen::Login(form, issue) = &self.screen {
@@ -199,8 +221,31 @@ impl Render for Work {
                 .child(gpui::text!(notice));
         } else {
             card = card.child(self.notice.marker(&title));
-            if matches!(self.screen, Screen::SigningIn) {
-                let label = "flows-store-cancel";
+            if let Screen::Blocked(issue) = self.screen
+                && issue != Issue::ClearFailed
+            {
+                card = card.child(
+                    palette
+                        .button(
+                            &self.retry,
+                            "restore",
+                            self.messages.label("settings-settings-retry"),
+                            true,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.send(Request::Restore, window, cx)
+                        })),
+                );
+            }
+            if matches!(
+                self.screen,
+                Screen::SigningIn | Screen::Restoring | Screen::Blocked(_)
+            ) {
+                let label = match self.screen {
+                    Screen::SigningIn => "flows-store-cancel",
+                    Screen::Blocked(Issue::ClearFailed) => "ios-local-retry-out",
+                    _ => "settings-account-sign-out",
+                };
                 card = card.child(
                     palette
                         .button(&self.button, "exit", self.messages.label(label), false)

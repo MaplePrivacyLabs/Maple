@@ -41,14 +41,36 @@ fi
 IPHONEOS_DEPLOYMENT_TARGET="$(/usr/bin/plutil -extract MinimumOSVersion raw "$plist")"
 CARGO_TARGET_AARCH64_APPLE_IOS_SIM_LINKER="$(xcrun --sdk iphonesimulator --find clang)"
 export IPHONEOS_DEPLOYMENT_TARGET CARGO_TARGET_AARCH64_APPLE_IOS_SIM_LINKER
-cargo build --locked -p "$package" --example "$binary" --target "$target"
-
 out="$PWD/target/$target/debug"
+if [[ "$binary" == ios-local ]]; then
+    # As in an Xcode simulator build, embed the simulated app identity in
+    # Mach-O sections. Nothing here grants device signing or a shared group.
+    mkdir -p "$out"
+    xml="$out/WorkLocal.xcent"
+    cat >"$xml" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>application-identifier</key>
+    <string>FAKETEAMID.$bundle_id</string>
+    <key>keychain-access-groups</key>
+    <array><string>FAKETEAMID.$bundle_id</string></array>
+</dict>
+</plist>
+PLIST
+    /usr/bin/derq query -f xml -i "$xml" -o "$xml.der" --raw
+    cargo rustc --locked -p "$package" --example "$binary" --target "$target" -- \
+        -C link-arg="-Wl,-sectcreate,__TEXT,__entitlements,$xml" \
+        -C link-arg="-Wl,-sectcreate,__TEXT,__ents_der,$xml.der"
+else
+    cargo build --locked -p "$package" --example "$binary" --target "$target"
+fi
+
 app="$out/$app_name.app"
 mkdir -p "$app"
 cp "$out/examples/$binary" "$app/MapleWork"
 cp "$plist" "$app/Info.plist"
-if [[ "${2:-}" == "--local" || "${2:-}" == "--local-test" ]]; then
+if [[ "$binary" == ios-local ]]; then
     /usr/bin/plutil -replace CFBundleIdentifier -string "$bundle_id" "$app/Info.plist"
     /usr/bin/plutil -replace CFBundleName -string "Work Local" "$app/Info.plist"
 fi
@@ -57,7 +79,7 @@ xcrun actool "$PWD/app/packaging/icon/dev/MapleAgent.icon" --compile "$app" \
     --app-icon MapleAgent --output-format human-readable-text --warnings --errors \
     --output-partial-info-plist "$out/$app_name-icon.plist"
 /usr/libexec/PlistBuddy -c "Merge '$out/$app_name-icon.plist'" "$app/Info.plist"
-/usr/bin/codesign --force --sign - "$app"
+/usr/bin/codesign --force --sign - --timestamp=none --generate-entitlement-der "$app"
 
 xcrun simctl bootstatus "$udid" -b
 xcrun simctl install "$udid" "$app"
