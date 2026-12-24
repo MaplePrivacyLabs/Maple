@@ -48,21 +48,86 @@ pub enum Issue {
 }
 
 #[derive(Clone, Copy)]
-pub struct LocalProfile {
-    port: NonZeroU16,
+pub struct Profile {
+    route: Route,
     project: Uuid,
 }
 
-impl LocalProfile {
+/// Each example selects exactly one profile. Neither discovery metadata
+/// nor a runtime environment variable can change an account's deployment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Loopback(NonZeroU16),
+    DevRelay,
+}
+const DEV_API: &str = "https://enclave.secretgpt.ai";
+const DEV_RELAY: &str = "https://relay-dev.maple.ai/";
+
+impl Route {
+    fn deployment(self) -> &'static str {
+        match self {
+            Self::Loopback(_) => "local",
+            Self::DevRelay => "dev",
+        }
+    }
+
+    fn allowed_relay(self, s: &str) -> bool {
+        self == Self::DevRelay && (s == DEV_RELAY || s == "https://relay-dev.maple.ai./")
+    }
+}
+
+impl Profile {
+    /// An explicit qualification on the Dev relay, without direct-IP fallback.
+    /// Read the same project as desktop and fail closed on a changed API.
+    pub fn dev_relay() -> Result<Self, Issue> {
+        #[derive(serde::Deserialize)]
+        struct Profiles {
+            dev: Dev,
+        }
+        #[derive(serde::Deserialize)]
+        struct Dev {
+            api_url: String,
+            client_id: Uuid,
+            pcr_environment: String,
+        }
+        let profiles: Profiles =
+            serde_json::from_str(include_str!("../../../release-profiles.json"))
+                .map_err(|_| Issue::Configuration)?;
+        let dev = profiles.dev;
+        if dev.api_url != DEV_API || dev.pcr_environment != "development" || dev.client_id.is_nil()
+        {
+            return Err(Issue::Configuration);
+        }
+        Ok(Self {
+            route: Route::DevRelay,
+            project: dev.client_id,
+        })
+    }
+
+    pub fn is_dev_relay(self) -> bool {
+        self.route == Route::DevRelay
+    }
+
+    #[cfg(all(target_os = "ios", target_env = "sim"))]
+    fn keychain_scope(self) -> String {
+        match self.route {
+            Route::Loopback(port) => format!("local/unpackaged/{}/{port}", self.project),
+            Route::DevRelay => format!("dev/unpackaged/{}", self.project),
+        }
+    }
+
     /// Accept only the exact Local form. Reconstruct the URL from the port
     /// before passing it to the SDK, with no fallback to a hosted origin.
-    pub fn new(origin: &str, project: &str) -> Result<Self, Issue> {
+    pub fn local(origin: &str, project: &str) -> Result<Self, Issue> {
         let port = origin
             .strip_prefix("http://127.0.0.1:")
             .and_then(|v| v.parse::<NonZeroU16>().ok())
             .ok_or(Issue::Configuration)?;
         let project = Uuid::parse_str(project).map_err(|_| Issue::Configuration)?;
-        let profile = Self { port, project };
+        let profile = Self {
+            route: Route::Loopback(port),
+            project,
+        };
         if project.is_nil() || profile.origin() != origin {
             return Err(Issue::Configuration);
         }
@@ -70,7 +135,10 @@ impl LocalProfile {
     }
 
     pub fn origin(self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
+        match self.route {
+            Route::Loopback(port) => format!("http://127.0.0.1:{port}"),
+            Route::DevRelay => DEV_API.into(),
+        }
     }
 
     fn client(self) -> Result<OpenSecretClient, Issue> {
@@ -127,7 +195,7 @@ type Job = (Request, oneshot::Sender<Reply>);
 pub struct Account(mpsc::Sender<Job>);
 
 impl Account {
-    pub fn start(profile: LocalProfile) -> Result<Self, Issue> {
+    pub fn start(profile: Profile) -> Result<Self, Issue> {
         let (sender, mut jobs) = mpsc::channel::<Job>(2);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -180,7 +248,7 @@ impl Account {
 }
 
 struct Worker {
-    profile: LocalProfile,
+    profile: Profile,
     storage: Option<Storage>,
     session: Option<Session>,
 }
@@ -336,7 +404,7 @@ fn verify_account(expected: Uuid, actual: Uuid) -> Result<(), Issue> {
 }
 
 async fn sign_in(
-    profile: LocalProfile,
+    profile: Profile,
     mut credentials: Credentials,
     storage: &Storage,
     reply: &mut oneshot::Sender<Reply>,
@@ -433,7 +501,7 @@ mod tests {
     #[test]
     fn local_origin_is_an_exact_round_trip() {
         let origin = "http://127.0.0.1:31313";
-        assert_eq!(LocalProfile::new(origin, PROJECT).unwrap().origin(), origin);
+        assert_eq!(Profile::local(origin, PROJECT).unwrap().origin(), origin);
         for invalid in [
             "",
             "https://example.invalid",
@@ -449,10 +517,10 @@ mod tests {
             "http://127.0.0.1:80?x",
             "http://127.0.0.1:80#x",
         ] {
-            assert!(LocalProfile::new(invalid, PROJECT).is_err());
+            assert!(Profile::local(invalid, PROJECT).is_err());
         }
         for invalid in ["", "wrong", &Uuid::nil().to_string()] {
-            assert!(LocalProfile::new(origin, invalid).is_err());
+            assert!(Profile::local(origin, invalid).is_err());
         }
     }
 

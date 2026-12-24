@@ -7,7 +7,7 @@ use std::{
 use maple_sdk::remote::RemoteDevice;
 use tokio::time::timeout;
 
-use super::{Issue, Session, remote::PairState};
+use super::{Issue, Route, Session, remote::PairState};
 
 /// Account-private discovery metadata. Retain neither routing information
 /// nor pairing windows. A lease says nothing about current reachability.
@@ -54,18 +54,29 @@ impl Computer {
     }
 }
 
-fn candidate(d: &RemoteDevice, now: i64) -> bool {
+fn candidate(d: &RemoteDevice, now: i64, route: Route) -> bool {
     d.channel == "unpackaged"
         && d.accepting_connections
         && d.expires_at > now
-        && d.addresses.relays.is_empty()
-        && d.addresses.direct.iter().all(|s| {
-            s.parse::<SocketAddr>()
-                .is_ok_and(|a| a.ip().is_loopback() && a.port() != 0)
-        })
+        && match route {
+            Route::DevRelay => {
+                matches!(d.addresses.relays.as_slice(),[relay] if route.allowed_relay(relay))
+            }
+            Route::Loopback(_) => {
+                d.addresses.relays.is_empty()
+                    && d.addresses.direct.iter().all(|s| {
+                        s.parse::<SocketAddr>()
+                            .is_ok_and(|a| a.ip().is_loopback() && a.port() != 0)
+                    })
+            }
+        }
 }
 
-fn computers(devices: impl AsRef<[RemoteDevice]>, now: i64) -> Result<Vec<Computer>, Issue> {
+fn routed_computers(
+    devices: impl AsRef<[RemoteDevice]>,
+    now: i64,
+    route: Route,
+) -> Result<Vec<Computer>, Issue> {
     let devices = devices.as_ref();
     if devices.len() > 64 {
         return Err(Issue::InvalidListing);
@@ -73,7 +84,7 @@ fn computers(devices: impl AsRef<[RemoteDevice]>, now: i64) -> Result<Vec<Comput
     let mut list = Vec::new();
     let mut seen = HashSet::new();
     for d in devices {
-        if !candidate(d, now) {
+        if !candidate(d, now, route) {
             continue;
         }
         if !seen.insert(d.endpoint.clone()) || d.endpoint.len() != 64
@@ -150,9 +161,10 @@ impl Session {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Issue::Unavailable)?
             .as_secs() as i64;
-        let peers = computers(&listing.devices, now)?;
+        let route = self.rotation.route();
+        let peers = routed_computers(&listing.devices, now, route)?;
         let mut devices = listing.devices;
-        devices.retain(|d| candidate(d, now));
+        devices.retain(|d| candidate(d, now, route));
         Ok((peers, devices))
     }
 }
@@ -161,6 +173,10 @@ impl Session {
 mod tests {
     use super::*;
     use maple_sdk::remote::RemoteAddresses;
+
+    fn computers(devices: impl AsRef<[RemoteDevice]>, now: i64) -> Result<Vec<Computer>, Issue> {
+        routed_computers(devices, now, Route::Loopback(3000.try_into().unwrap()))
+    }
 
     fn mac() -> RemoteDevice {
         RemoteDevice {

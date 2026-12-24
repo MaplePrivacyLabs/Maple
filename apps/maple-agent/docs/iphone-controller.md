@@ -39,6 +39,44 @@ the phone app does not stop a run.
   The controller never retries a mutation on reconnect. Check the task on
   the Mac before submitting another message after an interruption.
 
+## Hosted Dev relay
+
+Use a dedicated simulator and an isolated **unpackaged** Mac profile. Both
+must sign into the same eligible Dev test account. A packaged desktop app
+has a different channel. Do not use production credentials.
+
+In a separate desktop shell, without Local services exported, point the
+fresh profile at Dev as follows. Keep the profile paths and settings for
+all commands. Start from `apps/maple-agent`.
+
+```sh
+dev_setting() {
+    python3 -c 'import json, sys; print(json.load(open("release-profiles.json"))["dev"][sys.argv[1]])' "$1"
+}
+export MAPLE_API_URL="$(dev_setting api_url)"
+export MAPLE_BILLING_API_URL="$(dev_setting billing_api_url)"
+export MAPLE_CLIENT_ID="$(dev_setting client_id)"
+export MAPLE_FLAGS_URL=https://flags-dev.opensecret.cloud
+export MAPLE_REMOTE_RELAY_ONLY=1 MAPLE_REMOTE_RELAYS=https://relay-dev.maple.ai/
+export MAPLE_DISABLE_UPDATE_CHECK=1 VITE_OPEN_SECRET_PCR_ENVIRONMENT=development
+unset MAPLE_REMOTE_BIND_LOOPBACK
+just build
+target/debug/maple-agent login
+target/debug/maple-agent remote enable
+target/debug/maple-agent remote status
+```
+
+In the `ios-simulator` shell run `just ios-dev-relay "$udid"`. This installs
+`cloud.opensecret.maple.agent.dev-relay-simulator` with its own Keychain
+group. The same phone UI runs in both builds. This target fixes the API,
+project and relay at build time, ignores direct hints and disables IP
+transports. A relay outage cannot fall back to a direct path or production.
+
+Use the pairing and cleanup steps above and in the Local guide. To exercise
+a cold Mac runtime, enable remote access without starting a task on the
+Mac, then create one from the phone. Verify its title, model and answer on
+the same Mac before cleanup.
+
 ## Identity and recovery
 
 The [shared controller](../crates/maple-work-remote/src) handles the

@@ -599,6 +599,12 @@ first and reports if the server could not confirm revocation. Sign out before
 uninstalling to revoke the server session. No desktop profile or
 simulator password is copied into the bundle.
 
+### Pair over the hosted Dev relay
+
+For a separate test using the hosted Dev account service and relay, see
+[the Dev relay setup](docs/iphone-controller.md#hosted-dev-relay). The
+Local recipe stays on loopback.
+
 ### Check host ownership
 
 `just run`, root `just agent-dev` and wrappers that delegate to them run

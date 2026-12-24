@@ -24,6 +24,10 @@ ios-simulator $udid:
 ios-local $udid:
     ./scripts/ios-simulator.sh "$udid" --local
 
+# Explicit hosted Dev qualification. Never falls back to direct IP or Prod.
+ios-dev-relay $udid:
+    ./scripts/ios-simulator.sh "$udid" --dev-relay
+
 # Check Local form validation and failed login with synthetic data.
 ios-local-test $udid:
     ./scripts/ios-simulator.sh "$udid" --local-test

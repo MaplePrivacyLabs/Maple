@@ -57,7 +57,7 @@ fn sign_out_only_deletes_the_session_and_scope_is_checked_before_reuse() {
         Err(Issue::Identity)
     ));
     changed = storage.clone();
-    changed.profile.port = 3001.try_into().unwrap();
+    changed.profile.route = crate::Route::Loopback(3001.try_into().unwrap());
     assert!(matches!(
         ControllerStore::open(&changed, USER, item.clone()),
         Err(Issue::Identity)

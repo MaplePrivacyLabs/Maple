@@ -4,19 +4,14 @@ use remote::Remote;
 
 use connect::Discovery;
 use gpui::{Context, Render, SharedString, Task, Window, div, prelude::*, rgb};
-use maple_work_mobile::{Account, Credentials, Issue, LocalProfile, Reply, Request};
+use maple_work_mobile::{Account, Credentials, Issue, Profile, Reply, Request};
 use maple_work_ui::{
     SignInMethod,
     ios::{self, Form, Label, Messages, Palette},
 };
 
-pub fn run() {
-    // These are the only project settings consumed by this simulator build.
-    // The app never inherits a desktop account or opens a desktop profile.
-    let profile = LocalProfile::new(
-        option_env!("WORK_SIMULATOR_API").unwrap_or_default(),
-        option_env!("WORK_SIMULATOR_PROJECT").unwrap_or_default(),
-    );
+pub fn run(profile: Result<Profile, Issue>) {
+    let dev = profile.is_ok_and(Profile::is_dev_relay);
     ios::run(move |window, cx| {
         cx.observe_window_activation(window, |this: &mut Work, window, cx| {
             if window.is_window_active() {
@@ -26,7 +21,8 @@ pub fn run() {
         .detach();
         let account = profile.and_then(Account::start);
         let mut app = Work {
-            messages: Messages::new(include_str!("local.ftl")),
+            dev,
+            messages: Messages::new(include_str!("../iphone.ftl")),
             notice: Label::text(window),
             button: Label::button(window),
             retry: Label::button(window),
@@ -47,6 +43,7 @@ pub fn run() {
 }
 
 struct Work {
+    dev: bool,
     messages: Messages,
     notice: Label,
     button: Label,
@@ -169,12 +166,14 @@ impl Work {
 
     fn status(&self, issue: Option<Issue>) -> SharedString {
         self.messages.label(match issue {
+            None if self.dev => "ios-dev-only",
             None => "ios-local-only",
             Some(Issue::Remote(issue)) => remote::problem_label(issue),
             Some(Issue::Configuration) => "ios-local-invalid",
             Some(Issue::Required) => "flows-login-empty-credentials",
             Some(Issue::Credentials) => "ios-local-invalid-login",
             Some(Issue::RateLimited) => "ios-local-rate-limit",
+            Some(Issue::Unavailable) if self.dev => "ios-dev-unavailable",
             Some(Issue::Unavailable) => "ios-local-unavailable",
             Some(Issue::Identity) => "ios-local-identity",
             Some(Issue::LocalSignOut) => "ios-local-cleared",
@@ -211,7 +210,7 @@ impl Render for Work {
                     .into_any_element();
             }
             Screen::SigningOut => self.messages.label("flows-plan-signing-out"),
-            Screen::Stopped if self.account.is_none() => self.messages.label("ios-local-invalid"),
+            Screen::Stopped if self.account.is_none() => self.messages.label("ios-config-invalid"),
             Screen::Stopped => self.messages.label("ios-local-stopped"),
         };
         let mut card = style.card(palette.wordmark(), title.clone());

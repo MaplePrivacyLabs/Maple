@@ -92,3 +92,7 @@ ios-task-answered = Answer sent
 ios-task-updated = Permissions updated
 ios-host-saved = Saved computer
 ios-host-manage = Manage
+ios-dev-label = Dev relay
+ios-dev-only = Dev relay · Use the Dev test account only
+ios-dev-unavailable = Couldn’t reach the Dev service. Try again.
+ios-config-invalid = Work couldn’t load the simulator profile. Check your build settings.

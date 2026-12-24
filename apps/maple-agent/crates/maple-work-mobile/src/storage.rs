@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{Issue, LocalProfile};
+use super::{Issue, Profile};
 
 pub(super) mod controller;
 
@@ -25,7 +25,7 @@ trait Item: Send + Sync {
 
 #[derive(Clone)]
 pub(super) struct Storage {
-    profile: LocalProfile,
+    profile: Profile,
     installation: Uuid,
     item: Arc<dyn Item>,
 }
@@ -44,11 +44,11 @@ struct Saved {
 }
 
 impl Storage {
-    pub(super) fn profile(&self) -> LocalProfile {
+    pub(super) fn profile(&self) -> Profile {
         self.profile
     }
     #[cfg(all(target_os = "ios", target_env = "sim"))]
-    pub fn open(profile: LocalProfile) -> Result<Self, Issue> {
+    pub fn open(profile: Profile) -> Result<Self, Issue> {
         Ok(Self {
             profile,
             installation: keychain::installation()?,
@@ -57,7 +57,7 @@ impl Storage {
     }
 
     #[cfg(not(all(target_os = "ios", target_env = "sim")))]
-    pub fn open(_: LocalProfile) -> Result<Self, Issue> {
+    pub fn open(_: Profile) -> Result<Self, Issue> {
         Err(Issue::Configuration)
     }
 
@@ -140,6 +140,10 @@ pub(super) struct Rotation {
 }
 
 impl Rotation {
+    pub(super) fn route(&self) -> crate::Route {
+        self.storage.profile.route
+    }
+
     pub fn attach(
         storage: &Storage,
         user: Uuid,
@@ -229,8 +233,8 @@ mod tests {
     pub(super) fn slot() -> (Storage, Arc<FakeItem>) {
         let item = Arc::new(FakeItem::default());
         let storage = Storage {
-            profile: LocalProfile {
-                port: 3000.try_into().unwrap(),
+            profile: Profile {
+                route: crate::Route::Loopback(3000.try_into().unwrap()),
                 project: Uuid::from_u128(1),
             },
             installation: Uuid::from_u128(2),

@@ -29,7 +29,8 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{
-    Computer, Issue, LocalProfile, Session, Storage, storage::controller::ControllerStore,
+    Computer, DEV_RELAY, Issue, Profile, Route, Session, Storage,
+    storage::controller::ControllerStore,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +173,7 @@ pub(super) struct Controller {
     saved: ControllerStore,
     account: String,
     project: String,
+    route: Route,
     link: Option<Link>,
     endpoint: Option<Endpoint>,
     registered: Option<Instant>,
@@ -269,11 +271,12 @@ impl Session {
 }
 
 impl Controller {
-    fn new(saved: ControllerStore, user: Uuid, profile: LocalProfile) -> Self {
+    fn new(saved: ControllerStore, user: Uuid, profile: Profile) -> Self {
         Self {
             saved,
             account: user.to_string(),
             project: profile.project.to_string(),
+            route: profile.route,
             link: None,
             endpoint: None,
             registered: None,
@@ -310,7 +313,7 @@ impl Controller {
         Scope {
             account: &self.account,
             project: &self.project,
-            deployment: "local",
+            deployment: self.route.deployment(),
             channel: "unpackaged",
         }
     }
@@ -369,21 +372,17 @@ impl Controller {
         reopen: Option<String>,
     ) -> Result<Update, Issue> {
         self.link = None;
-        let (host, destination) = destination(&device)?;
+        let (host, destination) = destination(&device, self.route)?;
         self.renew(client).await?;
         if self.endpoint.is_none() {
             let key = SecretKey::from_bytes(self.saved.key());
-            self.endpoint = Some(
-                network::bind_controller(key, RelayMode::Disabled, false, true)
-                    .await
-                    .map_err(|_| Problem::Offline)?,
-            );
+            self.endpoint = Some(bind_controller(key, self.route).await?);
         }
         let endpoint = self.endpoint.as_ref().unwrap();
         let scope = Scope {
             account: &self.account,
             project: &self.project,
-            deployment: "local",
+            deployment: self.route.deployment(),
             channel: "unpackaged",
         };
         if let Some(code) = code {
@@ -509,10 +508,23 @@ fn now() -> Result<i64, Issue> {
         .map_err(|_| Issue::Unavailable)
 }
 
-fn destination(device: &RemoteDevice) -> Result<(String, EndpointAddr), Issue> {
+async fn bind_controller(key: SecretKey, route: Route) -> Result<Endpoint, Issue> {
+    let endpoint = match route {
+        Route::Loopback(_) => network::bind_controller(key, RelayMode::Disabled, false, true).await,
+        Route::DevRelay => {
+            let relay: iroh::RelayUrl = DEV_RELAY.parse().map_err(|_| Issue::Configuration)?;
+            let mode = RelayMode::Custom(iroh::RelayMap::from_iter([relay]));
+            network::bind_controller(key, mode, true, false).await
+        }
+    }
+    .map_err(|_| Problem::Offline)?;
+    Ok(endpoint)
+}
+
+fn destination(device: &RemoteDevice, route: Route) -> Result<(String, EndpointAddr), Issue> {
     let id: EndpointId = device.endpoint.parse().map_err(|_| Issue::InvalidListing)?;
     if device.endpoint != id.to_string()
-        || !device.addresses.relays.is_empty()
+        || device.addresses.relays.len() > 1
         || device.addresses.direct.len() > 16
         || device.channel != "unpackaged"
         || !device.accepting_connections
@@ -521,6 +533,21 @@ fn destination(device: &RemoteDevice) -> Result<(String, EndpointAddr), Issue> {
         return Err(Issue::InvalidListing);
     }
     let mut addr = EndpointAddr::new(id);
+    if route == Route::DevRelay {
+        let [relay] = device.addresses.relays.as_slice() else {
+            return Err(Problem::Offline.into());
+        };
+        if !route.allowed_relay(relay) {
+            return Err(Issue::InvalidListing);
+        }
+        // Ignore every IP hint in this qualification and construct the
+        // relay from the pinned fleet rather than parsing arbitrary URLs.
+        let relay: iroh::RelayUrl = DEV_RELAY.parse().map_err(|_| Issue::Configuration)?;
+        return Ok((device.endpoint.clone(), addr.with_relay_url(relay)));
+    }
+    if !device.addresses.relays.is_empty() {
+        return Err(Issue::InvalidListing);
+    }
     for hint in &device.addresses.direct {
         let ip: SocketAddr = hint.parse().map_err(|_| Issue::InvalidListing)?;
         if !ip.ip().is_loopback() || ip.port() == 0 {

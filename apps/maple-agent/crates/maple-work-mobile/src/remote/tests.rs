@@ -145,19 +145,52 @@ fn local_discovery_metadata_cannot_redirect_an_authenticated_connection() {
             relays: vec![],
         },
     };
-    assert!(destination(&device).is_ok());
+    assert!(destination(&device, Route::Loopback(3000.try_into().unwrap())).is_ok());
     for addr in ["203.0.113.8:80", "[::]:10", "127.0.0.1:0"] {
         device.addresses.direct = vec![addr.into()];
-        assert!(destination(&device).is_err());
+        assert!(destination(&device, Route::Loopback(3000.try_into().unwrap())).is_err());
     }
     device.addresses.direct = vec!["[::1]:9000".into()];
-    assert!(destination(&device).is_ok());
+    assert!(destination(&device, Route::Loopback(3000.try_into().unwrap())).is_ok());
     device
         .addresses
         .relays
         .push("https://relay.example/".into());
-    assert!(destination(&device).is_err());
+    assert!(destination(&device, Route::Loopback(3000.try_into().unwrap())).is_err());
     device.addresses.relays.clear();
     device.expires_at = 0;
-    assert!(destination(&device).is_err());
+    assert!(destination(&device, Route::Loopback(3000.try_into().unwrap())).is_err());
+}
+
+#[test]
+fn dev_relay_is_pinned_and_never_dials_ip_hints() {
+    let profile = Profile::dev_relay().unwrap();
+    assert_eq!(profile.origin(), crate::DEV_API);
+    assert_eq!(profile.route.deployment(), "dev");
+    let mut d = RemoteDevice {
+        name: "Dev".into(),
+        channel: "unpackaged".into(),
+        endpoint: SecretKey::generate().public().to_string(),
+        accepting_connections: true,
+        window: None,
+        expires_at: now().unwrap() + 60,
+        addresses: RemoteAddresses {
+            direct: vec!["203.0.113.3:1000".into()],
+            relays: vec![],
+        },
+    };
+    assert!(destination(&d, profile.route).is_err());
+    for invalid in [
+        "https://relay-dev.maple.ai.example/",
+        "https://relay-use1.maple.ai/",
+        "https://relay-dev.maple.ai/?x",
+        "http://relay-dev.maple.ai/",
+    ] {
+        d.addresses.relays = vec![invalid.into()];
+        assert!(destination(&d, profile.route).is_err());
+    }
+    d.addresses.relays = vec![DEV_RELAY.parse::<iroh::RelayUrl>().unwrap().to_string()];
+    let (_, addr) = destination(&d, profile.route).unwrap();
+    assert!(addr.ip_addrs().next().is_none());
+    assert_eq!(addr.relay_urls().count(), 1);
 }

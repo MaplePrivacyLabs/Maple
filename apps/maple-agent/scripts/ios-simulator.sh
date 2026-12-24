@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Both the offline preview and Local client are independent of the desktop host.
+# The preview is offline. Local and Dev relay are separate simulator clients.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -7,7 +7,7 @@ if [[ "$(uname -sm)" != "Darwin arm64" ]]; then
     echo "Use an Apple Silicon Mac with Xcode and an iOS Simulator runtime." >&2
     exit 1
 fi
-if [[ $# -gt 2 || ( $# -eq 2 && "$2" != --test && "$2" != --local && "$2" != --local-test ) ||
+if [[ $# -gt 2 || ( $# -eq 2 && "$2" != --test && "$2" != --local && "$2" != --local-test && "$2" != --dev-relay ) ||
       ! "${1:-}" =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]]; then
     echo "Pass a specific iPhone UDID from xcrun simctl list devices available." >&2
     exit 1
@@ -37,16 +37,23 @@ if [[ "${2:-}" == "--local" || "${2:-}" == "--local-test" ]]; then
     binary=ios-local
     bundle_id=cloud.opensecret.maple.agent.local-simulator
     app_name=MapleWorkLocal
+    display_name="Work Local"
+elif [[ "${2:-}" == "--dev-relay" ]]; then
+    package=maple-work-mobile
+    binary=ios-dev-relay
+    bundle_id=cloud.opensecret.maple.agent.dev-relay-simulator
+    app_name=MapleWorkDevRelay
+    display_name="Work Dev Relay"
 fi
 IPHONEOS_DEPLOYMENT_TARGET="$(/usr/bin/plutil -extract MinimumOSVersion raw "$plist")"
 CARGO_TARGET_AARCH64_APPLE_IOS_SIM_LINKER="$(xcrun --sdk iphonesimulator --find clang)"
 export IPHONEOS_DEPLOYMENT_TARGET CARGO_TARGET_AARCH64_APPLE_IOS_SIM_LINKER
 out="$PWD/target/$target/debug"
-if [[ "$binary" == ios-local ]]; then
+if [[ "$package" == maple-work-mobile ]]; then
     # As in an Xcode simulator build, embed the simulated app identity in
     # Mach-O sections. Nothing here grants device signing or a shared group.
     mkdir -p "$out"
-    xml="$out/WorkLocal.xcent"
+    xml="$out/$app_name.xcent"
     cat >"$xml" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
@@ -60,13 +67,13 @@ if [[ "$binary" == ios-local ]]; then
 PLIST
     /usr/bin/derq query -f xml -i "$xml" -o "$xml.der" --raw
     # Cargo's paths override keeps the locked dependency graph intact.
-    : "${MAPLE_IOS_DNS:?Use the ios-simulator shell for Work Local}"
+    : "${MAPLE_IOS_DNS:?Use the ios-simulator shell for the iPhone client}"
     cargo --config "paths=['$MAPLE_IOS_DNS']" rustc --locked -p "$package" --example "$binary" --target "$target" -- \
         -C link-arg="-Wl,-sectcreate,__TEXT,__entitlements,$xml" \
         -C link-arg="-Wl,-sectcreate,__TEXT,__ents_der,$xml.der"
     imports="$(xcrun nm -u "$out/examples/$binary")"
     if grep -Eq ' _(k)?SCDynamicStore|^_(k)?SCDynamicStore' <<<"$imports"; then
-        echo "Work Local imports macOS-only dynamic store APIs." >&2
+        echo "$display_name imports macOS-only dynamic store APIs." >&2
         exit 1
     fi
 else
@@ -77,9 +84,9 @@ app="$out/$app_name.app"
 mkdir -p "$app"
 cp "$out/examples/$binary" "$app/MapleWork"
 cp "$plist" "$app/Info.plist"
-if [[ "$binary" == ios-local ]]; then
+if [[ "$package" == maple-work-mobile ]]; then
     /usr/bin/plutil -replace CFBundleIdentifier -string "$bundle_id" "$app/Info.plist"
-    /usr/bin/plutil -replace CFBundleName -string "Work Local" "$app/Info.plist"
+    /usr/bin/plutil -replace CFBundleName -string "$display_name" "$app/Info.plist"
 fi
 xcrun actool "$PWD/app/packaging/icon/dev/MapleAgent.icon" --compile "$app" \
     --platform iphonesimulator --target-device iphone --minimum-deployment-target "$IPHONEOS_DEPLOYMENT_TARGET" \

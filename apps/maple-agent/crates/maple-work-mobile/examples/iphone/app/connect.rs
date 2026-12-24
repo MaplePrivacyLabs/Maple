@@ -236,7 +236,11 @@ impl Work {
                             .bg(rgb(palette.pill))
                             .text_xs()
                             .text_color(rgb(style.secondary))
-                            .child(gpui::text!(label("ios-local-label"))),
+                            .child(gpui::text!(label(if self.dev {
+                                "ios-dev-label"
+                            } else {
+                                "ios-local-label"
+                            }))),
                     ),
             )
             .child(

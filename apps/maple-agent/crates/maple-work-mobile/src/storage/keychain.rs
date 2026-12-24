@@ -17,7 +17,7 @@ use objc2_security::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{Issue, Item, LocalProfile, Secret};
+use super::{Issue, Item, Profile, Secret};
 
 /// Keychain items may outlive the app. Bind the record to a random,
 /// non-secret marker inside this installation's private container.
@@ -61,20 +61,25 @@ pub(super) struct Keychain {
 }
 
 impl Keychain {
-    pub(super) fn new(profile: LocalProfile) -> Self {
+    pub(super) fn new(profile: Profile) -> Self {
         Self {
-            service: "cloud.opensecret.maple.agent.local-simulator.session.v1",
-            account: format!("local/unpackaged/{}/{}", profile.project, profile.port),
+            service: if profile.is_dev_relay() {
+                "cloud.opensecret.maple.agent.dev-relay-simulator.session.v1"
+            } else {
+                "cloud.opensecret.maple.agent.local-simulator.session.v1"
+            },
+            account: profile.keychain_scope(),
         }
     }
 
-    pub(super) fn controller(profile: LocalProfile, installation: Uuid, user: Uuid) -> Self {
+    pub(super) fn controller(profile: Profile, installation: Uuid, user: Uuid) -> Self {
         Self {
-            service: "cloud.opensecret.maple.agent.local-simulator.controller.v1",
-            account: format!(
-                "local/unpackaged/{}/{}/{installation}/{user}",
-                profile.project, profile.port
-            ),
+            service: if profile.is_dev_relay() {
+                "cloud.opensecret.maple.agent.dev-relay-simulator.controller.v1"
+            } else {
+                "cloud.opensecret.maple.agent.local-simulator.controller.v1"
+            },
+            account: format!("{}/{installation}/{user}", profile.keychain_scope()),
         }
     }
 
