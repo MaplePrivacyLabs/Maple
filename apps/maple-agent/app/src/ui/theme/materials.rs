@@ -1390,10 +1390,10 @@ mod tests {
                         (" pressed", Some(true)),
                     ] {
                         let shaded = pressed.map_or(color, |pressed| {
-                            let (toward, alpha) = shading(p.send_top, p.on_accent, pressed);
+                            let (toward, alpha) = shading(p.send_top, p.on_accent_mark, pressed);
                             over(toward, color, alpha)
                         });
-                        let ratio = contrast(p.on_accent, shaded);
+                        let ratio = contrast(p.on_accent_mark, shaded);
                         if opaque && ratio < 3. {
                             failures.push(format!(
                                 "{id:?}: the send arrow on #{color:06x}{state} is {ratio:.2}:1"

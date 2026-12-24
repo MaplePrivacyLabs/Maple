@@ -804,7 +804,7 @@ impl Element for EffortSlider {
             let x = x_at(position);
             let filled = x <= far;
             let color: Hsla = if filled {
-                gpui::rgb(theme::on_accent()).into()
+                gpui::rgb(theme::on_accent_mark()).into()
             } else {
                 gpui::rgb(theme::text_muted()).into()
             };
@@ -846,7 +846,7 @@ impl Element for EffortSlider {
             let eased = ease_out_cubic(*t);
             let diameter = DOT + (TRACK_HEIGHT * 1.2 - DOT) * eased;
             let color: Hsla = if x <= far {
-                gpui::rgb(theme::on_accent()).into()
+                gpui::rgb(theme::on_accent_mark()).into()
             } else {
                 fill_end
             };
