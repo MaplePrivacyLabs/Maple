@@ -18,6 +18,7 @@ pub struct SignInStyle {
 
 /// Only the host decides which actions are available or what a tap does.
 pub enum SignInMethod {
+    Password,
     Email {
         separator: SharedString,
         providers: [AnyElement; 3],
@@ -76,6 +77,7 @@ impl SignInStyle {
             .child(submit);
 
         match method {
+            SignInMethod::Password => card,
             SignInMethod::Anonymous { back, .. } => card.child(back),
             SignInMethod::Email {
                 separator,

@@ -99,3 +99,32 @@ final class MapleSignInUITests: XCTestCase {
         }
     }
 }
+
+@MainActor
+final class MapleWorkLocalUITests: XCTestCase {
+    // Requires the local API and a signed-out iPhone. Never type a real
+    // password here. XCTest can record keystrokes and screen contents.
+    func testInvalidCredentials() {
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier: "cloud.opensecret.maple.agent.local-simulator")
+        app.launch()
+        let submit = app.buttons["Sign in"]
+        XCTAssertTrue(submit.waitForExistence(timeout: 10))
+        for name in ["Google", "GitHub", "Apple", "Anon"] {
+            XCTAssertFalse(app.buttons[name].exists)
+        }
+        submit.tap()
+        XCTAssertTrue(app.staticTexts["Enter your email and password"].waitForExistence(timeout: 3))
+        let email = app.textFields["login-identifier"]
+        let password = app.secureTextFields["login-password"]
+        email.tap()
+        email.typeText("nobody@example.invalid\n")
+        password.typeText("wrong-test-only\n")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 3))
+        submit.tap()
+        let error = app.staticTexts["Check your email and password and try again."]
+        XCTAssertTrue(error.waitForExistence(timeout: 35))
+        XCTAssertEqual(password.value as? String ?? "", "")
+        XCTAssertTrue(submit.isHittable)
+    }
+}

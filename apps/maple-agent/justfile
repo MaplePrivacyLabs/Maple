@@ -20,6 +20,14 @@ default:
 ios-simulator $udid:
     ./scripts/ios-simulator.sh "$udid"
 
+# Sign in to a Local account in a separate simulator app.
+ios-local $udid:
+    ./scripts/ios-simulator.sh "$udid" --local
+
+# Check Local form validation and failed login with synthetic data.
+ios-local-test $udid:
+    ./scripts/ios-simulator.sh "$udid" --local-test
+
 # Build, install and test the same preview using Xcode UI automation.
 ios-simulator-test $udid:
     ./scripts/ios-simulator.sh "$udid" --test

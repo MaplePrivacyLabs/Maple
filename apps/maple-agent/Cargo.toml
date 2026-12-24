@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/maple-agent", "crates/maple-work-ui", "crates/maple-agent-kdf", "crates/maple-billing", "crates/maple-agent-updater", "crates/maple-code-mode", "crates/pi-ai", "crates/pi-agent-core", "crates/pi-coding-agent", "crates/rquickjs-compat", "crates/store-bench", "app"]
+members = ["crates/maple-agent", "crates/maple-work-ui", "crates/maple-work-mobile", "crates/maple-agent-kdf", "crates/maple-billing", "crates/maple-agent-updater", "crates/maple-code-mode", "crates/pi-ai", "crates/pi-agent-core", "crates/pi-coding-agent", "crates/rquickjs-compat", "crates/store-bench", "app"]
 
 [workspace.package]
 edition = "2024"

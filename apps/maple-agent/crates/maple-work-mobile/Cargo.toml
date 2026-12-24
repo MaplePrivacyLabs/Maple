@@ -1,0 +1,20 @@
+[package]
+name = "maple-work-mobile"
+description = "Foreground account client for the Maple Work simulator"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+maple-sdk.workspace = true
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "net"] }
+uuid = { version = "1" }
+zeroize.workspace = true
+
+[target.'cfg(all(target_os = "ios", target_env = "sim"))'.dev-dependencies]
+gpui.workspace = true
+maple-work-ui = { path = "../maple-work-ui" }

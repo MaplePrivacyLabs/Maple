@@ -62,6 +62,22 @@ impl Label {
         Self(element)
     }
 
+    pub fn text(window: &Window) -> Self {
+        with_host(window, |view| Self::new(view, false))
+    }
+
+    pub fn button(window: &Window) -> Self {
+        with_host(window, |view| Self::new(view, true))
+    }
+
+    pub fn show(window: &Window, visible: &[&Self]) {
+        let elements = visible
+            .iter()
+            .map(|label| &*label.0 as &AnyObject)
+            .collect::<Vec<_>>();
+        set_accessibility(window, &elements);
+    }
+
     pub fn marker(&self, text: &str) -> impl IntoElement + use<> {
         let element = self.0.clone();
         element.setAccessibilityLabel(Some(&NSString::from_str(text)));
@@ -119,6 +135,20 @@ impl Form {
         form
     }
 
+    pub fn password_only(window: &Window) -> Self {
+        let form = Self::new(window);
+        set_accessibility(
+            window,
+            &[
+                &form.account.0,
+                &form.password.0,
+                &form.submit.0,
+                &form.notice.0,
+            ],
+        );
+        form
+    }
+
     pub fn show(&self, window: &Window, anonymous: bool) {
         self.account.email_keyboard(!anonymous);
         let mut elements: Vec<&AnyObject> = vec![&self.account.0, &self.password.0, &self.submit.0];
@@ -129,12 +159,16 @@ impl Form {
         }
         elements.push(&self.switch.0);
         elements.push(&self.notice.0);
-        // SAFETY: The list contains only native fields and accessibility
-        // elements belonging to this UIView. The array retains its members.
-        with_host(window, |view| unsafe {
-            view.setAccessibilityElements(Some(&NSArray::from_slice(&elements)), view.mtm());
-        });
+        set_accessibility(window, &elements);
     }
+}
+
+fn set_accessibility(window: &Window, elements: &[&AnyObject]) {
+    // SAFETY: The list contains only native fields and accessibility
+    // elements belonging to this UIView. The array retains its members.
+    with_host(window, |view| unsafe {
+        view.setAccessibilityElements(Some(&NSArray::from_slice(elements)), view.mtm());
+    });
 }
 
 pub struct Field(Retained<UITextField>);
@@ -168,6 +202,14 @@ impl Field {
 
     pub fn dismiss(&self) {
         self.0.resignFirstResponder();
+    }
+
+    /// Called only on explicit submit. Never copy field text into GPUI state.
+    pub fn take(&self) -> String {
+        self.dismiss();
+        let text = self.0.text().map(|v| v.to_string()).unwrap_or_default();
+        self.0.setText(None);
+        text
     }
 
     pub fn clear(&self) {

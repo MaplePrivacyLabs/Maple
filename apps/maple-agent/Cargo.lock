@@ -6001,6 +6001,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "maple-work-mobile"
+version = "0.0.35"
+dependencies = [
+ "gpui",
+ "maple-sdk",
+ "maple-work-ui",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "maple-work-ui"
 version = "0.0.35"
 dependencies = [
