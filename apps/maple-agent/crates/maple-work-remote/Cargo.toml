@@ -1,0 +1,29 @@
+[package]
+name = "maple-work-remote"
+description = "Work peer protocol and outbound controller shared by the daemon and mobile"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+iroh.workspace = true
+maple-sdk.workspace = true
+pake-cpace = { git = "https://github.com/1Password/cpace", rev = "7e2e42c7d359969f4356292c2bd2cf3ff6eeeecc" }
+rand = "0.8.6"
+serde.workspace = true
+semver = "1"
+serde_json.workspace = true
+tokio = { version = "1", features = ["io-util", "time", "net", "rt", "macros", "sync"] }
+zeroize.workspace = true
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+n0-error = "1"
+
+[dev-dependencies]
+n0-error = "1"
+tokio = { version = "1", features = ["test-util"] }

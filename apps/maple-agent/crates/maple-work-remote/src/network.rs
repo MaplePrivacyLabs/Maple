@@ -9,11 +9,35 @@ pub async fn bind(
     relay_only: bool,
     loopback_only: bool,
 ) -> Result<Endpoint, String> {
+    bind_endpoint(key, relays, relay_only, loopback_only, true).await
+}
+
+/// A phone initiates connections. It neither advertises the host protocol for
+/// incoming streams nor runs a listener, even after a successful pairing.
+pub async fn bind_controller(
+    key: SecretKey,
+    relays: RelayMode,
+    relay_only: bool,
+    loopback_only: bool,
+) -> Result<Endpoint, String> {
+    bind_endpoint(key, relays, relay_only, loopback_only, false).await
+}
+
+async fn bind_endpoint(
+    key: SecretKey,
+    relays: RelayMode,
+    relay_only: bool,
+    loopback_only: bool,
+    accept: bool,
+) -> Result<Endpoint, String> {
     let has_relay = !matches!(relays, RelayMode::Disabled);
     if loopback_only && (has_relay || relay_only) {
         return Err("Loopback remote qualification requires relays disabled".into());
     }
     let mut endpoint = builder(key, relays, relay_only);
+    if !accept {
+        endpoint = endpoint.alpns(Vec::new());
+    }
     if loopback_only {
         // The caller has checked the explicit unpackaged Local debug gate.
         // This fixed binding matches the same-machine transport test and does
@@ -43,6 +67,12 @@ fn builder(key: SecretKey, relays: RelayMode, relay_only: bool) -> iroh::endpoin
         .relay_mode(relays)
         .transport_config(super::streams::transport_config())
         .clear_address_lookup();
+    #[cfg(target_os = "ios")]
+    {
+        builder = builder.dns_resolver(iroh::dns::DnsResolver::custom(
+            crate::dns::SystemDns::default(),
+        ));
+    }
     // Used for forced-relay validation without changing this machine's firewall
     // or any other process. Production uses Iroh's ordinary path selection.
     if relay_only {
@@ -54,7 +84,7 @@ fn builder(key: SecretKey, relays: RelayMode, relay_only: bool) -> iroh::endpoin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::{pairing, wire};
+    use crate::{pairing, wire};
     use iroh::EndpointAddr;
     use std::time::Duration;
 

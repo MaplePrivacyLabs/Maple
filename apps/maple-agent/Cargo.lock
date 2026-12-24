@@ -5781,9 +5781,9 @@ dependencies = [
  "maple-billing",
  "maple-proxy",
  "maple-sdk",
+ "maple-work-remote",
  "maple-work-ui",
  "objc",
- "pake-cpace",
  "parking_lot 0.12.5",
  "percent-encoding",
  "pulldown-cmark",
@@ -5947,6 +5947,23 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "objc2-security",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "maple-work-remote"
+version = "0.0.35"
+dependencies = [
+ "iroh",
+ "maple-sdk",
+ "n0-error",
+ "pake-cpace",
+ "rand 0.8.7",
+ "semver",
  "serde",
  "serde_json",
  "tokio",

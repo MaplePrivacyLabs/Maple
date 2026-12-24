@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EncodeError {
+pub enum EncodeError {
     TooLarge,
     Invalid,
 }
@@ -47,10 +47,7 @@ impl Write for Buffer {
     }
 }
 
-pub(crate) fn encode(
-    value: &impl Serialize,
-    limit: usize,
-) -> Result<Zeroizing<Vec<u8>>, EncodeError> {
+pub fn encode(value: &impl Serialize, limit: usize) -> Result<Zeroizing<Vec<u8>>, EncodeError> {
     let mut buffer = Buffer {
         bytes: Zeroizing::new(Vec::new()),
         limit,

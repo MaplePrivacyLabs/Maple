@@ -1,6 +1,5 @@
 //! Desktop remote access is owned by the profile's local daemon.
-mod network;
-mod pairing;
+use maple_work_remote::{network, pairing};
 #[cfg(test)]
 mod pairing_lifecycle_tests;
 mod store;

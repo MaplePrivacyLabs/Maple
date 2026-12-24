@@ -22,21 +22,8 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-async fn read_control_ack(reader: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<(), String> {
-    let accepted: Result<(), wire::Refusal> = tokio::time::timeout(
-        Duration::from_secs(10),
-        wire::read(reader, wire::MAX_PREFACE),
-    )
-    .await
-    .map_err(|_| "Remote handshake timed out")?
-    .map_err(|error| match error {
-        wire::Error::InvalidFrame | wire::Error::Incompatible => {
-            format!("Remote access ended: {error}")
-        }
-        _ => error.to_string(),
-    })?;
-    accepted.map_err(wire::Refusal::into_error)
-}
+#[cfg(test)]
+use maple_work_remote::controller::read_control_ack;
 
 pub(super) fn listen(node: Arc<Node>) {
     tokio::spawn(async move {
@@ -609,26 +596,8 @@ impl Manager {
             return Err("Remote access ended: pair this computer before connecting".into());
         }
         let (address, _) = node.destination(peer).await?;
-        let connection = tokio::time::timeout(
-            Duration::from_secs(10),
-            node.endpoint.connect(address, wire::ALPN),
-        )
-        .await
-        .map_err(|_| "Remote computer is not reachable")?
-        .map_err(|_| "Remote computer is not reachable")?;
-        if connection.remote_id() != peer {
-            return Err("Remote identity changed".into());
-        }
-        let (mut tx, mut rx) = connection
-            .open_bi()
-            .await
-            .map_err(|_| "Remote connection closed")?;
-        wire::write(&mut tx, &node.hello(wire::Mode::Control), wire::MAX_PREFACE)
-            .await
-            .map_err(|e| e.to_string())?;
-        read_control_ack(&mut rx).await?;
+        let (connection, rx) = node.scope().connect(&node.endpoint, address).await?;
         node.ensure_valid().await?;
-        tx.finish().map_err(|_| "Remote handshake closed")?;
         Ok(Link {
             node,
             peer,

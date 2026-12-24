@@ -838,33 +838,15 @@ impl Node {
             Err("The remote account is no longer active".into())
         }
     }
-    pub(super) fn hello(&self, mode: wire::Mode) -> wire::Hello {
-        wire::Hello {
-            version: wire::VERSION,
-            minimum_version: wire::VERSION,
-            account: self.account.clone(),
-            project: self.project.clone(),
-            deployment: self.deployment.clone(),
-            channel: crate::profile::PROFILE.into(),
-            mode,
-        }
-    }
-    fn context<'a>(
-        &'a self,
-        controller: &'a EndpointId,
-        execution: &'a EndpointId,
-        window: &'a [u8; 16],
-    ) -> pairing::Context<'a> {
-        pairing::Context {
-            controller: controller.as_bytes(),
-            execution: execution.as_bytes(),
+    pub(super) fn scope(&self) -> maple_work_remote::controller::Scope<'_> {
+        maple_work_remote::controller::Scope {
             account: &self.account,
             project: &self.project,
             deployment: &self.deployment,
             channel: crate::profile::PROFILE,
-            window,
         }
     }
+
     pub(super) async fn publish(&self) -> Result<(), String> {
         // A stale readiness refresh must not overwrite a newly registered W.
         // Local cancel/disable never wait on this network serialization gate.
@@ -1050,98 +1032,45 @@ impl Node {
             })
             .await?;
         self.ensure_valid().await?;
-        let controller = self.endpoint.id();
-        let proof =
-            pairing::Controller::new(code, &self.context(&controller, &peer, window.as_bytes()))?;
-        let exchange = async {
-            let connection = self
-                .endpoint
-                .connect(address, wire::ALPN)
-                .await
-                .map_err(|_| "Could not connect to the other computer")?;
-            if connection.remote_id() != peer {
-                return Err("The remote identity changed".into());
-            }
-            let (mut tx, mut rx) = connection
-                .open_bi()
-                .await
-                .map_err(|_| "Pairing connection closed")?;
-            wire::write(
-                &mut tx,
-                &self.hello(wire::Mode::Pair {
-                    window: *window.as_bytes(),
-                    admission: admission.handle,
-                }),
-                wire::MAX_PREFACE,
+        use maple_work_remote::controller::Checkpoint;
+        let name = &device.name;
+        let result = self
+            .scope()
+            .pair(
+                &self.endpoint,
+                address,
+                window,
+                admission.handle,
+                code,
+                |step| async move {
+                    let _account = self.backend.account_gate.read().await;
+                    self.ensure_valid().await?;
+                    let mut store = write_policy(&self.store).await?;
+                    if self.pairing_generation.load(Ordering::SeqCst) != generation {
+                        return Err("Pairing was cancelled locally".into());
+                    }
+                    match step {
+                        Checkpoint::Reserve => store.reserve_attempt(peer, *window.as_bytes()),
+                        Checkpoint::Verified => {
+                            store.remember_host_proof(peer, *window.as_bytes(), name.clone())
+                        }
+                        Checkpoint::Confirmed => store.confirm_host(peer, *window.as_bytes()),
+                    }
+                },
             )
-            .await
-            .map_err(|e| e.to_string())?;
-            // Reserve immediately before the first code-derived byte. A failed
-            // dial does not burn a window, but a partial proof can never retry.
-            self.ensure_valid().await?;
-            {
-                let mut store = write_policy(&self.store).await?;
-                if self.pairing_generation.load(Ordering::SeqCst) != generation {
-                    return Err("Pairing was cancelled locally".into());
-                }
-                store.reserve_attempt(peer, *window.as_bytes())?;
-            }
-            wire::write(&mut tx, &proof.message(), wire::MAX_PREFACE)
-                .await
-                .map_err(|e| e.to_string())?;
-            let answer: Result<(Vec<u8>, Vec<u8>), wire::Refusal> =
-                wire::read(&mut rx, wire::MAX_PREFACE)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            let (message, host_tag) = answer.map_err(|e| e.message)?;
-            let tag = proof.confirm(message, &host_tag)?;
-            {
-                let _account = self.backend.account_gate.read().await;
-                self.ensure_valid().await?;
-                let mut store = write_policy(&self.store).await?;
-                if self.pairing_generation.load(Ordering::SeqCst) != generation {
-                    return Err("Pairing was cancelled locally".into());
-                }
-                store.remember_host_proof(peer, *window.as_bytes(), device.name)?;
-            }
-            wire::write(&mut tx, &tag.as_slice(), wire::MAX_PREFACE)
-                .await
-                .map_err(|e| e.to_string())?;
-            let grant: Result<[u8; 16], wire::Refusal> = wire::read(&mut rx, wire::MAX_PREFACE)
-                .await
-                .map_err(|e| e.to_string())?;
-            let grant = grant.map_err(|e| e.message)?;
-            if grant != *window.as_bytes() {
-                return Err("Invalid pairing acknowledgement".into());
-            }
-            {
-                let _account = self.backend.account_gate.read().await;
-                self.ensure_valid().await?;
-                let mut store = write_policy(&self.store).await?;
-                if self.pairing_generation.load(Ordering::SeqCst) != generation {
-                    return Err("Pairing was cancelled locally".into());
-                }
-                store.confirm_host(peer, grant)?;
-            }
-            tx.finish().map_err(|_| "Pairing connection closed")?;
-            Ok::<_, String>(())
-        };
-        match tokio::time::timeout(Duration::from_secs(20), exchange).await {
-            Ok(Ok(())) => Ok(()),
-            result => {
-                if self
-                    .store
-                    .read()
-                    .unwrap()
-                    .peers()
-                    .get(&peer.to_string())
-                    .is_some_and(|p| p.pending_confirmation == Some(*window.as_bytes()))
-                {
-                    return self.reconcile(peer).await;
-                }
-                result.map_err(|_| "Pairing timed out; open a new window before retrying")?
-            }
+            .await;
+        if result.is_err()
+            && self
+                .store
+                .read()
+                .unwrap()
+                .peers()
+                .get(&peer.to_string())
+                .is_some_and(|p| p.pending_confirmation == Some(*window.as_bytes()))
+        {
+            return self.reconcile(peer).await;
         }
+        result
     }
     pub(super) async fn reconcile(&self, peer: EndpointId) -> Result<(), String> {
         let generation = self.pairing_generation.load(Ordering::SeqCst);
@@ -1154,43 +1083,16 @@ impl Node {
             .and_then(|p| p.pending_confirmation)
             .ok_or("No host confirmation is pending")?;
         let (address, _) = self.destination(peer).await?;
-        let confirm = async {
-            let connection = self
-                .endpoint
-                .connect(address, wire::ALPN)
-                .await
-                .map_err(|_| "Could not reconnect to confirm pairing")?;
-            if connection.remote_id() != peer {
-                return Err("Remote identity changed".to_string());
-            }
-            let (mut tx, mut rx) = connection
-                .open_bi()
-                .await
-                .map_err(|_| "Remote connection closed")?;
-            wire::write(
-                &mut tx,
-                &self.hello(wire::Mode::ConfirmGrant { window }),
-                wire::MAX_PREFACE,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            let confirmed: Result<[u8; 16], wire::Refusal> = wire::read(&mut rx, wire::MAX_PREFACE)
-                .await
-                .map_err(|e| e.to_string())?;
-            if confirmed.map_err(|e| e.message)? != window {
-                return Err("Invalid grant acknowledgement".into());
-            }
-            let _account = self.backend.account_gate.read().await;
-            self.ensure_valid().await?;
-            let mut store = write_policy(&self.store).await?;
-            if self.pairing_generation.load(Ordering::SeqCst) != generation {
-                return Err("Pairing was cancelled locally".into());
-            }
-            store.confirm_host(peer, window)
-        };
-        tokio::time::timeout(Duration::from_secs(15), confirm)
-            .await
-            .map_err(|_| "Pairing acknowledgement is still pending; reconnect to confirm it")?
+        self.scope()
+            .confirm(&self.endpoint, address, window)
+            .await?;
+        let _account = self.backend.account_gate.read().await;
+        self.ensure_valid().await?;
+        let mut store = write_policy(&self.store).await?;
+        if self.pairing_generation.load(Ordering::SeqCst) != generation {
+            return Err("Pairing was cancelled locally".into());
+        }
+        store.confirm_host(peer, window)
     }
     /// Repair only confirmed outgoing metadata in a released record. The caller
     /// holds its local account gate and has already admitted a normal control
@@ -1249,7 +1151,7 @@ impl Node {
             .map_err(|_| PAIRING_CONFIRMATION_REQUIRED)?;
         wire::write(
             &mut tx,
-            &self.hello(wire::Mode::ConfirmGrant { window }),
+            &self.scope().hello(wire::Mode::ConfirmGrant { window }),
             wire::MAX_PREFACE,
         )
         .await
@@ -1308,8 +1210,11 @@ impl Node {
             .await
             .map_err(|e| e.to_string())?;
         let execution = self.endpoint.id();
-        let proof =
-            pairing::Execution::new(code, &self.context(&peer, &execution, &window), message)?;
+        let proof = pairing::Execution::new(
+            code,
+            &self.scope().context(&peer, &execution, &window),
+            message,
+        )?;
         wire::write(
             tx,
             &Ok::<_, wire::Refusal>((proof.message(), proof.confirmation().as_slice())),
@@ -1370,33 +1275,16 @@ async fn register(
     enabled: bool,
     window: Option<RemoteWindowInit>,
 ) -> Result<RemoteDevice, String> {
-    let registration = RemoteRegistration {
-        account: account.parse().map_err(|_| "Invalid account")?,
-        project: project.parse().map_err(|_| "Invalid project")?,
-        deployment: deployment.into(),
-        channel: crate::profile::PROFILE.into(),
-        endpoint: key.public().to_string(),
-        name,
-        addresses,
-        accepting_connections: enabled,
-        window,
-    };
-    let signature = key
-        .sign(
-            &registration
-                .proof_message()
-                .map_err(|_| "Invalid registration")?,
-        )
-        .to_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let registration = maple_work_remote::controller::Scope {
+        account,
+        project,
+        deployment,
+        channel: crate::profile::PROFILE,
+    }
+    .registration(key, addresses, name, enabled, window)?;
     tokio::time::timeout(
         Duration::from_secs(10),
-        session.register_remote_device(RegisterRemoteDevice {
-            registration,
-            signature,
-        }),
+        session.register_remote_device(registration),
     )
     .await
     .map_err(|_| "Remote registration timed out")?

@@ -1,0 +1,315 @@
+//! Account-bound v7 mutations. All synchronous failures here occur before
+//! dispatch. A transport failure after dispatch has different recovery rules.
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::{
+    CatalogEntry, McpError, Method, PeerInfo, QueueSnapshot, Request, Session, TaskDetail,
+    TimelineItem, request,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskError {
+    UnsupportedSettings,
+    MissingSettings,
+    MissingModel,
+    EmptyMessage,
+    UnsupportedCommand,
+    InvalidQuestion,
+    InvalidDecision,
+}
+
+impl std::fmt::Display for TaskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::UnsupportedSettings => "The computer does not confirm support for task settings.",
+            Self::MissingSettings => "Refresh this task to confirm its settings.",
+            Self::MissingModel => "This task has no confirmed model.",
+            Self::EmptyMessage => "Enter a message.",
+            Self::UnsupportedCommand => "Open this task on desktop to run a slash command.",
+            Self::InvalidQuestion => "Refresh this task to check the question.",
+            Self::InvalidDecision => "Review this action on the execution computer.",
+        })
+    }
+}
+
+impl std::error::Error for TaskError {}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PermissionMode {
+    ReadOnly,
+    Auto,
+    FullAccess,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct SettingsSnapshot {
+    pub incarnation: String,
+    pub revision: u64,
+    pub settings: Settings,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    pub permission_mode: PermissionMode,
+}
+
+fn require_settings(peer: &PeerInfo) -> Result<(), TaskError> {
+    if peer.supports_task_settings() {
+        Ok(())
+    } else {
+        Err(TaskError::UnsupportedSettings)
+    }
+}
+
+fn version<'a>(peer: &PeerInfo, task: &'a TaskDetail) -> Result<(&'a str, u64), TaskError> {
+    require_settings(peer)?;
+    task.store_incarnation
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .zip(task.session.config_revision)
+        .ok_or(TaskError::MissingSettings)
+}
+
+/// Capture the original operation ID and confirmed settings *before* dispatch.
+/// The caller owns the protected journal, same-grant checks and pending state.
+/// A busy host can queue an ordinary send. Do not infer delivery from admission.
+pub fn send_message(
+    account: &str,
+    peer: &PeerInfo,
+    detail: &TaskDetail,
+    send_id: Uuid,
+    text: &str,
+    catalog: Option<&CatalogEntry>,
+) -> Result<Request<SendDecision>, TaskError> {
+    let (incarnation, revision) = version(peer, detail)?;
+    let model = detail
+        .session
+        .model
+        .as_deref()
+        .filter(|m| !m.trim().is_empty())
+        .ok_or(TaskError::MissingModel)?;
+    let Some(first) = text.split_whitespace().next() else {
+        return Err(TaskError::EmptyMessage);
+    };
+    // This controller has no command palette or project skill resolver. In
+    // particular, /btw is private to a side conversation on desktop. Preserve
+    // the draft instead of leaking it into the task as an ordinary message.
+    if first
+        .strip_prefix('/')
+        .is_some_and(|token| !token.is_empty() && !token.contains('/'))
+    {
+        return Err(TaskError::UnsupportedCommand);
+    }
+    let mut call = request(
+        Method::SendMessage,
+        json!([account, {
+            "sessionId": detail.session.id, "text": text, "model": model,
+            "contextLimit": catalog.and_then(|entry| entry.context_window),
+            "visionCapable": catalog.and_then(|entry| entry.vision).unwrap_or(false),
+            "steer": false, "queueId": null, "attachments": [], "action": {"kind": "send"},
+            "expectedSettings": {
+                "incarnation": incarnation, "revision": revision,
+                "permissionMode": detail.session.permission_mode
+            }
+        }]),
+    );
+    call.send_id = Some(send_id.to_string());
+    Ok(call)
+}
+
+/// The UUID is the entire request body. There is no send_id header on recovery.
+/// This operation seals a missing receipt against late admission. A Missing
+/// result is meaningful only on the same host, account and continuous store.
+pub fn resolve_send(peer: &PeerInfo, send_id: Uuid) -> Result<Request<SendOutcome>, TaskError> {
+    require_settings(peer)?;
+    Ok(request(
+        Method::ResolveSend,
+        Value::String(send_id.to_string()),
+    ))
+}
+
+/// Pending is unresolved. Interrupted is terminal but the effect may be unknown.
+/// A decode failure or unconfirmed reply also leaves uncertainty. Never replay Send.
+#[derive(Clone, Deserialize)]
+pub enum SendOutcome {
+    Missing,
+    Pending,
+    Interrupted,
+    Finished(Result<SendDecision, String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SendDisposition {
+    Started,
+    Queued,
+    Steered,
+    UpdatedQueued,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SendRejectionReason {
+    SettingsMismatch,
+    IncarnationMismatch,
+}
+
+#[derive(Clone)]
+pub enum SendDecision {
+    Admitted {
+        run_id: String,
+        disposition: SendDisposition,
+        queue_id: Option<String>,
+    },
+    Rejected {
+        reason: SendRejectionReason,
+        current: SettingsSnapshot,
+    },
+}
+
+impl<'de> Deserialize<'de> for SendDecision {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(
+            tag = "status",
+            rename_all = "camelCase",
+            rename_all_fields = "camelCase"
+        )]
+        enum Tagged {
+            Admitted {
+                run_id: String,
+                disposition: SendDisposition,
+                queue_id: Option<String>,
+            },
+            Rejected {
+                reason: SendRejectionReason,
+                current: SettingsSnapshot,
+            },
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Decision {
+            Legacy(String),
+            Current(Tagged),
+        }
+        let (run_id, disposition, queue_id) = match Decision::deserialize(deserializer)? {
+            Decision::Legacy(id) => (id, SendDisposition::Started, None),
+            Decision::Current(Tagged::Admitted {
+                run_id,
+                disposition,
+                queue_id,
+            }) => (run_id, disposition, queue_id),
+            Decision::Current(Tagged::Rejected { reason, current }) => {
+                return Ok(Self::Rejected { reason, current });
+            }
+        };
+        if run_id.is_empty() {
+            return Err(serde::de::Error::custom("missing run identity"));
+        }
+        Ok(Self::Admitted {
+            run_id,
+            disposition,
+            queue_id,
+        })
+    }
+}
+
+pub fn cancel_run(account: &str, run_id: &str) -> Request<()> {
+    request(Method::CancelRun, json!([account, run_id]))
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SettingsUpdate {
+    Applied {
+        snapshot: SettingsSnapshot,
+        session: Session,
+    },
+    Conflict {
+        reason: SettingsConflict,
+        current: SettingsSnapshot,
+        session: Session,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsConflict {
+    RevisionConflict,
+    IncarnationMismatch,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct SettingsResolution {
+    pub snapshot: SettingsSnapshot,
+    pub session: Session,
+    pub retired: bool,
+}
+
+pub fn update_task_settings(
+    account: &str,
+    peer: &PeerInfo,
+    detail: &TaskDetail,
+    operation_id: Uuid,
+    mode: PermissionMode,
+) -> Result<Request<SettingsUpdate>, TaskError> {
+    let (incarnation, revision) = version(peer, detail)?;
+    Ok(request(
+        Method::UpdateTaskSettings,
+        json!([account, {
+            "sessionId": detail.session.id, "operationId": operation_id.to_string(),
+            "expectedIncarnation": incarnation, "baseRevision": revision,
+            "patch": {"permissionMode": mode}
+        }]),
+    ))
+}
+
+/// Retire the *original* base revision after a lost write. Using a newly
+/// fetched revision here would retire somebody else's later edit.
+pub fn resolve_task_settings_change(
+    account: &str,
+    peer: &PeerInfo,
+    original: &TaskDetail,
+    operation_id: Uuid,
+) -> Result<Request<SettingsResolution>, TaskError> {
+    let (incarnation, revision) = version(peer, original)?;
+    Ok(request(
+        Method::ResolveTaskSettingsChange,
+        json!([account, {
+            "sessionId": original.session.id, "operationId": operation_id.to_string(),
+            "expectedIncarnation": incarnation, "lostBaseRevision": revision
+        }]),
+    ))
+}
+
+/// Creation uses the host's integration defaults, has no send receipt and must
+/// not be replayed. Reopen the returned task for guarded settings before Send.
+pub fn create_session(
+    account: &str,
+    project_root: &str,
+    model: Option<&str>,
+    catalog: Option<&CatalogEntry>,
+) -> Request<CreatedSession> {
+    request(
+        Method::CreateSession,
+        json!([account, {
+            "projectRoot": project_root, "title": null, "model": model,
+            "contextLimit": catalog.and_then(|entry| entry.context_window), "mcpServerNames": null
+        }]),
+    )
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedSession {
+    pub session: Session,
+    #[serde(default)]
+    pub timeline_revision: u64,
+    pub timeline: Vec<TimelineItem>,
+    pub queue: QueueSnapshot,
+    pub mcp_errors: Vec<McpError>,
+}

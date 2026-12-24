@@ -88,6 +88,12 @@ pub struct Window {
     code: Option<Code>,
 }
 
+impl Default for Window {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Window {
     pub fn new() -> Self {
         Self {

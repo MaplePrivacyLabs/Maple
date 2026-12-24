@@ -18,7 +18,7 @@ mod env;
 #[cfg(feature = "desktop")]
 mod feedback;
 mod flags;
-mod framing;
+use maple_work_remote::framing;
 mod host;
 mod hosted_oauth;
 #[cfg(feature = "desktop")]
