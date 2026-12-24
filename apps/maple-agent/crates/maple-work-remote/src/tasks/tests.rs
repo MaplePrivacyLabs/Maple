@@ -462,8 +462,19 @@ fn queue_and_steering_share_the_guarded_send_protocol() {
         run_id,
         queue_id: "q".into(),
     };
-    let check = |action: &MessageAction, text: &str| {
-        send_with_action(ACCOUNT, &peer, &task, id(), text, None, action)
+    let check = |task: &TaskDetail, action: &MessageAction, text: &str| {
+        prepare_message(
+            ACCOUNT,
+            &peer,
+            task,
+            id(),
+            Message {
+                text,
+                action,
+                catalog: None,
+                next_model: None,
+            },
+        )
     };
     for (action, body, intent) in [
         (&MessageAction::Enqueue, "later", json!({"kind":"enqueue"})),
@@ -474,7 +485,7 @@ fn queue_and_steering_share_the_guarded_send_protocol() {
             json!({"kind":"steerQueued","runId":"r","queueId":"q"}),
         ),
     ] {
-        let call = check(action, body).unwrap();
+        let call = check(&task, action, body).unwrap();
         assert_eq!(call.send_id, Some(id().to_string()));
         let params = &call.params[1];
         assert_eq!(params["action"], intent);
@@ -484,9 +495,10 @@ fn queue_and_steering_share_the_guarded_send_protocol() {
         assert_eq!(params["expectedSettings"]["incarnation"], "store");
         assert_eq!(params["expectedSettings"]["permissionMode"], "fullAccess");
     }
-    assert!(check(&queued, "stale text").is_err());
+    assert!(check(&task, &queued, "stale text").is_err());
     assert!(
         check(
+            &task,
             &MessageAction::Steer {
                 run_id: String::new()
             },
@@ -494,12 +506,58 @@ fn queue_and_steering_share_the_guarded_send_protocol() {
         )
         .is_err()
     );
-    assert!(check(&MessageAction::Enqueue, " ").is_err());
+    assert!(check(&task, &MessageAction::Enqueue, " ").is_err());
     assert_eq!(
         cancel_queued_message(ACCOUNT, &task, "q").unwrap().params,
         json!([ACCOUNT, TASK, "q"])
     );
     task.queue.items[0].session_id = "different".into();
-    assert!(send_with_action(ACCOUNT, &peer, &task, id(), "", None, &queued).is_err());
+    assert!(check(&task, &queued, "").is_err());
     assert!(cancel_queued_message(ACCOUNT, &task, "q").is_err());
+}
+
+#[test]
+fn model_effort_and_context_requests_target_only_the_selected_task() {
+    let peer = peer();
+    let detail = detail();
+    let cat = model_catalog_entry(ACCOUNT, "next")
+        .decode(json!({"context_window":42000,"vision":true}))
+        .unwrap();
+    let build = |action: &MessageAction| {
+        prepare_message(
+            ACCOUNT,
+            &peer,
+            &detail,
+            id(),
+            Message {
+                text: "New turn",
+                action,
+                next_model: Some("next"),
+                catalog: cat.as_ref(),
+            },
+        )
+    };
+    let send = build(&MessageAction::Send).unwrap();
+    assert_eq!(send.params[1]["model"], "next");
+    assert_eq!(send.params[1]["contextLimit"], 42000);
+    assert_eq!(send.params[1]["expectedSettings"]["revision"], 0);
+    assert_eq!(detail.session.model.as_deref(), Some("fixture-model"));
+    assert!(build(&MessageAction::Enqueue).is_err());
+    assert!(build(&MessageAction::Steer { run_id: "r".into() }).is_err());
+    let context = context_usage(ACCOUNT, TASK, Some("next"));
+    assert_eq!(context.method, Method::ContextUsage);
+    assert_eq!(context.params, json!([ACCOUNT, TASK, "next"]));
+    assert_eq!(
+        context.decode(json!([20, 42000])).unwrap(),
+        Some((20, 42000))
+    );
+    let query = thinking_state(ACCOUNT, TASK, "next");
+    assert_eq!(query.params, json!([ACCOUNT, TASK, "next"]));
+    let pick = set_thinking_level(ACCOUNT, TASK, "next", "low");
+    assert_eq!(pick.method, Method::SetThinkingLevel);
+    assert_eq!(pick.params, json!([ACCOUNT, TASK, "next", "low"]));
+    let info = pick
+        .decode(json!({"levels":["off","low"],"current":"low","recommended":"off"}))
+        .unwrap();
+    assert_eq!(info.current, "low");
 }

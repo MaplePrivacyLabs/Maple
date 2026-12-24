@@ -114,8 +114,18 @@ pub enum Operation {
         request: String,
         answers: Vec<Vec<String>>,
     },
+    Details {
+        task: String,
+        next_model: Option<String>,
+    },
+    Effort {
+        task: String,
+        model: String,
+        level: String,
+    },
     Send {
         task: String,
+        next_model: Option<String>,
         text: String,
         action: tasks::MessageAction,
     },
@@ -151,6 +161,14 @@ pub enum Notice {
     Updated,
 }
 
+pub struct Details {
+    pub task: String,
+    pub model: Option<String>,
+    pub usage: Option<(i64, i64)>,
+    pub thinking: Option<tasks::ThinkingState>,
+    pub children: Option<Vec<tasks::Subagent>>,
+}
+
 pub enum Update {
     Connected {
         id: LinkId,
@@ -159,6 +177,7 @@ pub enum Update {
     },
     Viewed(Snapshot),
     Models(Vec<String>),
+    Details(Box<Details>),
     Left,
     Forgotten,
 }

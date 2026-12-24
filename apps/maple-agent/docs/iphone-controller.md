@@ -26,6 +26,12 @@ the phone app does not stop a run.
 - Open a project task to follow the conversation. Return to **Tasks** to
   see new tasks from the Mac. Tap **+** on a known project and choose a
   model to start a task. The Mac starts its runtime when required.
+- Tap **…** for **Task details**. Inspect the model, context usage, thinking
+  effort and active subagents. Refresh for current figures. Effort is a Mac
+  task setting. **Change model** previews a choice for the next ordinary
+  send in this conversation. Leaving the task or losing contact with the
+  computer clears that preview. A queued message or a steer stays on the
+  current model.
 - A paired iPhone has the same authority as a paired desktop. **Auto**,
   **Read only** and **Full access** configure the agent for that task.
   They apply on the Mac and to the same task on every client. Full access

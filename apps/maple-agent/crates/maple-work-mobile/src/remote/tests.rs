@@ -29,6 +29,41 @@ fn detail() -> Snapshot {
     }
 }
 
+#[test]
+fn model_preview_is_distinct_from_an_effort_change_on_the_host() {
+    let snapshot = |level: &str| {
+        let mut view = detail();
+        let Page::Chat(chat) = &mut view.page else {
+            unreachable!()
+        };
+        let task = &mut Arc::make_mut(chat).session;
+        task.model = Some("current".into());
+        task.thinking_level = Some(level.into());
+        view
+    };
+    let before = snapshot("low");
+    let after = snapshot("high");
+    let mut info = Details {
+        task: before.task().unwrap().to_owned(),
+        model: Some("current".into()),
+        usage: None,
+        thinking: Some(
+            serde_json::from_value(json!({
+                "levels":["low","high"],"current":"low","recommended":"high"
+            }))
+            .unwrap(),
+        ),
+        children: None,
+    };
+    assert!(info.is_current(&before, &before, None));
+    assert!(!info.is_current(&before, &after, None));
+    info.thinking.as_mut().unwrap().current = "high".into();
+    assert!(info.is_current(&before, &after, None));
+    info.model = Some("preview".into());
+    assert!(info.is_current(&before, &after, Some("preview")));
+    assert!(!info.is_current(&before, &after, None));
+}
+
 fn token(task: &str, text: &str, revision: u64) -> Change {
     let item: TimelineItem = serde_json::from_value(json!({
         "id":"turn","itemType":"message","role":"assistant","merge":"append","text":text,

@@ -1,6 +1,8 @@
 //! One visible task per connection. Mutations are addressed to that exact
 //! task and grant. The display never substitutes a title or a host name for ID.
-use super::{ControllerStore, Issue, Link, Notice, Operation, Page, Problem, Snapshot, Update};
+use super::{
+    ControllerStore, Details, Issue, Link, Notice, Operation, Page, Problem, Snapshot, Update,
+};
 use crate::tasks::{self, Event, SendDecision, SendDisposition, SendOutcome, TaskDetail};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -294,6 +296,7 @@ impl Link {
         task: String,
         text: String,
         action: tasks::MessageAction,
+        next_model: Option<String>,
     ) -> Result<Notice, Issue> {
         let chat = self.active(&task)?;
         if store.uncertain(&self.host).is_some() {
@@ -306,21 +309,30 @@ impl Link {
         {
             return Err(Problem::CannotSend.into());
         }
-        let model = chat.session.model.as_deref().ok_or(Problem::NoModel)?;
+        let model = next_model
+            .as_deref()
+            .or(chat.session.model.as_deref())
+            .ok_or(Problem::NoModel)?;
         self.ensure_runtime().await?;
         let catalog = self
             .client
             .request(tasks::model_catalog_entry(&self.account, model))
             .await?;
         let id = Uuid::new_v4();
-        let send = tasks::send_with_action(
+        if next_model.is_some() && catalog.is_none() {
+            return Err(Problem::NoModel.into());
+        }
+        let send = tasks::prepare_message(
             &self.account,
             self.peer()?,
             &chat,
             id,
-            &text,
-            catalog.as_ref(),
-            &action,
+            tasks::Message {
+                text: &text,
+                action: &action,
+                catalog: catalog.as_ref(),
+                next_model: next_model.as_deref(),
+            },
         )
         .map_err(task_error)?;
         self.check(store)?;
@@ -341,6 +353,46 @@ impl Link {
         };
         store.resolve_send(&self.host, id)?;
         Ok(notice)
+    }
+
+    // Fetch these only on explicit inspection. An unavailable optional
+    // statistic must not prevent opening or continuing the conversation.
+    async fn optional<T: serde::de::DeserializeOwned>(
+        &mut self,
+        request: tasks::Request<T>,
+    ) -> Result<Option<T>, Issue> {
+        match self.client.request(request).await {
+            Ok(value) => Ok(Some(value)),
+            Err(maple_work_remote::client::Failure::Rejected) => Ok(None),
+            Err(other) => Err(other.into()),
+        }
+    }
+
+    async fn details(&mut self, task: String, next_model: Option<String>) -> Result<Update, Issue> {
+        let chat = self.active(&task)?;
+        self.ensure_runtime().await?;
+        let model = next_model.or_else(|| chat.session.model.clone());
+        let usage = self
+            .optional(tasks::context_usage(&self.account, &task, model.as_deref()))
+            .await?
+            .flatten()
+            .filter(|(used, limit)| *used >= 0 && *limit > 0);
+        let thinking = if let Some(model) = &model {
+            self.optional(tasks::thinking_state(&self.account, &task, model))
+                .await?
+        } else {
+            None
+        };
+        let children = self
+            .optional(tasks::session_subagents(&self.account, &task))
+            .await?;
+        Ok(Update::Details(Box::new(Details {
+            task,
+            model,
+            usage,
+            thinking,
+            children,
+        })))
     }
 
     pub(super) async fn perform(
@@ -379,8 +431,37 @@ impl Link {
                 self.more(root, section).await?;
                 self.show(store, None).await?
             }
-            Operation::Send { task, text, action } => {
-                let notice = self.send(store, task, text, action).await?;
+            Operation::Details { task, next_model } => return self.details(task, next_model).await,
+            Operation::Effort { task, model, level } => {
+                self.active(&task)?;
+                let current = self
+                    .client
+                    .request(tasks::thinking_state(&self.account, &task, &model))
+                    .await?;
+                if !current.levels.contains(&level) {
+                    return Err(Problem::Changed.into());
+                }
+                let reply = self
+                    .client
+                    .request(tasks::set_thinking_level(
+                        &self.account,
+                        &task,
+                        &model,
+                        &level,
+                    ))
+                    .await?;
+                if reply.current != level {
+                    return Err(Problem::Changed.into());
+                }
+                return self.details(task, Some(model)).await;
+            }
+            Operation::Send {
+                task,
+                text,
+                action,
+                next_model,
+            } => {
+                let notice = self.send(store, task, text, action, next_model).await?;
                 // After dispatch a failed read cannot authorize restoring and
                 // sending the message again. Drop this link and read afresh.
                 self.refresh(store, Some(notice))

@@ -216,18 +216,25 @@ impl View<'_, '_> {
         )
     }
 
-    pub(super) fn models(&self, root: &str, models: &[String]) -> Div {
-        let bar = self.bar().child(self.back("chat-projects", Press::Back));
-        let mut body = self
-            .stack()
-            .child(self.heading("chat-new-task"))
-            .child(self.host_name())
-            .child(
-                self.text(root.to_owned())
-                    .text_sm()
-                    .text_color(rgb(self.palette.card.secondary)),
-            )
-            .child(self.hint("ios-task-select-model"));
+    pub(super) fn models(&self, target: &ModelTarget, models: &[String]) -> Div {
+        let bar = self.bar().child(self.back("settings-back", Press::Back));
+        let mut body = match target {
+            ModelTarget::Project(root) => self
+                .stack()
+                .child(self.heading("chat-new-task"))
+                .child(self.host_name())
+                .child(
+                    self.text(root.clone())
+                        .text_sm()
+                        .text_color(rgb(self.palette.card.secondary)),
+                )
+                .child(self.hint("ios-task-select-model")),
+            ModelTarget::NextTurn(_) => self
+                .stack()
+                .child(self.heading("chat-model"))
+                .child(self.host_name())
+                .child(self.hint("ios-next-model-help")),
+        };
         if let Some(alert) = self.alert() {
             body = body.child(alert);
         }
@@ -244,7 +251,12 @@ impl View<'_, '_> {
                                 .text_color(rgb(self.palette.card.secondary)),
                         ),
                     model.clone(),
-                    Press::Create(root.to_string(), model.clone()),
+                    match target {
+                        ModelTarget::Project(root) => Press::Create(root.clone(), model.clone()),
+                        ModelTarget::NextTurn(task) => {
+                            Press::PickModel(task.clone(), model.clone())
+                        }
+                    },
                 ),
             );
         }

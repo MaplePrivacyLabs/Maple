@@ -1,4 +1,5 @@
 mod chat;
+mod details;
 mod projects;
 mod review;
 
@@ -81,7 +82,8 @@ impl Work {
                 Page::Chat(detail) => view.chat(state, detail),
             },
             (Pane::Modes | Pane::ConfirmFull, Some(state)) => view.modes(state),
-            (Pane::Models { root, models }, _) => view.models(root, models),
+            (Pane::Models { target, models }, _) => view.models(target, models),
+            (Pane::Details(info), Some(state)) => view.details(state, info.as_deref()),
             (Pane::Review(review), Some(state)) => view.review(state, review),
             (Pane::Queue, Some(state)) => view.queue(state),
             _ => view.host(),

@@ -10,7 +10,8 @@ use gpui::{Context, ListAlignment, ListState, Task, Window, px};
 use maple_work_mobile::{
     Computer, Issue, Request,
     remote::{
-        Action, Drafts, LinkId, Notice, Operation, Page, PairState, Problem, Snapshot, Update,
+        Action, Details, Drafts, LinkId, Notice, Operation, Page, PairState, Problem, Snapshot,
+        Update,
     },
     tasks::{Event, PermissionMode},
 };
@@ -37,7 +38,17 @@ enum Pane {
     ConfirmFull,
     Review(Review),
     Queue,
-    Models { root: String, models: Vec<String> },
+    Details(Option<Box<Details>>),
+    Models {
+        target: ModelTarget,
+        models: Vec<String>,
+    },
+}
+
+#[derive(Clone)]
+enum ModelTarget {
+    Project(String),
+    NextTurn(String),
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -71,6 +82,7 @@ pub(super) struct Remote {
     reopen: Option<String>,
     drafts: SessionDrafts,
     sending: Option<String>,
+    next_model: Option<String>,
 }
 
 impl Remote {
@@ -96,6 +108,7 @@ impl Remote {
             reopen: None,
             drafts,
             sending: None,
+            next_model: None,
         }
     }
 
@@ -146,6 +159,7 @@ impl Remote {
     fn reset_link(&mut self) {
         self.capture_draft();
         self.link = None;
+        self.next_model = None;
         self.snapshot = None;
         self.feed = None;
         self.heartbeat = None;
@@ -166,6 +180,22 @@ impl Remote {
                 .and_then(Snapshot::chat)
                 .zip(state.chat())
                 .is_some_and(|(a, b)| a.store_incarnation != b.store_incarnation);
+        let model_changed = self
+            .snapshot
+            .as_ref()
+            .and_then(Snapshot::chat)
+            .zip(state.chat())
+            .is_some_and(|(a, b)| a.session.model != b.session.model);
+        if switched
+            || model_changed
+            || state.run().is_some()
+            || matches!(
+                state.notice,
+                Some(Notice::Sent | Notice::Queued | Notice::Steered)
+            )
+        {
+            self.next_model = None;
+        }
         if switched {
             self.capture_draft();
             self.sending = None;
@@ -188,6 +218,13 @@ impl Remote {
                 Pane::Review(review) => {
                     !matches!(state.question(), Some(Event::Question {request_id,questions,..}) if &review.request==request_id && review.selections.len() == questions.len())
                 }
+                Pane::Details(Some(info)) => !self.snapshot.as_ref().is_some_and(|previous| {
+                    info.is_current(previous, &state, self.next_model.as_deref())
+                }),
+                Pane::Models {
+                    target: ModelTarget::NextTurn(_),
+                    ..
+                } => model_changed || state.run().is_some() || state.unresolved,
                 Pane::Modes | Pane::ConfirmFull => !self
                     .snapshot
                     .as_ref()
@@ -320,6 +357,13 @@ impl Work {
                 remote.listen(id, feed, window, cx);
             }
             Ok(Update::Viewed(state)) => remote.install(state, wait, window),
+            Ok(Update::Details(info)) => {
+                if let Pane::Details(pending) = &mut remote.pane
+                    && remote.snapshot.as_ref().and_then(Snapshot::task) == Some(info.task.as_str())
+                {
+                    *pending = Some(info);
+                }
+            }
             Ok(Update::Models(models)) => {
                 if let Pane::Models {
                     models: choices, ..

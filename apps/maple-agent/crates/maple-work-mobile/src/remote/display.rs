@@ -1,7 +1,7 @@
 //! Fold the high-frequency part of the event feed locally. Never infer an
 //! authority change, task settings, approvals or successful delivery from it.
 //! Those come from a fresh, host-authored snapshot.
-use super::{Page, Snapshot};
+use super::{Details, Page, Snapshot};
 use crate::{
     Change,
     tasks::{Event, RunEvent, TaskDetail, TimelineChange},
@@ -49,6 +49,26 @@ pub enum Paint {
     Unchanged,
     Timeline,
     Refresh,
+}
+
+impl Details {
+    /// A different model can be previewed without changing the task. An
+    /// effort change to the active model must not overwrite that preview.
+    pub fn is_current(&self, previous: &Snapshot, next: &Snapshot, preview: Option<&str>) -> bool {
+        let Some((old, now)) = previous.chat().zip(next.chat()) else {
+            return false;
+        };
+        let model = now.session.model.as_deref();
+        self.task == old.session.id
+            && self.task == now.session.id
+            && old.store_incarnation == now.store_incarnation
+            && old.session.model == now.session.model
+            && self.model.as_deref() == preview.or(model)
+            && (preview.is_some()
+                || old.session.thinking_level == now.session.thinking_level
+                || self.thinking.as_ref().map(|state| &state.current)
+                    == now.session.thinking_level.as_ref())
+    }
 }
 
 impl Snapshot {

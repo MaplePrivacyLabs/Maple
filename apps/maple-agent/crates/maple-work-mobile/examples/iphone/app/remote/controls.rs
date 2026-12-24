@@ -20,6 +20,10 @@ pub(super) enum Press {
     Send,
     Steer(String),
     Queue,
+    Details,
+    SelectModel,
+    PickModel(String, String),
+    Effort(String, String),
     SteerQueued {
         id: String,
         run: String,
@@ -93,7 +97,7 @@ impl Work {
             Press::Models(root) => {
                 remote.set_pane(
                     Pane::Models {
-                        root,
+                        target: ModelTarget::Project(root),
                         models: Vec::new(),
                     },
                     window,
@@ -114,6 +118,44 @@ impl Work {
                     return;
                 };
                 match command {
+                    Press::Details => {
+                        remote.set_pane(Pane::Details(None), window);
+                        op = Some(Operation::Details {
+                            task,
+                            next_model: remote.next_model.clone(),
+                        })
+                    }
+                    Press::SelectModel
+                        if state.run().is_none() && state.can_send && !state.unresolved =>
+                    {
+                        remote.set_pane(
+                            Pane::Models {
+                                target: ModelTarget::NextTurn(task),
+                                models: Vec::new(),
+                            },
+                            window,
+                        );
+                        op = Some(Operation::Models);
+                    }
+                    Press::PickModel(original, choice)
+                        if original == task
+                            && state.can_send
+                            && !state.unresolved
+                            && state.run().is_none()
+                            && matches!(&remote.pane, Pane::Models{target:ModelTarget::NextTurn(id),models} if id==&task && models.contains(&choice)) =>
+                    {
+                        remote.next_model = (state.chat().and_then(|c| c.session.model.as_ref())
+                            != Some(&choice))
+                        .then_some(choice);
+                        remote.set_pane(Pane::Work, window);
+                    }
+                    Press::Effort(model, level)
+                        if matches!(&remote.pane,Pane::Details(Some(info))
+                        if info.task==task && info.model.as_ref()==Some(&model)
+                        && info.thinking.as_ref().is_some_and(|state|state.levels.contains(&level))) =>
+                    {
+                        op = Some(Operation::Effort { task, model, level });
+                    }
                     Press::Queue => remote.set_pane(Pane::Queue, window),
                     Press::RemoveQueued { ref id, revision }
                     | Press::SteerQueued {
@@ -141,6 +183,7 @@ impl Work {
                             op = Some(Operation::Send {
                                 task,
                                 text: String::new(),
+                                next_model: None,
                                 action: MessageAction::SteerQueued {
                                     run_id: run,
                                     queue_id: id.clone(),
@@ -173,7 +216,12 @@ impl Work {
                         if text.trim().is_empty() {
                             return;
                         }
-                        op = Some(Operation::Send { task, text, action })
+                        op = Some(Operation::Send {
+                            task,
+                            text,
+                            action,
+                            next_model: remote.next_model.clone(),
+                        })
                     }
                     Press::Stop(run) if state.run() == Some(&run) => {
                         op = Some(Operation::Cancel { task, run })

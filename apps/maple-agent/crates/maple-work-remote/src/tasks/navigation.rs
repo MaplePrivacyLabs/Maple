@@ -78,6 +78,18 @@ pub fn model_catalog_entry(account: &str, model: &str) -> Request<Option<Catalog
     request(Method::ModelCatalogEntry, json!([account, model]))
 }
 
+pub fn context_usage(
+    account: &str,
+    task: &str,
+    model: Option<&str>,
+) -> Request<Option<(i64, i64)>> {
+    request(Method::ContextUsage, json!([account, task, model]))
+}
+
+pub fn thinking_state(account: &str, task: &str, model: &str) -> Request<super::ThinkingState> {
+    request(Method::ThinkingState, json!([account, task, model]))
+}
+
 pub fn available_model_ids(account: &str) -> Request<Vec<String>> {
     request(Method::AvailableModelIds, json!([account]))
 }

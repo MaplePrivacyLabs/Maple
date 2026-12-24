@@ -105,3 +105,13 @@ ios-task-queued-files = Includes attachments
 ios-task-remove = Remove
 ios-task-removed = Removed from queue
 ios-task-steered = Sent to current turn
+
+ios-task-details = Task details
+ios-task-inspecting = Getting details from the computer…
+ios-task-usage = Context
+ios-task-tokens = tokens
+ios-task-inactive = No subagents running
+ios-task-unavailable = Unavailable
+ios-task-change-model = Change model
+ios-next-model = Next turn
+ios-next-model-help = The model changes when you send your next message in this task.

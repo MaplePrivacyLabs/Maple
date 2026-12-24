@@ -126,31 +126,48 @@ pub fn send_message(
     text: &str,
     catalog: Option<&CatalogEntry>,
 ) -> Result<Request<SendDecision>, TaskError> {
-    send_with_action(
+    prepare_message(
         account,
         peer,
         detail,
         send_id,
-        text,
-        catalog,
-        &MessageAction::Send,
+        Message {
+            text,
+            action: &MessageAction::Send,
+            catalog,
+            next_model: None,
+        },
     )
 }
 
-pub fn send_with_action(
+/// The model and catalog are selected together. Changing a model applies
+/// only to a new turn. A queued or steered message joins the existing model.
+pub struct Message<'a> {
+    pub text: &'a str,
+    pub action: &'a MessageAction,
+    pub next_model: Option<&'a str>,
+    pub catalog: Option<&'a CatalogEntry>,
+}
+
+pub fn prepare_message(
     account: &str,
     peer: &PeerInfo,
     detail: &TaskDetail,
     send_id: Uuid,
-    text: &str,
-    catalog: Option<&CatalogEntry>,
-    action: &MessageAction,
+    message: Message<'_>,
 ) -> Result<Request<SendDecision>, TaskError> {
     let (incarnation, revision) = version(peer, detail)?;
-    let model = detail
-        .session
-        .model
-        .as_deref()
+    let Message {
+        text,
+        action,
+        catalog,
+        next_model,
+    } = message;
+    if next_model.is_some() && (!matches!(action, MessageAction::Send) || catalog.is_none()) {
+        return Err(TaskError::InvalidTarget);
+    }
+    let model = next_model
+        .or(detail.session.model.as_deref())
         .filter(|m| !m.trim().is_empty())
         .ok_or(TaskError::MissingModel)?;
     let (steer, queue_id) = match action {
@@ -288,6 +305,20 @@ impl<'de> Deserialize<'de> for SendDecision {
             queue_id,
         })
     }
+}
+
+/// Always identify a specific task. Sending a null task changes the host's
+/// default for new tasks, which is a different desktop control.
+pub fn set_thinking_level(
+    account: &str,
+    task: &str,
+    model: &str,
+    level: &str,
+) -> Request<super::ThinkingState> {
+    request(
+        Method::SetThinkingLevel,
+        json!([account, task, model, level]),
+    )
 }
 
 pub fn cancel_run(account: &str, run_id: &str) -> Request<()> {

@@ -29,7 +29,19 @@ impl View<'_, '_> {
                             .text_color(rgb(p.card.secondary)),
                     ),
             )
-            .child(self.refresh());
+            .child(
+                div().flex().items_center().child(self.refresh()).child(
+                    self.action(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon!("ellipsis", 20.).text_color(rgb(p.card.secondary))),
+                        self.label("ios-task-details"),
+                        Press::Details,
+                    ),
+                ),
+            );
         let task = &detail.session;
         let title: SharedString = if task.title.is_empty() {
             self.label("chat-new-task")
@@ -64,10 +76,15 @@ impl View<'_, '_> {
             .text_xs()
             .text_color(rgb(p.card.secondary))
             .child(self.text(self.label(status)).flex_none());
-        if let Some(model) = &task.model {
+        if let Some(model) = self.remote.next_model.as_ref().or(task.model.as_ref()) {
+            let model = if self.remote.next_model.is_some() {
+                format!("{} · {model}", self.label("ios-next-model"))
+            } else {
+                model.clone()
+            };
             labels = labels
                 .child(div().size(px(3.)).rounded_full().bg(rgb(p.card.muted)))
-                .child(self.text(model.clone()).min_w_0().truncate());
+                .child(self.text(model).min_w_0().truncate());
         }
         header = header.child(labels);
         let mut page = self.page().child(bar).child(header);
