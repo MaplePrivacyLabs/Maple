@@ -5942,11 +5942,14 @@ name = "maple-work-mobile"
 version = "0.0.35"
 dependencies = [
  "gpui",
+ "iroh",
  "maple-sdk",
+ "maple-work-remote",
  "maple-work-ui",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "objc2-security",
+ "rand 0.8.7",
  "serde",
  "serde_json",
  "tokio",

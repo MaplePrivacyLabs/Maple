@@ -1,5 +1,5 @@
-//! One atomic credential pair per Local profile. No password, cached
-//! account details or computer list is persisted.
+//! The Local profile's atomic token pair is independent of each account's
+//! device authority. Sign-out deletes only the token pair.
 use std::sync::{Arc, Mutex};
 
 use maple_sdk::{OpenSecretClient, TokenPair};
@@ -8,6 +8,8 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{Issue, LocalProfile};
+
+pub(super) mod controller;
 
 #[cfg(all(target_os = "ios", target_env = "sim"))]
 mod keychain;
@@ -42,6 +44,9 @@ struct Saved {
 }
 
 impl Storage {
+    pub(super) fn profile(&self) -> LocalProfile {
+        self.profile
+    }
     #[cfg(all(target_os = "ios", target_env = "sim"))]
     pub fn open(profile: LocalProfile) -> Result<Self, Issue> {
         Ok(Self {
@@ -178,9 +183,9 @@ mod tests {
     use super::*;
 
     #[derive(Default)]
-    struct FakeItem {
+    pub(super) struct FakeItem {
         value: Mutex<Option<Secret>>,
-        failure: Mutex<Option<Issue>>,
+        pub(super) failure: Mutex<Option<Issue>>,
     }
 
     impl FakeItem {
@@ -221,7 +226,7 @@ mod tests {
         }
     }
 
-    fn slot() -> (Storage, Arc<FakeItem>) {
+    pub(super) fn slot() -> (Storage, Arc<FakeItem>) {
         let item = Arc::new(FakeItem::default());
         let storage = Storage {
             profile: LocalProfile {
@@ -343,6 +348,8 @@ mod tests {
         let client = store.profile.client().unwrap();
         let rotation = Rotation::attach(&store, Uuid::from_u128(1), &client).unwrap();
         let mut session = Session {
+            id: Uuid::from_u128(1),
+            remote: None,
             client,
             rotation,
             info: AccountInfo {

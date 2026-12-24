@@ -1,0 +1,497 @@
+//! One visible task per connection. Mutations are addressed to that exact
+//! task and grant. The display never substitutes a title or a host name for ID.
+use super::{ControllerStore, Issue, Link, Notice, Operation, Page, Problem, Snapshot, Update};
+use crate::tasks::{self, Event, SendDecision, SendDisposition, SendOutcome, TaskDetail};
+use std::sync::Arc;
+use uuid::Uuid;
+
+fn task_error(err: tasks::TaskError) -> Issue {
+    match err {
+        tasks::TaskError::UnsupportedSettings => Problem::Incompatible,
+        tasks::TaskError::MissingModel => Problem::NoModel,
+        tasks::TaskError::UnsupportedCommand => Problem::UnsupportedCommand,
+        tasks::TaskError::EmptyMessage => Problem::CannotSend,
+        _ => Problem::Changed,
+    }
+    .into()
+}
+
+fn decision_notice(decision: SendDecision) -> Notice {
+    match decision {
+        SendDecision::Admitted {
+            disposition: SendDisposition::Queued | SendDisposition::UpdatedQueued,
+            ..
+        } => Notice::Queued,
+        SendDecision::Admitted { .. } => Notice::Sent,
+        SendDecision::Rejected { .. } => Notice::Changed,
+    }
+}
+
+impl Link {
+    pub(super) fn check(&self, store: &ControllerStore) -> Result<(), Issue> {
+        if store.peers().get(&self.host).and_then(|p| p.host_grant) != Some(self.grant) {
+            return Err(Problem::Revoked.into());
+        }
+        if !self.client.is_open() {
+            return Err(Problem::Offline.into());
+        }
+        Ok(())
+    }
+
+    fn active(&self, task: &str) -> Result<Arc<TaskDetail>, Issue> {
+        self.chat
+            .as_ref()
+            .filter(|c| c.session.id == task)
+            .cloned()
+            .ok_or(Problem::Changed.into())
+    }
+
+    fn peer(&self) -> Result<&tasks::PeerInfo, Issue> {
+        self.peer.as_ref().ok_or(Problem::Incompatible.into())
+    }
+
+    fn question(&self, task: &str, request: &str) -> Result<&Event, Issue> {
+        self.active(task)?;
+        self.questions
+            .iter()
+            .find(|q| {
+                matches!(q, Event::Question{session_id,request_id,..}
+            if session_id==task && request_id==request)
+            })
+            .ok_or(Problem::Changed.into())
+    }
+
+    pub(super) async fn recover(
+        &mut self,
+        store: &mut ControllerStore,
+    ) -> Result<Option<Notice>, Issue> {
+        let Some(saved) = store.uncertain(&self.host) else {
+            return Ok(None);
+        };
+        if saved.grant != self.grant {
+            return Err(Problem::Revoked.into());
+        }
+        let id = saved.id;
+        let Some(peer) = self.peer.as_ref().filter(|p| p.supports_task_settings()) else {
+            return Ok(Some(Notice::Pending));
+        };
+        let resolve = tasks::resolve_send(peer, id).map_err(task_error)?;
+        // This seals a missing receipt. Only an explicit new action can send.
+        let notice = match self.client.request(resolve).await? {
+            SendOutcome::Pending => return Ok(Some(Notice::Pending)),
+            SendOutcome::Missing => Notice::NotSent,
+            SendOutcome::Interrupted => Notice::Interrupted,
+            SendOutcome::Finished(Ok(result)) => decision_notice(result),
+            SendOutcome::Finished(Err(_)) => Notice::Refused,
+        };
+        store.resolve_send(&self.host, id)?;
+        Ok(Some(notice))
+    }
+
+    async fn subscribe(&mut self, task: Option<&str>) -> Result<(), Issue> {
+        self.intent = self.intent.checked_add(1).ok_or(Problem::Changed)?;
+        self.client
+            .request(tasks::subscribe(&self.account, self.intent, task))
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn open(
+        &mut self,
+        store: &ControllerStore,
+        task: String,
+        notice: Option<Notice>,
+    ) -> Result<Snapshot, Issue> {
+        self.subscribe(Some(&task)).await?;
+        let chat = self
+            .client
+            .request(tasks::open_task(&self.account, &task))
+            .await?;
+        if chat.session.id != task {
+            return Err(Problem::Invalid.into());
+        }
+        self.chat = Some(Arc::new(chat));
+        self.groups = None;
+        self.show(store, notice).await
+    }
+
+    pub(super) async fn overview(
+        &mut self,
+        store: &ControllerStore,
+        notice: Option<Notice>,
+    ) -> Result<Snapshot, Issue> {
+        self.subscribe(None).await?;
+        self.groups = Some(
+            self.client
+                .request(tasks::list_project_groups(&self.account, None))
+                .await?,
+        );
+        self.chat = None;
+        self.show(store, notice).await
+    }
+
+    async fn show(
+        &mut self,
+        store: &ControllerStore,
+        notice: Option<Notice>,
+    ) -> Result<Snapshot, Issue> {
+        let navigation = self
+            .client
+            .request(tasks::navigation_bootstrap(&self.account))
+            .await?;
+        self.questions = navigation.pending_questions.clone();
+        let page = match &self.chat {
+            Some(chat) => {
+                if chat.store_incarnation.is_some()
+                    && navigation.store_incarnation.is_some()
+                    && chat.store_incarnation != navigation.store_incarnation
+                {
+                    return Err(Problem::Changed.into());
+                }
+                Page::Chat(chat.clone())
+            }
+            None => {
+                let groups = self.groups.as_mut().ok_or(Problem::Changed)?;
+                include_empty_projects(groups, &navigation);
+                Page::Projects(groups.clone())
+            }
+        };
+        Ok(Snapshot {
+            navigation,
+            page,
+            notice,
+            unresolved: store.uncertain(&self.host).is_some(),
+            can_send: self
+                .peer
+                .as_ref()
+                .is_some_and(|p| p.supports_task_settings()),
+        })
+    }
+
+    async fn refresh(
+        &mut self,
+        store: &ControllerStore,
+        notice: Option<Notice>,
+    ) -> Result<Snapshot, Issue> {
+        if let Some(chat) = &self.chat {
+            let id = &chat.session.id;
+            let latest = self
+                .client
+                .request(tasks::open_task(&self.account, id))
+                .await?;
+            if &latest.session.id != id {
+                return Err(Problem::Invalid.into());
+            }
+            self.chat = Some(Arc::new(latest));
+        } else {
+            self.groups = Some(
+                self.client
+                    .request(tasks::list_project_groups(&self.account, None))
+                    .await?,
+            );
+        }
+        self.show(store, notice).await
+    }
+
+    async fn older(&mut self) -> Result<(), Issue> {
+        let chat = self.chat.as_mut().ok_or(Problem::Changed)?;
+        let cursor = chat.before.as_deref().ok_or(Problem::Changed)?;
+        let history = self
+            .client
+            .request(tasks::history_before(
+                &self.account,
+                &chat.session.id,
+                cursor,
+            ))
+            .await?;
+        if history.rows_epoch != chat.rows_epoch {
+            return Err(Problem::Changed.into());
+        }
+        let chat = Arc::make_mut(chat);
+        let earlier = history
+            .rows
+            .into_iter()
+            .map(|r| r.into_item(&chat.session.id));
+        chat.timeline.splice(0..0, earlier);
+        chat.before = history.next;
+        Ok(())
+    }
+
+    async fn more(&mut self, root: String, section: tasks::Section) -> Result<(), Issue> {
+        let group = self
+            .groups
+            .as_mut()
+            .and_then(|groups| groups.groups.iter_mut().find(|g| g.project.root == root))
+            .ok_or(Problem::Changed)?;
+        let cursor = match section {
+            tasks::Section::Active => &mut group.more.active,
+            tasks::Section::Settled => &mut group.more.settled,
+            tasks::Section::Archived => return Err(Problem::Changed.into()),
+        };
+        let token = cursor.as_deref().ok_or(Problem::Changed)?;
+        let page = self
+            .client
+            .request(tasks::list_tasks(
+                &self.account,
+                section,
+                Some(&root),
+                Some(token),
+            ))
+            .await?;
+        if page.tasks.iter().any(|task| task.project_root != root) {
+            return Err(Problem::Invalid.into());
+        }
+        for task in page.tasks {
+            if !group.tasks.iter().any(|t| t.uuid == task.uuid) {
+                group.tasks.push(task);
+            }
+        }
+        *cursor = page.next_cursor;
+        Ok(())
+    }
+
+    async fn send(
+        &mut self,
+        store: &mut ControllerStore,
+        task: String,
+        text: String,
+    ) -> Result<Notice, Issue> {
+        let chat = self.active(&task)?;
+        if store.uncertain(&self.host).is_some() {
+            return Err(Problem::PendingSend.into());
+        }
+        if self
+            .questions
+            .iter()
+            .any(|q| matches!(q,Event::Question{session_id,..}if session_id==&task))
+        {
+            return Err(Problem::CannotSend.into());
+        }
+        let model = chat.session.model.as_deref().ok_or(Problem::NoModel)?;
+        let catalog = self
+            .client
+            .request(tasks::model_catalog_entry(&self.account, model))
+            .await?;
+        let id = Uuid::new_v4();
+        let send = tasks::send_message(
+            &self.account,
+            self.peer()?,
+            &chat,
+            id,
+            &text,
+            catalog.as_ref(),
+        )
+        .map_err(task_error)?;
+        self.check(store)?;
+        store.begin_send(&self.host, self.grant, &task, id)?;
+        let notice = match self.client.request(send).await {
+            Ok(decision) => decision_notice(decision),
+            Err(_) => {
+                // Even an undecodable reply can follow successful admission.
+                // Leave the original ID in protected storage across process loss.
+                return Ok(Notice::Pending);
+            }
+        };
+        store.resolve_send(&self.host, id)?;
+        Ok(notice)
+    }
+
+    pub(super) async fn perform(
+        &mut self,
+        store: &mut ControllerStore,
+        op: Operation,
+    ) -> Result<Update, Issue> {
+        let snapshot = match op {
+            Operation::Refresh => self.refresh(store, None).await?,
+            Operation::Projects => self.overview(store, None).await?,
+            Operation::Open(task) => self.open(store, task, None).await?,
+            Operation::Older => {
+                self.older().await?;
+                self.show(store, None).await?
+            }
+            Operation::NextProjects => {
+                let groups = self.groups.as_mut().ok_or(Problem::Changed)?;
+                let token = groups.next_cursor.as_deref().ok_or(Problem::Changed)?;
+                let page = self
+                    .client
+                    .request(tasks::list_project_groups(&self.account, Some(token)))
+                    .await?;
+                for group in page.groups {
+                    if !groups
+                        .groups
+                        .iter()
+                        .any(|g| g.project.root == group.project.root)
+                    {
+                        groups.groups.push(group);
+                    }
+                }
+                groups.next_cursor = page.next_cursor;
+                self.show(store, None).await?
+            }
+            Operation::MoreTasks(root, section) => {
+                self.more(root, section).await?;
+                self.show(store, None).await?
+            }
+            Operation::Send { task, text } => {
+                let notice = self.send(store, task, text).await?;
+                self.refresh(store, Some(notice)).await?
+            }
+            Operation::Resolve => {
+                let notice = self.recover(store).await?;
+                self.refresh(store, notice).await?
+            }
+            Operation::Cancel { task, run } => {
+                self.active(&task)?;
+                let status = self
+                    .client
+                    .request(tasks::task_bootstrap(&self.account))
+                    .await?;
+                if status.active_runs.get(&task) != Some(&run) {
+                    return Err(Problem::Changed.into());
+                }
+                self.client
+                    .request(tasks::cancel_run(&self.account, &run))
+                    .await?;
+                self.refresh(store, Some(Notice::Cancelled)).await?
+            }
+            Operation::Permission {
+                task,
+                request,
+                decision,
+            } => {
+                let command = tasks::answer_permission(
+                    &self.account,
+                    self.question(&task, &request)?,
+                    decision,
+                )
+                .map_err(task_error)?;
+                let accepted = self.client.request(command).await?;
+                let notice = if accepted {
+                    Notice::Answered
+                } else {
+                    Notice::Changed
+                };
+                self.refresh(store, Some(notice)).await?
+            }
+            Operation::Answer {
+                task,
+                request,
+                answers,
+            } => {
+                let command = tasks::answer_question(
+                    &self.account,
+                    self.question(&task, &request)?,
+                    &answers,
+                )
+                .map_err(task_error)?;
+                let accepted = self.client.request(command).await?;
+                let notice = if accepted {
+                    Notice::Answered
+                } else {
+                    Notice::Changed
+                };
+                self.refresh(store, Some(notice)).await?
+            }
+            Operation::Mode { task, mode } => {
+                let detail = self.active(&task)?;
+                let id = Uuid::new_v4();
+                let change =
+                    tasks::update_task_settings(&self.account, self.peer()?, &detail, id, mode)
+                        .map_err(task_error)?;
+                let notice = match self.client.request(change).await {
+                    Ok(tasks::SettingsUpdate::Applied { session, .. })
+                        if session.id == task && session.permission_mode == mode =>
+                    {
+                        Notice::Updated
+                    }
+                    Ok(_) => Notice::Changed,
+                    Err(failure) if !self.client.is_open() => return Err(failure.into()),
+                    Err(_) => {
+                        // Never replay a mode change. Retire precisely the
+                        // request we sent using its original base revision.
+                        let resolve = tasks::resolve_task_settings_change(
+                            &self.account,
+                            self.peer()?,
+                            &detail,
+                            id,
+                        )
+                        .map_err(task_error)?;
+                        let resolved = self.client.request(resolve).await?;
+                        if resolved.session.id == task
+                            && resolved.session.permission_mode == mode
+                            && !resolved.retired
+                        {
+                            Notice::Updated
+                        } else {
+                            Notice::Changed
+                        }
+                    }
+                };
+                self.refresh(store, Some(notice)).await?
+            }
+            Operation::Models => {
+                let models = self
+                    .client
+                    .request(tasks::available_model_ids(&self.account))
+                    .await?;
+                return Ok(Update::Models(models));
+            }
+            Operation::NewTask { root, model } => {
+                if !self.groups.as_ref().is_some_and(|g| {
+                    g.groups
+                        .iter()
+                        .any(|item| item.project.root == root && !item.project.truncated)
+                }) {
+                    return Err(Problem::Changed.into());
+                }
+                let entry = self
+                    .client
+                    .request(tasks::model_catalog_entry(&self.account, &model))
+                    .await?
+                    .ok_or(Problem::NoModel)?;
+                let session = self
+                    .client
+                    .request(tasks::create_session(
+                        &self.account,
+                        &root,
+                        Some(&model),
+                        Some(&entry),
+                    ))
+                    .await?;
+                self.open(store, session.session.id, None).await?
+            }
+        };
+        Ok(Update::Viewed(snapshot))
+    }
+}
+
+// The group query intentionally filters tasks without a first message. Keep
+// host-advertised empty projects selectable for starting work. On a paged
+// response defer this merge until all real groups have been visited.
+pub(super) fn include_empty_projects(
+    groups: &mut tasks::GroupPage,
+    nav: &tasks::NavigationBootstrap,
+) {
+    if groups.next_cursor.is_some() {
+        return;
+    }
+    for project in nav
+        .recent_projects
+        .iter()
+        .chain(nav.default_project.as_ref())
+    {
+        if !project.truncated
+            && !project.root.is_empty()
+            && !groups.groups.iter().any(|g| g.project.root == project.root)
+        {
+            groups.groups.push(tasks::ProjectGroup {
+                project: project.clone(),
+                tasks: Vec::new(),
+                more: tasks::ProjectCursors {
+                    active: None,
+                    settled: None,
+                },
+            });
+        }
+    }
+}

@@ -1,0 +1,533 @@
+//! Account-scoped mobile controller. The account worker serializes changes to
+//! its Keychain records. Selecting a computer replaces the visible connection,
+//! never its siblings' grants, task identities, or uncertain send receipts.
+mod display;
+#[cfg(test)]
+mod tests;
+mod work;
+pub use display::Paint;
+
+use std::{
+    future::ready,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
+use maple_sdk::{
+    OpenSecretClient,
+    remote::{RemoteAddresses, RemoteAdmissionRequest, RemoteDevice},
+};
+use maple_work_remote::{
+    client::{Client, Failure, Feed},
+    controller::{Checkpoint, Scope},
+    network, pairing, tasks,
+};
+use tokio::time::timeout;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use super::{
+    Computer, Issue, LocalProfile, Session, Storage, storage::controller::ControllerStore,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairState {
+    New,
+    Pending,
+    Paired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Problem {
+    Offline,
+    Revoked,
+    Incompatible,
+    Invalid,
+    NeedWindow,
+    InvalidCode,
+    FreshCode,
+    Pending,
+    Changed,
+    Refused,
+    NoModel,
+    PendingSend,
+    CannotSend,
+    UnsupportedCommand,
+}
+
+impl From<Problem> for Issue {
+    fn from(problem: Problem) -> Self {
+        Self::Remote(problem)
+    }
+}
+
+impl From<Failure> for Issue {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Offline => Problem::Offline,
+            Failure::Denied => Problem::Revoked,
+            Failure::Incompatible => Problem::Incompatible,
+            Failure::Rejected => Problem::Refused,
+            Failure::Invalid => Problem::Invalid,
+        }
+        .into()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct LinkId(Uuid);
+
+pub enum Action {
+    Join {
+        host: String,
+        code: Option<Zeroizing<String>>,
+        reopen: Option<String>,
+    },
+    Forget {
+        host: String,
+    },
+    Leave(LinkId),
+    On(LinkId, Operation),
+}
+
+pub enum Operation {
+    Refresh,
+    Projects,
+    Open(String),
+    Older,
+    NextProjects,
+    MoreTasks(String, tasks::Section),
+    Cancel {
+        task: String,
+        run: String,
+    },
+    Permission {
+        task: String,
+        request: String,
+        decision: tasks::PermissionDecision,
+    },
+    Answer {
+        task: String,
+        request: String,
+        answers: Vec<Vec<String>>,
+    },
+    Send {
+        task: String,
+        text: String,
+    },
+    Mode {
+        task: String,
+        mode: tasks::PermissionMode,
+    },
+    Resolve,
+    NewTask {
+        root: String,
+        model: String,
+    },
+    Models,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Notice {
+    Sent,
+    Queued,
+    Changed,
+    Pending,
+    NotSent,
+    Interrupted,
+    Refused,
+    Cancelled,
+    Answered,
+    Updated,
+}
+
+pub enum Update {
+    Connected {
+        id: LinkId,
+        feed: Feed,
+        state: Snapshot,
+    },
+    Viewed(Snapshot),
+    Models(Vec<String>),
+    Left,
+    Forgotten,
+}
+
+pub struct Snapshot {
+    pub navigation: tasks::NavigationBootstrap,
+    pub page: Page,
+    pub notice: Option<Notice>,
+    pub unresolved: bool,
+    pub can_send: bool,
+}
+
+pub enum Page {
+    Projects(tasks::GroupPage),
+    Chat(Arc<tasks::TaskDetail>),
+}
+
+pub(super) struct Controller {
+    saved: ControllerStore,
+    account: String,
+    project: String,
+    link: Option<Link>,
+    endpoint: Option<Endpoint>,
+    registered: Option<Instant>,
+}
+
+struct Link {
+    id: LinkId,
+    host: String,
+    grant: [u8; 16],
+    client: Client,
+    peer: Option<tasks::PeerInfo>,
+    account: String,
+    intent: u64,
+    chat: Option<Arc<tasks::TaskDetail>>,
+    questions: Vec<tasks::Event>,
+    groups: Option<tasks::GroupPage>,
+}
+
+impl Session {
+    pub(super) fn controller(&mut self, storage: &Storage) -> Result<&mut Controller, Issue> {
+        if self.remote.is_none() {
+            self.remote = Some(Controller::new(
+                storage.controller(self.id)?,
+                self.id,
+                storage.profile(),
+            ));
+        }
+        Ok(self.remote.as_mut().unwrap())
+    }
+
+    pub(super) async fn perform(
+        &mut self,
+        storage: &Storage,
+        action: Action,
+    ) -> Result<Update, Issue> {
+        if !self.client.get_tokens().is_ok_and(|t| t.is_some()) {
+            return Err(Issue::Expired);
+        }
+        self.rotation.check()?;
+        let listed = if matches!(action, Action::Join { .. }) {
+            Some(self.listed().await?)
+        } else {
+            None
+        };
+        self.controller(storage)?;
+        let ctrl = self.remote.as_mut().unwrap();
+        match action {
+            Action::Join { host, code, reopen } => {
+                let (peers, devices) = listed.unwrap();
+                if !peers
+                    .iter()
+                    .any(|p| p.endpoint == host && !p.remaining().is_zero())
+                {
+                    return Err(Problem::Offline.into());
+                }
+                let device = devices
+                    .into_iter()
+                    .find(|d| d.endpoint == host)
+                    .ok_or(Problem::Offline)?;
+                ctrl.join(&self.client, device, code, reopen).await
+            }
+            Action::Leave(id) => {
+                if ctrl.link.as_ref().is_some_and(|l| l.id == id) {
+                    ctrl.link = None;
+                }
+                Ok(Update::Left)
+            }
+            Action::Forget { host } => {
+                if ctrl.link.as_ref().is_some_and(|l| l.host == host) {
+                    ctrl.link = None;
+                }
+                // The view confirms forgetting even when a delivery is uncertain.
+                if let Some(pending) = ctrl.saved.uncertain(&host) {
+                    ctrl.saved.resolve_send(&host, pending.id)?;
+                }
+                ctrl.saved.forget(&host)?;
+                Ok(Update::Forgotten)
+            }
+            Action::On(id, op) => {
+                ctrl.renew(&self.client).await?;
+                self.rotation.check()?;
+                let link = ctrl
+                    .link
+                    .as_mut()
+                    .filter(|l| l.id == id)
+                    .ok_or(Problem::Changed)?;
+                link.check(&ctrl.saved)?;
+                let update = link.perform(&mut ctrl.saved, op).await?;
+                link.check(&ctrl.saved)?;
+                Ok(update)
+            }
+        }
+    }
+}
+
+impl Controller {
+    fn new(saved: ControllerStore, user: Uuid, profile: LocalProfile) -> Self {
+        Self {
+            saved,
+            account: user.to_string(),
+            project: profile.project.to_string(),
+            link: None,
+            endpoint: None,
+            registered: None,
+        }
+    }
+
+    pub(super) fn mark_saved(&self, peers: &mut Vec<Computer>) {
+        for peer in peers.iter_mut() {
+            if let Some(record) = self.saved.peers().get(&peer.endpoint) {
+                peer.state = if record.host_grant.is_some() {
+                    PairState::Paired
+                } else {
+                    PairState::Pending
+                };
+            }
+        }
+        // Retain an explicit Forget path even after discovery expires. No
+        // device name, route or former account data is kept in the keychain.
+        for (endpoint, record) in self.saved.peers() {
+            if !peers.iter().any(|p| p.endpoint == *endpoint) {
+                peers.push(Computer::saved(
+                    endpoint.clone(),
+                    if record.host_grant.is_some() {
+                        PairState::Paired
+                    } else {
+                        PairState::Pending
+                    },
+                ));
+            }
+        }
+    }
+
+    fn scope(&self) -> Scope<'_> {
+        Scope {
+            account: &self.account,
+            project: &self.project,
+            deployment: "local",
+            channel: "unpackaged",
+        }
+    }
+
+    /// Register only as an outbound controller. A listing, even for this
+    /// account, confers no authority to start sending task requests.
+    async fn renew(&mut self, client: &OpenSecretClient) -> Result<(), Issue> {
+        if self
+            .registered
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(55))
+        {
+            return Ok(());
+        }
+        let key = SecretKey::from_bytes(self.saved.key());
+        let registration = self
+            .scope()
+            .registration(
+                &key,
+                RemoteAddresses::default(),
+                "Maple Work on iPhone".into(),
+                false,
+                None,
+            )
+            .map_err(|_| Issue::Configuration)?;
+        let started = Instant::now();
+        let lease = timeout(
+            Duration::from_secs(12),
+            client.register_remote_device(registration),
+        )
+        .await
+        .map_err(|_| Issue::Unavailable)?
+        .map_err(|e| {
+            super::discovery::failure(
+                e.api_status(),
+                client.get_tokens().is_ok_and(|x| x.is_some()),
+                true,
+            )
+        })?;
+        if lease.endpoint != key.public().to_string()
+            || lease.accepting_connections
+            || lease.channel != "unpackaged"
+            || lease.window.is_some()
+            || lease.expires_at <= now()?
+        {
+            return Err(Issue::InvalidListing);
+        }
+        self.registered = Some(started);
+        Ok(())
+    }
+
+    async fn join(
+        &mut self,
+        client: &OpenSecretClient,
+        device: RemoteDevice,
+        code: Option<Zeroizing<String>>,
+        reopen: Option<String>,
+    ) -> Result<Update, Issue> {
+        self.link = None;
+        let (host, destination) = destination(&device)?;
+        self.renew(client).await?;
+        if self.endpoint.is_none() {
+            let key = SecretKey::from_bytes(self.saved.key());
+            self.endpoint = Some(
+                network::bind_controller(key, RelayMode::Disabled, false, true)
+                    .await
+                    .map_err(|_| Problem::Offline)?,
+            );
+        }
+        let endpoint = self.endpoint.as_ref().unwrap();
+        let scope = Scope {
+            account: &self.account,
+            project: &self.project,
+            deployment: "local",
+            channel: "unpackaged",
+        };
+        if let Some(code) = code {
+            if self.saved.peers().contains_key(&host) {
+                return Err(Problem::Changed.into());
+            }
+            let code = pairing::Code::parse(&code).map_err(|_| Problem::InvalidCode)?;
+            let clock = now()?;
+            let window = device
+                .window
+                .filter(|w| w.expires_at > clock && !w.id.is_nil())
+                .ok_or(Problem::NeedWindow)?
+                .id;
+            let bytes = *window.as_bytes();
+            if self.saved.attempted(&host, bytes) {
+                return Err(Problem::FreshCode.into());
+            }
+            let request = RemoteAdmissionRequest {
+                controller: endpoint.id().to_string(),
+                execution: host.clone(),
+                window,
+            };
+            let admission = timeout(
+                Duration::from_secs(12),
+                client.request_remote_admission(request),
+            )
+            .await
+            .map_err(|_| Problem::Offline)?
+            .map_err(|err| match err.api_status() {
+                Some(401) => Issue::Expired,
+                Some(429) => Issue::RateLimited,
+                Some(400 | 403 | 404 | 409) => Problem::NeedWindow.into(),
+                _ => Problem::Offline.into(),
+            })?;
+            if admission.expires_at <= now()? {
+                return Err(Problem::NeedWindow.into());
+            }
+            let saved = &mut self.saved;
+            let mut failure = None;
+            let exchange = scope
+                .pair(
+                    endpoint,
+                    destination.clone(),
+                    window,
+                    admission.handle,
+                    code,
+                    |step| {
+                        let result = match step {
+                            Checkpoint::Reserve => saved.reserve_attempt(&host, bytes),
+                            Checkpoint::Verified => saved.remember_host_proof(&host, bytes),
+                            Checkpoint::Confirmed => saved.confirm_host(&host, bytes),
+                        };
+                        ready(result.map_err(|issue| {
+                            failure = Some(issue);
+                            String::from("Could not persist pairing progress")
+                        }))
+                    },
+                )
+                .await;
+            if let Some(issue) = failure {
+                return Err(issue);
+            }
+            if exchange.is_err() && !saved.peers().contains_key(&host) {
+                return Err(if saved.attempted(&host, bytes) {
+                    Problem::FreshCode
+                } else {
+                    Problem::Offline
+                }
+                .into());
+            }
+        }
+        let saved = self.saved.peers().get(&host).ok_or(Problem::Revoked)?;
+        if let Some(window) = saved.pending_confirmation {
+            scope
+                .confirm(endpoint, destination.clone(), window)
+                .await
+                .map_err(|_| Problem::Pending)?;
+            self.saved.confirm_host(&host, window)?;
+        }
+        let grant = self
+            .saved
+            .peers()
+            .get(&host)
+            .and_then(|peer| peer.host_grant)
+            .ok_or(Problem::Revoked)?;
+        let (mut client, feed) = Client::connect(scope, endpoint, destination).await?;
+        let peer = match timeout(Duration::from_secs(5), client.request(tasks::peer_info())).await {
+            Ok(Ok(info)) => Some(info),
+            Ok(Err(Failure::Rejected)) => None,
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_) => return Err(Problem::Offline.into()),
+        };
+        let id = LinkId(Uuid::new_v4());
+        let mut link = Link {
+            id,
+            host,
+            grant,
+            client,
+            peer,
+            account: self.account.clone(),
+            intent: 0,
+            chat: None,
+            questions: Vec::new(),
+            groups: None,
+        };
+        link.check(&self.saved)?;
+        let notice = link.recover(&mut self.saved).await?;
+        let state = match reopen {
+            Some(task) => link.open(&self.saved, task, notice).await?,
+            None => link.overview(&self.saved, notice).await?,
+        };
+        link.check(&self.saved)?;
+        self.link = Some(link);
+        Ok(Update::Connected { id, feed, state })
+    }
+}
+
+fn now() -> Result<i64, Issue> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .map_err(|_| Issue::Unavailable)
+}
+
+fn destination(device: &RemoteDevice) -> Result<(String, EndpointAddr), Issue> {
+    let id: EndpointId = device.endpoint.parse().map_err(|_| Issue::InvalidListing)?;
+    if device.endpoint != id.to_string()
+        || !device.addresses.relays.is_empty()
+        || device.addresses.direct.len() > 16
+        || device.channel != "unpackaged"
+        || !device.accepting_connections
+        || device.expires_at <= now()?
+    {
+        return Err(Issue::InvalidListing);
+    }
+    let mut addr = EndpointAddr::new(id);
+    for hint in &device.addresses.direct {
+        let ip: SocketAddr = hint.parse().map_err(|_| Issue::InvalidListing)?;
+        if !ip.ip().is_loopback() || ip.port() == 0 {
+            return Err(Issue::InvalidListing);
+        }
+        addr = addr.with_ip_addr(ip);
+    }
+    if addr.ip_addrs().next().is_none() {
+        return Err(Problem::Offline.into());
+    }
+    Ok((device.endpoint.clone(), addr))
+}

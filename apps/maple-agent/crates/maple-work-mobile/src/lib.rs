@@ -2,6 +2,11 @@
 //! Only the worker thread owns the SDK client and its credentials.
 
 mod discovery;
+pub mod remote;
+pub use maple_work_remote::{
+    client::{Change, Feed},
+    tasks,
+};
 mod storage;
 
 use storage::{Rotation, Storage};
@@ -35,6 +40,7 @@ pub enum Issue {
     Plan,
     EligibilityUnavailable,
     InvalidListing,
+    Remote(remote::Problem),
     Locked,
     Storage,
     ClearFailed,
@@ -101,6 +107,7 @@ pub enum Request {
     Restore,
     SignIn(Credentials),
     Discover,
+    Remote(remote::Action),
     SignOut,
 }
 
@@ -108,6 +115,7 @@ pub enum Reply {
     Blocked(Issue),
     SignedIn(AccountInfo),
     Computers(Result<Vec<Computer>, Issue>),
+    Remote(Result<Box<remote::Update>, Issue>),
     SignedOut(Option<Issue>),
 }
 
@@ -193,22 +201,45 @@ impl Worker {
             Err(issue) => return Reply::Blocked(issue),
         };
         if let Some(current) = &mut self.session {
-            if !matches!(request, Request::Discover) {
+            let response = match request {
+                Request::Discover => {
+                    let listing = tokio::select! {
+                        biased;
+                        _ = reply.closed() => return Reply::Blocked(Issue::Unavailable),
+                        result = current.discover() => result,
+                    };
+                    Reply::Computers(listing.and_then(|mut peers| {
+                        current.controller(&storage)?.mark_saved(&mut peers);
+                        Ok(peers)
+                    }))
+                }
+                Request::Remote(action) => {
+                    // A dropped UI response cancels networking. Any pending
+                    // pairing confirmation or send ID has already been saved.
+                    let update = tokio::select! {
+                        biased;
+                        _ = reply.closed() => {
+                            current.remote = None;
+                            return Reply::Blocked(Issue::Unavailable)
+                        }
+                        response = current.perform(&storage, action) => response,
+                    };
+                    Reply::Remote(update.map(Box::new))
+                }
                 // Switching users requires an explicit sign-out.
-                return Reply::SignedIn(current.info.clone());
-            }
-            let listing = tokio::select! {
-                biased;
-                _ = reply.closed() => return Reply::Blocked(Issue::Unavailable),
-                result = current.discover() => result,
+                _ => return Reply::SignedIn(current.info.clone()),
             };
             if let Err(issue) = current.rotation.check() {
                 return self.sign_out(Some(issue)).await;
             }
-            if matches!(listing, Err(Issue::Expired)) {
+            if matches!(
+                response,
+                Reply::Computers(Err(Issue::Expired)) | Reply::Remote(Err(Issue::Expired))
+            ) || current.client.get_tokens().is_ok_and(|pair| pair.is_none())
+            {
                 return self.sign_out(Some(Issue::Expired)).await;
             }
-            return Reply::Computers(listing);
+            return response;
         }
         let restoring = matches!(request, Request::Restore);
         let result = match request {
@@ -250,6 +281,7 @@ impl Worker {
             return Reply::Blocked(Issue::ClearFailed);
         };
         let client = if let Some(current) = self.session.take() {
+            drop(current.remote);
             current.rotation.close();
             let _ = current.client.clear_on_tokens_updated();
             Ok(Some(current.client))
@@ -271,6 +303,8 @@ impl Worker {
 }
 
 struct Session {
+    id: Uuid,
+    remote: Option<remote::Controller>,
     client: OpenSecretClient,
     info: AccountInfo,
     retry_after: Option<Instant>,
@@ -327,6 +361,8 @@ async fn sign_in(
     };
     let (info, rotation) = finish_login(reply, validate, revoke(&client)).await?;
     Ok(Session {
+        id,
+        remote: None,
         client,
         info,
         retry_after: None,
@@ -361,6 +397,8 @@ async fn restore(client: OpenSecretClient, id: Uuid, storage: &Storage) -> Resul
         return Err(issue);
     }
     Ok(Session {
+        id,
+        remote: None,
         client,
         info: info?,
         retry_after: None,

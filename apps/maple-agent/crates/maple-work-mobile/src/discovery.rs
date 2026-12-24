@@ -7,17 +7,32 @@ use std::{
 use maple_sdk::remote::RemoteDevice;
 use tokio::time::timeout;
 
-use super::{Issue, Session};
+use super::{Issue, Session, remote::PairState};
 
 /// Account-private discovery metadata. Retain neither routing information
 /// nor pairing windows. A lease says nothing about current reachability.
+#[derive(Clone)]
 pub struct Computer {
+    pub state: PairState,
     pub name: String,
-    endpoint: String,
+    pub(super) endpoint: String,
     expires_at: i64,
 }
 
 impl Computer {
+    pub(super) fn saved(endpoint: String, state: PairState) -> Self {
+        Self {
+            name: String::new(),
+            endpoint,
+            state,
+            expires_at: 0,
+        }
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
     /// Extend the suffix until it distinguishes even identically named hosts.
     pub fn suffix<'a>(&'a self, peers: &[Self]) -> &'a str {
         let mut start = self.endpoint.len() - 8;
@@ -39,28 +54,30 @@ impl Computer {
     }
 }
 
-fn computers(devices: Vec<RemoteDevice>, now: i64) -> Result<Vec<Computer>, Issue> {
+fn candidate(d: &RemoteDevice, now: i64) -> bool {
+    d.channel == "unpackaged"
+        && d.accepting_connections
+        && d.expires_at > now
+        && d.addresses.relays.is_empty()
+        && d.addresses.direct.iter().all(|s| {
+            s.parse::<SocketAddr>()
+                .is_ok_and(|a| a.ip().is_loopback() && a.port() != 0)
+        })
+}
+
+fn computers(devices: impl AsRef<[RemoteDevice]>, now: i64) -> Result<Vec<Computer>, Issue> {
+    let devices = devices.as_ref();
     if devices.len() > 64 {
         return Err(Issue::InvalidListing);
     }
     let mut list = Vec::new();
     let mut seen = HashSet::new();
     for d in devices {
-        if d.channel != "unpackaged" || !d.accepting_connections || d.expires_at <= now {
+        if !candidate(d, now) {
             continue;
         }
-        // This Local client is only for the same-machine qualification.
-        if !d.addresses.relays.is_empty()
-            || d.addresses.direct.iter().any(|s| {
-                !s.parse::<SocketAddr>()
-                    .is_ok_and(|a| a.ip().is_loopback() && a.port() != 0)
-            })
-        {
-            continue;
-        }
-        if d.endpoint.len() != 64
+        if !seen.insert(d.endpoint.clone()) || d.endpoint.len() != 64
             || !d.endpoint.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            || !seen.insert(d.endpoint.clone())
             || d.addresses.direct.len() > 16
             || d.name.len() > 128
             || d.name.trim().is_empty()
@@ -70,8 +87,9 @@ fn computers(devices: Vec<RemoteDevice>, now: i64) -> Result<Vec<Computer>, Issu
             return Err(Issue::InvalidListing);
         }
         list.push(Computer {
+            state: PairState::New,
             name: d.name.trim().to_owned(),
-            endpoint: d.endpoint,
+            endpoint: d.endpoint.clone(),
             expires_at: d.expires_at,
         });
     }
@@ -83,7 +101,7 @@ fn computers(devices: Vec<RemoteDevice>, now: i64) -> Result<Vec<Computer>, Issu
     Ok(list)
 }
 
-fn failure(status: Option<u16>, has_session: bool, verified: bool) -> Issue {
+pub(super) fn failure(status: Option<u16>, has_session: bool, verified: bool) -> Issue {
     match status {
         _ if !has_session => Issue::Expired,
         Some(401) => Issue::Expired,
@@ -97,6 +115,10 @@ fn failure(status: Option<u16>, has_session: bool, verified: bool) -> Issue {
 
 impl Session {
     pub(super) async fn discover(&mut self) -> Result<Vec<Computer>, Issue> {
+        Ok(self.listed().await?.0)
+    }
+
+    pub(super) async fn listed(&mut self) -> Result<(Vec<Computer>, Vec<RemoteDevice>), Issue> {
         if self
             .retry_after
             .is_some_and(|deadline| Instant::now() < deadline)
@@ -128,7 +150,10 @@ impl Session {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Issue::Unavailable)?
             .as_secs() as i64;
-        computers(listing.devices, now)
+        let peers = computers(&listing.devices, now)?;
+        let mut devices = listing.devices;
+        devices.retain(|d| candidate(d, now));
+        Ok((peers, devices))
     }
 }
 

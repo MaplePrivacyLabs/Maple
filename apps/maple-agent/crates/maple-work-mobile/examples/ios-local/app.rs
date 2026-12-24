@@ -127,7 +127,7 @@ impl Work {
                     Ok(Reply::SignedOut(issue)) => {
                         this.screen = Screen::Login(Form::password_only(window), issue);
                     }
-                    Err(_) => this.screen = Screen::Stopped,
+                    Ok(Reply::Remote(_)) | Err(_) => this.screen = Screen::Stopped,
                 }
                 this.update_labels(window);
                 cx.notify();
@@ -155,7 +155,7 @@ impl Work {
             Some(Issue::Required) => "flows-login-empty-credentials",
             Some(Issue::Credentials) => "ios-local-invalid-login",
             Some(Issue::RateLimited) => "ios-local-rate-limit",
-            Some(Issue::Unavailable) => "ios-local-unavailable",
+            Some(Issue::Unavailable | Issue::Remote(_)) => "ios-local-unavailable",
             Some(Issue::Identity) => "ios-local-identity",
             Some(Issue::LocalSignOut) => "ios-local-cleared",
             Some(Issue::Expired) => "ios-local-expired",

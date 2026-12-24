@@ -55,19 +55,32 @@ pub(super) fn installation() -> Result<Uuid, Issue> {
     Ok(id)
 }
 
-pub(super) struct Keychain(String);
+pub(super) struct Keychain {
+    service: &'static str,
+    account: String,
+}
 
 impl Keychain {
     pub(super) fn new(profile: LocalProfile) -> Self {
-        Self(format!(
-            "local/unpackaged/{}/{}",
-            profile.project, profile.port
-        ))
+        Self {
+            service: "cloud.opensecret.maple.agent.local-simulator.session.v1",
+            account: format!("local/unpackaged/{}/{}", profile.project, profile.port),
+        }
+    }
+
+    pub(super) fn controller(profile: LocalProfile, installation: Uuid, user: Uuid) -> Self {
+        Self {
+            service: "cloud.opensecret.maple.agent.local-simulator.controller.v1",
+            account: format!(
+                "local/unpackaged/{}/{}/{installation}/{user}",
+                profile.project, profile.port
+            ),
+        }
     }
 
     fn query(&self, extra: &[(&CFString, &CFType)]) -> CFRetained<CFDictionary<CFString, CFType>> {
-        let service = CFString::from_str("cloud.opensecret.maple.agent.local-simulator.session.v1");
-        let profile = CFString::from_str(&self.0);
+        let service = CFString::from_str(self.service);
+        let profile = CFString::from_str(&self.account);
         // SAFETY: Security exports immutable CFString constants. The dictionary
         // retains the keys and values before the local references are dropped.
         let (mut keys, mut values) = unsafe {
@@ -146,7 +159,7 @@ impl Item for Keychain {
     fn update(&self, value: &[u8]) -> Result<(), Issue> {
         let data = CFData::from_bytes(value);
         // SAFETY: The query matches only this profile's generic password.
-        // Replace the entire pair in place, preserving its protection class.
+        // Replace the entire item in place, preserving its protection class.
         unsafe {
             let edit =
                 CFDictionary::<CFString, CFType>::from_slices(&[kSecValueData], &[data.as_ref()]);

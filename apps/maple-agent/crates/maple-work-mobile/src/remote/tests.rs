@@ -1,0 +1,163 @@
+use super::*;
+use crate::{
+    Change,
+    tasks::{Event, RunEvent, TimelineItem},
+};
+use serde_json::{Value, json};
+
+fn fixture() -> Value {
+    serde_json::from_str(include_str!("../../../../app/src/remote/wire_v7.json")).unwrap()
+}
+
+fn detail() -> Snapshot {
+    let mut fixture = fixture();
+    let session = fixture["events"][0]["Event"]["SessionUpdated"]["session"].take();
+    let chat = serde_json::from_value(json!({
+        "session":session,"timelineRevision":2,"rowsEpoch":1,"timeline":[
+            {"id":"turn", "itemType":"message","role":"assistant","merge":"replace",
+             "text":"First", "revision":2, "createdMs":1, "live":{"runId":"one","occurrence":0}}
+        ],"summaries":{},"queue":{"revision":0,"items":[]},
+        "queuePreviews":[],"mcpErrors":[],"liveHasMore":false,"storeIncarnation":"store"
+    }))
+    .unwrap();
+    Snapshot {
+        navigation: serde_json::from_value(fixture["bootstrap"].take()).unwrap(),
+        page: Page::Chat(Arc::new(chat)),
+        notice: None,
+        unresolved: false,
+        can_send: true,
+    }
+}
+
+fn token(task: &str, text: &str, revision: u64) -> Change {
+    let item: TimelineItem = serde_json::from_value(json!({
+        "id":"turn","itemType":"message","role":"assistant","merge":"append","text":text,
+        "revision":revision,"createdMs":2,"live":{"runId":"one","occurrence":0}
+    }))
+    .unwrap();
+    Change::Event(Box::new(Event::Run {
+        session_id: task.into(),
+        run_id: "one".into(),
+        event: RunEvent::TimelineItem(item),
+    }))
+}
+
+#[test]
+fn live_text_is_folded_once_in_order_and_only_for_the_current_task() {
+    let mut view = detail();
+    let id = view.task().unwrap().to_owned();
+    assert_eq!(view.fold([token("other", " wrong", 3)]), Paint::Unchanged);
+    assert_eq!(
+        view.fold([
+            token(&id, " second", 3),
+            token(&id, " duplicate", 3),
+            token(&id, " third", 4)
+        ]),
+        Paint::Timeline
+    );
+    let chat = view.chat().unwrap();
+    assert_eq!(chat.timeline.len(), 1);
+    assert_eq!(chat.timeline[0].text.as_deref(), Some("First second third"));
+    // The snapshot fence and per-occurrence live revision serve different purposes.
+    assert_eq!(chat.timeline[0].revision, 4);
+    assert_eq!(chat.timeline_revision, 2);
+}
+
+#[test]
+fn lag_and_question_changes_require_snapshot_before_applying_more_deltas() {
+    let mut view = detail();
+    let id = view.task().unwrap().to_owned();
+    for change in [
+        Change::Resync,
+        Change::Event(Box::new(Event::QuestionResolved {
+            request_id: "old".into(),
+        })),
+        Change::Event(Box::new(Event::Run {
+            session_id: id.clone(),
+            run_id: "one".into(),
+            event: RunEvent::Finished(tasks::RunTerminal::Completed),
+        })),
+    ] {
+        assert_eq!(view.fold([change, token(&id, " stale", 3)]), Paint::Refresh);
+        assert_eq!(view.chat().unwrap().timeline_revision, 2);
+    }
+}
+
+#[test]
+fn task_controls_are_never_borrowed_from_another_session() {
+    let mut view = detail();
+    let id = view.task().unwrap().to_owned();
+    view.navigation.pending_questions = vec![Event::Question {
+        session_id: "another".into(),
+        request_id: "A".into(),
+        questions: Vec::new(),
+    }];
+    let runs = &mut view.navigation.runtime_status.active_runs;
+    runs.clear();
+    runs.insert("another".into(), "run".into());
+    assert!(view.question().is_none());
+    assert!(view.run().is_none());
+    view.navigation.pending_questions.push(Event::Question {
+        session_id: id.clone(),
+        request_id: "B".into(),
+        questions: Vec::new(),
+    });
+    view.navigation
+        .runtime_status
+        .active_runs
+        .insert(id, "mine".into());
+    assert!(matches!(view.question(),Some(Event::Question{request_id,..}) if request_id=="B"));
+    assert_eq!(view.run(), Some("mine"));
+}
+
+#[test]
+fn new_project_is_available_even_before_the_first_message() {
+    let nav = detail().navigation;
+    let mut page = tasks::GroupPage {
+        groups: Vec::new(),
+        archived_count: 0,
+        next_cursor: Some("second".into()),
+    };
+    work::include_empty_projects(&mut page, &nav);
+    assert!(page.groups.is_empty());
+    page.next_cursor = None;
+    work::include_empty_projects(&mut page, &nav);
+    let n = page.groups.len();
+    assert!(n > 0);
+    work::include_empty_projects(&mut page, &nav);
+    assert_eq!(n, page.groups.len());
+    assert_eq!(page.groups[0].project.root, nav.recent_projects[0].root);
+    assert!(page.groups[0].tasks.is_empty());
+}
+
+#[test]
+fn local_discovery_metadata_cannot_redirect_an_authenticated_connection() {
+    let key = SecretKey::generate();
+    let mut device = RemoteDevice {
+        name: "Mac".into(),
+        channel: "unpackaged".into(),
+        endpoint: key.public().to_string(),
+        accepting_connections: true,
+        window: None,
+        expires_at: now().unwrap() + 100,
+        addresses: RemoteAddresses {
+            direct: vec!["127.0.0.1:1000".into()],
+            relays: vec![],
+        },
+    };
+    assert!(destination(&device).is_ok());
+    for addr in ["203.0.113.8:80", "[::]:10", "127.0.0.1:0"] {
+        device.addresses.direct = vec![addr.into()];
+        assert!(destination(&device).is_err());
+    }
+    device.addresses.direct = vec!["[::1]:9000".into()];
+    assert!(destination(&device).is_ok());
+    device
+        .addresses
+        .relays
+        .push("https://relay.example/".into());
+    assert!(destination(&device).is_err());
+    device.addresses.relays.clear();
+    device.expires_at = 0;
+    assert!(destination(&device).is_err());
+}
