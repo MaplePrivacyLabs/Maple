@@ -12,14 +12,14 @@ workspace = true
 [dependencies]
 gpui.workspace = true
 
-[target.'cfg(all(target_os = "ios", target_env = "sim"))'.dev-dependencies]
+[target.'cfg(all(target_os = "ios", target_env = "sim"))'.dependencies]
 gpui-platform.workspace = true
 gpui-platform-ios.workspace = true
 block2 = "0.6"
 fluent-bundle = "0.16"
 unic-langid = "0.9"
 # UIKit forwards optional UITextInputTraits setters. objc2's debug lookup
-# only sees methods implemented directly on the class. Limit this to the simulator example.
+# only sees methods implemented directly on the class. Limit this to the simulator.
 objc2 = { version = "0.6", features = ["disable-encoding-assertions"] }
 objc2-core-foundation = "0.3"
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSString"] }

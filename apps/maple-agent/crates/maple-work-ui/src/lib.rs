@@ -1,5 +1,8 @@
 //! Maple Work sign-in presentation. The host supplies translated copy,
-//! inputs and actions. This crate has no access to accounts or credentials.
+//! inputs and actions. No account service or credential store lives here.
+
+#[cfg(all(target_os = "ios", target_env = "sim"))]
+pub mod ios;
 
 use gpui::{AnyElement, Div, SharedString, div, prelude::*, px, rgb};
 

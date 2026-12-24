@@ -1,5 +1,5 @@
 //! GPUI owns the layout. UIKit owns text entry, the software keyboard
-//! and secure entry. The preview deliberately has no way to read the text.
+//! and secure entry.
 
 use std::ptr::NonNull;
 

@@ -1,8 +1,6 @@
 //! Offline sign-in preview for the Apple Silicon iOS Simulator.
 
 #[cfg(all(target_os = "ios", target_env = "sim"))]
-mod native;
-#[cfg(all(target_os = "ios", target_env = "sim"))]
 mod preview;
 
 #[cfg(all(target_os = "ios", target_env = "sim"))]
