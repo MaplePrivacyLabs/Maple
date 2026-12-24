@@ -241,6 +241,11 @@
           xcrun = pkgs.writeShellScriptBin "xcrun" ''
             exec /usr/bin/xcrun "$@"
           '';
+          # Lays out the installer window in release DMGs. The wrapper keeps
+          # dmgbuild's Python packages off the shell's PYTHONPATH.
+          dmgbuild = pkgs.writeShellScriptBin "dmgbuild" ''
+            exec ${pkgs.python3Packages.dmgbuild}/bin/dmgbuild "$@"
+          '';
           # Agent owns its distribution tools. These fixed
           # hashes also pin the tools used by Research, without importing its
           # Tauri packaging scripts or requiring its flake.
@@ -287,7 +292,10 @@
               gnumake
               cargo-deny
             ]
-            ++ pkgs.lib.optionals isDarwin [ xcrun ]
+            ++ pkgs.lib.optionals isDarwin [
+              xcrun
+              dmgbuild
+            ]
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
               pkgs.binutils
               # Release builds link against an old glibc floor (build-release.sh).
