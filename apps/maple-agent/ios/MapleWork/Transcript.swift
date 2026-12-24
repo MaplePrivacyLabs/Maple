@@ -1,0 +1,99 @@
+import SwiftUI
+
+struct Transcript: View {
+  let chat: Chat
+  let state: WorkState
+  @Environment(WorkStore.self) private var store
+  @State private var following = true
+
+  private enum Anchor { case top, end }
+
+  var body: some View {
+    ScrollViewReader { proxy in
+      ScrollView {
+        LazyVStack(alignment: .leading, spacing: 18) {
+          Color.clear.frame(height: 1).id(Anchor.top)
+          if chat.history == nil && chat.earlier {
+            Button("Earlier messages") { store.send(.earlier, from: state) }
+              .buttonStyle(.bordered).disabled(state.busy).frame(maxWidth: .infinity)
+          }
+          if store.rows.isEmpty && !state.busy {
+            ContentUnavailableView("Start a conversation", systemImage: "text.bubble")
+          }
+          ForEach(store.rows, id: \.id) { row in
+            TranscriptLine(row: row)
+          }
+          Color.clear.frame(height: 1).id(Anchor.end)
+            .onAppear { following = true }.onDisappear { following = false }
+        }
+        .padding(.horizontal, 17).padding(.bottom, 12)
+      }
+      .scrollDismissesKeyboard(.interactively)
+      .defaultScrollAnchor(.bottom)
+      .onChange(of: store.rowVersion) { _, _ in
+        if chat.history != nil {
+          proxy.scrollTo(Anchor.top, anchor: .top)
+        } else if following {
+          proxy.scrollTo(Anchor.end, anchor: .bottom)
+        }
+      }
+      .onChange(of: chat.history != nil) { _, history in
+        following = !history
+        proxy.scrollTo(history ? Anchor.top : Anchor.end, anchor: history ? .top : .bottom)
+      }
+      .overlay(alignment: .bottomTrailing) {
+        if !following && chat.history == nil && !store.rows.isEmpty {
+          Button("Latest message", systemImage: "arrow.down") {
+            following = true
+            proxy.scrollTo(Anchor.end, anchor: .bottom)
+          }.labelStyle(.iconOnly).buttonStyle(.bordered).buttonBorderShape(.circle)
+            .padding()
+        }
+      }
+    }
+  }
+}
+
+private struct TranscriptLine: View {
+  let row: TranscriptRow
+
+  var body: some View {
+    VStack(alignment: row.kind == .user ? .trailing : .leading, spacing: 6) {
+      switch row.kind {
+      case .user:
+        Text(verbatim: row.text)
+          .textSelection(.enabled)
+          .padding(.horizontal, 15).padding(.vertical, 11)
+          .background(
+            .maple.opacity(0.19), in: RoundedRectangle(cornerRadius: 19, style: .continuous)
+          )
+          .padding(.leading, 28)
+      case .assistant:
+        HStack(spacing: 6) {
+          Image("MapleMark").resizable().frame(width: 16, height: 16).accessibilityHidden(true)
+          Text("Maple").font(.caption.weight(.semibold))
+        }.foregroundStyle(.secondary)
+        Text(verbatim: row.text).textSelection(.enabled).lineSpacing(3)
+      case .thinking:
+        Label("Thinking", systemImage: "brain").font(.subheadline).foregroundStyle(.secondary)
+      case .tool:
+        VStack(alignment: .leading, spacing: 6) {
+          HStack {
+            Image(systemName: "wrench.and.screwdriver")
+            if let title = row.title { Text(verbatim: title) } else { Text("Tool") }
+            Spacer()
+            if let status = row.status { Text(verbatim: status).font(.caption) }
+          }.font(.subheadline.weight(.medium))
+          if !row.text.isEmpty {
+            Text(verbatim: row.text).font(.footnote.monospaced()).textSelection(.enabled)
+          }
+        }
+        .foregroundStyle(.secondary).padding(12)
+        .background(
+          Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+      }
+      if row.shortened { Text("Shortened by the host").font(.caption).foregroundStyle(.secondary) }
+    }
+    .frame(maxWidth: .infinity, alignment: row.kind == .user ? .trailing : .leading)
+  }
+}

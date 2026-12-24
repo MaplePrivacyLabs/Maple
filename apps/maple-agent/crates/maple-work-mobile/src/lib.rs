@@ -194,29 +194,12 @@ pub enum Reply {
 
 type Job = (Request, oneshot::Sender<Reply>);
 
-/// Serialize requests on one runtime, independent of GPUI's main thread.
+/// Serialize requests on one runtime, independent of the main UI thread.
 /// Dropping the reply receiver cancels a pending login. Sign-out always
 /// drains, even if the caller has closed its screen.
 pub struct Account(mpsc::Sender<Job>);
 
 impl Account {
-    pub fn start(profile: Profile) -> Result<Self, Issue> {
-        let (sender, jobs) = mpsc::channel::<Job>(2);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| Issue::Unavailable)?;
-        std::thread::Builder::new()
-            .name("work-account".into())
-            .spawn(move || {
-                runtime.block_on(async move {
-                    Self::run(profile, jobs).await;
-                })
-            })
-            .map_err(|_| Issue::Unavailable)?;
-        Ok(Self(sender))
-    }
-
     async fn run(profile: Profile, mut jobs: mpsc::Receiver<Job>) {
         let mut worker = Worker {
             profile,

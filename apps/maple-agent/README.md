@@ -1,4 +1,4 @@
-# Maple Work (GPUI)
+# Maple Work
 
 Maple Work is the desktop app in `apps/maple-agent/`, built with
 [GPUI](https://crates.io/crates/gpui). Its Cargo package is `maple-agent-app`
@@ -6,6 +6,9 @@ and its executable is `maple-agent`.
 
 The same binary also runs as an Agent Client Protocol (ACP) agent and as an
 OpenAI-compatible proxy. See "Command line" below.
+
+The [iPhone simulator app](docs/iphone-controller.md) uses SwiftUI to control
+a running Work host. It shares the Rust remote controller with the desktop app.
 
 ## Layout
 
@@ -36,6 +39,11 @@ crates/rquickjs-compat/
                       The rquickjs 0.14 API the pinned CUA driver needs, on the
                       patched 0.15 engine. Remove once CUA moves to 0.15.
 crates/store-bench/   Local store benchmarks.
+crates/maple-work-remote/
+                      The remote protocol and controller shared with desktop.
+crates/maple-work-mobile/
+                      Mobile account, foreground session, state and actions.
+ios/                  SwiftUI views and the iPhone Simulator project.
 docs/                 Architecture, UI, testing and release guides.
 scripts/              Build, packaging and verification tools.
 ```
@@ -497,45 +505,18 @@ This preserves isolation when Finder or a GUI driver launches the bundle without
 the shell environment. Update checks are disabled and inherited proxy keys are
 cleared. No other environment values or credentials are copied into the bundle.
 
-### Preview sign-in in the iOS Simulator
+### Control a Mac from Work Local on the iPhone Simulator
 
-Use an Apple Silicon Mac with full Xcode, its Metal toolchain and an installed
-iOS Simulator runtime. From `apps/maple-agent`, enter the component's optional
-simulator shell. The default desktop shell needs no iOS target.
+On an Apple Silicon Mac with full Xcode and an iPhone simulator (iOS 18
+or later), start the **Local** Maple API and billing server. From
+`apps/maple-agent`, load the workspace's Local Agent environment, then run
+the following in the optional simulator shell. Use a dedicated simulator.
+These commands replace only the Work Local test app on that device.
 
 ```sh
 nix develop --no-update-lock-file .#ios-simulator
 xcrun simctl list devices available
-# Pick the UDID of a dedicated iPhone simulator from the list.
 udid="<iPhone simulator UDID>"
-just ios-simulator "$udid"
-just ios-simulator-test "$udid"
-```
-
-The first recipe boots the selected simulator, installs an ad hoc development
-bundle and opens it in Simulator. The second runs Xcode UI tests against the
-same GPUI executable. Both replace only the preview bundle
-(`cloud.opensecret.maple.agent.signin-preview`) on that simulator. The tests
-use synthetic input and check keyboard layout, secure text entry, anonymous
-sign-in, provider taps and a cold launch. To stop a dedicated simulator, run
-`xcrun simctl shutdown "$udid"`.
-
-The [sign-in card](crates/maple-work-ui/src/lib.rs) is shared with
-[desktop Work](app/src/ui/login.rs). The [portrait preview](crates/maple-work-ui/examples/ios-sign-in)
-uses Work's English messages, Manrope and wordmark. UIKit handles text entry
-and exposes the GPUI controls to accessibility. Use sample data only.
-**Sign in** and the provider buttons clear the form and show an offline
-notice. There is no account service, browser handoff, credential store or
-agent host in this example.
-
-### Control a Mac from Work Local on the iPhone Simulator
-
-Use the same iOS shell and a dedicated simulator. Start a **Local** Maple API
-and billing server, and select their test project. The simulator uses the
-Mac’s loopback interface. Only the API origin and project UUID go into
-the app. Rebuild if either changes. This target rejects hosted origins.
-
-```sh
 # MAPLE_API_URL must be http://127.0.0.1:<port>.
 # MAPLE_CLIENT_ID must be the same Local project UUID used by the Mac.
 just ios-local "$udid"
@@ -543,12 +524,17 @@ just ios-local "$udid"
 just ios-local-test "$udid"
 ```
 
-The [Local client](crates/maple-work-mobile) uses the shared GPUI form
-and the in-tree SDK. The test recipe uses synthetic input to check empty and
-invalid credentials. Use only test accounts. Never type real credentials in
-an XCTest or put them in a build setting. This example supports email and
-password. It installs a separate, simulator-only bundle
-(`cloud.opensecret.maple.agent.local-simulator`).
+The recipe builds the [Rust core](crates/maple-work-mobile), generates its
+Swift interface, then builds and launches the [SwiftUI app](ios/MapleWork)
+with Xcode. The Local build (`cloud.opensecret.maple.agent.native-local-simulator`)
+uses loopback. Rebuild after changing the origin, project UUID or Rust code.
+For Swift-only edits you can open `ios/MapleWork.xcodeproj` after the first
+build. The generated Swift, C header and module map stay under `target/ios`.
+
+Use test accounts with email and password. The UI test checks invalid input
+and cold launch. Keep real credentials out of XCTest, screenshots, build
+settings and launch arguments. Stop a dedicated simulator with
+`xcrun simctl shutdown "$udid"`.
 
 After login, tap **Find computers**. A verified account on a paid plan is
 required for discovery. A free account can sign in and see the eligibility
@@ -580,7 +566,7 @@ app, open it on the phone and send a follow-up. See
 [iPhone remote control](docs/iphone-controller.md) for authority, pairing
 lifetime and recovery.
 
-For cleanup, choose **Tasks → Forget computer** and confirm, then sign out
+For cleanup, choose **Computer options → Forget computer** and confirm, then sign out
 on the phone. Revoke that device on the Mac under **Remote computers**.
 Disable access and stop only the disposable desktop profile that you started.
 

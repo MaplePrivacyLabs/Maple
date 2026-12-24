@@ -1,6 +1,6 @@
 [package]
 name = "maple-work-mobile"
-description = "Foreground account client for the Maple Work simulator"
+description = "Maple Work mobile application core and native bindings"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
@@ -17,6 +17,7 @@ rand = "0.8.6"
 serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["rt", "sync", "time", "macros", "net"] }
+uniffi = { version = "=0.31.0", default-features = false }
 uuid = { version = "1", features = ["v4", "serde"] }
 zeroize.workspace = true
 
@@ -24,14 +25,6 @@ zeroize.workspace = true
 objc2-core-foundation = "0.3"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSPathUtilities", "NSString", "NSURL", "NSValue"] }
 objc2-security = { version = "0.3", default-features = false, features = ["std", "SecItem", "SecBase"] }
-
-[target.'cfg(all(target_os = "ios", target_env = "sim"))'.dev-dependencies]
-gpui.workspace = true
-maple-work-ui = { path = "../maple-work-ui" }
-
-[dependencies.uniffi]
-version = "=0.31.0"
-default-features = false
 
 [dev-dependencies]
 uniffi = { version = "=0.31.0", default-features = false, features = ["bindgen"] }

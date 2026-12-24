@@ -1,0 +1,109 @@
+import SwiftUI
+
+struct StatusMessage: View {
+  let state: WorkState
+  @Environment(WorkStore.self) private var store
+
+  var body: some View {
+    if let issue = state.issue {
+      Label {
+        Text(issue.label).fixedSize(horizontal: false, vertical: true)
+      } icon: {
+        Image(systemName: "exclamationmark.circle")
+      }
+      .font(.subheadline).foregroundStyle(.red)
+      .accessibilityIdentifier("work-issue")
+    }
+    if state.unresolved {
+      VStack(alignment: .leading, spacing: 8) {
+        Label(
+          "Delivery is uncertain. Check the original message before sending again.",
+          systemImage: "exclamationmark.triangle")
+        Button("Check delivery") { store.send(.checkDelivery, from: state) }
+          .buttonStyle(.bordered).disabled(state.busy)
+      }
+      .font(.subheadline)
+    } else if state.issue == nil, let notice = state.notice, let copy = notice.label {
+      Text(copy).font(.footnote).foregroundStyle(.secondary)
+        .accessibilityIdentifier("work-notice")
+    }
+  }
+}
+
+extension Issue {
+  var label: LocalizedStringKey {
+    switch self {
+    case .configuration: "Check the simulator build settings and try again."
+    case .required: "Enter your email and password."
+    case .credentials: "Check your email and password and try again."
+    case .unavailable: "Couldn’t reach Maple. Try again."
+    case .rateLimited: "Too many attempts. Wait a minute and try again."
+    case .identity: "Couldn’t verify this account. Sign in again."
+    case .localSignOut: "Signed out here. The server couldn’t confirm sign-out."
+    case .expired: "Your session expired. Sign in again."
+    case .verifyEmail: "Verify your email, then sign in again."
+    case .plan: "Remote access requires a paid Maple plan."
+    case .eligibilityUnavailable: "Maple couldn’t check your plan. Try again in a moment."
+    case .invalidListing: "Couldn’t verify the computer list."
+    case .locked: "Unlock this iPhone and try again."
+    case .storage: "Couldn’t access the Keychain on this iPhone."
+    case .clearFailed: "Couldn’t remove your account. Unlock this iPhone and retry sign-out."
+    case .saveFailed: "Couldn’t save the session. Sign in again."
+    case .remote(let problem): problem.label
+    }
+  }
+}
+
+extension Problem {
+  var label: LocalizedStringKey {
+    switch self {
+    case .offline: "Lost contact with this computer. Check that Maple Work is running."
+    case .revoked: "This pairing is no longer valid. Forget the computer here and pair again."
+    case .incompatible: "Update Maple Work on this computer to use these controls."
+    case .invalid: "Couldn’t read the response from this computer."
+    case .needWindow: "Create a pairing code on the computer and enter it before it expires."
+    case .invalidCode: "Check the eight characters in the pairing code."
+    case .freshCode: "Create a new code on the computer and try again."
+    case .pending: "Choose Finish pairing to confirm the connection."
+    case .changed: "The task changed. Review it again."
+    case .refused: "The computer declined this action."
+    case .noModel: "No compatible model is available on this computer."
+    case .pendingSend: "Check the original delivery before sending another message."
+    case .cannotSend: "Answer any open questions before sending a message."
+    case .unsupportedCommand: "Use the desktop app for this slash command."
+    }
+  }
+}
+
+extension Notice {
+  var label: LocalizedStringKey? {
+    switch self {
+    case .sent, .queued, .steered, .removed, .answered, .updated: nil
+    case .pending: "Delivery is uncertain."
+    case .changed: "The task changed. Review it again."
+    case .notSent: "Message wasn’t sent."
+    case .interrupted: "Delivery was interrupted. Check the conversation before sending again."
+    case .refused: "The computer declined this action."
+    case .cancelled: "Stop requested."
+    case .requestClosed: "Request closed on another device."
+    }
+  }
+}
+
+extension Access {
+  var label: LocalizedStringKey {
+    switch self {
+    case .readOnly: "Read only"
+    case .auto: "Auto"
+    case .fullAccess: "Full access"
+    }
+  }
+
+  var icon: String {
+    switch self {
+    case .readOnly: "eye"
+    case .auto: "shield.lefthalf.filled"
+    case .fullAccess: "lock.open"
+    }
+  }
+}

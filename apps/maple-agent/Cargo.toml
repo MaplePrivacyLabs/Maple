@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/maple-agent", "crates/maple-work-ui", "crates/maple-work-mobile", "crates/maple-work-remote", "crates/maple-agent-kdf", "crates/maple-billing", "crates/maple-agent-updater", "crates/maple-code-mode", "crates/pi-ai", "crates/pi-agent-core", "crates/pi-coding-agent", "crates/rquickjs-compat", "crates/store-bench", "app"]
+members = ["crates/maple-agent", "crates/maple-work-mobile", "crates/maple-work-remote", "crates/maple-agent-kdf", "crates/maple-billing", "crates/maple-agent-updater", "crates/maple-code-mode", "crates/pi-ai", "crates/pi-agent-core", "crates/pi-coding-agent", "crates/rquickjs-compat", "crates/store-bench", "app"]
 
 [workspace.package]
 edition = "2024"
@@ -13,10 +13,6 @@ warnings = "deny"
 
 [workspace.dependencies]
 iroh = { version = "=1.7.0", default-features = false, features = ["tls-aws-lc-rs"] }
-# Keep Work and the simulator on one GPUI revision with the post-0.3.0 fixes.
-gpui = { version = "0.3.0", git = "https://github.com/zed-industries/gpui", rev = "edf25d5cdbacf1faa3eaf9cd4923fc40fde7d798" }
-gpui-platform = { package = "gpui_platform", version = "0.3.0", git = "https://github.com/zed-industries/gpui", rev = "edf25d5cdbacf1faa3eaf9cd4923fc40fde7d798" }
-gpui-platform-ios = { package = "gpui_platform_ios", version = "0.3.0", git = "https://github.com/zed-industries/gpui", rev = "edf25d5cdbacf1faa3eaf9cd4923fc40fde7d798" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 log = "0.4"

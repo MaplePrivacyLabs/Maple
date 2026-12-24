@@ -5782,7 +5782,6 @@ dependencies = [
  "maple-proxy",
  "maple-sdk",
  "maple-work-remote",
- "maple-work-ui",
  "objc",
  "parking_lot 0.12.5",
  "percent-encoding",
@@ -5941,11 +5940,9 @@ dependencies = [
 name = "maple-work-mobile"
 version = "0.0.35"
 dependencies = [
- "gpui",
  "iroh",
  "maple-sdk",
  "maple-work-remote",
- "maple-work-ui",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "objc2-security",
@@ -5973,23 +5970,6 @@ dependencies = [
  "tokio",
  "uuid",
  "zeroize",
-]
-
-[[package]]
-name = "maple-work-ui"
-version = "0.0.35"
-dependencies = [
- "block2 0.6.2",
- "fluent-bundle",
- "gpui",
- "gpui_platform",
- "gpui_platform_ios",
- "objc2 0.6.4",
- "objc2-core-foundation",
- "objc2-foundation 0.3.2",
- "objc2-ui-kit",
- "raw-window-handle",
- "unic-langid",
 ]
 
 [[package]]

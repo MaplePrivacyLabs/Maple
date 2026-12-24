@@ -1,7 +1,7 @@
 # iPhone remote control
 
 [Run Work Local on an Apple Silicon simulator](../README.md#control-a-mac-from-work-local-on-the-iphone-simulator).
-It uses the same GPUI sign-in card, device directory, pairing protocol and
+The SwiftUI app uses the same device directory, pairing protocol and
 remote task authority as desktop. The host owns the files, agent, tool
 processes, task history and queue. Leaving the conversation or quitting
 the phone app does not stop a run.
@@ -16,7 +16,7 @@ the phone app does not stop a run.
    choose **Pair** and enter it in the secure field. Each window allows one
    attempt within five minutes. If interrupted during confirmation, try
    **Finish pairing** before opening a new window.
-3. Use **Tasks → Computers** to switch. Repeat pairing for each Mac.
+3. Go back from **Tasks** to **Computers** to switch. Repeat pairing for each Mac.
    Selection follows the endpoint ID. The phone subscribes to one computer
    and one foreground task at a time. A saved entry can be managed even
    when the computer no longer advertises itself.
@@ -26,7 +26,7 @@ the phone app does not stop a run.
 - Open a project task to follow the conversation. Return to **Tasks** to
   see new tasks from the Mac. Tap **+** on a known project and choose a
   model to start a task. The Mac starts its runtime when required.
-- Tap **…** for **Task details**. Inspect the model, context usage, thinking
+- Tap the info button for **Task details**. Inspect the model, context usage, thinking
   effort and active subagents. Refresh for current figures. Effort is a Mac
   task setting. **Change model** previews a choice for the next ordinary
   send in this conversation. Leaving the task or losing contact with the
@@ -93,7 +93,7 @@ target/debug/maple-agent remote status
 ```
 
 In the `ios-simulator` shell run `just ios-dev-relay "$udid"`. This installs
-`cloud.opensecret.maple.agent.dev-relay-simulator` with its own Keychain
+`cloud.opensecret.maple.agent.native-dev-relay-simulator` with its own Keychain
 group. The same phone UI runs in both builds. This target fixes the API,
 project and relay at build time, ignores direct hints and disables IP
 transports. A relay outage cannot fall back to a direct path or production.
@@ -102,6 +102,38 @@ Use the pairing and cleanup steps above and in the Local guide. To exercise
 a cold Mac runtime, enable remote access without starting a task on the
 Mac, then create one from the phone. Verify its title, model and answer on
 the same Mac before cleanup.
+
+## Where changes belong
+
+The [native client](../ios/MapleWork) owns layout, navigation gestures,
+the keyboard, sheets, system accessibility and scene lifecycle. The
+[application core](../crates/maple-work-mobile/src/application) decides
+which computer, task, run and request the user is controlling. The existing
+[desktop daemon](../app/src/host.rs) still owns execution and authorization.
+
+1. Express a new action as a typed `Intent` and add the corresponding data
+   to `WorkState` if needed. Extend the [shared remote protocol](remote-access.md#adding-task-features)
+   only when the host needs a new capability.
+2. In Rust, check that the action still applies to the current snapshot.
+   A ticket is valid for one dispatch. A host change can invalidate it.
+   Check the task, run, revision or approval again where the host acts.
+3. Bind the control in SwiftUI. `WorkStore` consumes UniFFI frames on the
+   main actor. A slow renderer can skip intermediate frames. Consecutive
+   frames replace only changed transcript rows, and a sequence gap triggers
+   a full replacement. Native text input sends edits against the current
+   editor ID without waiting for a round trip per keystroke.
+4. Exercise stale actions and reconnects in the [Rust tests](../crates/maple-work-mobile/src/application/tests.rs).
+   Run `cargo test --locked -p maple-work-mobile -p maple-work-remote` in
+   the desktop shell, then build the app and test the affected screens.
+
+For an end-to-end check, pair two dedicated simulators independently to
+one isolated host. Start a task on the Mac in **Read only** mode that asks
+for one bounded file write. Review the same proposal on both phones.
+Approve it once on one phone, check that the other closes the review, and
+verify the file and result on the Mac. Send a follow-up from the phone.
+Check that the other phone sees the same reply. Background a phone with a
+draft, bring it back and confirm that it returns to the same task without
+resending anything. Revoke one device and verify the other still works.
 
 ## Identity and recovery
 

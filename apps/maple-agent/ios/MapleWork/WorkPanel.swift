@@ -1,0 +1,135 @@
+import SwiftUI
+
+struct WorkPanel: ViewModifier {
+  let state: WorkState
+  let enabled: Bool
+  @Environment(WorkStore.self) private var store
+
+  func body(content: Content) -> some View {
+    content.sheet(
+      isPresented: Binding(
+        get: { enabled && state.panel != nil },
+        set: { if !$0 && enabled && state.panel != nil { store.send(.dismissPanel, from: state) } }
+      )
+    ) {
+      CurrentWork { current in
+        NavigationStack {
+          Group {
+            switch current.panel {
+            case .models(let project, let choices):
+              ModelPicker(state: current, project: project, choices: choices)
+            case .details(let info):
+              InspectionView(state: current, info: info)
+            case nil: EmptyView()
+            }
+          }
+          .disabled(current.busy)
+          .navigationBarTitleDisplayMode(.inline)
+          .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+              Button("Done") { store.send(.dismissPanel, from: current) }.disabled(current.busy)
+            }
+          }
+        }
+        .interactiveDismissDisabled(current.busy)
+      }
+      .privateWhenInactive()
+    }
+  }
+}
+
+private struct ModelPicker: View {
+  let state: WorkState
+  let project: String?
+  let choices: [String]
+  @Environment(WorkStore.self) private var store
+  @State private var search = ""
+
+  var body: some View {
+    List {
+      Section {
+        ForEach(
+          choices.filter { search.isEmpty || $0.localizedCaseInsensitiveContains(search) },
+          id: \.self
+        ) { model in
+          Button {
+            store.send(.pickModel(model: model), from: state)
+          } label: {
+            HStack {
+              Text(verbatim: model).foregroundStyle(.primary)
+              Spacer()
+              if model == (state.chat?.nextModel ?? state.chat?.model) {
+                Image(systemName: "checkmark").accessibilityLabel("Selected")
+              }
+            }.padding(.vertical, 5)
+          }
+          .accessibilityIdentifier("select-model")
+        }
+      } header: {
+        if project == nil {
+          Text("Your selection applies to the next message you send.")
+        } else {
+          Text("Choose a model to create a task on this computer.")
+        }
+      }
+    }
+    .searchable(text: $search, prompt: "Search models")
+    .navigationTitle(project == nil ? "Change model" : "New task")
+  }
+}
+
+private struct InspectionView: View {
+  let state: WorkState
+  let info: Inspection
+  @Environment(WorkStore.self) private var store
+
+  var body: some View {
+    List {
+      StatusMessage(state: state)
+      Section("Model") {
+        if let model = info.model { Text(verbatim: model) }
+        if let next = state.chat?.nextModel { LabeledContent("Next turn", value: next) }
+        if state.chat?.canChooseModel == true {
+          Button("Change model") { store.send(.chooseModel(project: nil), from: state) }
+            .accessibilityIdentifier("change-model")
+        }
+        if let level = info.effort, !info.levels.isEmpty {
+          Picker(
+            "Thinking effort",
+            selection: Binding(
+              get: { level }, set: { store.send(.setEffort(level: $0), from: state) }
+            )
+          ) {
+            ForEach(info.levels, id: \.self) { Text(verbatim: $0).tag($0) }
+          }
+          .accessibilityIdentifier("thinking-effort")
+        }
+      }
+      Section("Context") {
+        if let used = info.used, let capacity = info.capacity, capacity > 0 {
+          ProgressView(value: min(Double(used) / Double(capacity), 1)) {
+            Text("\(used) of \(capacity) tokens")
+          }
+        } else {
+          Text("Unavailable").foregroundStyle(.secondary)
+        }
+      }
+      Section("Subagents") {
+        if let children = info.children {
+          if children.isEmpty { Text("No subagents running").foregroundStyle(.secondary) }
+          ForEach(children, id: \.id) { child in
+            VStack(alignment: .leading, spacing: 4) {
+              Text(verbatim: child.task)
+              if let activity = child.activity {
+                Text(verbatim: activity).font(.caption).foregroundStyle(.secondary)
+              }
+            }
+          }
+        } else {
+          Text("Unavailable").foregroundStyle(.secondary)
+        }
+      }
+      Button("Refresh details") { store.send(.inspect, from: state) }
+    }.navigationTitle("Task details")
+  }
+}
