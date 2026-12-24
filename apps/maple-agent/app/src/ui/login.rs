@@ -4,8 +4,9 @@
 use std::sync::Arc;
 
 use gpui::{
-    AppContext, Context, Div, Entity, EventEmitter, Render, Subscription, Window, div, prelude::*,
+    AppContext, Context, Entity, EventEmitter, Render, Subscription, Window, div, prelude::*,
 };
+use maple_work_ui::{SignInMethod, SignInStyle};
 use zeroize::Zeroizing;
 
 use super::i18n::{MessageCache, UiText, tr};
@@ -398,37 +399,25 @@ impl Render for LoginScreen {
             .map(|scene| (scene.backdrop, scene.control))
             .unzip();
         let busy = self.busy;
-        let mut card = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .w(gpui::px(380.))
-            .p_6()
-            .rounded(theme::RADIUS_XL)
-            .bg(gpui::rgb(theme::bg_elevated()))
-            .border_1()
-            .border_color(gpui::rgb(theme::border()))
+        let style = SignInStyle {
+            surface: theme::bg_elevated(),
+            border: theme::border(),
+            divider: theme::border_subtle(),
+            primary: theme::text_primary(),
+            secondary: theme::text_secondary(),
+            muted: theme::text_muted(),
+        };
+        let mut card = style
+            .card(
+                wordmark(gpui::px(22.), theme::text_primary()),
+                self.messages.get(
+                    "flows-login-destination",
+                    [("url", self.backend.api_url().to_owned().into())],
+                ),
+            )
             .when(
                 busy && !matches!(self.oauth, OAuthFlow::Hosted { .. }),
                 |container| container.opacity(theme::BUSY_FORM_OPACITY),
-            )
-            .tab_group()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(wordmark(gpui::px(22.), theme::text_primary()))
-                    .child(div()),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(gpui::rgb(theme::text_secondary()))
-                    .child(self.messages.get(
-                        "flows-login-destination",
-                        [("url", self.backend.api_url().to_owned().into())],
-                    )),
             );
 
         match &self.oauth {
@@ -441,87 +430,61 @@ impl Render for LoginScreen {
                         .unwrap_or_default(),
                 ));
             }
-            OAuthFlow::Idle if self.guest => {
-                card = card
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(gpui::rgb(theme::text_primary()))
-                            .child(tr("flows-login-anonymous")),
-                    )
-                    .child(field(
-                        &tr("flows-login-account-id"),
-                        self.account_id_input.clone(),
-                    ))
-                    .child(field(
-                        &tr("flows-login-password"),
-                        self.password_input.clone(),
-                    ))
-                    .child(submit_button(busy, cx))
-                    .child(
-                        widgets::ghost_button("guest-cancel")
-                            .debug_selector(|| "guest-cancel".to_string())
-                            .w_full()
-                            .when(!busy, |el| {
-                                el.on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.set_guest(false, cx);
-                                }))
-                            })
-                            .child(gpui::text!(tr("flows-login-back"))),
-                    );
-            }
             OAuthFlow::Idle => {
-                card = card
-                    .child(field(&tr("flows-login-email"), self.email_input.clone()))
-                    .child(field(
-                        &tr("flows-login-password"),
-                        self.password_input.clone(),
-                    ))
-                    .child(submit_button(busy, cx))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .h(gpui::px(1.))
-                                    .flex_1()
-                                    .bg(gpui::rgb(theme::border_subtle())),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(gpui::rgb(theme::text_muted()))
-                                    .child(tr("flows-login-or")),
-                            )
-                            .child(
-                                div()
-                                    .h(gpui::px(1.))
-                                    .flex_1()
-                                    .bg(gpui::rgb(theme::border_subtle())),
-                            ),
+                let (label, input, method) = if self.guest {
+                    let back = widgets::ghost_button("guest-cancel")
+                        .debug_selector(|| "guest-cancel".to_string())
+                        .w_full()
+                        .when(!busy, |el| {
+                            el.on_click(cx.listener(|this, _event, _window, cx| {
+                                this.set_guest(false, cx);
+                            }))
+                        })
+                        .child(gpui::text!(tr("flows-login-back")));
+                    (
+                        tr("flows-login-account-id"),
+                        self.account_id_input.clone(),
+                        SignInMethod::Anonymous {
+                            explanation: tr("flows-login-anonymous"),
+                            back: back.into_any_element(),
+                        },
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(oauth_button(OAuthProvider::Github, busy, cx))
-                            .child(oauth_button(OAuthProvider::Google, busy, cx))
-                            .child(oauth_button(OAuthProvider::Apple, busy, cx))
-                            .child(
-                                widgets::secondary_button("login-guest")
-                                    .debug_selector(|| "login-guest".to_string())
-                                    .flex_1()
-                                    .px_3()
-                                    .when(!busy, |el| {
-                                        el.on_click(cx.listener(|this, _event, _window, cx| {
-                                            this.set_guest(true, cx);
-                                        }))
-                                    })
-                                    .child(gpui::text!(tr("flows-login-anon"))),
-                            ),
-                    );
+                } else {
+                    let anonymous = widgets::secondary_button("login-guest")
+                        .debug_selector(|| "login-guest".to_string())
+                        .flex_1()
+                        .px_3()
+                        .when(!busy, |el| {
+                            el.on_click(cx.listener(|this, _event, _window, cx| {
+                                this.set_guest(true, cx);
+                            }))
+                        })
+                        .child(gpui::text!(tr("flows-login-anon")));
+                    (
+                        tr("flows-login-email"),
+                        self.email_input.clone(),
+                        SignInMethod::Email {
+                            separator: tr("flows-login-or"),
+                            providers: [
+                                OAuthProvider::Github,
+                                OAuthProvider::Google,
+                                OAuthProvider::Apple,
+                            ]
+                            .map(|provider| oauth_button(provider, busy, cx).into_any_element()),
+                            anonymous: anonymous.into_any_element(),
+                        },
+                    )
+                };
+                card = style.credentials(
+                    card,
+                    (label, widgets::input_frame().child(input)),
+                    (
+                        tr("flows-login-password"),
+                        widgets::input_frame().child(self.password_input.clone()),
+                    ),
+                    submit_button(busy, cx),
+                    method,
+                );
             }
             OAuthFlow::Pending { provider, auth_url } => {
                 card = card
@@ -547,7 +510,7 @@ impl Render for LoginScreen {
                             .line_clamp(2)
                             .child(auth_url.clone()),
                     )
-                    .child(field("", self.callback_input.clone()))
+                    .child(widgets::input_frame().child(self.callback_input.clone()))
                     .child(
                         widgets::primary_button("oauth-confirm")
                             .debug_selector(|| "oauth-confirm".to_string())
@@ -686,19 +649,6 @@ fn oauth_button(
         })
     })
     .child(gpui::text!(provider.label().to_string()))
-}
-
-fn field(label: &str, input: impl IntoElement) -> Div {
-    let mut container = div().flex().flex_col().gap_1();
-    if !label.is_empty() {
-        container = container.child(
-            div()
-                .text_sm()
-                .text_color(gpui::rgb(theme::text_secondary()))
-                .child(label.to_string()),
-        );
-    }
-    container.child(widgets::input_frame().child(input))
 }
 
 #[cfg(test)]

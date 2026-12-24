@@ -497,6 +497,37 @@ This preserves isolation when Finder or a GUI driver launches the bundle without
 the shell environment. Update checks are disabled and inherited proxy keys are
 cleared. No other environment values or credentials are copied into the bundle.
 
+### Preview sign-in in the iOS Simulator
+
+Use an Apple Silicon Mac with full Xcode, its Metal toolchain and an installed
+iOS Simulator runtime. From `apps/maple-agent`, enter the component's optional
+simulator shell. The default desktop shell needs no iOS target.
+
+```sh
+nix develop --no-update-lock-file .#ios-simulator
+xcrun simctl list devices available
+# Pick the UDID of a dedicated iPhone simulator from the list.
+udid="<iPhone simulator UDID>"
+just ios-simulator "$udid"
+just ios-simulator-test "$udid"
+```
+
+The first recipe boots the selected simulator, installs an ad hoc development
+bundle and opens it in Simulator. The second runs Xcode UI tests against the
+same GPUI executable. Both replace only the preview bundle
+(`cloud.opensecret.maple.agent.signin-preview`) on that simulator. The tests
+use synthetic input and check keyboard layout, secure text entry, anonymous
+sign-in, provider taps and a cold launch. To stop a dedicated simulator, run
+`xcrun simctl shutdown "$udid"`.
+
+The [sign-in card](crates/maple-work-ui/src/lib.rs) is shared with
+[desktop Work](app/src/ui/login.rs). The [portrait preview](crates/maple-work-ui/examples/ios-sign-in)
+uses Work's English messages, Manrope and wordmark. UIKit handles text entry
+and exposes the GPUI controls to accessibility. Use sample data only.
+**Sign in** and the provider buttons clear the form and show an offline
+notice. There is no account service, browser handoff, credential store or
+agent host in this example.
+
 ### Check host ownership
 
 `just run`, root `just agent-dev` and wrappers that delegate to them run

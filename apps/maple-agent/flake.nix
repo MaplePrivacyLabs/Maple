@@ -206,7 +206,8 @@
           # The locked Nixpkgs still ships Git 2.55.0. Use the fixed 2.56.1
           # that git-nixpkgs serves from the binary cache.
           patchedGit = git-nixpkgs.legacyPackages.${system}.git;
-          rustToolchain = pkgs.rust-bin.stable.latest.default.override {
+          toolchainFor = targets: pkgs.rust-bin.stable.latest.default.override {
+            inherit targets;
             extensions = [
               "clippy"
               "rustfmt"
@@ -263,9 +264,7 @@
               ''
             else
               null;
-        in
-        {
-          default = mkDevShell {
+          workShell = rustToolchain: mkDevShell {
             env = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
               # The dev shell installs no libraries in outputs/out. Adding it
               # to RUNPATH makes otherwise identical binaries checkout-local.
@@ -378,6 +377,12 @@
               unset -f maple_nix_valid_developer_dir
             '';
           };
+        in
+        {
+          default = workShell (toolchainFor [ ]);
+        }
+        // pkgs.lib.optionalAttrs isDarwin {
+          ios-simulator = workShell (toolchainFor [ "aarch64-apple-ios-sim" ]);
         }
       );
     };

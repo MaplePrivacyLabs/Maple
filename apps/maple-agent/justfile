@@ -16,6 +16,14 @@ headless := "--no-default-features --features acp,proxy"
 default:
     @just --list --unsorted
 
+# Launch Work's offline GPUI sign-in preview on a specific iPhone Simulator.
+ios-simulator $udid:
+    ./scripts/ios-simulator.sh "$udid"
+
+# Build, install and test the same preview using Xcode UI automation.
+ios-simulator-test $udid:
+    ./scripts/ios-simulator.sh "$udid" --test
+
 # Full synthetic final-schema measurements (2k tasks / 1M entries), both modes.
 # Arguments such as `seed --tasks ...` select the explicit stopped-profile tool.
 store-bench *ARGS:
