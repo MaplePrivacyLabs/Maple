@@ -238,9 +238,17 @@ impl Remote {
                 _ => false,
             };
             if stale {
+                // Another controller may already have resolved this request.
+                // Do not direct the user back to a review which no longer exists.
+                state.notice = Some(
+                    if matches!(self.pane, Pane::Review(_)) && state.question().is_none() {
+                        Notice::RequestClosed
+                    } else {
+                        Notice::Changed
+                    },
+                );
                 self.field = None;
                 self.pane = Pane::Work;
-                state.notice = Some(Notice::Changed);
             }
         } else {
             if !matches!(self.pane, Pane::Work) {

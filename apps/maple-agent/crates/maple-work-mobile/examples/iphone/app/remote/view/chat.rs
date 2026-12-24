@@ -500,6 +500,7 @@ fn notice_label(notice: Notice) -> &'static str {
         Notice::Refused => "ios-task-refused",
         Notice::Cancelled => "ios-task-stopped",
         Notice::Answered => "ios-task-answered",
+        Notice::RequestClosed => "ios-task-request-closed",
         Notice::Updated => "ios-task-updated",
         Notice::Pending => "ios-task-pending",
     }

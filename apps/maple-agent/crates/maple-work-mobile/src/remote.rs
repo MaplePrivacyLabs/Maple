@@ -160,6 +160,7 @@ pub enum Notice {
     Refused,
     Cancelled,
     Answered,
+    RequestClosed,
     Updated,
 }
 

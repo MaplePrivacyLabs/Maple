@@ -41,9 +41,13 @@ the phone app does not stop a run.
   They apply on the Mac and to the same task on every client. Full access
   requires an explicit confirmation in this UI.
 - **Review request** shows the host’s pending action. Review its scope
-  before deciding. A path alone does not describe the contents of a write.
-  If you need more detail, inspect the action on the Mac. Ordinary questions
-  use their own options and answer field.
+  before deciding. For a project write the phone can show the proposed
+  file contents when one running parent call matches the request, run
+  and path. A partial transcript, missing identity, subagent operation or
+  large write can leave only the summary. A path alone does not describe
+  the contents. Inspect the full action on the Mac when needed. An answer
+  from another controller closes the request here. Ordinary questions use
+  their own options and answer field.
 - While the Mac is working, **Queue** schedules a follow-up and **Steer**
   asks the current run to use the message at its next opportunity. Under
   **Queued messages**, remove a waiting message or steer it into this run.

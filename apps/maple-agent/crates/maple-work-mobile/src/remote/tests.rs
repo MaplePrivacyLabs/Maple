@@ -112,6 +112,72 @@ fn reading_older_messages_preserves_the_live_conversation() {
     assert!(!past.is_current(&view));
 }
 
+#[test]
+fn approval_preview_never_guesses_the_contents_of_a_write() {
+    let mut view = detail();
+    let id = view.task().unwrap().to_owned();
+    view.navigation
+        .runtime_status
+        .active_runs
+        .insert(id.clone(), "one".into());
+    view.navigation.pending_questions = vec![serde_json::from_value(json!({"Question":{
+        "session_id": id,"request_id":"pending","questions":[{"id":"permission",
+        "header":"Allow this action?", "question":"Write", "multiSelect":false,"options":[],
+        "permission":{"tool":"write","reason":"changesProject","mode":"readOnly","action":"demo.py","callId":"call"}}]
+    }})).unwrap()];
+    let set_rows = |v: &mut Snapshot, rows| {
+        let Page::Chat(chat) = &mut v.page else {
+            unreachable!()
+        };
+        Arc::make_mut(chat).timeline = rows;
+    };
+    let original = json!({
+        "id":"tool","itemType":"tool","callId":"call","status":"running","merge":"replace",
+        "label":{"kind":"tool","name":"write"},
+        "input":{"path":"demo.py","content":"pass\n"},"live":{"runId":"one","occurrence":2},
+        "createdMs":1
+    });
+    let item: TimelineItem = serde_json::from_value(original.clone()).unwrap();
+    set_rows(&mut view, vec![item.clone()]);
+    assert_eq!(view.proposed_write("pending"), Some("pass\n"));
+    assert_eq!(view.proposed_write("old"), None);
+    set_rows(&mut view, vec![item.clone(), item]);
+    assert_eq!(view.proposed_write("pending"), None);
+
+    for (field, value) in [
+        ("truncated", json!(5)),
+        ("status", json!("completed")),
+        ("callId", json!("previous")),
+        ("live", json!({"runId":"other","occurrence":2})),
+        ("live", Value::Null),
+        ("label", json!({"kind":"tool","name":"edit"})),
+        ("label", Value::Null),
+        ("input", json!({"path":"different.py","content":"pass"})),
+        (
+            "input",
+            json!({"path":"demo.py","content":"pass","extra":1}),
+        ),
+    ] {
+        let mut row = original.clone();
+        row[field] = value;
+        set_rows(&mut view, vec![serde_json::from_value(row).unwrap()]);
+        assert_eq!(view.proposed_write("pending"), None, "{field}");
+    }
+    for (text, visible) in [
+        ("", true),
+        ("first\r\n\tsecond\n", true),
+        ("a\rb", false),
+        ("a\u{202e}b", false),
+        ("a\0b", false),
+        ("x".repeat(16385).as_str(), false),
+    ] {
+        let mut row = original.clone();
+        row["input"]["content"] = json!(text);
+        set_rows(&mut view, vec![serde_json::from_value(row).unwrap()]);
+        assert_eq!(view.proposed_write("pending"), visible.then_some(text));
+    }
+}
+
 fn token(task: &str, text: &str, revision: u64) -> Change {
     let item: TimelineItem = serde_json::from_value(json!({
         "id":"turn","itemType":"message","role":"assistant","merge":"append","text":text,

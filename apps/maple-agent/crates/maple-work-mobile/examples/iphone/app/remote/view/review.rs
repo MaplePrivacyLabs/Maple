@@ -95,7 +95,11 @@ impl View<'_, '_> {
                 && questions.len() == 1
                 && q.id == "permission"
             {
-                body = body.child(self.permission(request_id, prompt));
+                body = body.child(self.permission(
+                    request_id,
+                    prompt,
+                    state.proposed_write(request_id),
+                ));
             } else if questions
                 .iter()
                 .all(|q| q.permission.is_none() && q.id != "permission")
@@ -162,7 +166,7 @@ impl View<'_, '_> {
             .child(self.scroll("remote-question").child(body))
     }
 
-    fn permission(&self, id: &str, prompt: &PermissionPrompt) -> Div {
+    fn permission(&self, id: &str, prompt: &PermissionPrompt, proposed: Option<&str>) -> Div {
         let mut section = self.card().child(self.heading("chat-permission-label"));
         if let Some(mode_value) = prompt.mode {
             section = section.child(
@@ -212,13 +216,24 @@ impl View<'_, '_> {
         );
         // The Mac's action may be just a path. Identify it as a summary.
         if prompt.has_reviewable_action() {
-            section = section
-                .child(self.hint("ios-task-action-summary"))
-                .child(self.button(
-                    "chat-permission-allow",
-                    Press::Decide(id.into(), PermissionDecision::AllowOnce),
-                    true,
-                ));
+            section = match proposed {
+                Some("") => section.child(self.hint("ios-task-empty-write")),
+                Some(text) => section.child(self.hint("ios-task-write-content")).child(
+                    self.text(text.to_owned())
+                        .font_family("Menlo")
+                        .text_sm()
+                        .line_height(px(20.))
+                        .p_3()
+                        .rounded(px(10.))
+                        .bg(rgb(self.palette.input)),
+                ),
+                None => section.child(self.hint("ios-task-action-summary")),
+            };
+            section = section.child(self.button(
+                "chat-permission-allow",
+                Press::Decide(id.into(), PermissionDecision::AllowOnce),
+                true,
+            ));
         } else {
             section = section.child(self.hint("ios-task-review-on-mac"));
         }

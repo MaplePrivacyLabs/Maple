@@ -91,6 +91,80 @@ impl Snapshot {
         })
     }
 
+    /// A host permission can name just a path. Only supplement it with a
+    /// complete write from the exact running parent call. Model call IDs
+    /// alone can repeat, including within a single turn.
+    pub fn proposed_write(&self, request: &str) -> Option<&str> {
+        let Event::Question {
+            request_id,
+            questions,
+            ..
+        } = self.question()?
+        else {
+            return None;
+        };
+        let [question] = questions.as_slice() else {
+            return None;
+        };
+        let prompt = question.permission.as_ref()?;
+        let chat = self.chat()?;
+        if request_id != request
+            || request.is_empty()
+            || question.id != "permission"
+            || prompt.subagent.is_some()
+            || !prompt.has_reviewable_action()
+            || prompt.tool != "write"
+            || prompt.reason != "changesProject"
+            || chat.live_has_more
+        {
+            return None;
+        }
+        let call = prompt.call_id.as_deref().filter(|id| !id.is_empty())?;
+        let run = self.run().filter(|id| !id.is_empty())?;
+        let mut candidates = chat.timeline.iter().filter(|item| {
+            item.item_type == "tool"
+                && item.call_id.as_deref() == Some(call)
+                && item.live.as_ref().is_some_and(|live| live.run_id == run)
+        });
+        let item = candidates.next()?;
+        if candidates.next().is_some()
+            || item.truncated.is_some()
+            || item.status.as_deref() != Some("running")
+        {
+            return None;
+        }
+        let label = item.label.as_ref()?;
+        if label.get("kind")?.as_str()? != "tool" || label.get("name")?.as_str()? != prompt.tool {
+            return None;
+        }
+        let input = item.input.as_ref()?.as_object()?;
+        if input.len() != 2 || input.get("path")?.as_str()? != prompt.action {
+            return None;
+        }
+        // Keep a review card bounded. Never present a prefix as a complete file.
+        let text = input.get("content")?.as_str()?;
+        if text.len() > 16 * 1024 {
+            return None;
+        }
+        // Directional formatting can make displayed code read in a different
+        // order. Fall back to the action summary instead of altering the text.
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\n' | '\t' => {}
+                '\r' if chars.peek() == Some(&'\n') => {}
+                '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}' => return None,
+                _ if c.is_control() => return None,
+                _ => {}
+            }
+        }
+        Some(text)
+    }
+
     pub fn run(&self) -> Option<&str> {
         self.navigation
             .runtime_status
