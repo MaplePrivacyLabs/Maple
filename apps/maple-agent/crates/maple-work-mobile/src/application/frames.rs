@@ -37,6 +37,9 @@ impl RowKind {
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct TranscriptRow {
     pub id: String,
+    /// UTF-8 offset within this item. The stable view identity is (id, offset).
+    pub offset: u64,
+    pub more: bool,
     pub kind: RowKind,
     pub text: String,
     pub title: Option<String>,
@@ -56,25 +59,45 @@ impl TranscriptRow {
             format!("legacy:{index}:{}", item.id)
         }
     }
-    fn from_item(index: usize, item: &TimelineItem) -> Self {
+    fn project(rows: &mut Vec<Self>, index: usize, item: &TimelineItem) {
         let id = Self::key(index, item);
         let kind = RowKind::identify(item);
-        Self {
-            id,
-            kind,
-            text: if kind == RowKind::Thinking {
-                String::new()
-            } else {
-                item.text.clone().unwrap_or_default()
-            },
-            title: if kind == RowKind::Tool {
-                super::report::tool_title(item).map(str::to_owned)
-            } else {
-                item.title.clone().or_else(|| item.role.clone())
-            },
-            status: item.status.clone(),
-            shortened: item.truncated.is_some(),
-            files: super::files::references(item),
+        let source = match kind {
+            RowKind::Thinking | RowKind::Stopped | RowKind::Cancelled => "",
+            _ => item.text.as_deref().unwrap_or_default(),
+        };
+        let mut title = if kind == RowKind::Tool {
+            super::report::tool_title(item)
+        } else {
+            item.title.as_deref().or(item.role.as_deref())
+        };
+        let mut status = item.status.as_deref();
+        let mut remaining = source;
+        loop {
+            let piece = super::text::first(remaining);
+            let offset = (source.len() - remaining.len()) as u64;
+            remaining = &remaining[piece.len()..];
+            let more = !remaining.is_empty();
+            rows.push(Self {
+                id: id.clone(),
+                offset,
+                more,
+                kind,
+                text: piece.to_owned(),
+                // One heading per source. Links can refer to text in an
+                // earlier piece, so resolve those just once on the full item.
+                title: title.take().map(str::to_owned),
+                status: status.take().map(str::to_owned),
+                shortened: !more && item.truncated.is_some(),
+                files: if more {
+                    Vec::new()
+                } else {
+                    super::files::references(item)
+                },
+            });
+            if !more {
+                break;
+            }
         }
     }
 }
@@ -120,7 +143,8 @@ impl Publication {
     }
 
     pub fn publish(tx: &Publisher, state: Option<WorkState>, items: &[TimelineItem]) {
-        let rows: Vec<_> = items
+        let mut rows = Vec::with_capacity(items.len());
+        for (index, item) in items
             .iter()
             .enumerate()
             // The Mac can report both the provider cancellation and the
@@ -130,8 +154,9 @@ impl Publication {
                 RowKind::identify(item) != RowKind::Cancelled
                     || items.get(i + 1).map(RowKind::identify) != Some(RowKind::Stopped)
             })
-            .map(|(i, item)| TranscriptRow::from_item(i, item))
-            .collect();
+        {
+            TranscriptRow::project(&mut rows, index, item);
+        }
         let last = tx.borrow().clone();
         let previous = last.as_ref().map(|p| &p.rows[..]).unwrap_or_default();
         let start = previous

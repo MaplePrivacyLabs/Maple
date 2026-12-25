@@ -42,7 +42,7 @@ struct FileChip: View {
       }.padding(12)
         .background(.quaternary, in: RoundedRectangle(cornerRadius: 14))
     }.buttonStyle(.plain)
-      .disabled(store.state?.busy != false || file.mime == "image/unknown")
+      .disabled(file.mime == "image/unknown")
       .accessibilityIdentifier("open-file")
   }
 }
@@ -191,7 +191,7 @@ private struct PDFPreview: UIViewRepresentable {
   func updateUIView(_ view: PDFView, context: Context) {}
 }
 
-private struct CodePreview: UIViewRepresentable {
+struct CodePreview: UIViewRepresentable {
   let text: String
   func makeUIView(context: Context) -> UITextView {
     let viewer = UITextView()
@@ -204,5 +204,7 @@ private struct CodePreview: UIViewRepresentable {
     viewer.accessibilityIdentifier = "text-preview"
     return viewer
   }
-  func updateUIView(_ view: UITextView, context: Context) {}
+  func updateUIView(_ view: UITextView, context: Context) {
+    if view.text != text { view.text = text }
+  }
 }

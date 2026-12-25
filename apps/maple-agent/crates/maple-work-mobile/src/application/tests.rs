@@ -822,3 +822,5 @@ fn editing_requires_the_matching_hold_and_full_text_and_preserves_an_unsent_draf
         Some(Request::Remote(Action::On(_, Operation::EndEdit { .. })))
     ));
 }
+
+mod transcript;

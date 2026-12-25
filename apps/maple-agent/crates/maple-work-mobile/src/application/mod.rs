@@ -9,6 +9,7 @@ mod intents;
 mod model;
 mod report;
 mod side;
+mod text;
 mod tools;
 pub use report::{Delegation, ToolReport};
 pub use side::{AnswerState, Aside};

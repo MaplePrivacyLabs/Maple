@@ -37,7 +37,7 @@ impl HistoryRequest {
             && self.epoch == task.rows_epoch
     }
 
-    pub(super) fn finish(self, page: tasks::HistoryPage) -> Result<History, Issue> {
+    pub(crate) fn finish(self, page: tasks::HistoryPage) -> Result<History, Issue> {
         if page.rows_epoch != self.epoch
             || page.rows.iter().any(|row| row.rows_epoch != self.epoch)
             || page

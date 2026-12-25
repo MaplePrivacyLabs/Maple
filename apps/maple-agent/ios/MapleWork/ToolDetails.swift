@@ -38,7 +38,7 @@ struct ToolDetails: View {
             } else if child.turns > 1 {
               Text("\(child.turns) turns")
             }
-            if !child.text.isEmpty { Text(verbatim: child.text).textSelection(.enabled) }
+            if !child.text.isEmpty { detail(child.text, heading: "Agent report") }
             if let error = child.error { Text(verbatim: error).foregroundStyle(.red) }
           }
           entries("Commands", child.commands)
@@ -53,12 +53,26 @@ struct ToolDetails: View {
       }
     }.navigationTitle("Action details")
   }
+  // A single enormous SwiftUI label can render blank. Reuse the file
+  // reader for long results without copying the whole report into a row.
+  @ViewBuilder private func detail(_ value: String, heading: LocalizedStringKey) -> some View {
+    if value.utf8.count > 8192 || value.utf8.count(where: { $0 == 10 }) > 128 {
+      NavigationLink {
+        CodePreview(text: value).navigationTitle(heading)
+      } label: {
+        Label("View text", systemImage: "doc.text")
+      }
+    } else {
+      Text(verbatim: value).textSelection(.enabled)
+    }
+  }
+
   @ViewBuilder private func entries(_ heading: LocalizedStringKey, _ values: [String]) -> some View
   {
     if !values.isEmpty {
       Section(heading) {
         ForEach(values.indices, id: \.self) { i in
-          Text(verbatim: values[i]).font(.footnote.monospaced()).textSelection(.enabled)
+          detail(values[i], heading: heading).font(.footnote.monospaced())
         }
       }
     }

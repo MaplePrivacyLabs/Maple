@@ -20,6 +20,7 @@ rand = "0.8.6"
 serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["fs", "rt", "sync", "time", "macros", "net"] }
+unicode-segmentation = "1"
 uniffi = { version = "=0.31.0", default-features = false }
 uuid = { version = "1", features = ["v4", "serde"] }
 zeroize.workspace = true

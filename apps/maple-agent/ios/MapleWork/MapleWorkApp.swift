@@ -37,30 +37,35 @@ final class WorkStore {
     await withTaskCancellationHandler {
       var sequence: UInt64 = 0
       while !Task.isCancelled, let frame = await client.nextFrame(after: sequence) {
-        if let next = frame.state {
-          state = next
-        }
-        if let edit = frame.rows {
-          let first = Int(edit.start)
-          let end = first + Int(edit.remove)
-          if edit.reset {
-            rows = edit.insert
-          } else if end <= rows.count {
-            rows.replaceSubrange(first..<end, with: edit.insert)
-          } else {
-            // No new intents against an incomplete projection.
-            state = nil
-            rows = []
-            sequence = 0
-            continue
-          }
-          rowVersion &+= 1
-        }
-        sequence = frame.sequence
+        sequence = apply(frame)
       }
     } onCancel: {
       client.shutdown()
     }
+  }
+
+  /// Apply exactly the same generated records in the simulator replay.
+  /// Returning zero requests a reset after an invalid splice.
+  func apply(_ frame: WorkFrame) -> UInt64 {
+    if let next = frame.state {
+      state = next
+    }
+    if let edit = frame.rows {
+      let first = Int(edit.start)
+      let end = first + Int(edit.remove)
+      if edit.reset {
+        rows = edit.insert
+      } else if end <= rows.count {
+        rows.replaceSubrange(first..<end, with: edit.insert)
+      } else {
+        // No new intents against an incomplete projection.
+        state = nil
+        rows = []
+        return 0
+      }
+      rowVersion &+= 1
+    }
+    return frame.sequence
   }
 
   @discardableResult
@@ -105,7 +110,11 @@ struct MapleWorkApp: App {
       .environment(store)
       .tint(.workTint)
       .privateWhenInactive()
-      .task { await store.run() }
+      #if WORK_TRANSCRIPT_BENCHMARK && targetEnvironment(simulator)
+        .task { await TranscriptBenchmark().run(store) }
+      #else
+        .task { await store.run() }
+      #endif
       .onChange(of: phase) { _, next in
         if next == .background { store.foreground(false) }
         if next == .active { store.foreground(true) }

@@ -1,8 +1,9 @@
 import SwiftUI
 
 struct Transcript: View {
-  let chat: Chat
-  let state: WorkState
+  let earlier: Bool
+  let history: Bool
+  let busy: Bool
   @Environment(WorkStore.self) private var store
   @State private var following = true
 
@@ -11,27 +12,31 @@ struct Transcript: View {
   var body: some View {
     ScrollViewReader { proxy in
       ScrollView {
-        // The host pages the timeline. Measure one page exactly. Estimating
-        // a long reply's height can open a task on a blank viewport.
-        VStack(alignment: .leading, spacing: 18) {
+        // Each long answer arrives as stable, independently laid out pieces.
+        // Only the tail changes while the user reads earlier messages.
+        LazyVStack(alignment: .leading, spacing: 0) {
           Color.clear.frame(height: 1).id(Anchor.top)
-          if chat.history == nil && chat.earlier {
-            Button("Earlier messages") { store.send(.earlier, from: state) }
-              .buttonStyle(.bordered).disabled(state.busy).frame(maxWidth: .infinity)
+          if !history && earlier {
+            Button("Earlier messages") {
+              if let state = store.state { store.send(.earlier, from: state) }
+            }
+            .buttonStyle(.bordered).disabled(busy).frame(maxWidth: .infinity)
+            .padding(.top, 18)
           }
-          if store.rows.isEmpty && !state.busy {
+          if store.rows.isEmpty && !busy {
             ContentUnavailableView("Start a conversation", systemImage: "text.bubble")
           }
-          ForEach(store.rows, id: \.id) { row in
-            TranscriptLine(row: row)
+          ForEach(store.rows, id: \.pieceID) { row in
+            TranscriptLine(row: row, busy: busy)
+              .padding(.top, row.offset == 0 ? 18 : (row.kind == .assistant ? 3 : 0))
           }
           Color.clear.frame(height: 1).id(Anchor.end)
         }
         .padding(.horizontal, 17).padding(.bottom, 12)
       }
       .scrollDismissesKeyboard(.interactively)
-      .defaultScrollAnchor(chat.history == nil ? .bottom : .top, for: .initialOffset)
-      .defaultScrollAnchor(following && chat.history == nil ? .bottom : nil, for: .sizeChanges)
+      .defaultScrollAnchor(!history ? .bottom : .top, for: .initialOffset)
+      .defaultScrollAnchor(following && !history ? .bottom : nil, for: .sizeChanges)
       .defaultScrollAnchor(.bottom, for: .alignment)
       .onScrollPhaseChange { _, phase, context in
         // Only user scrolling turns off follow mode. A growing response,
@@ -43,18 +48,18 @@ struct Transcript: View {
         }
       }
       .onChange(of: store.rowVersion) { _, _ in
-        if chat.history != nil {
+        if history {
           proxy.scrollTo(Anchor.top, anchor: .top)
         } else if following {
           proxy.scrollTo(Anchor.end, anchor: .bottom)
         }
       }
-      .onChange(of: chat.history != nil) { _, history in
+      .onChange(of: history) { _, history in
         following = !history
         proxy.scrollTo(history ? Anchor.top : Anchor.end, anchor: history ? .top : .bottom)
       }
       .overlay(alignment: .bottomTrailing) {
-        if !following && chat.history == nil && !store.rows.isEmpty {
+        if !following && !history && !store.rows.isEmpty {
           Button("Latest message", systemImage: "arrow.down") {
             following = true
             proxy.scrollTo(Anchor.end, anchor: .bottom)
@@ -66,29 +71,51 @@ struct Transcript: View {
   }
 }
 
+private struct PieceID: Hashable {
+  let item: String
+  let offset: UInt64
+}
+
+extension TranscriptRow {
+  fileprivate var pieceID: PieceID { PieceID(item: id, offset: offset) }
+
+  // Adjacent text views already start on separate lines. Retain every
+  // byte in the model, including CRLF, for copying the complete reply.
+  fileprivate var displayed: String {
+    guard more, text.last?.isNewline == true else { return text }
+    return String(text.dropLast())
+  }
+}
+
 private struct TranscriptLine: View {
   let row: TranscriptRow
+  let busy: Bool
   @Environment(WorkStore.self) private var store
 
+  private var first: Bool { row.offset == 0 }
+  private var user: Bool { row.kind == .user }
+
   var body: some View {
-    VStack(alignment: row.kind == .user ? .trailing : .leading, spacing: 6) {
+    VStack(alignment: user ? .trailing : .leading, spacing: 6) {
       switch row.kind {
       case .user:
         if !row.text.isEmpty {
-          Text(verbatim: row.text)
+          Text(verbatim: row.displayed)
             .textSelection(.enabled)
-            .padding(.horizontal, 15).padding(.vertical, 11)
-            .background(
-              .maple.opacity(0.19), in: RoundedRectangle(cornerRadius: 19, style: .continuous)
-            )
+            .frame(maxWidth: first && !row.more ? nil : .infinity, alignment: .leading)
+            .padding(.horizontal, 15)
+            .padding(.top, first ? 11 : 0).padding(.bottom, row.more ? 0 : 11)
+            .background(.maple.opacity(0.19), in: bubble(19))
             .padding(.leading, 28)
         }
       case .assistant:
-        HStack(spacing: 6) {
-          Image("MapleMark").resizable().frame(width: 16, height: 16).accessibilityHidden(true)
-          Text("Maple").font(.caption.weight(.semibold))
-        }.foregroundStyle(.secondary)
-        Text(verbatim: row.text).textSelection(.enabled).lineSpacing(3)
+        if first {
+          HStack(spacing: 6) {
+            Image("MapleMark").resizable().frame(width: 16, height: 16).accessibilityHidden(true)
+            Text("Maple").font(.caption.weight(.semibold))
+          }.foregroundStyle(.secondary)
+        }
+        Text(verbatim: row.displayed).textSelection(.enabled).lineSpacing(3)
       case .thinking:
         Label("Thinking", systemImage: "brain").font(.subheadline).foregroundStyle(.secondary)
       case .stopped:
@@ -101,36 +128,65 @@ private struct TranscriptLine: View {
         Label {
           VStack(alignment: .leading, spacing: 5) {
             if let title = row.title { Text(verbatim: title).fontWeight(.medium) }
-            if !row.text.isEmpty { Text(verbatim: row.text).textSelection(.enabled) }
+            if !row.text.isEmpty { Text(verbatim: row.displayed).textSelection(.enabled) }
           }
         } icon: {
           Image(systemName: row.kind == .error ? "exclamationmark.triangle" : "info.circle")
             .foregroundStyle(row.kind == .error ? Color.red : Color.secondary)
+            .opacity(first ? 1 : 0)
         }
         .font(.subheadline)
       case .tool:
-        VStack(alignment: .leading, spacing: 6) {
-          HStack {
-            Image(systemName: "wrench.and.screwdriver")
-            if let title = row.title { Text(verbatim: title) } else { Text("Tool") }
-            Spacer()
-            if let status = row.status { Text(verbatim: status).font(.caption) }
-          }.font(.subheadline.weight(.medium))
-          if !row.text.isEmpty {
-            Text(verbatim: row.text).font(.footnote.monospaced()).textSelection(.enabled)
-          }
-          Button("Inspect action", systemImage: "list.bullet.rectangle") {
-            if let view = store.state { store.send(.toolDetail(row: row.id), from: view) }
-          }.font(.footnote).foregroundStyle(.workTint)
-            .accessibilityIdentifier("inspect-tool")
-        }
-        .foregroundStyle(.secondary).padding(12)
-        .background(
-          Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+        tool
       }
-      ForEach(row.files, id: \.key) { file in FileChip(file: file, row: row.id) }
+      if !row.more && !first {
+        Button(row.kind == .assistant ? "Copy reply" : "Copy message", systemImage: "doc.on.doc") {
+          // Join only on explicit request. Preserve the original line
+          // endings across layout boundaries. Keep the paste local to iOS.
+          let reply = store.rows.lazy.filter { $0.id == row.id }.map(\.text).joined()
+          UIPasteboard.general.setItems(
+            [["public.utf8-plain-text": reply]], options: [.localOnly: true])
+        }
+        .font(.footnote)
+        .accessibilityIdentifier("copy-reply")
+      }
+      ForEach(row.files, id: \.key) { file in FileChip(file: file, row: row.id).disabled(busy) }
       if row.shortened { Text("Shortened by the host").font(.caption).foregroundStyle(.secondary) }
     }
-    .frame(maxWidth: .infinity, alignment: row.kind == .user ? .trailing : .leading)
+    .frame(maxWidth: .infinity, alignment: user ? .trailing : .leading)
+  }
+
+  private func bubble(_ radius: CGFloat) -> UnevenRoundedRectangle {
+    let top = first ? radius : 0
+    let bottom = row.more ? 0 : radius
+    return UnevenRoundedRectangle(
+      topLeadingRadius: top, bottomLeadingRadius: bottom, bottomTrailingRadius: bottom,
+      topTrailingRadius: top, style: .continuous)
+  }
+
+  private var tool: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      if first {
+        HStack {
+          Image(systemName: "wrench.and.screwdriver")
+          if let title = row.title { Text(verbatim: title) } else { Text("Tool") }
+          Spacer()
+          if let status = row.status { Text(verbatim: status).font(.caption) }
+        }.font(.subheadline.weight(.medium))
+      }
+      if !row.text.isEmpty {
+        Text(verbatim: row.displayed).font(.footnote.monospaced()).textSelection(.enabled)
+      }
+      if !row.more {
+        Button("Inspect action", systemImage: "list.bullet.rectangle") {
+          if let view = store.state { store.send(.toolDetail(row: row.id), from: view) }
+        }.font(.footnote).foregroundStyle(.workTint)
+          .accessibilityIdentifier("inspect-tool")
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .foregroundStyle(.secondary).padding(.horizontal, 12)
+    .padding(.top, first ? 12 : 0).padding(.bottom, row.more ? 0 : 12)
+    .background(Color(uiColor: .secondarySystemBackground), in: bubble(14))
   }
 }

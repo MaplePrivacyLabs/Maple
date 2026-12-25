@@ -55,6 +55,11 @@ doesn't start an agent or confirm a pending pairing.
   to browse. **Back to task** returns to the live conversation and your
   draft. The phone keeps the live subscription separate from the history
   page and drops that page if the host replaces the history or store.
+- During a long answer, scroll up to read without following new text.
+  Tap the down arrow to jump to the latest message. **Copy reply** joins
+  all the displayed pieces with their original line endings and keeps
+  the copy on this iPhone. For large inputs and tool results in the action
+  details, **View text** opens a scrollable reader.
 - A paired iPhone has the same authority as a paired desktop. **Auto**,
   **Read only** and **Full access** configure the agent for that task.
   They apply on the Mac and to the same task on every client. Full access
@@ -143,6 +148,46 @@ permissions on the host. The phone never needs the host's provider keys.
   The phone removes its temporary copy when the preview closes and clears
   leftovers at the next launch.
 
+## Measure a heavy transcript
+
+On an Apple Silicon Mac choose a dedicated iPhone simulator. From
+`apps/maple-agent`, run the following with that simulator's UDID. No
+server, account, pairing or model is required.
+
+```sh
+nix develop --no-update-lock-file .#ios-simulator -c just ios-bench "$udid"
+```
+
+Keep the simulator in the foreground. The first optimized build can take
+a while. The replay takes about 42 seconds if the renderer keeps up.
+The benchmark has a separate simulator app ID. It can't start either
+deployment. Local and Dev builds exclude the replay code.
+
+The [Rust fixture](../crates/maple-work-mobile/src/application/tests/transcript.rs)
+visits 110 history pages with 10,000 generated messages and 1,000 tool
+rows, including code, diffs, file references and omitted image metadata.
+It returns to a live task, streams 4,608 lines across 384 updates, changes
+a subagent's elapsed time 100 times and replaces the history on compaction.
+Only the visible history page and the live task are retained. Files are
+never fetched by this benchmark.
+
+- Cargo prints bytes and timing per workload for publication, producing
+  the next frame and serializing it with UniFFI. To measure just this
+  part, use `cargo test --release --locked -p maple-work-mobile --lib profile_native_transcript -- --ignored --nocapture`
+  in the desktop shell.
+- The [optimized native replay](../ios/MapleWork/TranscriptBenchmark.swift)
+  decodes the generated frames and uses the app's ordinary store and views.
+  It targets 100 ms per history page and 48 ms per live update. It also
+  scrolls four round trips through the final answer. Check the last line
+  (4607), the file chip and the short replacement summary visually.
+- The command prints and saves `target/ios/benchmark/measures.json`.
+  Compare elapsed time, process CPU seconds, sampled physical footprint
+  in MiB and main-thread display-link intervals on the same simulator.
+  `50ms` counts intervals over 50 ms. The lazy stack estimates offscreen
+  heights. Use the bottom gap as a hint and confirm the actual content.
+  This test excludes network and model latency. It doesn't measure device
+  frame rates or battery life.
+
 ## Hosted Dev relay
 
 Use a dedicated simulator and an isolated **unpackaged** Mac profile. Both
@@ -197,7 +242,8 @@ which computer, task, run and request the user is controlling. The existing
    Check the task, run, revision or approval again where the host acts.
 3. Bind the control in SwiftUI. `WorkStore` consumes UniFFI frames on the
    main actor. A slow renderer can skip intermediate frames. Consecutive
-   frames replace only changed transcript rows, and a sequence gap triggers
+   frames replace only changed text pieces. The original row ID still
+   addresses the task's tool report and files. A sequence gap triggers
    a full replacement. Native text input sends edits against the current
    editor ID without waiting for a round trip per keystroke.
 4. Exercise stale actions and reconnects in the [Rust tests](../crates/maple-work-mobile/src/application/tests.rs).

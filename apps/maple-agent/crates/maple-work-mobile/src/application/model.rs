@@ -104,6 +104,7 @@ impl Model {
             let can_send = can_edit && state.question().is_none() && !self.compacting();
             Some(Chat {
                 id: detail.session.id.clone(),
+                rows_epoch: detail.rows_epoch,
                 title: detail.session.title.clone(),
                 model: detail.session.model.clone(),
                 next_model: self.next_model.clone(),

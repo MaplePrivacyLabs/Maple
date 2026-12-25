@@ -303,6 +303,8 @@ impl Project {
 #[derive(Clone, uniffi::Record)]
 pub struct Chat {
     pub id: String,
+    /// An epoch change replaces the transcript, including scroll anchors.
+    pub rows_epoch: i64,
     pub title: String,
     pub model: Option<String>,
     pub next_model: Option<String>,

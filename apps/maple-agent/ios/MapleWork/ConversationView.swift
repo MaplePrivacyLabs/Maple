@@ -9,7 +9,10 @@ struct ConversationView: View {
   @State private var fullAccessRevision: UInt64?
 
   var body: some View {
-    Transcript(chat: chat, state: state)
+    // Drop the old lazy stack's estimated offsets when compaction replaces
+    // the transcript. Leave the draft, toolbar and sheets alone.
+    Transcript(earlier: chat.earlier, history: chat.history != nil, busy: state.busy)
+      .id(chat.rowsEpoch)
       .safeAreaInset(edge: .bottom, spacing: 0) {
         VStack(spacing: 9) {
           StatusMessage(state: state)

@@ -28,6 +28,10 @@ ios-dev-relay $udid:
 ios-local-test $udid:
     ./scripts/ios-simulator.sh "$udid" --local-test
 
+# Time Rust publication and native rendering with synthetic data. No sign-in.
+ios-bench $udid:
+    ./scripts/ios-simulator.sh "$udid" --benchmark
+
 # Full synthetic final-schema measurements (2k tasks / 1M entries), both modes.
 # Arguments such as `seed --tasks ...` select the explicit stopped-profile tool.
 store-bench *ARGS:
