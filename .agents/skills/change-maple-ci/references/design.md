@@ -122,11 +122,13 @@ Blacksmith and the org's 16-core GitHub Windows runner are billed per minute.
 - **Light or unwatched work runs on free GitHub runners:** `plan`, `ci-ok`,
   `repo`, SDK, proxy, web, services, `deps-*`, `os-pcr`, `os-flake-check` and
   CodeQL.
-- **The Agent's native Windows suites run on free `windows-2025`.**
+- **The Agent's native Windows suites run on GitHub-hosted Windows.**
   Blacksmith's Windows workspace has an inherited write ACE that the
   updater's storage validation rejects, and the reparse tests need the
-  symlink privilege GitHub grants. 16 cores only add queueing to a short
-  suite.
+  symlink privilege GitHub grants. `agent-windows-updater` stays on free
+  `windows-2025`: 16 cores only add queueing to a short suite.
+  `agent-full-windows` builds the whole workspace, which a slow free runner
+  could not finish in 90 minutes, so it uses `maple-windows-2025-16core`.
 - **Windows packaging (`agent-package-windows`, `research-desktop-windows`,
   release `build-windows`) uses `maple-windows-2025-16core`.** The bundles
   gain from cores.
@@ -149,7 +151,7 @@ Blacksmith and the org's 16-core GitHub Windows runner are billed per minute.
 
 The override variables (`CI_*_RUNNER`) move lanes in an outage or a queue
 burst without a PR. They are unset by default. The EIF builder, `os-helpers`
-and the free Windows suites have none on purpose: C5 pins the EIF builder,
+and the free Windows updater suite have none on purpose: C5 pins the EIF builder,
 and the others have no better fallback.
 
 ## Cache stores and keys

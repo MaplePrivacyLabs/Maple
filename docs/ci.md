@@ -204,9 +204,9 @@ org's 16-core GitHub runner are billed by the minute.
 | `blacksmith-32vcpu-ubuntu-2404` | `agent-lint`, `agent-test` | The heaviest cold builds |
 | `xcode-27` | `metal-toolchain` | GitHub's Xcode 27 image ships Xcode's Metal Toolchain, which Blacksmith's macOS image lacks and cannot download; it exports it for the macOS packaging rehearsal, the only lane that compiles gpui's shaders. The Agent's other macOS lanes build with runtime shaders. It is a public-preview label without an SLA; if GitHub retires it, use the label that carries Xcode 27.1 |
 | `ubuntu-latest`, `ubuntu-24.04-arm` | Lighter lanes, for example `repo`, SDK, proxy, Research web, services, `deps-*` and `os-pcr` | Free, and fast enough without Blacksmith |
-| `windows-2025` | `agent-windows-updater`, `agent-full-windows` | Blacksmith's Windows workspace inherits a foreign write ACE that the updater's storage validation rejects, and the reparse tests need the symlink privilege GitHub's runner grants |
+| `windows-2025` | `agent-windows-updater` | Blacksmith's Windows workspace inherits a foreign write ACE that the updater's storage validation rejects, and the reparse tests need the symlink privilege GitHub's runner grants |
 | `windows-11-arm` | `agent-package-windows-arm64` | Native ARM64 compilation and the unsigned installer |
-| `maple-windows-2025-16core` | `agent-package-windows`, `research-desktop-windows` (for speed) | Same image and cache store as `windows-2025`, with more cores |
+| `maple-windows-2025-16core` | `agent-full-windows`, `agent-package-windows`, `research-desktop-windows` (for speed) | Same image and cache store as `windows-2025`, with more cores |
 | `blacksmith-16vcpu-ubuntu-2404-arm` | `os-eif` | The release EIF builder's class ([contracts](repository-workflows.md#contracts)) |
 
 During an outage or a queue burst, set the repository variable
@@ -218,5 +218,5 @@ they are queued.
 `CI_WINDOWS_GITHUB_RUNNER=windows-2025` moves the 16-core lanes to the
 standard runner, which uses the same cache store. A runner from the other
 vendor never saves a cache. The EIF builder, `os-helpers` and the free
-Windows suites have no override. Runners of the signed and release workflows
+Windows updater suite have no override. Runners of the signed and release workflows
 are in [repository workflows](repository-workflows.md#runners-and-toolchains).

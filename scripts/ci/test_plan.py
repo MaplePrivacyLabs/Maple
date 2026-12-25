@@ -482,7 +482,7 @@ class AgentLaneTests(unittest.TestCase):
     def test_full_suites_run_on_master_nightly_and_by_label(self):
         full = {"agent-full-linux", "agent-full-macos", "agent-full-windows"}
         self.assertFalse(full & selected(["apps/maple-agent/app/src/main.rs"]))
-        # Windows runs nightly on its free runner rather than on every master push.
+        # Windows runs nightly rather than on every master push.
         self.assertEqual(full & selected(["apps/maple-agent/app/src/main.rs"], PUSH), full - {"agent-full-windows"})
         self.assertLessEqual(full, selected(["docs/x.md"], labels=["ci:full"]))
         self.assertIn("agent-full-windows", selected(["docs/x.md"], labels=["ci:windows"]))
@@ -798,10 +798,10 @@ class PlannerTests(unittest.TestCase):
             self.assertTrue(on["agent-windows-updater"] and off["agent-windows-updater"])
         self.assertEqual(lanes.GITHUB_WINDOWS.variable, "CI_WINDOWS_GITHUB_RUNNER")
         self.assertEqual({lane.id for lane in lanes.LANES if lane.runner == lanes.GITHUB_WINDOWS},
-                         {"agent-package-windows", "research-desktop-windows"})
-        # The native test suites gain nothing from 16 cores: the free standard runner, without an override.
+                         {"agent-full-windows", "agent-package-windows", "research-desktop-windows"})
+        # The short updater suite gains nothing from 16 cores: the free standard runner, without an override.
         self.assertEqual({lane.id for lane in lanes.LANES if lane.runner == lanes.GITHUB_WINDOWS_FREE},
-                         {"agent-full-windows", "agent-windows-updater"})
+                         {"agent-windows-updater"})
 
     def test_run_executes_the_lane_command_in_its_flake(self):
         with mock.patch.dict(os.environ, {"RUSTFLAGS": "-C debuginfo=1"}), \
