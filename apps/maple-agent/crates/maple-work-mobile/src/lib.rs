@@ -209,7 +209,8 @@ impl Account {
             if matches!(request, Request::Suspend) {
                 // Close the subscription and old rotation writer. A resume
                 // must recheck the Keychain and the verified account.
-                if let Some(session) = worker.session.take() {
+                if let Some(mut session) = worker.session.take() {
+                    session.close_focus().await;
                     session.rotation.close();
                     let _ = session.client.clear_on_tokens_updated();
                 }
@@ -283,6 +284,7 @@ impl Worker {
                         result = current.directory(&storage) => result,
                     };
                     if listing.is_err() {
+                        current.close_focus().await;
                         current.remote = None;
                     }
                     Reply::Computers(listing)
@@ -293,6 +295,7 @@ impl Worker {
                     let update = tokio::select! {
                         biased;
                         _ = reply.closed() => {
+                            current.close_focus().await;
                             current.remote = None;
                             return Reply::Blocked(Issue::Unavailable)
                         }
@@ -355,7 +358,8 @@ impl Worker {
         let Ok(storage) = self.storage() else {
             return Reply::Blocked(Issue::ClearFailed);
         };
-        let client = if let Some(current) = self.session.take() {
+        let client = if let Some(mut current) = self.session.take() {
+            current.close_focus().await;
             drop(current.remote);
             current.rotation.close();
             let _ = current.client.clear_on_tokens_updated();

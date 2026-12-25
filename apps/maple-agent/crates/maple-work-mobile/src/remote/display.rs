@@ -186,6 +186,30 @@ impl Snapshot {
         })
     }
 
+    /// Subagent activity can continue after the parent turn ends. The next
+    /// start or finish triggers a fresh host snapshot, even on a different run.
+    pub(crate) fn observe_agents(&mut self, changes: &[Change]) -> bool {
+        let mut updated = false;
+        for change in changes {
+            if let Change::Event(event) = change
+                && let Event::Run {
+                    session_id,
+                    event: RunEvent::SubagentActivity { id, tool },
+                    ..
+                } = event.as_ref()
+                && self.task() == Some(session_id)
+                && let Some(child) = self
+                    .children
+                    .as_mut()
+                    .and_then(|children| children.iter_mut().find(|child| child.id == *id))
+            {
+                child.activity = Some(tool.clone());
+                updated = true;
+            }
+        }
+        updated
+    }
+
     /// Call once per bounded batch. Stop applying deltas as soon as the
     /// projection becomes uncertain, until an authoritative read completes.
     pub fn fold(&mut self, changes: impl IntoIterator<Item = Change>) -> Paint {

@@ -26,7 +26,10 @@ impl Model {
         }
     }
 
-    fn command(&mut self, intent: Intent) -> Result<Option<Request>, Issue> {
+    pub(super) fn command(&mut self, intent: Intent) -> Result<Option<Request>, Issue> {
+        if let Some(result) = self.builtin(&intent) {
+            return result;
+        }
         let changed = Issue::Remote(Problem::Changed);
         let operation =
             match intent {
@@ -175,6 +178,18 @@ impl Model {
                         return Ok(None);
                     }
                 }
+                Intent::ToolDetail { .. }
+                | Intent::Agents
+                | Intent::StopChild { .. }
+                | Intent::ToggleIntegration { .. }
+                | Intent::Ask { .. }
+                | Intent::ClearAside
+                | Intent::Compact
+                | Intent::Commands
+                | Intent::InsertCommand { .. }
+                | Intent::ProjectTrust
+                | Intent::SetTrust { .. }
+                | Intent::Folder { .. } => return self.tools(intent),
                 other => self.chat_command(other)?,
             };
         self.on_link(operation).map(Some).ok_or(changed)
@@ -217,13 +232,7 @@ impl Model {
             return Ok(Operation::History(page.ok_or(changed)?));
         }
         if let Intent::OpenFile { row, file } = intent {
-            let item = self
-                .rows()
-                .iter()
-                .enumerate()
-                .find(|(i, item)| super::TranscriptRow::key(*i, item) == row)
-                .ok_or(changed)?
-                .1;
+            let item = self.row(&row).ok_or(changed)?;
             if !super::files::references(item).contains(&file) {
                 return Err(changed);
             }
@@ -233,7 +242,7 @@ impl Model {
             return Err(changed);
         }
         let editable = state.can_send && !state.unresolved;
-        let can_send = editable && state.question().is_none();
+        let can_send = editable && state.question().is_none() && !self.compacting();
         let queued = |id: &str, revision| {
             chat.queue.revision == revision
                 && chat
@@ -317,6 +326,29 @@ impl Model {
             Intent::Stop { run } if state.run() == Some(&run) => Operation::Cancel { task, run },
             Intent::RemoveQueued { id, revision } if editable && queued(&id, revision) => {
                 Operation::RemoveQueued { task, id }
+            }
+            Intent::BeginEdit { id, revision }
+                if can_send && queued(&id, revision) && state.editing.is_none() =>
+            {
+                Operation::BeginEdit { task, id, revision }
+            }
+            Intent::EndEdit { id } if state.editing.as_ref() == Some(&id) => {
+                Operation::EndEdit { task, id }
+            }
+            Intent::EditQueued { id, revision, text }
+                if can_send
+                    && state.editing.as_ref() == Some(&id)
+                    && queued(&id, revision)
+                    && !chat.queue_previews.contains(&id)
+                    && !text.trim().is_empty() =>
+            {
+                Operation::Send {
+                    task,
+                    text,
+                    attachments: vec![],
+                    next_model: None,
+                    action: MessageAction::EditQueued { queue_id: id },
+                }
             }
             Intent::SteerQueued { id, revision, run }
                 if can_send && queued(&id, revision) && state.run() == Some(&run) =>

@@ -25,7 +25,7 @@ impl RowKind {
             "message" if item.role.as_deref() == Some("user") => Self::User,
             "message" => Self::Assistant,
             "thinking" => Self::Thinking,
-            "tool" => Self::Tool,
+            "tool" | "toolCall" => Self::Tool,
             "system" if label("kind") == Some("stopped") => Self::Stopped,
             "error" if label("name") == Some("cancelled") => Self::Cancelled,
             "error" => Self::Error,
@@ -67,7 +67,11 @@ impl TranscriptRow {
             } else {
                 item.text.clone().unwrap_or_default()
             },
-            title: item.title.clone().or_else(|| item.role.clone()),
+            title: if kind == RowKind::Tool {
+                super::report::tool_title(item).map(str::to_owned)
+            } else {
+                item.title.clone().or_else(|| item.role.clone())
+            },
             status: item.status.clone(),
             shortened: item.truncated.is_some(),
             files: super::files::references(item),

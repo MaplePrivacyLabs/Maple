@@ -21,11 +21,13 @@ pub(crate) fn detail() -> Snapshot {
     }))
     .unwrap();
     Snapshot {
+        editing: None,
         navigation: serde_json::from_value(fixture["bootstrap"].take()).unwrap(),
         page: Page::Chat(Arc::new(chat)),
         notice: None,
         unresolved: false,
         can_send: true,
+        children: Some(vec![]),
     }
 }
 
@@ -53,7 +55,7 @@ fn model_preview_is_distinct_from_an_effort_change_on_the_host() {
             }))
             .unwrap(),
         ),
-        children: None,
+        integrations: None,
     };
     assert!(info.is_current(&before, &before, None));
     assert!(!info.is_current(&before, &after, None));

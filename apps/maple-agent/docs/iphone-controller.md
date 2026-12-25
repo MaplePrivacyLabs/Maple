@@ -69,7 +69,13 @@ doesn't start an agent or confirm a pending pairing.
   their own options and answer field.
 - While the Mac is working, **Queue** schedules a follow-up and **Steer**
   asks the current run to use the message at its next opportunity. Under
-  **Queued messages**, remove a waiting message or steer it into this run.
+  **Queued messages**, edit or remove a waiting message, or steer it into
+  this run. As on desktop, editing pauses automatic promotion of the queue.
+  Cancel or save before closing it. Saving while idle can start a new
+  turn. When the phone goes to the background it discards unsaved edits
+  and asks the Mac to release the hold. If connectivity is lost first,
+  reopen the waiting message and save or cancel the edit on a connected
+  device.
   If the run stops first, an unconsumed message can return to the queue.
   Update both clients and the Mac host together. Older v7 hosts can ignore
   the run ID that protects a steer from reaching a replacement run.
@@ -83,6 +89,39 @@ They belong to the current sign-in, computer, host store session and task.
 Forgetting the computer or signing out clears its drafts. After a restart
 the phone can confirm delivery from a matching receipt. Without that
 receipt, check the conversation before sending again.
+
+## Project folders and commands
+
+Open the folder menu in **Tasks** to create a scratch project or browse
+folders on the selected Mac. **Create folder** creates a directory there.
+**Use this folder** shows the path and protected resources before choosing
+a model. Trust is a separate decision that affects that project on the Mac.
+Check the computer and path and review the project's contents before
+enabling instructions or skills. Opening a folder doesn't grant trust.
+
+In a conversation, open **Task details** to review project trust or
+change the task's integrations. Enable a configured MCP server or agent
+for just this task. Set up credentials, integrations and computer-use
+permissions on the host. The phone never needs the host's provider keys.
+
+- In the composer, open **+ → Skills and commands** or type `/help`.
+  Selecting a skill or template inserts its name before the draft.
+  Add any arguments before sending. The Mac resolves project commands
+  with the resources available to this task. Remove attachments before
+  using a command.
+- `/btw` opens a side conversation, including during a live turn. A
+  follow-up includes completed side exchanges. Close the sheet to keep
+  watching the main turn and reopen it from the conversation. Clear the
+  thread to start over. Side replies are transient and do not become
+  part of task history.
+- `/model` opens the model picker. Use **Compact context** or `/compact`
+  while the task is idle to ask the host to compact the conversation.
+- Open the running agent count to inspect active children and stop an
+  external agent separately from its parent. A background agent can
+  continue when the main turn has finished. Tap a tool row to inspect
+  its recorded input, result and any structured agent report. Computer-use
+  images omitted by the Mac are labeled as such. Stored attachments and
+  project files open through the file viewer.
 
 ## Send and open files
 
@@ -204,6 +243,5 @@ open a new window on the computer. An older host without guarded task
 settings cannot accept a send through this client.
 
 This is a development simulator target. It does not run a local agent or
-deliver background push notifications. It currently covers the main task
-loop. Desktop slash commands, MCP administration and
-full desktop transcript rendering still require the desktop UI.
+deliver background push notifications. MCP administration, system permissions,
+local voice features and some desktop-only commands still require the Mac.

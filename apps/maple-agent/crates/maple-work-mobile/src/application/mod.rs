@@ -7,6 +7,12 @@ mod files;
 mod frames;
 mod intents;
 mod model;
+mod report;
+mod side;
+mod tools;
+pub use report::{Delegation, ToolReport};
+pub use side::{AnswerState, Aside};
+pub use tools::*;
 mod view;
 
 pub use frames::{RowKind, RowPatch, TranscriptRow, WorkFrame};
@@ -262,7 +268,7 @@ impl Driver {
         loop {
             if let Some(request) = job.take() {
                 self.publish(true);
-                let sending = matches!(&request, Request::Remote(Action::On(_, Operation::Send { action, .. })) if !matches!(action, crate::tasks::MessageAction::SteerQueued{..}));
+                let sending = matches!(&request, Request::Remote(Action::On(_, Operation::Send { action, .. })) if !matches!(action, crate::tasks::MessageAction::SteerQueued{..}|crate::tasks::MessageAction::EditQueued{..}));
                 let refresh = matches!(request, Request::Remote(Action::On(_, Operation::Refresh)));
                 let signing_out = matches!(request, Request::SignOut);
                 let response = self.account.request(request);
@@ -334,6 +340,12 @@ impl Driver {
                             Some(Request::Discover)
                         } else { self.model.on_link(Operation::Refresh) };
                     }
+                    success=crate::remote::controls::finished(&mut self.model.compaction)=>{
+                        self.model.compaction=None;
+                        self.capture();
+                        if success {job=self.model.on_link(Operation::Refresh)}
+                        else {self.model.issue=Some(Problem::CompactFailed.into())}
+                    }
                     _ = self.model.files.notify.notified() => {
                         self.capture();
                         Publication::publish(&self.out, Some(self.model.state(false)), self.model.rows());
@@ -356,7 +368,14 @@ impl Driver {
                         };
                         let changes = batch(&mut self.model.feed, first).await;
                         let Some(state) = self.model.snapshot.as_mut() else { break };
-                        match state.fold(changes) {
+                        let side=state.task().is_some_and(|task|self.model.side.apply(task,&changes));
+                        let focus=state.observe_agents(&changes);
+                        let paint=state.fold(changes);
+                        if paint!=Paint::Refresh && (side || focus || (paint==Paint::Timeline && matches!(self.model.panel,Some(model::PanelState::Tool(_))))) {
+                            Publication::publish(&self.out, Some(self.model.state(false)), self.model.rows());
+                            continue
+                        }
+                        match paint {
                             Paint::Unchanged => continue,
                             Paint::Timeline => {
                                 if self.model.history.is_none() {

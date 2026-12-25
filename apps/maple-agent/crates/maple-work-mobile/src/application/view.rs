@@ -48,6 +48,47 @@ pub enum Intent {
     },
     DismissPanel,
     Inspect,
+    ToolDetail {
+        row: String,
+    },
+    Agents,
+    StopChild {
+        id: String,
+    },
+    ToggleIntegration {
+        name: String,
+        agent: bool,
+        enabled: bool,
+    },
+    Ask {
+        question: String,
+    },
+    ClearAside,
+    Compact,
+    Commands,
+    InsertCommand {
+        name: String,
+    },
+    ProjectTrust,
+    SetTrust {
+        path: String,
+        trusted: bool,
+    },
+    Folder {
+        action: super::FolderAction,
+    },
+    BeginEdit {
+        id: String,
+        revision: u64,
+    },
+    EndEdit {
+        id: String,
+    },
+    EditQueued {
+        id: String,
+        revision: u64,
+        text: String,
+    },
     SetEffort {
         level: String,
     },
@@ -272,12 +313,16 @@ pub struct Chat {
     pub can_choose_model: bool,
     pub earlier: bool,
     pub history: Option<HistoryPosition>,
+    pub editing: Option<String>,
     pub queue_revision: u64,
     pub queued: Vec<WaitingMessage>,
     pub review: Option<Review>,
     pub editor: u64,
     pub draft: String,
     pub attachments: Vec<crate::remote::files::DraftFile>,
+    pub agents: Option<Vec<super::ActiveAgent>>,
+    pub aside: Option<super::AnswerState>,
+    pub compacting: bool,
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -289,12 +334,29 @@ pub struct HistoryPosition {
 #[derive(Clone, uniffi::Record)]
 pub struct WaitingMessage {
     pub id: String,
+    pub preview: bool,
     pub text: String,
     pub attachments: bool,
 }
 
 #[derive(Clone, uniffi::Enum)]
 pub enum Panel {
+    Agents,
+    PreviewTool {
+        report: Option<super::ToolReport>,
+    },
+    Side {
+        turns: Vec<super::Aside>,
+    },
+    Commands {
+        choices: Vec<super::CommandChoice>,
+    },
+    Folders {
+        page: super::DirectoryPage,
+    },
+    Trust {
+        info: super::TrustInfo,
+    },
     Preview {
         stream: std::sync::Arc<crate::remote::files::FileStream>,
     },
@@ -314,14 +376,7 @@ pub struct Inspection {
     pub capacity: Option<i64>,
     pub effort: Option<String>,
     pub levels: Vec<String>,
-    pub children: Option<Vec<ChildAgent>>,
-}
-
-#[derive(Clone, uniffi::Record)]
-pub struct ChildAgent {
-    pub id: String,
-    pub task: String,
-    pub activity: Option<String>,
+    pub integrations: Option<Vec<super::TaskSwitch>>,
 }
 
 impl From<&Details> for Inspection {
@@ -336,16 +391,10 @@ impl From<&Details> for Inspection {
                 .as_ref()
                 .map(|state| state.levels.clone())
                 .unwrap_or_default(),
-            children: details.children.as_ref().map(|children| {
-                children
-                    .iter()
-                    .map(|child| ChildAgent {
-                        id: child.id.clone(),
-                        task: child.task.clone(),
-                        activity: child.activity.clone(),
-                    })
-                    .collect()
-            }),
+            integrations: details
+                .integrations
+                .as_ref()
+                .map(|rows| rows.iter().map(super::TaskSwitch::from).collect()),
         }
     }
 }

@@ -3,11 +3,13 @@
 //! never its siblings' grants, task identities, or uncertain send receipts.
 pub(crate) mod activity;
 mod connections;
+pub mod controls;
 pub use activity::ActivityKind;
 pub use connections::Directory;
 mod display;
 pub mod files;
 mod history;
+mod queue;
 #[cfg(test)]
 pub(crate) mod tests;
 mod work;
@@ -64,6 +66,9 @@ pub enum Problem {
     CannotSend,
     UnsupportedCommand,
     FilesUnsupported,
+    FoldersUnsupported,
+    CommandFiles,
+    CompactFailed,
 }
 
 impl From<Problem> for Issue {
@@ -102,6 +107,26 @@ pub enum Action {
 }
 
 pub enum Operation {
+    Ask {
+        task: String,
+        request: String,
+        question: String,
+        prior: Vec<tasks::tools::SideTurn>,
+    },
+    BeginEdit {
+        task: String,
+        id: String,
+        revision: u64,
+    },
+    EndEdit {
+        task: String,
+        id: String,
+    },
+    Control {
+        task: String,
+        control: controls::Control,
+    },
+    Project(controls::ProjectCommand),
     Refresh,
     Projects,
     Open(String),
@@ -189,7 +214,7 @@ pub struct Details {
     pub model: Option<String>,
     pub usage: Option<(i64, i64)>,
     pub thinking: Option<tasks::ThinkingState>,
-    pub children: Option<Vec<tasks::Subagent>>,
+    pub integrations: Option<Vec<tasks::tools::Integration>>,
 }
 
 pub enum Update {
@@ -199,6 +224,22 @@ pub enum Update {
         state: Snapshot,
     },
     Viewed(Snapshot),
+    Asked,
+    Compacting(controls::Compaction),
+    Commands(Vec<tasks::tools::Command>),
+    Folders {
+        page: tasks::tools::Folders,
+        hidden: bool,
+        more: bool,
+    },
+    Trust {
+        status: tasks::ProjectTrust,
+        selecting: bool,
+    },
+    Selected {
+        view: Snapshot,
+        root: String,
+    },
     Uploading(Vec<files::Transfer>),
     Discarded,
     Downloading(files::Download),
@@ -210,6 +251,8 @@ pub enum Update {
 }
 
 pub struct Snapshot {
+    pub editing: Option<String>,
+    pub children: Option<Vec<tasks::Subagent>>,
     pub navigation: tasks::NavigationBootstrap,
     pub page: Page,
     pub notice: Option<Notice>,
@@ -238,6 +281,7 @@ struct Link {
     host: String,
     grant: [u8; 16],
     client: connections::Focus,
+    hold: Option<tasks::QueueHold>,
     peer: Option<tasks::PeerInfo>,
     account: String,
     runtime_ready: bool,
@@ -262,7 +306,7 @@ impl Session {
         let (mut peers, devices) = self.listed().await?;
         self.controller(storage)?;
         let ctrl = self.remote.as_mut().unwrap();
-        ctrl.link = None;
+        ctrl.detach().await;
         ctrl.mark_saved(&mut peers);
         if peers
             .iter()
@@ -298,7 +342,7 @@ impl Session {
         }
         self.rotation.check()?;
         let listed = if matches!(action, Action::Join { .. }) {
-            self.controller(storage)?.link = None;
+            self.close_focus().await;
             Some(self.listed().await?)
         } else {
             None
@@ -322,13 +366,13 @@ impl Session {
             }
             Action::Leave(id) => {
                 if ctrl.link.as_ref().is_some_and(|l| l.id == id) {
-                    ctrl.link = None;
+                    ctrl.detach().await;
                 }
                 Ok(Update::Left)
             }
             Action::Forget { host } => {
                 if ctrl.link.as_ref().is_some_and(|l| l.host == host) {
-                    ctrl.link = None;
+                    ctrl.detach().await;
                 }
                 // The view confirms forgetting even when a delivery is uncertain.
                 if let Some(pending) = ctrl.saved.uncertain(&host) {
@@ -586,6 +630,7 @@ impl Controller {
             peer,
             account: self.account.clone(),
             runtime_ready: false,
+            hold: None,
             chat: None,
             questions: Vec::new(),
             groups: None,

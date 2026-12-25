@@ -16,6 +16,7 @@ mod events;
 pub mod files;
 mod navigation;
 mod timeline;
+pub mod tools;
 
 pub use actions::*;
 pub use events::*;

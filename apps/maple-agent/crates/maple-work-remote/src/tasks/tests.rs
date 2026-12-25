@@ -512,7 +512,23 @@ fn queue_and_steering_share_the_guarded_send_protocol() {
         cancel_queued_message(ACCOUNT, &task, "q").unwrap().params,
         json!([ACCOUNT, TASK, "q"])
     );
+    let hold = QueueHold::new(ACCOUNT, &task, "q").unwrap();
+    assert!(hold.current(&task));
+    assert_eq!(hold.begin().method, Method::BeginQueuedMessageEdit);
+    assert_eq!(hold.begin().params, json!([ACCOUNT, TASK, "q"]));
+    assert_eq!(hold.full().method, Method::QueuedMessage);
+    assert_eq!(
+        hold.full().params,
+        json!([ACCOUNT,{"task":TASK,"queueId":"q"}])
+    );
+    assert_eq!(hold.end().method, Method::EndQueuedMessageEdit);
+    assert_eq!(hold.end().params, hold.begin().params);
+    task.queue.revision += 1;
+    assert!(!hold.current(&task));
+    task.queue.revision -= 1;
     task.queue.items[0].session_id = "different".into();
+    assert!(!hold.current(&task));
+    assert!(QueueHold::new(ACCOUNT, &task, "q").is_err());
     assert!(check(&task, &queued, "").is_err());
     assert!(cancel_queued_message(ACCOUNT, &task, "q").is_err());
 }
@@ -590,4 +606,54 @@ fn prompts_only_reference_host_attachment_ids_and_keep_a_send_receipt() {
     assert!(send(&["/private/file.png".into()], "send").is_err());
     assert!(send(&[attachment.clone(), attachment.clone()], "send").is_err());
     assert!(send(&[attachment], "/btw keep it separate").is_err());
+}
+
+#[test]
+fn task_integration_names_do_not_identify_a_provider_without_the_kind() {
+    let servers=tools::integrations(ACCOUNT,TASK).decode(json!([
+        {"name":"maple","kind":"mcp","displayName":"Custom","description":"","transport":"stdio","available":true,"enabled":false},
+        {"name":"maple","kind":"external_agent","displayName":"Maple","description":"","transport":"native","available":true,"enabled":false}
+    ])).unwrap();
+    for (tool, kind) in servers.iter().zip(["mcp", "external_agent"]) {
+        let set = tools::set_integration(ACCOUNT, TASK, tool, true).unwrap();
+        assert_eq!(set.params, json!([ACCOUNT, TASK, "maple", kind, true]));
+        assert!(tools::set_integration(ACCOUNT, TASK, tool, false).is_err());
+    }
+    let mut unavailable = servers[0].clone();
+    unavailable.available = false;
+    assert!(tools::set_integration(ACCOUNT, TASK, &unavailable, true).is_err());
+}
+#[test]
+fn new_project_operations_observe_separate_host_capabilities() {
+    let mut mac = peer();
+    assert!(tools::folders(ACCOUNT, &mac, None, None, false).is_none());
+    assert!(tools::scratch(ACCOUNT, &mac).is_none());
+    mac.protocol.capabilities.push("project_folders_v1".into());
+    let browse = tools::folders(ACCOUNT, &mac, Some("root"), Some("entry"), true).unwrap();
+    assert_eq!(
+        browse.params,
+        json!([ACCOUNT,{"path":"root","after":"entry","limit":80,"showHidden":true}])
+    );
+    assert!(tools::scratch(ACCOUNT, &mac).is_none());
+    mac.protocol.capabilities.push("scratch_project_v1".into());
+    assert_eq!(
+        tools::scratch(ACCOUNT, &mac).unwrap().params,
+        json!([ACCOUNT])
+    );
+    let ask = tools::ask(
+        ACCOUNT,
+        TASK,
+        "side",
+        &[tools::SideTurn {
+            question: "one".into(),
+            answer: "two".into(),
+        }],
+        "three",
+    );
+    assert_eq!(ask.method, Method::AskSideQuestion);
+    assert_eq!(
+        ask.params,
+        json!([ACCOUNT,TASK,"side",[{"question":"one","answer":"two"}],"three"])
+    );
+    assert!(ask.send_id.is_none());
 }

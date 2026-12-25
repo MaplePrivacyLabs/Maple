@@ -68,6 +68,7 @@ struct Transcript: View {
 
 private struct TranscriptLine: View {
   let row: TranscriptRow
+  @Environment(WorkStore.self) private var store
 
   var body: some View {
     VStack(alignment: row.kind == .user ? .trailing : .leading, spacing: 6) {
@@ -118,6 +119,10 @@ private struct TranscriptLine: View {
           if !row.text.isEmpty {
             Text(verbatim: row.text).font(.footnote.monospaced()).textSelection(.enabled)
           }
+          Button("Inspect action", systemImage: "list.bullet.rectangle") {
+            if let view = store.state { store.send(.toolDetail(row: row.id), from: view) }
+          }.font(.footnote).foregroundStyle(.workTint)
+            .accessibilityIdentifier("inspect-tool")
         }
         .foregroundStyle(.secondary).padding(12)
         .background(

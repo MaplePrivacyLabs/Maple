@@ -54,7 +54,7 @@ impl Link {
         Ok(())
     }
 
-    fn active(&self, task: &str) -> Result<Arc<TaskDetail>, Issue> {
+    pub(super) fn active(&self, task: &str) -> Result<Arc<TaskDetail>, Issue> {
         self.chat
             .as_ref()
             .filter(|c| c.session.id == task)
@@ -62,7 +62,7 @@ impl Link {
             .ok_or(Problem::Changed.into())
     }
 
-    fn peer(&self) -> Result<&tasks::PeerInfo, Issue> {
+    pub(super) fn peer(&self) -> Result<&tasks::PeerInfo, Issue> {
         self.peer.as_ref().ok_or(Problem::Incompatible.into())
     }
 
@@ -113,7 +113,7 @@ impl Link {
     /// Listing a computer does not start an agent. A cold desktop daemon
     /// needs the same bootstrap as its own UI before model or task commands.
     /// TaskBootstrap takes no client-supplied folder or model overrides.
-    async fn ensure_runtime(&mut self) -> Result<(), Issue> {
+    pub(super) async fn ensure_runtime(&mut self) -> Result<(), Issue> {
         if !self.runtime_ready {
             let status = self
                 .client
@@ -170,6 +170,8 @@ impl Link {
         store: &ControllerStore,
         notice: Option<Notice>,
     ) -> Result<Snapshot, Issue> {
+        let mut notice = notice;
+        self.reconcile_edit(&mut notice).await?;
         let navigation = self
             .client
             .request(tasks::navigation_bootstrap(&self.account))
@@ -192,7 +194,17 @@ impl Link {
                 Page::Projects(groups.clone())
             }
         };
+        let children = if let Some(chat) = &self.chat
+            && self.runtime_ready
+        {
+            self.optional(tasks::session_subagents(&self.account, &chat.session.id))
+                .await?
+        } else {
+            None
+        };
         Ok(Snapshot {
+            editing: self.hold.as_ref().map(|hold| hold.id().to_owned()),
+            children,
             navigation,
             page,
             notice,
@@ -204,7 +216,7 @@ impl Link {
         })
     }
 
-    async fn refresh(
+    pub(super) async fn refresh(
         &mut self,
         store: &ControllerStore,
         notice: Option<Notice>,
@@ -295,6 +307,23 @@ impl Link {
         if next_model.is_some() && catalog.is_none() {
             return Err(Problem::NoModel.into());
         }
+        let text = if let tasks::MessageAction::EditQueued { queue_id } = &action {
+            self.verify_edit(&chat, queue_id)?;
+            let latest = self
+                .client
+                .request(tasks::open_task(&self.account, &task))
+                .await?;
+            if latest.session.id != task
+                || latest.store_incarnation != chat.store_incarnation
+                || latest.queue.revision != chat.queue.revision
+            {
+                return Err(Problem::Changed.into());
+            }
+            text
+        } else {
+            self.resolve_prompt(&chat.session.project_root, text)
+                .await?
+        };
         let send = tasks::prepare_message(
             &self.account,
             self.peer()?,
@@ -329,10 +358,9 @@ impl Link {
         Ok(notice)
     }
 
-    // Fetch these only on explicit inspection. An unavailable optional
-    // statistic must not prevent opening or continuing the conversation.
+    // An unavailable optional statistic must not block the conversation.
     async fn optional<T: serde::de::DeserializeOwned>(
-        &mut self,
+        &self,
         request: tasks::Request<T>,
     ) -> Result<Option<T>, Issue> {
         match self.client.request(request).await {
@@ -342,7 +370,11 @@ impl Link {
         }
     }
 
-    async fn details(&mut self, task: String, next_model: Option<String>) -> Result<Update, Issue> {
+    pub(super) async fn details(
+        &mut self,
+        task: String,
+        next_model: Option<String>,
+    ) -> Result<Update, Issue> {
         let chat = self.active(&task)?;
         self.ensure_runtime().await?;
         let model = next_model.or_else(|| chat.session.model.clone());
@@ -357,15 +389,15 @@ impl Link {
         } else {
             None
         };
-        let children = self
-            .optional(tasks::session_subagents(&self.account, &task))
+        let integrations = self
+            .optional(tasks::tools::integrations(&self.account, &task))
             .await?;
         Ok(Update::Details(Box::new(Details {
             task,
             model,
             usage,
             thinking,
-            children,
+            integrations,
         })))
     }
 
@@ -374,7 +406,52 @@ impl Link {
         store: &mut ControllerStore,
         op: Operation,
     ) -> Result<Update, Issue> {
+        if self.hold.is_some()
+            && !matches!(
+                &op,
+                Operation::Refresh
+                    | Operation::EndEdit { .. }
+                    | Operation::Send {
+                        action: tasks::MessageAction::EditQueued { .. },
+                        ..
+                    }
+            )
+        {
+            self.release_edit().await?;
+        }
         let snapshot = match op {
+            Operation::BeginEdit { task, id, revision } => {
+                return self.start_edit(store, &task, &id, revision).await;
+            }
+            Operation::EndEdit { task, id } => {
+                let chat = self.active(&task)?;
+                self.verify_edit(&chat, &id)?;
+                self.release_edit().await?;
+                self.refresh(store, None).await?
+            }
+            Operation::Project(command) => return self.project(store, command).await,
+            Operation::Control { task, control } => {
+                return self.control(store, task, control).await;
+            }
+            Operation::Ask {
+                task,
+                request,
+                question,
+                prior,
+            } => {
+                self.active(&task)?;
+                self.ensure_runtime().await?;
+                self.client
+                    .request(tasks::tools::ask(
+                        &self.account,
+                        &task,
+                        &request,
+                        &prior,
+                        &question,
+                    ))
+                    .await?;
+                return Ok(Update::Asked);
+            }
             Operation::Refresh => self.refresh(store, None).await?,
             Operation::Projects => self.overview(store, None).await?,
             Operation::Open(task) => self.open(store, task, None).await?,
@@ -478,9 +555,14 @@ impl Link {
                 action,
                 next_model,
             } => {
+                let editing = matches!(action, tasks::MessageAction::EditQueued { .. });
                 let notice = self
                     .send(store, task, text, attachments, action, next_model)
                     .await?;
+                if editing && matches!(notice, Notice::Sent | Notice::Queued) {
+                    // Updating or sending the queued message releases its hold atomically.
+                    self.hold = None;
+                }
                 // After dispatch a failed read cannot authorize restoring and
                 // sending the message again. Drop this link and read afresh.
                 self.refresh(store, Some(notice))

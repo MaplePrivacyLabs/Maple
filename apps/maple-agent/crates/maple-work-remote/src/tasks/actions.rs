@@ -89,6 +89,7 @@ pub enum MessageAction {
     Send,
     Enqueue,
     Steer { run_id: String },
+    EditQueued { queue_id: String },
     SteerQueued { run_id: String, queue_id: String },
 }
 
@@ -99,6 +100,70 @@ fn queued(detail: &TaskDetail, id: &str) -> bool {
             .items
             .iter()
             .any(|item| item.session_id == detail.session.id && item.queue_id == id)
+}
+
+/// Desktop queue holds are scoped to a single chip and pause automatic
+/// promotion. Keep the original target even if a later snapshot changes.
+pub struct QueueHold {
+    account: String,
+    task: String,
+    id: String,
+    message: String,
+    revision: u64,
+}
+
+impl QueueHold {
+    pub fn new(account: &str, detail: &TaskDetail, id: &str) -> Result<Self, TaskError> {
+        let item = detail
+            .queue
+            .items
+            .iter()
+            .find(|v| !id.is_empty() && v.queue_id == id && v.session_id == detail.session.id)
+            .ok_or(TaskError::InvalidTarget)?;
+        Ok(Self {
+            account: account.to_owned(),
+            task: item.session_id.clone(),
+            id: id.to_owned(),
+            message: item.message_id.clone(),
+            revision: detail.queue.revision,
+        })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn matches(&self, item: &super::QueuedMessage) -> bool {
+        self.task == item.session_id && self.id == item.queue_id && self.message == item.message_id
+    }
+
+    pub fn current(&self, detail: &TaskDetail) -> bool {
+        self.task == detail.session.id
+            && self.revision == detail.queue.revision
+            && detail.queue.items.iter().any(|item| self.matches(item))
+    }
+
+    pub fn begin(&self) -> Request<()> {
+        request(
+            Method::BeginQueuedMessageEdit,
+            json!([self.account, self.task, self.id]),
+        )
+    }
+
+    /// A page can contain only a preview. Never submit that text as an edit.
+    pub fn full(&self) -> Request<super::QueuedMessage> {
+        request(
+            Method::QueuedMessage,
+            json!([self.account,{"task":self.task,"queueId":self.id}]),
+        )
+    }
+
+    pub fn end(&self) -> Request<()> {
+        request(
+            Method::EndQueuedMessageEdit,
+            json!([self.account, self.task, self.id]),
+        )
+    }
 }
 
 pub fn cancel_queued_message(
@@ -176,6 +241,11 @@ pub fn prepare_message(
     let (steer, queue_id) = match action {
         MessageAction::Send | MessageAction::Enqueue => (false, None),
         MessageAction::Steer { run_id } if !run_id.is_empty() => (true, None),
+        MessageAction::EditQueued { queue_id }
+            if !text.trim().is_empty() && queued(detail, queue_id) =>
+        {
+            (false, Some(queue_id))
+        }
         MessageAction::SteerQueued { run_id, queue_id }
             if !run_id.is_empty() && text.is_empty() && queued(detail, queue_id) =>
         {
@@ -196,9 +266,8 @@ pub fn prepare_message(
     if first.is_empty() && queue_id.is_none() && attachments.is_empty() {
         return Err(TaskError::EmptyMessage);
     }
-    // This controller has no command palette or project skill resolver. In
-    // particular, /btw is private to a side conversation on desktop. Preserve
-    // the draft instead of leaking it into the task as an ordinary message.
+    // Only expanded prompts reach the guarded envelope. In particular a
+    // side question must never fall through into the normal conversation.
     if first
         .strip_prefix('/')
         .is_some_and(|token| !token.is_empty() && !token.contains('/'))

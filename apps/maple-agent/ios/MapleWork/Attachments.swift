@@ -110,11 +110,18 @@ struct AttachmentPicker: View {
     Menu {
       Button("Photo Library", systemImage: "photo") { photoPicker = true }
       Button("Choose Files", systemImage: "folder") { documents = true }
+      Divider()
+      Button("Ask a side question", systemImage: "bubble.left.and.bubble.right") {
+        if let current = store.state { store.send(.ask(question: ""), from: current) }
+      }
+      Button("Skills and commands", systemImage: "command") {
+        if let current = store.state { store.send(.commands, from: current) }
+      }
     } label: {
-      if preparing { ProgressView() } else { Image(systemName: "paperclip").font(.title3) }
+      if preparing { ProgressView() } else { Image(systemName: "plus.circle").font(.title3) }
     }
     .frame(width: 40, height: 46)
-    .accessibilityLabel("Attach files").accessibilityIdentifier("add-file")
+    .accessibilityLabel("Attachments and commands").accessibilityIdentifier("add-file")
     .disabled(preparing || chat.attachments.count >= 10 || store.state?.busy != false)
     .photosPicker(
       isPresented: $photoPicker, selection: $photos,

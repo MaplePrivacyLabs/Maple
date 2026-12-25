@@ -70,8 +70,12 @@ extension Problem {
     case .noModel: "No compatible model is available on this computer."
     case .pendingSend: "Check the original delivery before sending another message."
     case .cannotSend: "Answer any open questions before sending a message."
+    case .foldersUnsupported: "Update Maple Work on this computer to browse or create projects."
+    case .commandFiles: "Remove attachments before using a slash command."
+    case .compactFailed: "Couldn’t confirm compaction. The task may be too short or still working."
     case .filesUnsupported: "Update Maple Work on the computer to open project files."
-    case .unsupportedCommand: "Use the desktop app for this slash command."
+    case .unsupportedCommand:
+      "This command isn’t available here. Check Commands or open the task on desktop."
     }
   }
 }

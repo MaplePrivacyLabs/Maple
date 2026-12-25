@@ -16,6 +16,12 @@ struct WorkPanel: ViewModifier {
         NavigationStack {
           Group {
             switch current.panel {
+            case .side(let turns): SideConversation(state: current, turns: turns)
+            case .commands(let choices): TaskCommands(state: current, choices: choices)
+            case .agents: AgentList(state: current)
+            case .previewTool(let report): ToolDetails(report: report)
+            case .folders(let page): ProjectFolders(state: current, page: page)
+            case .trust(let info): ProjectTrustView(state: current, info: info)
             case .preview(let stream): FilePreview(stream: stream)
             case .models(let project, let choices):
               ModelPicker(state: current, project: project, choices: choices)
@@ -116,19 +122,16 @@ private struct InspectionView: View {
         }
       }
       Section("Subagents") {
-        if let children = info.children {
-          if children.isEmpty { Text("No subagents running").foregroundStyle(.secondary) }
-          ForEach(children, id: \.id) { child in
-            VStack(alignment: .leading, spacing: 4) {
-              Text(verbatim: child.task)
-              if let activity = child.activity {
-                Text(verbatim: activity).font(.caption).foregroundStyle(.secondary)
-              }
-            }
-          }
-        } else {
-          Text("Unavailable").foregroundStyle(.secondary)
+        AgentRows(state: state)
+      }
+      IntegrationRows(state: state, items: info.integrations)
+      Section("Project") {
+        Button("Review project trust", systemImage: "folder.badge.questionmark") {
+          store.send(.projectTrust, from: state)
         }
+        .accessibilityIdentifier("trust-project")
+        Button("Skills and commands", systemImage: "command") { store.send(.commands, from: state) }
+          .accessibilityIdentifier("show-commands")
       }
       Button("Refresh details") { store.send(.inspect, from: state) }
     }.navigationTitle("Task details")

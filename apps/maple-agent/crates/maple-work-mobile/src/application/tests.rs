@@ -303,6 +303,7 @@ fn approval_cannot_survive_a_second_controller_or_use_free_text() {
     };
     questions[0].options.clear();
     m.install(malformed, true);
+    assert_ne!(m.state(false).notice, Some(Notice::RequestClosed));
     assert!(matches!(
         m.state(false).chat.unwrap().review.unwrap().kind,
         ReviewKind::Unsupported
@@ -639,4 +640,185 @@ async fn an_upload_allows_stop_but_a_partial_selection_is_never_sent() {
         false,
     );
     assert!(m.files.active.is_empty());
+}
+
+#[test]
+fn side_threads_accept_only_their_own_stream_and_never_enter_a_run_or_queue() {
+    use crate::tasks::SideQuestionEvent;
+    let mut state = chat();
+    let task = state.task().unwrap().to_string();
+    state
+        .navigation
+        .runtime_status
+        .active_runs
+        .insert(task.clone(), "main".into());
+    let mut m = model(state);
+    let Some(Request::Remote(Action::On(
+        _,
+        Operation::Ask {
+            request,
+            prior,
+            question,
+            ..
+        },
+    ))) = m.accept(Intent::Submit {
+        text: "/btw first".into(),
+        delivery: Delivery::Queue { run: "main".into() },
+    })
+    else {
+        panic!()
+    };
+    assert!(prior.is_empty());
+    assert_eq!(question, "first");
+    assert!(m.text.is_empty() && m.side.waiting());
+    let chunk = |id: &str, session: &str, event: SideQuestionEvent| {
+        Change::Event(Box::new(Event::SideQuestion {
+            session_id: session.into(),
+            request_id: id.into(),
+            event,
+        }))
+    };
+    assert!(!m.side.apply(
+        &task,
+        &[
+            chunk("stale", &task, SideQuestionEvent::Finished),
+            chunk(&request, "other", SideQuestionEvent::Chunk("stale".into())),
+        ]
+    ));
+    assert!(m.side.apply(
+        &task,
+        &[
+            chunk(&request, &task, SideQuestionEvent::Chunk("answer".into())),
+            chunk(&request, &task, SideQuestionEvent::Finished),
+        ]
+    ));
+    let Some(Request::Remote(Action::On(_, Operation::Ask { prior, .. }))) =
+        m.accept(Intent::Ask {
+            question: "second".into(),
+        })
+    else {
+        panic!()
+    };
+    assert_eq!(prior.len(), 1);
+    assert_eq!(prior[0].answer, "answer");
+    assert!(m.side.apply(&task, &[Change::Resync]));
+    assert!(m.side.turns[1].status == AnswerState::Interrupted);
+    m.suspend();
+    assert!(m.side.turns.is_empty());
+    assert!(m.state(false).panel.is_none());
+}
+
+#[test]
+fn background_agent_controls_follow_the_host_identity_after_the_parent_stops() {
+    let mut state = chat();
+    let task = state.task().unwrap().to_owned();
+    state.children = Some(vec![tasks::Subagent {
+        id: "row".into(),
+        task: "Inspect".into(),
+        background: true,
+        elapsed_ms: 10,
+        activity: None,
+        external: Some(tasks::ExternalAgent {
+            provider: "maple".into(),
+            agent_id: "runner".into(),
+            model: None,
+        }),
+    }]);
+    let change = |id: &str| {
+        Change::Event(Box::new(Event::Run {
+            session_id: id.into(),
+            run_id: "finished".into(),
+            event: tasks::RunEvent::SubagentActivity {
+                id: "row".into(),
+                tool: "write".into(),
+            },
+        }))
+    };
+    assert!(!state.observe_agents(&[change("other")]));
+    assert!(state.observe_agents(&[change(&task)]));
+    let mut m = model(state);
+    let child = m.state(false).chat.unwrap().agents.unwrap().remove(0);
+    assert!(child.background && child.can_stop);
+    assert_eq!(child.activity.as_deref(), Some("write"));
+    assert!(m.accept(Intent::StopChild { id: "stale".into() }).is_none());
+    assert!(
+        matches!(m.accept(Intent::StopChild{id:child.id}),Some(Request::Remote(Action::On(_,Operation::Control{control:crate::remote::controls::Control::StopChild{agent,..},..}))) if agent=="runner")
+    );
+}
+
+#[test]
+fn tool_reports_project_actions_and_omission_only_when_asked() {
+    let mut m = model(chat());
+    let Page::Chat(page) = &mut m.snapshot.as_mut().unwrap().page else {
+        unreachable!()
+    };
+    let item = &mut Arc::make_mut(page).timeline[0];
+    item.item_type = "tool".into();
+    item.output = Some(json!({"content":[{"type":"image","dataOmitted":true}],
+        "structuredContent":{"mapleExternalAgent":{"provider":"codex","status":"completed",
+        "commands":[{"command":"cargo test","status":"completed"}],"todos":[{"text":"inspect","completed":true}],
+        "fileChanges":[{"path":"sample.rs","kind":"edit"}],"toolCounts":{"read":2}}}}));
+    let row = TranscriptRow::key(0, item);
+    m.accept(Intent::ToolDetail { row });
+    let Some(Panel::PreviewTool {
+        report: Some(report),
+    }) = m.state(false).panel
+    else {
+        panic!()
+    };
+    assert_eq!(report.omitted_images, 1);
+    let child = report.delegation.unwrap();
+    assert_eq!(child.tools, ["read × 2"]);
+    assert_eq!(child.files, ["edit · sample.rs"]);
+    assert_eq!(child.commands, ["completed · cargo test"]);
+}
+
+#[test]
+fn editing_requires_the_matching_hold_and_full_text_and_preserves_an_unsent_draft() {
+    let mut state = chat();
+    let Page::Chat(chat) = &mut state.page else {
+        unreachable!()
+    };
+    let task = chat.session.id.clone();
+    Arc::make_mut(chat).queue=serde_json::from_value(json!({"revision":6,"items":[
+        {"queueId":"next","messageId":"original","sessionId":task,"createdMs":7,"text":"first","attachments":[]}
+    ]})).unwrap();
+    let mut m = model(state);
+    m.edit(m.editor, Zeroizing::new("later".into()));
+    let save = |revision| Intent::EditQueued {
+        id: "next".into(),
+        revision,
+        text: "second".into(),
+    };
+    assert!(m.accept(save(6)).is_none());
+    assert!(matches!(
+        m.accept(Intent::BeginEdit {
+            id: "next".into(),
+            revision: 6
+        }),
+        Some(Request::Remote(Action::On(
+            _,
+            Operation::BeginEdit { revision: 6, .. }
+        )))
+    ));
+    let snapshot = m.snapshot.as_mut().unwrap();
+    snapshot.editing = Some("next".into());
+    let Page::Chat(chat) = &mut snapshot.page else {
+        unreachable!()
+    };
+    Arc::make_mut(chat).queue_previews.push("next".into());
+    assert!(m.accept(save(6)).is_none());
+    let Page::Chat(chat) = &mut m.snapshot.as_mut().unwrap().page else {
+        unreachable!()
+    };
+    Arc::make_mut(chat).queue_previews.clear();
+    assert!(m.accept(save(5)).is_none());
+    assert!(m.accept(Intent::EndEdit { id: "other".into() }).is_none());
+    assert!(matches!(m.accept(save(6)),
+        Some(Request::Remote(Action::On(_,Operation::Send{action:tasks::MessageAction::EditQueued{queue_id},text,..}))) if queue_id=="next" && text=="second"));
+    assert_eq!(m.text.as_str(), "later");
+    assert!(matches!(
+        m.accept(Intent::EndEdit { id: "next".into() }),
+        Some(Request::Remote(Action::On(_, Operation::EndEdit { .. })))
+    ));
 }

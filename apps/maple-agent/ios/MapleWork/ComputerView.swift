@@ -37,6 +37,20 @@ struct ComputerView: View {
       ToolbarItem(placement: .topBarTrailing) { ActivityButton(state: state) }
       if state.stage == .projects {
         ToolbarItem(placement: .topBarTrailing) {
+          Menu {
+            Button("Browse folders", systemImage: "folder") {
+              store.send(.folder(action: .home), from: state)
+            }
+            Button("New project", systemImage: "plus") {
+              store.send(.folder(action: .newProject), from: state)
+            }
+          } label: {
+            Image(systemName: "folder.badge.plus")
+          }
+          .accessibilityLabel("Add project").accessibilityIdentifier("add-project")
+          .disabled(state.busy)
+        }
+        ToolbarItem(placement: .topBarTrailing) {
           Button("Refresh", systemImage: "arrow.clockwise") { store.send(.refresh, from: state) }
             .disabled(state.busy)
         }

@@ -17,6 +17,18 @@ use crate::{
 };
 
 pub(super) enum PanelState {
+    Agents,
+    Tool(String),
+    Side,
+    Commands(Vec<crate::tasks::tools::Command>),
+    Folders {
+        page: crate::tasks::tools::Folders,
+        hidden: bool,
+    },
+    Trust {
+        status: crate::tasks::ProjectTrust,
+        selecting: bool,
+    },
     Choosing(Option<String>),
     Models(Option<String>, Vec<String>),
     Details(Box<Details>),
@@ -43,6 +55,8 @@ pub(super) struct Model {
     pub reopen: Option<String>,
     pub editor: u64,
     pub text: Zeroizing<String>,
+    pub side: super::side::Thread,
+    pub compaction: Option<crate::remote::controls::Compaction>,
     pub drafts: Drafts,
     pub files: super::files::Transfers,
     pub signed_in_as: Option<Uuid>,
@@ -70,6 +84,8 @@ impl Model {
             reopen: None,
             editor: 1,
             text: Zeroizing::default(),
+            side: Default::default(),
+            compaction: None,
             drafts: Drafts::default(),
             files: Default::default(),
             signed_in_as: None,
@@ -85,7 +101,7 @@ impl Model {
         let chat = snapshot.and_then(|state| {
             let detail = state.chat()?;
             let can_edit = state.can_send && !state.unresolved && self.history.is_none();
-            let can_send = can_edit && state.question().is_none();
+            let can_send = can_edit && state.question().is_none() && !self.compacting();
             Some(Chat {
                 id: detail.session.id.clone(),
                 title: detail.session.title.clone(),
@@ -104,6 +120,7 @@ impl Model {
                     older: h.has_older(),
                     newer: h.has_newer(),
                 }),
+                editing: state.editing.clone(),
                 queue_revision: detail.queue.revision,
                 queued: detail
                     .queue
@@ -112,6 +129,7 @@ impl Model {
                     .filter(|item| item.session_id == detail.session.id)
                     .map(|item| WaitingMessage {
                         id: item.queue_id.clone(),
+                        preview: detail.queue_previews.contains(&item.queue_id),
                         text: item.text.clone(),
                         attachments: !item.attachments.is_empty(),
                     })
@@ -119,6 +137,12 @@ impl Model {
                 review: Review::current(state),
                 editor: self.editor,
                 draft: self.text.to_string(),
+                agents: state
+                    .children
+                    .as_ref()
+                    .map(|rows| rows.iter().map(super::ActiveAgent::from).collect()),
+                aside: self.side.turns.last().map(|turn| turn.status),
+                compacting: self.compacting(),
                 attachments: self.files.active.iter().map(|file| file.view()).collect(),
             })
         });
@@ -144,6 +168,22 @@ impl Model {
             chat,
             panel: self.panel.as_ref().and_then(|panel| match panel {
                 PanelState::Choosing(_) => None,
+                PanelState::Tool(id) => Some(Panel::PreviewTool {
+                    report: self.row(id).map(super::ToolReport::from),
+                }),
+                PanelState::Agents => Some(Panel::Agents),
+                PanelState::Side => Some(Panel::Side {
+                    turns: self.side.turns.clone(),
+                }),
+                PanelState::Commands(list) => Some(Panel::Commands {
+                    choices: list.iter().map(super::CommandChoice::from).collect(),
+                }),
+                PanelState::Folders { page, hidden } => Some(Panel::Folders {
+                    page: super::DirectoryPage::new(page, *hidden),
+                }),
+                PanelState::Trust { status, selecting } => Some(Panel::Trust {
+                    info: super::TrustInfo::new(status, *selecting),
+                }),
                 PanelState::Preview(file) => Some(Panel::Preview {
                     stream: file.stream.clone(),
                 }),
@@ -205,6 +245,8 @@ impl Model {
     pub fn detach(&mut self) {
         self.save_draft();
         self.link = None;
+        self.side = Default::default();
+        self.compaction = None;
         self.feed = None;
         self.snapshot = None;
         self.next_model = None;
@@ -275,6 +317,8 @@ impl Model {
             .is_some_and(|(a, b)| a.session.model != b.session.model);
         if switched {
             self.save_draft();
+            self.side = Default::default();
+            self.compaction = None;
             if let Some(host) = &self.selected {
                 self.files.restore(&host.endpoint, &state);
                 self.text = self.drafts.take(&host.endpoint, &state).unwrap_or_default();
@@ -284,6 +328,11 @@ impl Model {
         } else if let Some(old) = old {
             if refresh && state.notice.is_none() {
                 state.notice = old.notice;
+            }
+            // A child can request a write just after another controller
+            // approved its launch. Don't label that new request as closed.
+            if state.question().is_some() && state.notice == Some(Notice::RequestClosed) {
+                state.notice = None;
             }
             if old.question().is_some() && state.question().is_none() && refresh {
                 state.notice = Some(Notice::RequestClosed);
@@ -419,6 +468,44 @@ impl Model {
                         }
                     }
                 }
+                Update::Asked => self.side.accepted(),
+                Update::Compacting(job) => self.compaction = Some(job),
+                Update::Commands(choices) => self.panel = Some(PanelState::Commands(choices)),
+                Update::Trust { status, selecting } => {
+                    self.panel = Some(PanelState::Trust { status, selecting })
+                }
+                Update::Folders {
+                    mut page,
+                    hidden,
+                    more,
+                } => {
+                    if more
+                        && let Some(PanelState::Folders {
+                            page: old,
+                            hidden: old_hidden,
+                        }) = &mut self.panel
+                        && *old_hidden == hidden
+                        && old.path == page.path
+                    {
+                        let mut seen = old
+                            .entries
+                            .iter()
+                            .map(|entry| entry.path.clone())
+                            .collect::<std::collections::HashSet<_>>();
+                        page.entries.retain(|entry| seen.insert(entry.path.clone()));
+                        old.entries.append(&mut page.entries);
+                        old.next = page.next;
+                    } else {
+                        self.panel = Some(PanelState::Folders { page, hidden });
+                    }
+                }
+                Update::Selected { view, root } => {
+                    self.install(view, false);
+                    self.panel = None;
+                    return self.accept(Intent::ChooseModel {
+                        project: Some(root),
+                    });
+                }
                 Update::Uploading(files) => self.files.active.extend(files),
                 Update::Discarded => (),
                 Update::Downloading(file) => self.panel = Some(PanelState::Preview(file)),
@@ -444,6 +531,7 @@ impl Model {
                 }
             },
             Reply::Remote(Err(issue)) => {
+                self.side.rejected();
                 if self.link.is_none()
                     || matches!(
                         issue,

@@ -100,6 +100,9 @@ struct ConversationView: View {
   }
 
   @ViewBuilder private var controls: some View {
+    if chat.compacting || chat.aside != nil || !(chat.agents?.isEmpty ?? true) {
+      ConversationTools(state: state, chat: chat)
+    }
     if let review = chat.review {
       Button {
         reviewID = review.id
@@ -205,7 +208,14 @@ private struct Composer: View {
       .lineLimit(1...6)
       .padding(.vertical, 13)
       .accessibilityIdentifier("composer")
-      if let run = chat.run {
+      if chat.run != nil
+        && draft.trimmingCharacters(in: .whitespacesAndNewlines).split(
+          whereSeparator: \.isWhitespace
+        ).first == "/btw"
+      {
+        Button("Ask") { submit(.send) }.frame(minHeight: 44)
+          .accessibilityIdentifier("ask-command").disabled(!canSubmit)
+      } else if let run = chat.run {
         Button("Steer") { submit(.steer(run: run)) }
           .font(.subheadline.bold()).frame(minHeight: 44)
           .accessibilityIdentifier("steer").disabled(!canSubmit)
@@ -251,26 +261,80 @@ private struct QueueSheet: View {
         if chat.queued.isEmpty { Text("No messages waiting").foregroundStyle(.secondary) }
         ForEach(chat.queued, id: \.id) { item in
           VStack(alignment: .leading, spacing: 10) {
-            Text(verbatim: item.text)
+            if chat.editing == item.id && !item.preview {
+              QueueEditor(state: state, chat: chat, item: item)
+            } else {
+              Text(verbatim: item.text)
+              if item.preview { Text("Preview only").font(.caption).foregroundStyle(.secondary) }
+              HStack {
+                if chat.canSend {
+                  Button("Edit") {
+                    store.send(.beginEdit(id: item.id, revision: chat.queueRevision), from: state)
+                  }.accessibilityIdentifier("edit-queued")
+                }
+                if let run = chat.run, chat.canSend {
+                  Button("Steer") {
+                    store.send(
+                      .steerQueued(id: item.id, run: run, revision: chat.queueRevision), from: state
+                    )
+                  }.accessibilityIdentifier("steer-queued")
+                }
+                Button("Remove", role: .destructive) {
+                  store.send(.removeQueued(id: item.id, revision: chat.queueRevision), from: state)
+                }
+              }.buttonStyle(.bordered)
+                .disabled(state.busy || state.unresolved || chat.editing != nil)
+            }
             if item.attachments {
               Label("Includes attachments", systemImage: "paperclip").font(.caption)
             }
-            HStack {
-              if let run = chat.run, chat.canSend {
-                Button("Steer") {
-                  store.send(
-                    .steerQueued(id: item.id, run: run, revision: chat.queueRevision), from: state)
-                }.accessibilityIdentifier("steer-queued")
-              }
-              Button("Remove", role: .destructive) {
-                store.send(.removeQueued(id: item.id, revision: chat.queueRevision), from: state)
-              }
-            }.buttonStyle(.bordered).disabled(state.busy || state.unresolved)
           }
         }
       }
       .navigationTitle("Queued messages").navigationBarTitleDisplayMode(.inline)
-      .toolbar { Button("Done") { dismiss() } }
-    }
+      .toolbar {
+        if chat.editing == nil {
+          Button("Done") { dismiss() }.disabled(state.busy)
+        }
+      }
+    }.interactiveDismissDisabled(state.busy || chat.editing != nil)
+  }
+}
+
+private struct QueueEditor: View {
+  let state: WorkState
+  let chat: Chat
+  let item: WaitingMessage
+  @Environment(WorkStore.self) private var store
+  @State private var replacement: String
+
+  init(state: WorkState, chat: Chat, item: WaitingMessage) {
+    self.state = state
+    self.chat = chat
+    self.item = item
+    _replacement = State(initialValue: item.text)
+  }
+
+  var body: some View {
+    TextField("Edit message", text: $replacement, axis: .vertical)
+      .lineLimit(1...5).textFieldStyle(.roundedBorder).accessibilityIdentifier("edit-message")
+    Group {
+      if chat.run == nil {
+        Text("Saving will start a new turn with the waiting messages.")
+      } else {
+        Text("The queue is paused while you edit. Leaving the app cancels the edit.")
+      }
+    }.font(.footnote).foregroundStyle(.secondary)
+    HStack {
+      Button("Cancel") {
+        store.send(.endEdit(id: item.id), from: state)
+      }.accessibilityIdentifier("cancel-queued-edit")
+      Button(chat.run == nil ? "Save and send" : "Save") {
+        store.send(
+          .editQueued(id: item.id, revision: chat.queueRevision, text: replacement), from: state)
+      }.accessibilityIdentifier("save-queued")
+        .disabled(
+          !chat.canSend || replacement.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }.buttonStyle(.bordered).disabled(state.busy)
   }
 }
