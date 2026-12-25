@@ -220,6 +220,24 @@ impl TransportV2Session {
         Instant::now() >= self.expires_at
     }
 
+    /// Time left before this session expires, honoring the early-retirement
+    /// skew already baked into `expires_at`.
+    pub(crate) fn remaining(&self) -> Duration {
+        self.expires_at.saturating_duration_since(Instant::now())
+    }
+
+    /// Copies this session with its expiry moved closer, keeping the same
+    /// keys so proactive-refresh tests can age an established session.
+    #[cfg(test)]
+    pub(crate) fn clone_with_expiry_for_test(&self, remaining: Duration) -> Self {
+        Self {
+            secrets: Arc::clone(&self.secrets),
+            routing_key: self.routing_key,
+            expires_at: Instant::now() + remaining,
+            release_verification_latch: ReleaseVerificationLatch::new(),
+        }
+    }
+
     pub(crate) fn prepare_request_id(&self) -> Result<PreparedRequestId> {
         if self.is_expired() {
             return Err(TransportV2Error::SessionExpired);

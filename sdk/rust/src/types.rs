@@ -413,6 +413,10 @@ pub struct PasswordResetOptionsRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PasswordResetOptions {
     pub recovery_enrolled: bool,
+    /// True when the account has at least one passkey enrolled. Servers
+    /// predating passkey two-factor omit the field.
+    #[serde(default)]
+    pub passkeys_enrolled: bool,
     pub destructive_reset_available: bool,
 }
 
@@ -423,6 +427,11 @@ pub enum PasswordResetCompletion {
     /// Opens the enrolled seed with the recovery code and keeps all encrypted
     /// data. A well-formed but wrong code consumes the reset request.
     Preserve { recovery_code: String },
+    /// Opens the enrolled seed with the recovery code, keeps the encrypted
+    /// data, and removes every enrolled passkey, leaving a password-only
+    /// account. No session is issued; the user signs in with the new
+    /// password.
+    RecoverPasskeys { recovery_code: String },
     /// Replaces the seed and loses all encrypted data. The server rejects the
     /// request unless `acknowledge_data_loss` is true.
     Destructive { acknowledge_data_loss: bool },
@@ -433,6 +442,10 @@ impl std::fmt::Debug for PasswordResetCompletion {
         match self {
             Self::Preserve { .. } => f
                 .debug_struct("Preserve")
+                .field("recovery_code", &"[REDACTED]")
+                .finish(),
+            Self::RecoverPasskeys { .. } => f
+                .debug_struct("RecoverPasskeys")
                 .field("recovery_code", &"[REDACTED]")
                 .finish(),
             Self::Destructive {
@@ -465,8 +478,16 @@ impl std::fmt::Debug for CompletePasswordResetRequest {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CompletePasswordResetResponse {
     pub message: String,
-    pub access_token: String,
-    pub refresh_token: String,
+    /// Absent when the reset kept a passkey-protected account, or discarded
+    /// its passkeys; the user then signs in again with the new password.
+    #[serde(default)]
+    pub access_token: Option<String>,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    /// True when the reset kept the account's passkeys, so the next sign-in
+    /// needs the passkey step again.
+    #[serde(default)]
+    pub passkey_login_required: Option<bool>,
 }
 
 impl std::fmt::Debug for CompletePasswordResetResponse {
@@ -475,6 +496,7 @@ impl std::fmt::Debug for CompletePasswordResetResponse {
             .field("message", &self.message)
             .field("access_token", &"[REDACTED]")
             .field("refresh_token", &"[REDACTED]")
+            .field("passkey_login_required", &self.passkey_login_required)
             .finish()
     }
 }
@@ -517,6 +539,150 @@ impl std::fmt::Debug for RecoveryCodeResponse {
         f.debug_struct("RecoveryCodeResponse")
             .field("recovery_code", &"[REDACTED]")
             .finish()
+    }
+}
+
+// Passkey Two-Factor Types
+
+/// Sensitive actions gated by the two-step passkey step-up ceremony. The
+/// action is fixed when the ceremony starts and authorizes exactly one call
+/// to the matching endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PasskeyStepUpAction {
+    RegisterPasskey,
+    DeletePasskey,
+    ChangePassword,
+    RecoveryEnroll,
+    RecoveryRotate,
+    RecoveryDisable,
+}
+
+/// Response of the password step of two-step sign-in (`POST /login/v2`).
+/// Accounts without passkeys are signed in immediately; accounts with
+/// passkey two-factor return a challenge to finish with
+/// [`crate::OpenSecretClient::finish_passkey_login`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum LoginV2Response {
+    Authenticated(LoginResponse),
+    PasskeyRequired {
+        challenge_id: String,
+        /// WebAuthn `PublicKeyCredentialRequestOptions` exactly as served;
+        /// pass it to the platform authenticator.
+        public_key_options: serde_json::Value,
+    },
+}
+
+/// A started passkey ceremony: the WebAuthn options for the authenticator
+/// prompt, and the challenge that identifies the result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasskeyChallenge {
+    pub challenge_id: String,
+    /// WebAuthn options (`PublicKeyCredentialRequestOptions` for sign-in and
+    /// step-up, `PublicKeyCredentialCreationOptions` for enrollment) exactly
+    /// as served.
+    pub public_key_options: serde_json::Value,
+}
+
+/// One enrolled passkey.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasskeyMetadata {
+    pub id: Uuid,
+    pub label: String,
+    /// Lowercase algorithm name: `"es384"`, `"es256"`, or `"rs256"`.
+    pub cose_alg: String,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub backup_eligible: bool,
+    pub backup_state: bool,
+    pub transports: Vec<String>,
+}
+
+/// Response of `GET /protected/passkeys`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasskeyListResponse {
+    pub passkeys: Vec<PasskeyMetadata>,
+}
+
+/// Result of finishing a passkey enrollment.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PasskeyRegistrationResult {
+    pub passkey: PasskeyMetadata,
+    pub user_verified: bool,
+    /// Present only when enrolling the first passkey, which signs out every
+    /// other session and issues a fresh passkey session.
+    #[serde(default)]
+    pub access_token: Option<String>,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+}
+
+impl std::fmt::Debug for PasskeyRegistrationResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasskeyRegistrationResult")
+            .field("passkey", &self.passkey)
+            .field("user_verified", &self.user_verified)
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// A single-use step-up grant scoped to one action, from finishing a step-up
+/// ceremony. It expires after `expires_in_seconds`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PasskeyStepUpResult {
+    pub step_up_token: String,
+    pub action: PasskeyStepUpAction,
+    pub passkey_id: Uuid,
+    pub expires_in_seconds: u64,
+}
+
+impl std::fmt::Debug for PasskeyStepUpResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasskeyStepUpResult")
+            .field("step_up_token", &"[REDACTED]")
+            .field("action", &self.action)
+            .field("passkey_id", &self.passkey_id)
+            .field("expires_in_seconds", &self.expires_in_seconds)
+            .finish()
+    }
+}
+
+/// Result of deleting a passkey. Deleting the last passkey turns the account
+/// back into a password-only account; the server re-issues credentials for
+/// the calling session, which the client installs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasskeyDeleteResult {
+    pub deleted_id: Uuid,
+    pub remaining_passkeys: usize,
+    pub revoked_sessions: u64,
+}
+
+/// Authorizes enrolling a passkey: the signed-in account's current password
+/// for a first passkey, or a single-use step-up token from
+/// [`crate::OpenSecretClient::finish_passkey_step_up`] with the
+/// `register_passkey` action for additional passkeys on a passkey two-factor
+/// account.
+#[derive(Clone)]
+pub enum PasskeyRegistrationAuthorization {
+    CurrentPassword(String),
+    StepUpToken(String),
+}
+
+impl std::fmt::Debug for PasskeyRegistrationAuthorization {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CurrentPassword(_) => f
+                .debug_struct("CurrentPassword")
+                .field("current_password", &"[REDACTED]")
+                .finish(),
+            Self::StepUpToken(_) => f
+                .debug_struct("StepUpToken")
+                .field("step_up_token", &"[REDACTED]")
+                .finish(),
+        }
     }
 }
 
@@ -1770,8 +1936,9 @@ mod tests {
             },
             CompletePasswordResetResponse {
                 message: "Password reset successful.".to_string(),
-                access_token: "reset-access-token".to_string(),
-                refresh_token: "reset-refresh-token".to_string(),
+                access_token: Some("reset-access-token".to_string()),
+                refresh_token: Some("reset-refresh-token".to_string()),
+                passkey_login_required: None,
             },
         );
         for secret in secrets {

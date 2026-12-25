@@ -27,8 +27,8 @@ use crate::web::platform_routes;
 use crate::web::{
     conversation_projects_routes, conversations_routes, health_routes, instructions_routes,
     login_routes, managed_host_routes, native_handoff_routes, oauth_routes, openai_models_routes,
-    openai_routes, protected_host_safe_routes, protected_routes, recovery_router, responses_routes,
-    system_one_routes, web_routes,
+    openai_routes, passkey_routes, protected_host_safe_routes, protected_routes, recovery_router,
+    responses_routes, system_one_routes, web_routes,
 };
 
 use crate::jwt::{AuthContext, AuthMethod};
@@ -53,7 +53,7 @@ use crate::{
     web::platform::common::PROJECT_RESEND_API_KEY,
 };
 use crate::{
-    db::{setup_db, DBConnection, DBError},
+    db::{setup_db, DBConnection, DBError, RecoveryResetWrapping},
     models::users::{NewUser, User, UserError},
 };
 use crate::{
@@ -121,6 +121,7 @@ mod model_config;
 mod models;
 mod oauth;
 mod os_flags;
+mod passkeys;
 #[cfg(test)]
 mod password_policy_route_tests;
 mod private_key;
@@ -179,6 +180,7 @@ const SESSION_NOT_FOUND_ERROR_CODE: &str = "session_not_found";
 const ACCESS_TOKEN_EXPIRED_ERROR_CODE: &str = "access_token_expired";
 const IMAGE_DESCRIPTION_UNAVAILABLE_ERROR_CODE: &str = "image_description_unavailable";
 pub(crate) const INFERENCE_CAPACITY_ERROR_CODE: &str = "inference_capacity";
+const PASSKEY_2FA_REQUIRED_ERROR_CODE: &str = "passkey_2fa_required";
 const CLIENT_REPLAY_SAFE: &str = "safe";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -296,6 +298,12 @@ pub enum Error {
 
     #[error("Key derivation failed: {0}")]
     KeyDerivationError(String),
+
+    #[error("Passkey two-factor authentication is required")]
+    Passkey2faRequired,
+
+    #[error("Passkey storage integrity check failed")]
+    PasskeyStorageIntegrity,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -482,6 +490,11 @@ pub enum ApiError {
         web::password_policy::MAX_PASSWORD_CHARS
     )]
     PasswordTooLong,
+
+    #[error(
+        "Passkey two-factor authentication is required for this account. Please update your app or sign in on the web."
+    )]
+    Passkey2faRequired,
 }
 
 impl ApiError {
@@ -543,6 +556,7 @@ impl IntoResponse for ApiError {
             | ApiError::ApiKeyPaidPlanRequired
             | ApiError::InternalAccountRequired => StatusCode::FORBIDDEN,
             ApiError::EmailVerificationRequired => StatusCode::FORBIDDEN,
+            ApiError::Passkey2faRequired => StatusCode::FORBIDDEN,
         };
         // Preserve the legacy flat fields while making these application
         // rejections readable by independently versioned OpenAI clients.
@@ -584,27 +598,43 @@ impl IntoResponse for ApiError {
             ApiError::InferenceCapacity { .. } => Some(INFERENCE_CAPACITY_ERROR_CODE),
             ApiError::RateLimited { .. } => Some("rate_limit_exceeded"),
             ApiError::EmailVerificationRequired => Some("email_verification_required"),
+            ApiError::Passkey2faRequired => Some(PASSKEY_2FA_REQUIRED_ERROR_CODE),
             ApiError::InferenceProvider(error) => Some(error.code()),
             ApiError::SystemOneRequest(error) => Some(error.code()),
             ApiError::Transcription(error) => Some(error.code()),
             _ => openai_error_code,
         };
         let message = self.to_string();
-        let error = openai_error_code.map(|code| OpenAIErrorResponse {
-            message: message.clone(),
-            code,
-            error_type,
-            param: error_param,
-        });
-        let mut response = (
-            status,
-            Json(ErrorResponse {
-                status: status.as_u16(),
-                message,
-                error,
-            }),
-        )
-            .into_response();
+        // Passkey-2FA rejections keep the flat `{error, message}` body legacy
+        // /login clients match on; every other error uses the nested
+        // OpenAI-style envelope below.
+        let mut response = if matches!(self, ApiError::Passkey2faRequired) {
+            (
+                status,
+                Json(Passkey2faErrorResponse {
+                    status: status.as_u16(),
+                    error: PASSKEY_2FA_REQUIRED_ERROR_CODE,
+                    message,
+                }),
+            )
+                .into_response()
+        } else {
+            let error = openai_error_code.map(|code| OpenAIErrorResponse {
+                message: message.clone(),
+                code,
+                error_type,
+                param: error_param,
+            });
+            (
+                status,
+                Json(ErrorResponse {
+                    status: status.as_u16(),
+                    message,
+                    error,
+                }),
+            )
+                .into_response()
+        };
         response.headers_mut().insert(
             ERROR_CONTRACT_HEADER,
             HeaderValue::from_static(ERROR_CONTRACT_VERSION),
@@ -686,6 +716,13 @@ pub struct ErrorResponse {
     message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<OpenAIErrorResponse>,
+}
+
+#[derive(Debug, Serialize)]
+struct Passkey2faErrorResponse {
+    status: u16,
+    error: &'static str,
+    message: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -833,6 +870,17 @@ mod api_error_contract_tests {
             StatusCode::UNAUTHORIZED,
             br#"{"status":401,"message":"Invalid JWT"}"#,
             Some(ACCESS_TOKEN_EXPIRED_ERROR_CODE),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn passkey_2fa_required_returns_403_with_structured_error_and_header() {
+        assert_error_response(
+            ApiError::Passkey2faRequired,
+            StatusCode::FORBIDDEN,
+            br#"{"status":403,"error":"passkey_2fa_required","message":"Passkey two-factor authentication is required for this account. Please update your app or sign in on the web."}"#,
+            Some("passkey_2fa_required"),
         )
         .await;
     }
@@ -1108,6 +1156,50 @@ pub struct AppState {
     kagi_client: Option<Arc<crate::kagi::KagiClient>>,
     exa_client: Option<Arc<crate::exa::ExaClient>>,
     remote_relay_token: Option<zeroize::Zeroizing<String>>,
+    /// Pinned `webauthn-rs-core` verifier derived from `app_mode`. `None`
+    /// fails closed: every passkey operation must be rejected.
+    webauthn: Option<passkeys::WebAuthnConfig>,
+    /// Bounded enclave-memory store for in-flight WebAuthn registration,
+    /// login, and step-up challenges.
+    passkey_challenges: passkeys::PasskeyChallengeStore,
+    /// Bounded enclave-memory store for single-use action-scoped step-up
+    /// grants issued by `/protected/passkeys/step-up/finish`.
+    passkey_step_up_grants: passkeys::StepUpGrantStore,
+}
+
+pub(crate) struct VerifiedPasswordSnapshot {
+    pub(crate) verifier: zeroize::Zeroizing<String>,
+    pub(crate) password_enc: Vec<u8>,
+}
+
+impl fmt::Debug for VerifiedPasswordSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedPasswordSnapshot")
+            .field("verifier", &"[redacted]")
+            .field("password_enc", &"[redacted]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryResetMode {
+    Preserve,
+    RecoverPasskeys,
+}
+
+enum PasswordResetV2Outcome {
+    /// Tokens for a password-only account; the passkey outcomes sign in
+    /// again instead of extending the reset session.
+    Password(AuthContext),
+    PasskeyLoginRequired,
+    PasskeysRecovered,
+}
+
+pub(crate) enum AccountPasskeyState {
+    Disabled,
+    Enabled {
+        passkeys: Vec<models::user_passkeys::UserPasskey>,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -1577,6 +1669,31 @@ impl AppStateBuilder {
             })?,
         );
 
+        let webauthn = match passkeys::WebAuthnConfig::from_app_mode(
+            &app_mode,
+            optional_env("WEBAUTHN_ALLOWED_ORIGINS").as_deref(),
+        ) {
+            Ok(config) => {
+                tracing::info!(
+                    rp_id = %config.rp_id(),
+                    allowed_origins = config.allowed_origins().len(),
+                    "WebAuthn passkey verification enabled"
+                );
+                Some(config)
+            }
+            Err(error) => {
+                // No separate "disabled" info line here: this warn is the
+                // single source, and it carries the actual reason (unsupported
+                // app mode vs rejected WEBAUTHN_ALLOWED_ORIGINS).
+                tracing::warn!(
+                    error = %error,
+                    app_mode = %app_mode,
+                    "WebAuthn disabled; passkey operations will be rejected"
+                );
+                None
+            }
+        };
+
         Ok(AppState {
             hosted: hosted::MapleProject::resolve(&app_mode, db.as_ref())?,
             hosted_oauth: None,
@@ -1601,6 +1718,9 @@ impl AppStateBuilder {
             kagi_client,
             exa_client,
             remote_relay_token: self.remote_relay_token,
+            webauthn,
+            passkey_challenges: passkeys::PasskeyChallengeStore::new(),
+            passkey_step_up_grants: passkeys::StepUpGrantStore::new(),
         })
     }
 }
@@ -1662,6 +1782,20 @@ pub(crate) fn normalize_signup_email(raw: &str) -> Result<String, Error> {
 impl AppState {
     pub(crate) fn maple_dp_rank_hmac_key(&self) -> &[u8; 32] {
         &self.maple_dp_rank_hmac_key
+    }
+
+    /// WebAuthn verifier for the running app mode. `None` fails closed:
+    /// callers must reject every passkey operation when it is absent.
+    pub(crate) fn webauthn(&self) -> Option<&passkeys::WebAuthnConfig> {
+        self.webauthn.as_ref()
+    }
+
+    pub(crate) fn passkey_challenges(&self) -> &passkeys::PasskeyChallengeStore {
+        &self.passkey_challenges
+    }
+
+    pub(crate) fn passkey_step_up_grants(&self) -> &passkeys::StepUpGrantStore {
+        &self.passkey_step_up_grants
     }
 
     pub fn os_flags(&self) -> Option<&os_flags::OsFlagsClient> {
@@ -1802,6 +1936,7 @@ impl AppState {
         let credential_kind = match auth_context.method {
             AuthMethod::Password => CredentialKind::Password,
             AuthMethod::OAuth => CredentialKind::OAuth,
+            AuthMethod::PasswordPasskey => CredentialKind::PasswordPasskey,
         };
         let auth_binding = AuthBinding::from_bytes(auth_context.auth_binding);
         let candidates = self
@@ -1838,7 +1973,7 @@ impl AppState {
             .map(|_| ())
     }
 
-    fn new_password_seed_wrapping_for_user(
+    pub(crate) fn new_password_seed_wrapping_for_user(
         &self,
         user: &User,
         decrypted_password_verifier: &str,
@@ -2150,6 +2285,105 @@ impl AppState {
         Ok(user)
     }
 
+    async fn verify_user_password(
+        &self,
+        user: &User,
+        user_password: String,
+    ) -> Result<Option<VerifiedPasswordSnapshot>, Error> {
+        let Some(password_enc) = user.password_enc.as_ref() else {
+            return Ok(None);
+        };
+        let secret_key = SecretKey::from_slice(&self.enclave_key)
+            .map_err(|e| Error::EncryptionError(e.to_string()))?;
+        let decrypted_password_bytes = decrypt_with_key(&secret_key, password_enc)
+            .map_err(|e| Error::EncryptionError(e.to_string()))?;
+        let decrypted_password_hash = zeroize::Zeroizing::new(
+            String::from_utf8(decrypted_password_bytes)
+                .map_err(|e| Error::EncryptionError(format!("Failed to decode UTF-8: {}", e)))?,
+        );
+        let hash_for_verify = (*decrypted_password_hash).clone();
+
+        // Verifying the password is blocking and potentially slow, so run via
+        // `spawn_blocking` under the shared password-hash concurrency cap.
+        let permit = acquire_password_hash_permit().await?;
+        let verified = task::spawn_blocking(move || {
+            let _permit = permit;
+            verify_password(user_password, &hash_for_verify)
+        })
+        .await?;
+
+        match verified {
+            Ok(()) => Ok(Some(VerifiedPasswordSnapshot {
+                verifier: decrypted_password_hash,
+                password_enc: password_enc.clone(),
+            })),
+            Err(_) => Ok(None),
+        }
+    }
+
+    pub(crate) fn user_has_any_passkey_state(&self, user_id: Uuid) -> Result<bool, Error> {
+        let passkey_count = self.db.count_user_passkeys_for_user(user_id)?;
+        if passkey_count > 0 {
+            return Ok(true);
+        }
+        let passkey_wraps = self.db.get_user_seed_wrappings_for_user_and_kind(
+            user_id,
+            CredentialKind::PasswordPasskey.as_str(),
+        )?;
+        Ok(!passkey_wraps.is_empty())
+    }
+
+    pub(crate) fn user_has_any_oauth_state(&self, user_id: Uuid) -> Result<bool, Error> {
+        let connections = self.db.get_all_user_oauth_connections_for_user(user_id)?;
+        if !connections.is_empty() {
+            return Ok(true);
+        }
+        let oauth_wraps = self
+            .db
+            .get_user_seed_wrappings_for_user_and_kind(user_id, CredentialKind::OAuth.as_str())?;
+        Ok(!oauth_wraps.is_empty())
+    }
+
+    /// Inspects an account's passkey 2FA state and enforces the strict 1:1
+    /// bijection invariant through the same shared
+    /// validator as the in-transaction credential mutations:
+    /// - Zero `user_passkeys` and zero `password_passkey` wraps -> `Disabled`.
+    /// - Any divergence between `user_passkeys` rows and `password_passkey`
+    ///   wraps (standalone password wrap, count, project, lookup hash, or
+    ///   version) -> fails closed.
+    pub(crate) fn inspect_account_passkey_state(
+        &self,
+        user: &User,
+    ) -> Result<AccountPasskeyState, Error> {
+        let passkeys = self.db.get_user_passkeys_for_user(user.uuid)?;
+        let passkey_wraps = self.db.get_user_seed_wrappings_for_user_and_kind(
+            user.uuid,
+            CredentialKind::PasswordPasskey.as_str(),
+        )?;
+        let password_wraps = self.db.get_user_seed_wrappings_for_user_and_kind(
+            user.uuid,
+            CredentialKind::Password.as_str(),
+        )?;
+
+        if passkeys.is_empty() && passkey_wraps.is_empty() {
+            return Ok(AccountPasskeyState::Disabled);
+        }
+
+        if let Err(divergence) = crate::db::verify_passkey_wrap_bijection(
+            user.uuid,
+            user.project_id,
+            &self.enclave_key,
+            &passkeys,
+            &passkey_wraps,
+            !password_wraps.is_empty(),
+        ) {
+            error!("Passkey 2FA storage integrity check failed: {divergence:?}");
+            return Err(Error::PasskeyStorageIntegrity);
+        }
+
+        Ok(AccountPasskeyState::Enabled { passkeys })
+    }
+
     async fn authenticate_user(
         &self,
         user_email: Option<String>,
@@ -2181,35 +2415,18 @@ impl AppState {
             return Ok(None);
         }
 
-        // Verify the current password
-        let secret_key = SecretKey::from_slice(&self.enclave_key.clone())
-            .map_err(|e| Error::EncryptionError(e.to_string()))?;
+        let Some(snapshot) = self.verify_user_password(&user, user_password).await? else {
+            return Ok(None);
+        };
 
-        let decrypted_password_bytes =
-            decrypt_with_key(&secret_key, user.password_enc.as_ref().unwrap())
-                .map_err(|e| Error::EncryptionError(e.to_string()))?;
-
-        let decrypted_password_hash = String::from_utf8(decrypted_password_bytes)
-            .map_err(|e| Error::EncryptionError(format!("Failed to decode UTF-8: {}", e)))?;
-        let verifier_for_binding = decrypted_password_hash.clone();
-
-        // Verifying the password is blocking and potentially slow, so we'll do so via
-        // `spawn_blocking` under the shared password-hash concurrency cap.
-        let permit = acquire_password_hash_permit().await?;
-        let res = task::spawn_blocking(move || {
-            let _permit = permit;
-            verify_password(user_password, &decrypted_password_hash)
-        })
-        .await?;
-
-        match res {
-            Ok(_) => {
+        match self.inspect_account_passkey_state(&user)? {
+            AccountPasskeyState::Enabled { .. } => Err(Error::Passkey2faRequired),
+            AccountPasskeyState::Disabled => {
                 let auth_context =
-                    self.password_auth_context_for_user(&user, &verifier_for_binding)?;
+                    self.password_auth_context_for_user(&user, &snapshot.verifier)?;
                 self.verify_seed_wrap_for_auth_context(&user, &auth_context)?;
                 Ok(Some(AuthenticatedUser { user, auth_context }))
             }
-            Err(_) => Ok(None),
         }
     }
 
@@ -2499,6 +2716,10 @@ impl AppState {
     /// over that same seed, consuming the selected reset request without
     /// touching the recovery wrap or any seed-key-encrypted data.
     ///
+    /// `mode` decides the fate of enrolled passkeys: `Preserve` re-wraps each
+    /// one under the new password and reports that a fresh passkey sign-in is
+    /// required, while `RecoverPasskeys` deletes them and seals a standalone
+    /// password wrap. Only a password-only account receives tokens.
     /// Failure contract:
     /// - A malformed or checksum-invalid code is rejected before any database
     ///   work; the reset request stays usable.
@@ -2514,13 +2735,19 @@ impl AppState {
         reset_request: &PasswordResetRequest,
         recovery_code_input: &str,
         new_password: String,
-    ) -> Result<AuthContext, Error> {
+        mode: RecoveryResetMode,
+    ) -> Result<PasswordResetV2Outcome, Error> {
         // Reject malformed input before any database work; the reset request
         // remains usable for a corrected or destructive attempt.
         let recovery_code = RecoveryCode::parse(recovery_code_input).map_err(|e| {
             debug!("Recovery code rejected as malformed: {}", e);
             Error::InvalidRecoveryCode
         })?;
+
+        let has_passkeys = self.user_has_any_passkey_state(user.uuid)?;
+        if matches!(mode, RecoveryResetMode::RecoverPasskeys) && !has_passkeys {
+            return Err(Error::AuthenticationError);
+        }
 
         let recovery_wrap = self
             .db
@@ -2550,7 +2777,7 @@ impl AppState {
             CredentialKind::Recovery,
             &recovery_auth_binding,
         ) {
-            Ok(seed) => seed,
+            Ok(seed) => zeroize::Zeroizing::new(seed),
             Err(_) => {
                 // Anti-brute-force: a well-formed code that fails AEAD burns
                 // only the selected reset request. Nothing else changes.
@@ -2568,13 +2795,40 @@ impl AppState {
             Error::EncryptionError("Recovery wrap did not contain a valid seed".to_string())
         })?;
 
-        // Seal and verify the new password wrap over the exact opened seed
-        // before entering the transaction.
         let (password_hash, encrypted_password) =
             self.encrypt_user_password_verifier(new_password).await?;
-        let new_wrapping =
-            self.new_password_seed_wrapping_for_user(user, &password_hash, &plaintext_seed)?;
-        let new_auth_context = self.password_auth_context_for_user(user, &password_hash)?;
+        let password_hash = zeroize::Zeroizing::new(password_hash);
+
+        let (wrapping, outcome) = match mode {
+            RecoveryResetMode::Preserve if has_passkeys => (
+                RecoveryResetWrapping::PreservePasskeys {
+                    seed: &plaintext_seed,
+                    new_verifier: &password_hash,
+                },
+                PasswordResetV2Outcome::PasskeyLoginRequired,
+            ),
+            RecoveryResetMode::Preserve => (
+                RecoveryResetWrapping::Password(self.new_password_seed_wrapping_for_user(
+                    user,
+                    &password_hash,
+                    &plaintext_seed,
+                )?),
+                PasswordResetV2Outcome::Password(
+                    self.password_auth_context_for_user(user, &password_hash)?,
+                ),
+            ),
+            RecoveryResetMode::RecoverPasskeys => (
+                RecoveryResetWrapping::RecoverPasskeys {
+                    seed: &plaintext_seed,
+                    new_wrapping: self.new_password_seed_wrapping_for_user(
+                        user,
+                        &password_hash,
+                        &plaintext_seed,
+                    )?,
+                },
+                PasswordResetV2Outcome::PasskeysRecovered,
+            ),
+        };
 
         let deployment = self.app_mode.to_string();
         self.db
@@ -2583,13 +2837,15 @@ impl AppState {
                 reset_request,
                 &recovery_wrap,
                 encrypted_password,
-                new_wrapping,
+                wrapping,
                 &deployment,
                 &self.enclave_key,
             )
             .map_err(Error::from)?;
 
-        self.verify_seed_wrap_for_auth_context(user, &new_auth_context)?;
+        if let PasswordResetV2Outcome::Password(new_auth_context) = &outcome {
+            self.verify_seed_wrap_for_auth_context(user, new_auth_context)?;
+        }
 
         // Send confirmation email in the background
         let app_state = self.clone();
@@ -2608,7 +2864,7 @@ impl AppState {
             }
         });
 
-        Ok(new_auth_context)
+        Ok(outcome)
     }
 
     pub async fn create_platform_password_reset_request(
@@ -4019,6 +4275,7 @@ async fn retrieve_exa_api_key(
 /// authenticates with the credential the envelope carried.
 fn application_routes(app_state: Arc<AppState>) -> Router<()> {
     protected_routes(app_state.clone())
+        .merge(passkey_routes(app_state.clone()))
         .merge(
             web::remote::user_only_router(app_state.clone())
                 .route_layer(from_fn_with_state(app_state.clone(), require_internal)),

@@ -288,7 +288,7 @@ async fn db_recovery_flow_completes_only_through_the_gateway() {
     assert_eq!(status, 200);
     assert_eq!(
         body,
-        serde_json::json!({ "recovery_enrolled": true, "destructive_reset_available": true })
+        serde_json::json!({ "recovery_enrolled": true, "passkeys_enrolled": false, "destructive_reset_available": true })
     );
 
     let (status, body) = recovery_request(

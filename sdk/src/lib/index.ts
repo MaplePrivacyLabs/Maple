@@ -99,6 +99,45 @@ export type {
   RevokeOtherSessionsResponse
 } from "./api";
 
+// Export passkey sign-in, enrollment and management
+export {
+  loginV2,
+  finishPasskeyLogin,
+  startPasskeyRegistration,
+  finishPasskeyRegistration,
+  startPasskeyStepUp,
+  finishPasskeyStepUp,
+  listPasskeys,
+  renamePasskey,
+  deletePasskey,
+  isPasskey2faRequiredError,
+  PASSKEY_2FA_REQUIRED_CODE
+} from "./api";
+export type {
+  LoginV2Response,
+  PasskeyRegistrationStart,
+  PasskeyRegistrationStepUp,
+  PasskeyRegistrationResult,
+  PasskeyMetadata,
+  PasskeyListResponse,
+  PasskeyStepUpAction,
+  PasskeyStepUpStart,
+  PasskeyStepUpResult,
+  PasskeyDeleteResult
+} from "./api";
+export {
+  decodePasskeyCreationOptions,
+  decodePasskeyRequestOptions,
+  encodePasskeyRegistration,
+  encodePasskeyAssertion,
+  type PasskeyCreationOptionsJSON,
+  type PasskeyRequestOptionsJSON,
+  type PasskeyCredentialDescriptorJSON,
+  type PasskeyRegistrationCredentialJSON,
+  type PasskeyAssertionCredentialJSON
+} from "./webauthn";
+export { TransportV2PasskeyRestartRequired } from "./transportV2/runtime";
+
 // Export API key management functions
 export { createApiKey, listApiKeys, deleteApiKey } from "./api";
 

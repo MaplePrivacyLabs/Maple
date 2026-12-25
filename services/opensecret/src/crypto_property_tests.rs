@@ -154,6 +154,7 @@ proptest! {
             CredentialKind::Password => CredentialKind::OAuth,
             CredentialKind::OAuth => CredentialKind::Recovery,
             CredentialKind::Recovery => CredentialKind::Password,
+            CredentialKind::PasswordPasskey => CredentialKind::Password,
         };
         prop_assert!(decrypt_seed_v1(
             &root_key,

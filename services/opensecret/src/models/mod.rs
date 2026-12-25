@@ -21,5 +21,6 @@ pub mod responses;
 pub mod schema;
 pub mod token_usage;
 pub mod user_api_keys;
+pub mod user_passkeys;
 pub mod user_seed_wrappings;
 pub mod users;

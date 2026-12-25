@@ -11,8 +11,8 @@ use crate::{
     auth_sessions::DurableUserSession,
     client_app::ClientApp,
     jwt::{
-        issue_durable_user_tokens, issue_native_handoff_grant, validate_jwt,
-        validate_native_handoff_grant, AuthContext,
+        durable_session_passkey_id, issue_durable_user_tokens_with_passkey,
+        issue_native_handoff_grant, validate_jwt, validate_native_handoff_grant, AuthContext,
     },
     models::{auth_sessions::UserSessionIssuanceGuard, users::User},
     provider_cache::CacheNamespaceRoot,
@@ -126,7 +126,13 @@ async fn redeem_native_handoff(
     }
 
     let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
-    let (_sid, access_token, refresh_token) = issue_durable_user_tokens(
+    // A handoff child inherits the issuing session's passkey binding (if any)
+    // so passkey deletion revokes it like any other passkey-bound session.
+    let issuing_passkey_id = match issuing_user_sid {
+        Some(sid) => durable_session_passkey_id(&app_state, &user, sid)?,
+        None => None,
+    };
+    let (_sid, access_token, refresh_token) = issue_durable_user_tokens_with_passkey(
         &user,
         &auth_context,
         &app_state,
@@ -136,6 +142,7 @@ async fn redeem_native_handoff(
             allow_legacy_without_sid: app_state.config.allow_legacy_stateless_user_tokens,
             issued_at,
         },
+        issuing_passkey_id,
     )?;
     account.authenticated(&user, AccountAuth::NativeHandoff);
     encrypt_response(

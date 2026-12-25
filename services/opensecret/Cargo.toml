@@ -67,6 +67,7 @@ pulldown-cmark = { version = "0.13.6", default-features = false }
 pulldown-cmark-to-cmark = "22.0.0"
 tinfoil = { git = "https://github.com/tinfoilsh/tinfoil-rs", tag = "v0.3.0", default-features = false }
 rustls = { version = "0.23.27", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+webauthn-rs-core = "=0.6.2"
 
 [dev-dependencies]
 ml-kem = { version = "0.3.4", default-features = false }

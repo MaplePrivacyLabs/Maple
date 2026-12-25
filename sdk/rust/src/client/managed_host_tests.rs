@@ -1430,7 +1430,7 @@ async fn complete_password_reset_clears_managed_host_signer() {
         )
         .await
         .unwrap();
-    assert_eq!(response.access_token, "reset-user-access");
+    assert_eq!(response.access_token.as_deref(), Some("reset-user-access"));
     assert!(!client.is_managed_host_session().unwrap());
     assert_eq!(client.managed_host_public_key().unwrap(), None);
     let tokens = client.get_tokens().unwrap().unwrap();

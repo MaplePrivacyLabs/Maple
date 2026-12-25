@@ -47,6 +47,14 @@ pub enum Error {
     #[error("Base64 decode error: {0}")]
     Base64Decode(#[from] base64::DecodeError),
 
+    #[error("Passkey two-factor authentication is required for this account. Please update your app or sign in on the web.")]
+    Passkey2faRequired,
+
+    #[error(
+        "The secure session ended during passkey verification. Start again from the password step."
+    )]
+    PasskeyRestartRequired,
+
     #[error("Other error: {0}")]
     Other(String),
 }

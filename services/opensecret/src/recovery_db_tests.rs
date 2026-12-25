@@ -83,7 +83,7 @@ async fn recovery_enrollment_creates_one_wrap_over_existing_seed() {
 
     let wrapping = make_recovery_wrapping(&user, [0xABu8; 32], seed);
     let inserted = db
-        .insert_recovery_wrap_if_absent(&user, wrapping)
+        .insert_recovery_wrap_if_absent(&user, None, wrapping)
         .expect("enrollment should create recovery wrap");
 
     let fetched = db
@@ -118,7 +118,7 @@ async fn recovery_concurrent_enrollment_has_exactly_one_winner() {
         let run = |secret| {
             let wrapping = make_recovery_wrapping(&user, secret, seed);
             barrier.wait();
-            db.insert_recovery_wrap_if_absent(&user, wrapping)
+            db.insert_recovery_wrap_if_absent(&user, None, wrapping)
         };
         let a = scope.spawn(move || run([0xAB; 32]));
         let b = scope.spawn(move || run([0xCD; 32]));
@@ -163,12 +163,12 @@ async fn recovery_rotation_replaces_wrap_with_cas() {
     let user = create_test_user(&db, project.id, email);
     let old_wrapping = make_recovery_wrapping(&user, [0xABu8; 32], seed);
     let old = db
-        .insert_recovery_wrap_if_absent(&user, old_wrapping)
+        .insert_recovery_wrap_if_absent(&user, None, old_wrapping)
         .expect("initial enrollment should succeed");
 
     let new_wrapping = make_recovery_wrapping(&user, [0xCDu8; 32], seed);
     let new = db
-        .replace_recovery_wrap_if_unchanged(&user, &old, new_wrapping)
+        .replace_recovery_wrap_if_unchanged(&user, None, &old, new_wrapping)
         .expect("rotation with matching old wrap should succeed");
 
     assert_ne!(
@@ -203,18 +203,18 @@ async fn recovery_rotation_rejects_stale_old_wrap() {
     let user = create_test_user(&db, project.id, email);
     let old_wrapping = make_recovery_wrapping(&user, [0xABu8; 32], seed);
     let old = db
-        .insert_recovery_wrap_if_absent(&user, old_wrapping)
+        .insert_recovery_wrap_if_absent(&user, None, old_wrapping)
         .expect("initial enrollment should succeed");
 
     // Rotate once: old is now invalidated
     let intermediate_wrapping = make_recovery_wrapping(&user, [0xCDu8; 32], seed);
     let intermediate = db
-        .replace_recovery_wrap_if_unchanged(&user, &old, intermediate_wrapping)
+        .replace_recovery_wrap_if_unchanged(&user, None, &old, intermediate_wrapping)
         .expect("first rotation should succeed");
 
     // Try to rotate again using the now-stale old wrap
     let newest_wrapping = make_recovery_wrapping(&user, [0xEFu8; 32], seed);
-    let result = db.replace_recovery_wrap_if_unchanged(&user, &old, newest_wrapping);
+    let result = db.replace_recovery_wrap_if_unchanged(&user, None, &old, newest_wrapping);
     assert!(
         matches!(result, Err(DBError::StaleCredentialState)),
         "rotation with stale old wrap should fail with StaleCredentialState"
@@ -248,11 +248,11 @@ async fn recovery_disablement_is_idempotent() {
     let user = create_test_user(&db, project.id, email);
     let wrapping = make_recovery_wrapping(&user, [0xABu8; 32], seed);
     let _ = db
-        .insert_recovery_wrap_if_absent(&user, wrapping)
+        .insert_recovery_wrap_if_absent(&user, None, wrapping)
         .expect("enrollment should succeed");
 
     let deleted_count_1 = db
-        .delete_recovery_wrap_for_user(&user)
+        .delete_recovery_wrap_for_user(&user, None)
         .expect("disablement should succeed");
     assert_eq!(
         deleted_count_1, 1,
@@ -260,7 +260,7 @@ async fn recovery_disablement_is_idempotent() {
     );
 
     let deleted_count_2 = db
-        .delete_recovery_wrap_for_user(&user)
+        .delete_recovery_wrap_for_user(&user, None)
         .expect("second disablement should also succeed");
     assert_eq!(
         deleted_count_2, 0,
@@ -293,18 +293,18 @@ async fn recovery_disablement_races_safely_with_rotation() {
     let user = create_test_user(&db, project.id, email);
     let old_wrapping = make_recovery_wrapping(&user, [0xABu8; 32], seed);
     let old = db
-        .insert_recovery_wrap_if_absent(&user, old_wrapping)
+        .insert_recovery_wrap_if_absent(&user, None, old_wrapping)
         .expect("enrollment should succeed");
 
     // Delete first
     let deleted = db
-        .delete_recovery_wrap_for_user(&user)
+        .delete_recovery_wrap_for_user(&user, None)
         .expect("disablement should succeed");
     assert_eq!(deleted, 1);
 
     // Rotation against the now-deleted wrap should fail
     let new_wrapping = make_recovery_wrapping(&user, [0xCDu8; 32], seed);
-    let result = db.replace_recovery_wrap_if_unchanged(&user, &old, new_wrapping);
+    let result = db.replace_recovery_wrap_if_unchanged(&user, None, &old, new_wrapping);
     assert!(
         matches!(result, Err(DBError::StaleCredentialState)),
         "rotation after disablement should fail with StaleCredentialState"
@@ -334,7 +334,7 @@ async fn recovery_wrap_is_scoped_to_user() {
 
     let wrapping_a = make_recovery_wrapping(&user_a, [0xABu8; 32], seed);
     let _ = db
-        .insert_recovery_wrap_if_absent(&user_a, wrapping_a)
+        .insert_recovery_wrap_if_absent(&user_a, None, wrapping_a)
         .expect("enrollment for user_a should succeed");
 
     // user_b should not see user_a's wrap
@@ -345,7 +345,7 @@ async fn recovery_wrap_is_scoped_to_user() {
 
     let wrapping_b = make_recovery_wrapping(&user_b, [0xCDu8; 32], seed);
     let _ = db
-        .insert_recovery_wrap_if_absent(&user_b, wrapping_b)
+        .insert_recovery_wrap_if_absent(&user_b, None, wrapping_b)
         .expect("enrollment for user_b should also succeed");
 
     assert!(
@@ -395,7 +395,7 @@ async fn recovery_management_rejects_stale_password_snapshot_and_exact_row_tampe
     );
     let seed = b"test seed";
     let old = db
-        .insert_recovery_wrap_if_absent(&user, make_recovery_wrapping(&user, [1; 32], seed))
+        .insert_recovery_wrap_if_absent(&user, None, make_recovery_wrapping(&user, [1; 32], seed))
         .unwrap();
     let conn = &mut db.get_pool().get().unwrap();
     diesel::update(users::table.filter(users::uuid.eq(user.uuid)))
@@ -405,13 +405,14 @@ async fn recovery_management_rejects_stale_password_snapshot_and_exact_row_tampe
     assert!(matches!(
         db.replace_recovery_wrap_if_unchanged(
             &user,
+            None,
             &old,
             make_recovery_wrapping(&user, [2; 32], seed)
         ),
         Err(DBError::StaleCredentialState)
     ));
     assert!(matches!(
-        db.delete_recovery_wrap_for_user(&user),
+        db.delete_recovery_wrap_for_user(&user, None),
         Err(DBError::StaleCredentialState)
     ));
     // Reproduce a reset that deleted the old wrap before a paused enrollment commits.
@@ -419,13 +420,21 @@ async fn recovery_management_rejects_stale_password_snapshot_and_exact_row_tampe
         .execute(conn)
         .unwrap();
     assert!(matches!(
-        db.insert_recovery_wrap_if_absent(&user, make_recovery_wrapping(&user, [3; 32], seed)),
+        db.insert_recovery_wrap_if_absent(
+            &user,
+            None,
+            make_recovery_wrapping(&user, [3; 32], seed)
+        ),
         Err(DBError::StaleCredentialState)
     ));
     assert!(!db.recovery_wrap_exists(user.uuid).unwrap());
     let current = db.get_user_by_uuid(user.uuid).unwrap();
     let old = db
-        .insert_recovery_wrap_if_absent(&current, make_recovery_wrapping(&current, [4; 32], seed))
+        .insert_recovery_wrap_if_absent(
+            &current,
+            None,
+            make_recovery_wrapping(&current, [4; 32], seed),
+        )
         .unwrap();
     diesel::update(user_seed_wrappings::table.filter(user_seed_wrappings::id.eq(old.id)))
         .set(user_seed_wrappings::seed_enc.eq(vec![1u8; 32]))
@@ -434,6 +443,7 @@ async fn recovery_management_rejects_stale_password_snapshot_and_exact_row_tampe
     assert!(matches!(
         db.replace_recovery_wrap_if_unchanged(
             &current,
+            None,
             &old,
             make_recovery_wrapping(&current, [5; 32], seed)
         ),
@@ -460,7 +470,7 @@ async fn recovery_wrap_loading_bounds_host_data_and_rejects_duplicate_slots() {
     );
     let wrapping = make_recovery_wrapping(&user, [1; 32], b"test seed");
     let old = db
-        .insert_recovery_wrap_if_absent(&user, wrapping.clone())
+        .insert_recovery_wrap_if_absent(&user, None, wrapping.clone())
         .unwrap();
     let conn = &mut db.get_pool().get().unwrap();
     let request = db
@@ -515,7 +525,7 @@ async fn recovery_wrap_loading_bounds_host_data_and_rejects_duplicate_slots() {
                 &request,
                 &old,
                 vec![9; 32],
-                replacement.clone(),
+                crate::db::RecoveryResetWrapping::Password(replacement.clone()),
                 "local",
                 &[0u8; 32],
             ),
@@ -629,7 +639,11 @@ async fn recovery_reset_rechecks_expiry_after_waiting_for_the_user_lock() {
         format!("recovery-expiry-{}@example.com", Uuid::new_v4()),
     );
     let wrap = db
-        .insert_recovery_wrap_if_absent(&user, make_recovery_wrapping(&user, [1; 32], b"seed"))
+        .insert_recovery_wrap_if_absent(
+            &user,
+            None,
+            make_recovery_wrapping(&user, [1; 32], b"seed"),
+        )
         .unwrap();
     let request = db
         .create_password_reset_request(NewPasswordResetRequest::new(
@@ -653,7 +667,7 @@ async fn recovery_reset_rechecks_expiry_after_waiting_for_the_user_lock() {
                 &request_snapshot,
                 &wrap,
                 vec![4; 32],
-                new_wrap,
+                crate::db::RecoveryResetWrapping::Password(new_wrap),
                 "local",
                 &[0u8; 32],
             )

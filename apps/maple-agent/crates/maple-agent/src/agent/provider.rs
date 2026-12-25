@@ -1256,6 +1256,10 @@ fn opensecret_error_kind_message(error: maple_sdk::Error) -> String {
         maple_sdk::Error::Authentication(_) | maple_sdk::Error::Api { status: 401, .. } => {
             AUTHENTICATION_ERROR_MESSAGE.to_string()
         }
+        // Passkey ceremony failures mean the sign-in flow must restart, which
+        // no inference retry can do; classify like the flows they end.
+        maple_sdk::Error::Passkey2faRequired => AUTHENTICATION_ERROR_MESSAGE.to_string(),
+        maple_sdk::Error::PasskeyRestartRequired => SECURE_CONNECTION_ERROR_MESSAGE.to_string(),
         maple_sdk::Error::Api { status, message } => {
             let status =
                 http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::BAD_GATEWAY);
@@ -1424,6 +1428,8 @@ pub(crate) fn opensecret_error_category(error: &maple_sdk::Error) -> &'static st
         maple_sdk::Error::Authentication(_) => "authentication",
         maple_sdk::Error::InvalidResponse(_) => "invalid_response",
         maple_sdk::Error::Api { .. } => "api",
+        maple_sdk::Error::Passkey2faRequired => "authentication",
+        maple_sdk::Error::PasskeyRestartRequired => "session",
         maple_sdk::Error::Configuration(_) => "configuration",
         maple_sdk::Error::Io(_) => "io",
         maple_sdk::Error::Utf8(_) => "utf8",
