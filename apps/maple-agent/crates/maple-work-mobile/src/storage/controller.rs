@@ -128,20 +128,20 @@ pub struct ControllerStore {
 }
 
 impl Storage {
-    #[cfg(all(target_os = "ios", target_env = "sim"))]
+    #[cfg(target_os = "ios")]
     pub fn controller(&self, user: Uuid) -> Result<ControllerStore, Issue> {
         let item = super::keychain::Keychain::controller(self.profile, self.installation, user);
         ControllerStore::open(self, user, Arc::new(item))
     }
 
-    #[cfg(not(all(target_os = "ios", target_env = "sim")))]
+    #[cfg(not(target_os = "ios"))]
     pub fn controller(&self, _: Uuid) -> Result<ControllerStore, Issue> {
         Err(Issue::Configuration)
     }
 }
 
 impl ControllerStore {
-    #[cfg(any(test, all(target_os = "ios", target_env = "sim")))]
+    #[cfg(any(test, target_os = "ios"))]
     fn open(storage: &Storage, user: Uuid, item: Arc<dyn Item>) -> Result<Self, Issue> {
         use rand::{RngCore, rngs::OsRng};
 
@@ -157,7 +157,7 @@ impl ControllerStore {
                 || record.installation != storage.installation
                 || record.origin != storage.profile.origin()
                 || record.project != storage.profile.project
-                || record.channel != "unpackaged"
+                || record.channel != storage.profile.route.channel()
                 || record.user != user
                 || !record.valid()
                 // Reject duplicate map keys or missing optional fields rather
@@ -177,7 +177,7 @@ impl ControllerStore {
                 installation: storage.installation,
                 origin: storage.profile.origin(),
                 project: storage.profile.project,
-                channel: "unpackaged".to_owned(),
+                channel: storage.profile.route.channel().to_owned(),
                 user,
                 key,
                 attempts: BTreeMap::new(),

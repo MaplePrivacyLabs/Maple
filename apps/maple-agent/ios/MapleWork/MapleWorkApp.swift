@@ -1,6 +1,31 @@
 import Observation
 import SwiftUI
 
+enum WorkBuild {
+  #if WORK_DEV
+    static let packagedDev = true
+  #elseif targetEnvironment(simulator)
+    static let packagedDev = false
+  #else
+    #error("Use the MapleWorkDev scheme for iPhone builds.")
+  #endif
+
+  static func startClient() -> WorkCore? {
+    let id = Bundle.main.bundleIdentifier
+    #if WORK_DEV
+      guard id == "cloud.opensecret.maple.agent.dev" else { return nil }
+      return startWork(expected: .dev)
+    #else
+      switch id {
+      case "cloud.opensecret.maple.agent.native-local-simulator": return startWork(expected: .local)
+      case "cloud.opensecret.maple.agent.native-dev-relay-simulator":
+        return startWork(expected: .devRelay)
+      default: return nil
+      }
+    #endif
+  }
+}
+
 /// A renderer for the Rust presentation model. No account, RPC, reconnect or
 /// approval decisions live here. A fresh listener always starts at frame zero.
 @MainActor @Observable
@@ -12,18 +37,10 @@ final class WorkStore {
   private(set) var stopped = false
   @ObservationIgnored private var core: WorkCore?
 
-  private func startClient() -> WorkCore? {
-    switch Bundle.main.bundleIdentifier {
-    case "cloud.opensecret.maple.agent.native-local-simulator": startWork(expected: .local)
-    case "cloud.opensecret.maple.agent.native-dev-relay-simulator": startWork(expected: .devRelay)
-    default: nil
-    }
-  }
-
   func run() async {
     guard core == nil else { return }
     WorkFiles.clear()
-    guard let client = startClient() else {
+    guard let client = WorkBuild.startClient() else {
       stopped = true
       return
     }
@@ -108,7 +125,7 @@ struct MapleWorkApp: App {
         } else if store.stopped {
           ContentUnavailableView(
             "Maple Work couldn’t start", systemImage: "exclamationmark.triangle",
-            description: Text("Check the simulator build settings and reopen the app."))
+            description: Text("Reopen the app. If this continues, install the latest build."))
         } else {
           LaunchView()
         }

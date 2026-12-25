@@ -41,7 +41,7 @@ struct StatusMessage: View {
 extension Issue {
   var label: LocalizedStringKey {
     switch self {
-    case .configuration: "Check the simulator build settings and try again."
+    case .configuration: "This build is misconfigured. Install the latest build and try again."
     case .required: "Enter your email and password."
     case .credentials: "Check your email and password and try again."
     case .unavailable: "Couldn’t reach Maple. Try again."

@@ -70,6 +70,7 @@ pub struct WorkCore {
 pub enum Deployment {
     Local,
     DevRelay,
+    Dev,
 }
 
 impl Deployment {
@@ -80,7 +81,8 @@ impl Deployment {
                 option_env!("WORK_SIMULATOR_PROJECT")?,
             )
             .ok(),
-            (Self::DevRelay, "dev-relay") => Profile::dev_relay().ok(),
+            (Self::DevRelay, "dev-relay") => Profile::hosted_dev(crate::Route::DevRelay).ok(),
+            (Self::Dev, "dev") => Profile::hosted_dev(crate::Route::Dev).ok(),
             _ => None,
         }
     }
@@ -91,7 +93,18 @@ impl Deployment {
 /// identity but cannot supply a server, relay or project.
 #[uniffi::export]
 pub fn start_work(expected: Deployment) -> Option<Arc<WorkCore>> {
-    WorkCore::start(expected.profile(option_env!("WORK_SIMULATOR_PROFILE")?)?)
+    // On a physical phone even a misconfigured Xcode target must never
+    // initialize the unpackaged client or read simulator credentials.
+    #[cfg(all(target_os = "ios", not(target_env = "sim")))]
+    if !matches!(expected, Deployment::Dev) {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    struct Build<'a> {
+        lane: &'a str,
+    }
+    let build: Build = serde_json::from_slice(&crate::MOBILE_BUILD).ok()?;
+    WorkCore::start(expected.profile(build.lane)?)
 }
 
 #[uniffi::export]

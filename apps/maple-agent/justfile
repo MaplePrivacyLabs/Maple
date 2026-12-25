@@ -20,6 +20,10 @@ default:
 ios-local $udid:
     ./scripts/ios-simulator.sh "$udid" --local
 
+# Rehearse the packaged Dev app with a packaged Maple Work Dev computer.
+ios-dev $udid:
+    ./scripts/ios-simulator.sh "$udid" --dev
+
 # Explicit hosted Dev qualification. Never falls back to direct IP or Prod.
 ios-dev-relay $udid:
     ./scripts/ios-simulator.sh "$udid" --dev-relay

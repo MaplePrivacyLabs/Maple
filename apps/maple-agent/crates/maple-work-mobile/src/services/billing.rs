@@ -22,10 +22,8 @@ fn origin(route: Route, local: Option<&str>) -> Option<String> {
                 .ok()?;
             (addr == format!("http://127.0.0.1:{port}")).then(|| addr.to_owned())
         }
-        Route::DevRelay => {
-            let profiles: serde_json::Value =
-                serde_json::from_str(include_str!("../../../../release-profiles.json")).ok()?;
-            let dev = &profiles["dev"];
+        Route::DevRelay | Route::Dev => {
+            let dev: serde_json::Value = serde_json::from_slice(&crate::MOBILE_BUILD).ok()?;
             (dev["billing_api_url"] == DEV_BILLING && dev["web_url"] == DEV_WEB)
                 .then(|| DEV_BILLING.into())
         }
@@ -75,7 +73,7 @@ fn plan(route: Route, s: BillingStatus) -> PlanSummary {
         used: s.used_tokens.map(|t| t.max(0)),
         chats_remaining: s.chats_remaining,
         extra_credits: s.api_credit_balance,
-        portal: route == Route::DevRelay
+        portal: route.uses_dev_relay()
             && s.stripe_customer_id
                 .as_ref()
                 .is_some_and(|id| !id.is_empty())
@@ -236,7 +234,7 @@ impl AccountServices {
     }
 
     pub async fn billing_portal(&self, confirmed: bool) -> Option<String> {
-        if !confirmed || self.route != Route::DevRelay {
+        if !confirmed || !self.route.uses_dev_relay() {
             return None;
         }
         let route = self.route;
@@ -277,10 +275,7 @@ mod tests {
         }
         let billing = Some("http://127.0.0.1:60001");
         assert_eq!(origin(local(), billing).as_deref(), billing);
-        assert_eq!(
-            origin(Route::DevRelay, billing).as_deref(),
-            Some(DEV_BILLING)
-        );
+        assert_eq!(origin(Route::Dev, billing).as_deref(), Some(DEV_BILLING));
     }
 
     #[test]

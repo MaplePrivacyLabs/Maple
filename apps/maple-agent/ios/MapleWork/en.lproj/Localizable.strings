@@ -70,8 +70,6 @@
 "Check the details and try again." = "Check the details and try again.";
 "Check the eight characters in the pairing code." = "Check the eight characters in the pairing code.";
 "Check the original delivery before sending another message." = "Check the original delivery before sending another message.";
-"Check the simulator build settings and reopen the app." = "Check the simulator build settings and reopen the app.";
-"Check the simulator build settings and try again." = "Check the simulator build settings and try again.";
 "Check the updater on this computer." = "Check the updater on this computer.";
 "Check your current password." = "Check your current password.";
 "Check your email and password and try again." = "Check your email and password and try again.";
@@ -261,6 +259,8 @@
 "Maple subagents" = "Maple subagents";
 "Maple Work" = "Maple Work";
 "Maple Work couldn’t start" = "Maple Work couldn’t start";
+"Maple Work Dev" = "Maple Work Dev";
+"Maple Work Dev · Dev accounts only" = "Maple Work Dev · Dev accounts only";
 "Mark active" = "Mark active";
 "Mark settled" = "Mark settled";
 "Maximum" = "Maximum";
@@ -403,6 +403,7 @@
 "Reopen" = "Reopen";
 "Reopen project" = "Reopen project";
 "Reopen project?" = "Reopen project?";
+"Reopen the app. If this continues, install the latest build." = "Reopen the app. If this continues, install the latest build.";
 "Reopen the task if it changed. Full output is limited to 32 MiB." = "Reopen the task if it changed. Full output is limited to 32 MiB.";
 "Reorder pins" = "Reorder pins";
 "Reorder projects" = "Reorder projects";
@@ -453,6 +454,7 @@
 "Sign in" = "Sign in";
 "Sign in again to continue." = "Sign in again to continue.";
 "Sign in to Maple Work" = "Sign in to Maple Work";
+"Sign in to Maple Work Dev on your computer with the same Dev account. In Settings, open Remote computers and turn on remote access." = "Sign in to Maple Work Dev on your computer with the same Dev account. In Settings, open Remote computers and turn on remote access.";
 "Sign in to Maple Work with the same account on your Mac. In Settings, open Remote computers and turn on remote access." = "Sign in to Maple Work with the same account on your Mac. In Settings, open Remote computers and turn on remote access.";
 "Sign out" = "Sign out";
 "Sign out all other devices and managed hosts?" = "Sign out all other devices and managed hosts?";
@@ -527,6 +529,7 @@
 "This action is too long for Maple to check." = "This action is too long for Maple to check.";
 "This adds %@ back to Projects and makes it the default folder for new tasks on %@. Its trust setting stays the same." = "This adds %@ back to Projects and makes it the default folder for new tasks on %@. Its trust setting stays the same.";
 "This agent can act on the computer without asking, including making changes outside this project." = "This agent can act on the computer without asking, including making changes outside this project.";
+"This build is misconfigured. Install the latest build and try again." = "This build is misconfigured. Install the latest build and try again.";
 "This changes files in the project." = "This changes files in the project.";
 "This changes something outside the project." = "This changes something outside the project.";
 "This command isn’t available here. Check Commands or open the task on desktop." = "This command isn’t available here. Check Commands or open the task on desktop.";

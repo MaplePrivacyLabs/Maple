@@ -70,8 +70,6 @@
 "Check the details and try again." = "Revisa los datos e inténtalo de nuevo.";
 "Check the eight characters in the pairing code." = "Revisa los ocho caracteres del código de emparejamiento.";
 "Check the original delivery before sending another message." = "Comprueba la entrega del mensaje original antes de enviar otro.";
-"Check the simulator build settings and reopen the app." = "Revisa la configuración de compilación del simulador y vuelve a abrir la app.";
-"Check the simulator build settings and try again." = "Revisa la configuración de compilación del simulador e inténtalo de nuevo.";
 "Check the updater on this computer." = "Revisa el actualizador en la computadora.";
 "Check your current password." = "Revisa tu contraseña actual.";
 "Check your email and password and try again." = "Revisa tu correo electrónico y contraseña e inténtalo de nuevo.";
@@ -261,6 +259,8 @@
 "Maple subagents" = "Subagentes de Maple";
 "Maple Work" = "Maple Work";
 "Maple Work couldn’t start" = "No se pudo iniciar Maple Work";
+"Maple Work Dev" = "Maple Work Dev";
+"Maple Work Dev · Dev accounts only" = "Maple Work Dev · Solo cuentas de desarrollo";
 "Mark active" = "Marcar como activa";
 "Mark settled" = "Marcar como finalizada";
 "Maximum" = "Máximo";
@@ -403,6 +403,7 @@
 "Reopen" = "Volver a abrir";
 "Reopen project" = "Volver a abrir proyecto";
 "Reopen project?" = "¿Volver a abrir el proyecto?";
+"Reopen the app. If this continues, install the latest build." = "Vuelve a abrir la app. Si el problema continúa, instala la última versión.";
 "Reopen the task if it changed. Full output is limited to 32 MiB." = "Si la tarea cambió, vuelve a abrirla. La salida completa está limitada a 32 MiB.";
 "Reorder pins" = "Reordenar tareas fijadas";
 "Reorder projects" = "Reordenar proyectos";
@@ -453,6 +454,7 @@
 "Sign in" = "Iniciar sesión";
 "Sign in again to continue." = "Vuelve a iniciar sesión para continuar.";
 "Sign in to Maple Work" = "Inicia sesión en Maple Work";
+"Sign in to Maple Work Dev on your computer with the same Dev account. In Settings, open Remote computers and turn on remote access." = "Inicia sesión en Maple Work Dev en tu computadora con la misma cuenta de desarrollo. En Ajustes, abre Computadoras remotas y activa el acceso remoto.";
 "Sign in to Maple Work with the same account on your Mac. In Settings, open Remote computers and turn on remote access." = "Inicia sesión en Maple Work con la misma cuenta en tu Mac. En Configuración, abre Computadoras remotas y activa el acceso remoto.";
 "Sign out" = "Cerrar sesión";
 "Sign out all other devices and managed hosts?" = "¿Cerrar la sesión en los demás dispositivos y equipos administrados?";
@@ -527,6 +529,7 @@
 "This action is too long for Maple to check." = "Esta acción es demasiado larga para que Maple la revise.";
 "This adds %@ back to Projects and makes it the default folder for new tasks on %@. Its trust setting stays the same." = "Se agregará %@ de nuevo a Proyectos y será la carpeta predeterminada para las tareas nuevas en %@. Se conservará el ajuste de confianza.";
 "This agent can act on the computer without asking, including making changes outside this project." = "Este agente puede actuar en la computadora sin pedir permiso, incluso hacer cambios fuera de este proyecto.";
+"This build is misconfigured. Install the latest build and try again." = "La configuración de esta versión es incorrecta. Instala la última versión y vuelve a intentarlo.";
 "This changes files in the project." = "Esto cambia archivos del proyecto.";
 "This changes something outside the project." = "Esto cambia algo fuera del proyecto.";
 "This command isn’t available here. Check Commands or open the task on desktop." = "Este comando no está disponible aquí. Revisa Comandos o abre la tarea en la app de escritorio.";

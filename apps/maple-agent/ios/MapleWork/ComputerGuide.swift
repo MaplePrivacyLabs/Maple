@@ -5,7 +5,9 @@ import SwiftUI
 struct ComputerGuide: View {
   static var instructions: some View {
     Text(
-      "Sign in to Maple Work with the same account on your Mac. In Settings, open Remote computers and turn on remote access."
+      WorkBuild.packagedDev
+        ? "Sign in to Maple Work Dev on your computer with the same Dev account. In Settings, open Remote computers and turn on remote access."
+        : "Sign in to Maple Work with the same account on your Mac. In Settings, open Remote computers and turn on remote access."
     )
     .font(.subheadline).lineSpacing(3).foregroundStyle(Color.quietInk)
     .fixedSize(horizontal: false, vertical: true)

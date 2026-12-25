@@ -132,6 +132,15 @@ fn a_mislinked_client_cannot_start_the_other_deployment() {
     assert!(Deployment::DevRelay.profile("local").is_none());
     assert!(Deployment::Local.profile("dev-relay").is_none());
     assert!(Deployment::Local.profile("prod").is_none());
+    for lane in ["", "local", "dev-relay", "benchmark", "prod"] {
+        assert!(Deployment::Dev.profile(lane).is_none());
+    }
+    assert!(Deployment::DevRelay.profile("dev").is_none());
+    assert!(Deployment::Local.profile("dev").is_none());
+    let dev = Deployment::Dev.profile("dev").unwrap();
+    assert_eq!(dev.route.channel(), "dev");
+    assert_eq!(dev.route.deployment(), "dev");
+    assert!(dev.is_dev_relay());
     assert!(
         Deployment::DevRelay
             .profile("dev-relay")

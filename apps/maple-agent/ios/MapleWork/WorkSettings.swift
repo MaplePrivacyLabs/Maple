@@ -101,7 +101,9 @@ struct WorkSettings: View {
           Button("Sign out", role: .destructive) { signOut = true }
             .disabled(state.busy).accessibilityIdentifier("sign-out")
         } footer: {
-          Text(state.devRelay ? "Dev relay" : "Local server")
+          Text(
+            WorkBuild.packagedDev
+              ? "Maple Work Dev" : (state.devRelay ? "Dev relay" : "Local server"))
         }
       }
       .workList().navigationTitle("Settings")

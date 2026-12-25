@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>MapleWorkLane</key>
+    <string>$(WORK_LANE)</string>
+    <key>MapleWorkSource</key>
+    <string>$(WORK_SOURCE_SHA)</string>
     <key>UIAppFonts</key>
     <array>
         <string>Array-Regular.otf</string>

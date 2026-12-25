@@ -478,7 +478,7 @@ impl Controller {
             account: &self.account,
             project: &self.project,
             deployment: self.route.deployment(),
-            channel: "unpackaged",
+            channel: self.route.channel(),
         }
     }
 
@@ -518,7 +518,7 @@ impl Controller {
         })?;
         if lease.endpoint != key.public().to_string()
             || lease.accepting_connections
-            || lease.channel != "unpackaged"
+            || lease.channel != self.route.channel()
             || lease.window.is_some()
             || lease.expires_at <= now()?
         {
@@ -562,7 +562,7 @@ impl Controller {
             account: &self.account,
             project: &self.project,
             deployment: self.route.deployment(),
-            channel: "unpackaged",
+            channel: self.route.channel(),
         };
         if let Some(code) = code {
             if self.saved.peers().contains_key(&host) {
@@ -700,7 +700,7 @@ fn now() -> Result<i64, Issue> {
 async fn bind_controller(key: SecretKey, route: Route) -> Result<Endpoint, Issue> {
     let endpoint = match route {
         Route::Loopback(_) => network::bind_controller(key, RelayMode::Disabled, false, true).await,
-        Route::DevRelay => {
+        Route::DevRelay | Route::Dev => {
             let relay: iroh::RelayUrl = DEV_RELAY.parse().map_err(|_| Issue::Configuration)?;
             let mode = RelayMode::Custom(iroh::RelayMap::from_iter([relay]));
             network::bind_controller(key, mode, true, false).await
@@ -715,21 +715,21 @@ fn destination(device: &RemoteDevice, route: Route) -> Result<(String, EndpointA
     if device.endpoint != id.to_string()
         || device.addresses.relays.len() > 1
         || device.addresses.direct.len() > 16
-        || device.channel != "unpackaged"
+        || device.channel != route.channel()
         || !device.accepting_connections
         || device.expires_at <= now()?
     {
         return Err(Issue::InvalidListing);
     }
     let mut addr = EndpointAddr::new(id);
-    if route == Route::DevRelay {
+    if route.uses_dev_relay() {
         let [relay] = device.addresses.relays.as_slice() else {
             return Err(Problem::Offline.into());
         };
         if !route.allowed_relay(relay) {
             return Err(Issue::InvalidListing);
         }
-        // Ignore every IP hint in this qualification and construct the
+        // Ignore every IP hint on the phone and construct the
         // relay from the pinned fleet rather than parsing arbitrary URLs.
         let relay: iroh::RelayUrl = DEV_RELAY.parse().map_err(|_| Issue::Configuration)?;
         return Ok((device.endpoint.clone(), addr.with_relay_url(relay)));

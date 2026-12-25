@@ -1,4 +1,4 @@
-//! The Local profile's atomic token pair is independent of each account's
+//! The selected profile's atomic token pair is independent of each account's
 //! device authority. Sign-out deletes only the token pair.
 use std::sync::{Arc, Mutex};
 
@@ -13,7 +13,7 @@ pub(super) mod controller;
 pub(crate) mod library;
 pub(crate) mod updates;
 
-#[cfg(all(target_os = "ios", target_env = "sim"))]
+#[cfg(target_os = "ios")]
 mod keychain;
 
 type Secret = Zeroizing<Vec<u8>>;
@@ -49,7 +49,7 @@ impl Storage {
     pub(super) fn profile(&self) -> Profile {
         self.profile
     }
-    #[cfg(all(target_os = "ios", target_env = "sim"))]
+    #[cfg(target_os = "ios")]
     pub fn open(profile: Profile) -> Result<Self, Issue> {
         Ok(Self {
             profile,
@@ -58,7 +58,7 @@ impl Storage {
         })
     }
 
-    #[cfg(not(all(target_os = "ios", target_env = "sim")))]
+    #[cfg(not(target_os = "ios"))]
     pub fn open(_: Profile) -> Result<Self, Issue> {
         Err(Issue::Configuration)
     }
@@ -74,7 +74,7 @@ impl Storage {
             installation: self.installation,
             origin: self.profile.origin(),
             project: self.profile.project,
-            channel: "unpackaged".to_owned(),
+            channel: self.profile.route.channel().to_owned(),
             user,
             access,
             refresh,
@@ -91,7 +91,7 @@ impl Storage {
         if saved.version != 1
             || saved.origin != self.profile.origin()
             || saved.project != self.profile.project
-            || saved.channel != "unpackaged"
+            || saved.channel != self.profile.route.channel()
             || saved.user.is_nil()
             || saved.access.is_empty()
             || saved.refresh.is_empty()
@@ -280,6 +280,17 @@ mod tests {
         store.installation = Uuid::from_u128(4);
         assert!(store.load().unwrap().is_none());
         assert!(item.read().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_packaged_session_cannot_be_restored_by_an_unpackaged_dev_client() {
+        let (mut store, item) = slot();
+        store.profile = Profile::hosted_dev(crate::Route::Dev).unwrap();
+        item.add(&store.encode(Uuid::from_u128(3), pair("dev")).unwrap())
+            .unwrap();
+        assert_eq!(store.read().unwrap().unwrap().channel, "dev");
+        store.profile = Profile::hosted_dev(crate::Route::DevRelay).unwrap();
+        assert!(matches!(store.read(), Err(Issue::Identity)));
     }
 
     #[test]

@@ -11,7 +11,7 @@ fi
 
 udid="$1"
 mode="$2"
-unset WORK_SIMULATOR_BILLING WORK_SIMULATOR_API WORK_SIMULATOR_PROJECT WORK_SIMULATOR_PROFILE
+unset WORK_SIMULATOR_BILLING WORK_SIMULATOR_API WORK_SIMULATOR_PROJECT WORK_MOBILE_PROFILE
 case "$mode" in
     --local|--local-test)
         if [[ ! "${MAPLE_API_URL:-}" =~ ^http://127\.0\.0\.1:[1-9][0-9]{0,4}$ ||
@@ -35,6 +35,10 @@ case "$mode" in
         lane=local
         name="Work Local"
         ;;
+    --dev)
+        lane=dev-simulator
+        name="Maple Work Dev"
+        ;;
     --dev-relay)
         lane=dev-relay
         name="Work Dev Relay"
@@ -43,14 +47,20 @@ case "$mode" in
         lane=benchmark
         name="Work Benchmark"
         ;;
-    *) echo "Use --local, --local-test, --benchmark or --dev-relay." >&2; exit 1 ;;
+    *) echo "Use --local, --local-test, --benchmark, --dev or --dev-relay." >&2; exit 1 ;;
 esac
 : "${MAPLE_IOS_DNS:?Use the ios-simulator shell}"
-target=aarch64-apple-ios-sim
 out="$PWD/target/ios"
 derived="$out/$lane/build"
-app="$derived/Build/Products/Debug-iphonesimulator/MapleWork.app"
+scheme=MapleWork
+configuration=Debug
 bundle="cloud.opensecret.maple.agent.native-$lane-simulator"
+if [[ "$mode" == --dev ]]; then
+    scheme=MapleWorkDev
+    configuration=Release
+    bundle=cloud.opensecret.maple.agent.dev
+fi
+app="$derived/Build/Products/$configuration-iphonesimulator/MapleWork.app"
 if [[ "$mode" == --benchmark ]]; then
     # Only the test creates a capture. It never reads a host or an account.
     mkdir -p "$out/$lane"
@@ -60,22 +70,16 @@ if [[ "$mode" == --benchmark ]]; then
         -p maple-work-mobile --lib profile_native_transcript -- --ignored --nocapture
     test -s "$scratch/input.bin"
 fi
-export WORK_SIMULATOR_PROFILE="$lane" IPHONEOS_DEPLOYMENT_TARGET=18.0
-export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_LINKER="$(xcrun --sdk iphonesimulator --find clang)"
-
-mkdir -p "$out/$lane"
-cargo --config "paths=['$MAPLE_IOS_DNS']" rustc --locked -p maple-work-mobile \
-    --lib --crate-type staticlib --target "$target"
-lib="$out/$lane/libmaple_work_mobile.a"
-cp "target/$target/debug/libmaple_work_mobile.a" "$lib"
-cargo run --locked -p maple-work-mobile --example mobile-bindings -- "$lib" "$out/bindings"
+./scripts/ios-library.sh "$lane"
 
 unset SDKROOT CC CXX LD LDPLUSPLUS CFLAGS CXXFLAGS CPPFLAGS LDFLAGS NIX_LDFLAGS NIX_CFLAGS_COMPILE
 unset MACOSX_DEPLOYMENT_TARGET AR RANLIB STRIP
 xcrun simctl bootstatus "$udid" -b
-build=(xcrun xcodebuild -project ios/MapleWork.xcodeproj -scheme MapleWork
-    -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$derived"
-    "WORK_LANE=$lane" "WORK_DISPLAY_NAME=$name")
+build=(xcrun xcodebuild -project ios/MapleWork.xcodeproj -scheme "$scheme" -configuration "$configuration"
+    -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$derived")
+if [[ "$mode" != --dev ]]; then
+    build+=("WORK_LANE=$lane" "WORK_DISPLAY_NAME=$name")
+fi
 if [[ "$mode" == --local-test ]]; then
     "${build[@]}" test -parallel-testing-enabled NO
     objects="$derived/Build/Intermediates.noindex/MapleWork.build/Debug-iphonesimulator/MapleWork.build/Objects-normal/arm64"

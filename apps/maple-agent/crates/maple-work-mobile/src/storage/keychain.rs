@@ -1,4 +1,4 @@
-//! Simulator-only Security.framework adapter. Called on the account thread.
+//! iOS Security.framework adapter. Called on the account thread.
 use std::{
     fs,
     path::PathBuf,
@@ -56,29 +56,30 @@ pub(super) fn installation() -> Result<Uuid, Issue> {
 }
 
 pub(super) struct Keychain {
-    service: &'static str,
+    service: String,
     account: String,
 }
 
 impl Keychain {
+    fn service(profile: Profile, purpose: &str) -> String {
+        let group = match profile.route {
+            crate::Route::Loopback(_) => "local-simulator",
+            crate::Route::DevRelay => "dev-relay-simulator",
+            crate::Route::Dev => "dev",
+        };
+        format!("cloud.opensecret.maple.agent.{group}.{purpose}.v1")
+    }
+
     pub(super) fn new(profile: Profile) -> Self {
         Self {
-            service: if profile.is_dev_relay() {
-                "cloud.opensecret.maple.agent.dev-relay-simulator.session.v1"
-            } else {
-                "cloud.opensecret.maple.agent.local-simulator.session.v1"
-            },
+            service: Self::service(profile, "session"),
             account: profile.keychain_scope(),
         }
     }
 
     pub(super) fn controller(profile: Profile, installation: Uuid, user: Uuid) -> Self {
         Self {
-            service: if profile.is_dev_relay() {
-                "cloud.opensecret.maple.agent.dev-relay-simulator.controller.v1"
-            } else {
-                "cloud.opensecret.maple.agent.local-simulator.controller.v1"
-            },
+            service: Self::service(profile, "controller"),
             account: format!("{}/{installation}/{user}", profile.keychain_scope()),
         }
     }
@@ -87,11 +88,7 @@ impl Keychain {
         use sha2::{Digest, Sha256};
         let host = Sha256::digest(host.as_bytes());
         Self {
-            service: if profile.is_dev_relay() {
-                "cloud.opensecret.maple.agent.dev-relay-simulator.updates.v1"
-            } else {
-                "cloud.opensecret.maple.agent.local-simulator.updates.v1"
-            },
+            service: Self::service(profile, "updates"),
             account: format!(
                 "{}/{installation}/{user}/{host:x}",
                 profile.keychain_scope()
@@ -101,17 +98,13 @@ impl Keychain {
 
     pub(super) fn library(profile: Profile, installation: Uuid, user: Uuid) -> Self {
         Self {
-            service: if profile.is_dev_relay() {
-                "cloud.opensecret.maple.agent.dev-relay-simulator.library.v1"
-            } else {
-                "cloud.opensecret.maple.agent.local-simulator.library.v1"
-            },
+            service: Self::service(profile, "library"),
             account: format!("{}/{installation}/{user}", profile.keychain_scope()),
         }
     }
 
     fn query(&self, extra: &[(&CFString, &CFType)]) -> CFRetained<CFDictionary<CFString, CFType>> {
-        let service = CFString::from_str(self.service);
+        let service = CFString::from_str(&self.service);
         let profile = CFString::from_str(&self.account);
         // SAFETY: Security exports immutable CFString constants. The dictionary
         // retains the keys and values before the local references are dropped.

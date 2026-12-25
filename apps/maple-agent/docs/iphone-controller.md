@@ -1,6 +1,7 @@
 # iPhone remote control
 
-[Run Work Local on an Apple Silicon simulator](../README.md#control-a-mac-from-work-local-on-the-iphone-simulator).
+Choose [Maple Work Dev on iPhone](../README.md#control-a-mac-from-maple-work-dev-on-iphone)
+or [Work Local on a simulator](../README.md#control-a-mac-from-work-local-on-the-iphone-simulator).
 The SwiftUI app uses the same device directory, pairing protocol and
 remote task authority as desktop. The host owns the files, agent, tool
 processes, task history and queue. Leaving the conversation or quitting
@@ -8,9 +9,10 @@ the phone app does not stop a run.
 
 ## Pair and switch computers
 
-1. Sign in on both devices with the same verified, eligible test account,
-   project, API origin and unpackaged build channel. Unlock the Mac’s
-   profile locally if necessary. On that Mac, enable remote access.
+1. Sign in on both devices with the same verified, eligible account,
+   project, API origin and build channel. For a TestFlight phone use the
+   installed **Maple Work Dev** desktop app. Unlock its profile locally
+   if necessary. Enable access under **Settings → Remote computers**.
 2. On the iPhone tap **Find computers**. Match the endpoint suffix, including
    when two computers have the same name. Generate a fresh code on that Mac,
    choose **Pair** and enter it in the secure field. Each window allows one
@@ -412,6 +414,6 @@ checks host state again. If access was revoked, forget the pairing and
 open a new window on the computer. An older host without guarded task
 settings cannot accept a send through this client.
 
-This is a development simulator target. It does not run a local agent or
-deliver background push notifications. MCP setup, system permissions and
+The phone does not run a local agent or deliver background push
+notifications. MCP setup, system permissions and
 some desktop-only commands still require the Mac.

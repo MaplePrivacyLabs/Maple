@@ -19,11 +19,25 @@ fn pair(store: &mut ControllerStore, host: &str) {
 }
 
 #[test]
-#[cfg(not(all(target_os = "ios", target_env = "sim")))]
+#[cfg(not(target_os = "ios"))]
 fn no_host_platform_fallback() {
     assert!(matches!(
         slot().0.controller(USER),
         Err(Issue::Configuration)
+    ));
+}
+
+#[test]
+fn a_dev_grant_is_scoped_to_the_packaged_channel() {
+    let (mut storage, _) = slot();
+    storage.profile = crate::Profile::hosted_dev(crate::Route::Dev).unwrap();
+    let item = Arc::new(FakeItem::default());
+    pair(&mut open(&storage, &item), HOST);
+    assert_eq!(open(&storage, &item).peers()[HOST].host_grant, Some(GRANT));
+    storage.profile = crate::Profile::hosted_dev(crate::Route::DevRelay).unwrap();
+    assert!(matches!(
+        ControllerStore::open(&storage, USER, item),
+        Err(Issue::Identity)
     ));
 }
 

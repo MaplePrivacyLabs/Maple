@@ -60,8 +60,16 @@ pub struct Profile {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Route {
     Loopback(NonZeroU16),
+    // A simulator paired to a source build and a packaged phone use the
+    // same Dev services but have different registration and grant scopes.
     DevRelay,
+    Dev,
 }
+#[used]
+#[cfg_attr(target_os = "ios", unsafe(link_section = "__TEXT,__maple_info"))]
+static MOBILE_BUILD: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/work-mobile.json")).len()] =
+    *include_bytes!(concat!(env!("OUT_DIR"), "/work-mobile.json"));
+
 const DEV_API: &str = "https://enclave.secretgpt.ai";
 const DEV_RELAY: &str = "https://relay-dev.maple.ai/";
 
@@ -69,52 +77,66 @@ impl Route {
     fn deployment(self) -> &'static str {
         match self {
             Self::Loopback(_) => "local",
-            Self::DevRelay => "dev",
+            Self::DevRelay | Self::Dev => "dev",
         }
     }
 
+    fn channel(self) -> &'static str {
+        match self {
+            Self::Loopback(_) | Self::DevRelay => "unpackaged",
+            Self::Dev => "dev",
+        }
+    }
+
+    fn uses_dev_relay(self) -> bool {
+        matches!(self, Self::DevRelay | Self::Dev)
+    }
+
     fn allowed_relay(self, s: &str) -> bool {
-        self == Self::DevRelay && (s == DEV_RELAY || s == "https://relay-dev.maple.ai./")
+        self.uses_dev_relay() && (s == DEV_RELAY || s == "https://relay-dev.maple.ai./")
     }
 }
 
 impl Profile {
-    /// An explicit qualification on the Dev relay, without direct-IP fallback.
-    /// Read the same project as desktop and fail closed on a changed API.
-    pub fn dev_relay() -> Result<Self, Issue> {
-        #[derive(serde::Deserialize)]
-        struct Profiles {
-            dev: Dev,
+    /// Use the desktop project's fixed Dev configuration, without IP fallback.
+    fn hosted_dev(route: Route) -> Result<Self, Issue> {
+        if !route.uses_dev_relay() {
+            return Err(Issue::Configuration);
         }
         #[derive(serde::Deserialize)]
         struct Dev {
+            bundle_id: String,
+            relay: String,
             api_url: String,
             client_id: Uuid,
             pcr_environment: String,
         }
-        let profiles: Profiles =
-            serde_json::from_str(include_str!("../../../release-profiles.json"))
-                .map_err(|_| Issue::Configuration)?;
-        let dev = profiles.dev;
-        if dev.api_url != DEV_API || dev.pcr_environment != "development" || dev.client_id.is_nil()
+        let dev: Dev = serde_json::from_slice(&MOBILE_BUILD).map_err(|_| Issue::Configuration)?;
+        if dev.bundle_id != "cloud.opensecret.maple.agent.dev"
+            || dev.relay != DEV_RELAY
+            || dev.api_url != DEV_API
+            || dev.pcr_environment != "development"
+            || dev.client_id.is_nil()
         {
             return Err(Issue::Configuration);
         }
         Ok(Self {
-            route: Route::DevRelay,
+            route,
             project: dev.client_id,
         })
     }
 
     pub fn is_dev_relay(self) -> bool {
-        self.route == Route::DevRelay
+        self.route.uses_dev_relay()
     }
 
-    #[cfg(all(target_os = "ios", target_env = "sim"))]
+    #[cfg(target_os = "ios")]
     fn keychain_scope(self) -> String {
         match self.route {
             Route::Loopback(port) => format!("local/unpackaged/{}/{port}", self.project),
-            Route::DevRelay => format!("dev/unpackaged/{}", self.project),
+            Route::DevRelay | Route::Dev => {
+                format!("dev/{}/{}", self.route.channel(), self.project)
+            }
         }
     }
 
@@ -139,7 +161,7 @@ impl Profile {
     pub fn origin(self) -> String {
         match self.route {
             Route::Loopback(port) => format!("http://127.0.0.1:{port}"),
-            Route::DevRelay => DEV_API.into(),
+            Route::DevRelay | Route::Dev => DEV_API.into(),
         }
     }
 

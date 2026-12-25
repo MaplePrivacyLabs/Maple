@@ -64,7 +64,10 @@ struct SignIn: View {
             .buttonStyle(PrimaryAction()).accessibilityIdentifier("sign-in")
           }
           Label(
-            state.devRelay ? "Dev relay · Test account only" : "Local server · Test account only",
+            WorkBuild.packagedDev
+              ? "Maple Work Dev · Dev accounts only"
+              : (state.devRelay
+                ? "Dev relay · Test account only" : "Local server · Test account only"),
             systemImage: state.devRelay ? "network" : "desktopcomputer"
           )
           .font(.footnote).foregroundStyle(Color.quietInk)

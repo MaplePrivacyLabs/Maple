@@ -7,8 +7,8 @@ and its executable is `maple-agent`.
 The same binary also runs as an Agent Client Protocol (ACP) agent and as an
 OpenAI-compatible proxy. See "Command line" below.
 
-The [iPhone simulator app](docs/iphone-controller.md) uses SwiftUI to control
-paired Work hosts. It shares the Rust remote controller with the desktop app.
+The [iPhone app](docs/iphone-controller.md) uses SwiftUI to control paired
+Work hosts. It shares the Rust remote controller with the desktop app.
 
 ## Layout
 
@@ -45,7 +45,7 @@ crates/maple-work-voice/
                       Shared audio formats, spoken text and playback options.
 crates/maple-work-mobile/
                       Mobile account, foreground session, state and actions.
-ios/                  SwiftUI views and the iPhone Simulator project.
+ios/                  SwiftUI views and the iPhone Xcode project.
 docs/                 Architecture, UI, testing and release guides.
 scripts/              Build, packaging and verification tools.
 ```
@@ -507,6 +507,20 @@ This preserves isolation when Finder or a GUI driver launches the bundle without
 the shell environment. Update checks are disabled and inherited proxy keys are
 cleared. No other environment values or credentials are copied into the bundle.
 
+### Control a Mac from Maple Work Dev on iPhone
+
+Use **Maple Work Dev** on both devices. Sign in with the same Dev account
+using email and password, then [pair the computer](docs/iphone-controller.md#pair-and-switch-computers).
+The phone uses the packaged Dev channel. It can connect to the installed
+Dev desktop app over the Dev relay. The computer runs the agent.
+
+To rehearse this setup on an Apple Silicon Mac with Xcode, choose a dedicated
+iPhone simulator running iOS 18 or later and run this from `apps/maple-agent`.
+
+```sh
+nix develop --no-update-lock-file .#ios -c just ios-dev "$udid"
+```
+
 ### Control a Mac from Work Local on the iPhone Simulator
 
 On an Apple Silicon Mac with full Xcode and an iPhone simulator (iOS 18
@@ -589,7 +603,7 @@ first and reports if the server could not confirm revocation. Sign out before
 uninstalling to revoke the server session. No desktop profile or
 simulator password is copied into the bundle.
 
-### Pair over the hosted Dev relay
+### Pair unpackaged builds over the hosted Dev relay
 
 For a separate test using the hosted Dev account service and relay, see
 [the Dev relay setup](docs/iphone-controller.md#hosted-dev-relay). The

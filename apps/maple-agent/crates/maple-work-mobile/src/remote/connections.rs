@@ -199,7 +199,7 @@ impl Target {
             account: &self.account,
             project: &self.project,
             deployment: self.route.deployment(),
-            channel: "unpackaged",
+            channel: self.route.channel(),
         };
         let (client, feed) = Client::connect(scope, &self.endpoint, self.destination).await?;
         let client = Arc::new(client);

@@ -70,8 +70,6 @@
 "Check the details and try again." = "입력한 내용을 확인하고 다시 시도하세요.";
 "Check the eight characters in the pairing code." = "페어링 코드 8자리를 확인하세요.";
 "Check the original delivery before sending another message." = "메시지를 더 보내기 전에 이전 메시지의 전달 여부를 확인하세요.";
-"Check the simulator build settings and reopen the app." = "시뮬레이터 빌드 설정을 확인한 후 앱을 다시 여세요.";
-"Check the simulator build settings and try again." = "시뮬레이터 빌드 설정을 확인하고 다시 시도하세요.";
 "Check the updater on this computer." = "이 컴퓨터에서 업데이트 프로그램을 확인하세요.";
 "Check your current password." = "현재 비밀번호를 확인하세요.";
 "Check your email and password and try again." = "이메일과 비밀번호를 확인하고 다시 시도하세요.";
@@ -261,6 +259,8 @@
 "Maple subagents" = "Maple 서브에이전트";
 "Maple Work" = "Maple Work";
 "Maple Work couldn’t start" = "Maple Work를 시작할 수 없음";
+"Maple Work Dev" = "Maple Work Dev";
+"Maple Work Dev · Dev accounts only" = "Maple Work Dev · 개발 계정 전용";
 "Mark active" = "활성으로 표시";
 "Mark settled" = "마무리로 표시";
 "Maximum" = "최대";
@@ -403,6 +403,7 @@
 "Reopen" = "다시 열기";
 "Reopen project" = "프로젝트 다시 열기";
 "Reopen project?" = "프로젝트를 다시 열까요?";
+"Reopen the app. If this continues, install the latest build." = "앱을 다시 여세요. 문제가 계속되면 최신 버전을 설치하세요.";
 "Reopen the task if it changed. Full output is limited to 32 MiB." = "작업이 변경됐으면 다시 여세요. 전체 출력은 32MiB로 제한돼요.";
 "Reorder pins" = "고정된 작업 순서 변경";
 "Reorder projects" = "프로젝트 순서 변경";
@@ -453,6 +454,7 @@
 "Sign in" = "로그인";
 "Sign in again to continue." = "계속하려면 다시 로그인하세요.";
 "Sign in to Maple Work" = "Maple Work 로그인";
+"Sign in to Maple Work Dev on your computer with the same Dev account. In Settings, open Remote computers and turn on remote access." = "컴퓨터에서 동일한 개발 계정으로 Maple Work Dev에 로그인하세요. 설정에서 원격 컴퓨터를 열고 원격 접근을 켜세요.";
 "Sign in to Maple Work with the same account on your Mac. In Settings, open Remote computers and turn on remote access." = "Mac에서 같은 계정으로 Maple Work에 로그인하세요. 설정에서 원격 컴퓨터를 열고 원격 접근을 켜세요.";
 "Sign out" = "로그아웃";
 "Sign out all other devices and managed hosts?" = "다른 모든 기기와 관리형 호스트에서 로그아웃할까요?";
@@ -527,6 +529,7 @@
 "This action is too long for Maple to check." = "이 동작은 너무 길어 Maple이 검사할 수 없어요.";
 "This adds %@ back to Projects and makes it the default folder for new tasks on %@. Its trust setting stays the same." = "%@ 폴더를 프로젝트에 다시 추가하고 %@ 컴퓨터의 새 작업에 사용할 기본 폴더로 지정해요. 신뢰 설정은 그대로 유지돼요.";
 "This agent can act on the computer without asking, including making changes outside this project." = "이 에이전트는 허락을 구하지 않고 컴퓨터에서 작업할 수 있어요. 이 프로젝트 외부의 항목도 변경할 수 있어요.";
+"This build is misconfigured. Install the latest build and try again." = "이 버전의 설정이 올바르지 않습니다. 최신 버전을 설치하고 다시 시도하세요.";
 "This changes files in the project." = "프로젝트의 파일을 변경해요.";
 "This changes something outside the project." = "프로젝트 밖의 항목을 변경해요.";
 "This command isn’t available here. Check Commands or open the task on desktop." = "여기서는 이 명령을 사용할 수 없어요. 명령 목록을 확인하거나 데스크톱 앱에서 작업을 여세요.";

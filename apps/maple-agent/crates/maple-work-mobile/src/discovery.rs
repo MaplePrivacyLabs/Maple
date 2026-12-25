@@ -55,11 +55,11 @@ impl Computer {
 }
 
 fn candidate(d: &RemoteDevice, now: i64, route: Route) -> bool {
-    d.channel == "unpackaged"
+    d.channel == route.channel()
         && d.accepting_connections
         && d.expires_at > now
         && match route {
-            Route::DevRelay => {
+            Route::DevRelay | Route::Dev => {
                 matches!(d.addresses.relays.as_slice(),[relay] if route.allowed_relay(relay))
             }
             Route::Loopback(_) => {
@@ -222,6 +222,28 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].name, "Mac");
         assert!(list[0].remaining().is_zero());
+    }
+
+    #[test]
+    fn packaged_phones_only_show_packaged_dev_macs_on_the_dev_relay() {
+        let mut device = mac();
+        device.addresses.relays = vec![crate::DEV_RELAY.into()];
+        for channel in ["unpackaged", "dev", "prod"] {
+            device.channel = channel.into();
+            assert_eq!(candidate(&device, 100, Route::Dev), channel == "dev");
+            assert_eq!(
+                candidate(&device, 100, Route::DevRelay),
+                channel == "unpackaged"
+            );
+        }
+        device.channel = "dev".into();
+        device.addresses.relays.clear();
+        assert!(!candidate(&device, 100, Route::Dev));
+        device
+            .addresses
+            .relays
+            .push("https://relay-use1.maple.ai/".into());
+        assert!(!candidate(&device, 100, Route::Dev));
     }
 
     #[test]

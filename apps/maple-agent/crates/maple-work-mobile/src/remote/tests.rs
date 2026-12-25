@@ -316,7 +316,7 @@ fn local_discovery_metadata_cannot_redirect_an_authenticated_connection() {
 
 #[test]
 fn dev_relay_is_pinned_and_never_dials_ip_hints() {
-    let profile = Profile::dev_relay().unwrap();
+    let profile = Profile::hosted_dev(Route::DevRelay).unwrap();
     assert_eq!(profile.origin(), crate::DEV_API);
     assert_eq!(profile.route.deployment(), "dev");
     let mut d = RemoteDevice {
@@ -345,6 +345,18 @@ fn dev_relay_is_pinned_and_never_dials_ip_hints() {
     let (_, addr) = destination(&d, profile.route).unwrap();
     assert!(addr.ip_addrs().next().is_none());
     assert_eq!(addr.relay_urls().count(), 1);
+
+    let packaged = Profile::hosted_dev(Route::Dev).unwrap();
+    assert_eq!(packaged.project, profile.project);
+    assert_eq!(packaged.origin(), profile.origin());
+    assert!(destination(&d, packaged.route).is_err());
+    d.channel = "dev".into();
+    assert!(destination(&d, profile.route).is_err());
+    let (_, addr) = destination(&d, packaged.route).unwrap();
+    assert!(addr.ip_addrs().next().is_none());
+    assert_eq!(addr.relay_urls().count(), 1);
+    d.channel = "prod".into();
+    assert!(destination(&d, packaged.route).is_err());
 }
 
 #[test]
