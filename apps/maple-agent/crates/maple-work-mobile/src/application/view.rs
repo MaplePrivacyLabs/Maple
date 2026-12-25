@@ -239,6 +239,7 @@ pub struct WorkState {
 
 #[derive(Clone, uniffi::Record)]
 pub struct User {
+    pub services: Option<std::sync::Arc<crate::services::AccountServices>>,
     pub email: Option<String>,
     pub verified: bool,
 }
@@ -247,6 +248,7 @@ impl From<&AccountInfo> for User {
     fn from(info: &AccountInfo) -> Self {
         Self {
             email: info.email.clone(),
+            services: info.services.clone(),
             verified: info.verified,
         }
     }

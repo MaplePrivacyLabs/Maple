@@ -6,6 +6,7 @@ uniffi::setup_scaffolding!();
 pub mod application;
 mod discovery;
 pub mod remote;
+mod services;
 pub use maple_work_remote::{client::Change, tasks};
 pub type Feed = mpsc::Receiver<Change>;
 mod storage;
@@ -169,6 +170,7 @@ impl Credentials {
 #[derive(Clone)]
 pub struct AccountInfo {
     id: Uuid,
+    services: Option<Arc<services::AccountServices>>,
     pub email: Option<String>,
     pub verified: bool,
 }
@@ -210,6 +212,7 @@ impl Account {
                 // Close the subscription and old rotation writer. A resume
                 // must recheck the Keychain and the verified account.
                 if let Some(mut session) = worker.session.take() {
+                    session.worker.stop().await;
                     session.close_focus().await;
                     session.rotation.close();
                     let _ = session.client.clear_on_tokens_updated();
@@ -359,6 +362,7 @@ impl Worker {
             return Reply::Blocked(Issue::ClearFailed);
         };
         let client = if let Some(mut current) = self.session.take() {
+            current.worker.stop().await;
             current.close_focus().await;
             drop(current.remote);
             current.rotation.close();
@@ -366,7 +370,9 @@ impl Worker {
             Ok(Some(current.client))
         } else {
             // An offline restore may still have an account to sign out.
-            storage.load().map(|saved| saved.map(|(_, client)| client))
+            storage
+                .load()
+                .map(|saved| saved.map(|(_, client)| Arc::new(client)))
         };
         let deleted = storage.forget();
         let warning = match client {
@@ -387,7 +393,8 @@ impl Worker {
 struct Session {
     id: Uuid,
     remote: Option<remote::Controller>,
-    client: OpenSecretClient,
+    client: Arc<OpenSecretClient>,
+    worker: services::Worker,
     info: AccountInfo,
     retry_after: Option<Instant>,
     rotation: Arc<Rotation>,
@@ -442,14 +449,7 @@ async fn sign_in(
         Ok((info, rotation))
     };
     let (info, rotation) = finish_login(reply, validate, revoke(&client)).await?;
-    Ok(Session {
-        id,
-        remote: None,
-        client,
-        info,
-        retry_after: None,
-        rotation,
-    })
+    Ok(Session::verified(client, info, rotation))
 }
 
 async fn finish_login<T>(
@@ -478,14 +478,7 @@ async fn restore(client: OpenSecretClient, id: Uuid, storage: &Storage) -> Resul
         revoke(&client).await;
         return Err(issue);
     }
-    Ok(Session {
-        id,
-        remote: None,
-        client,
-        info: info?,
-        retry_after: None,
-        rotation,
-    })
+    Ok(Session::verified(client, info?, rotation))
 }
 
 async fn verify(client: &OpenSecretClient, expected: Uuid) -> Result<AccountInfo, Issue> {
@@ -502,6 +495,7 @@ async fn verify(client: &OpenSecretClient, expected: Uuid) -> Result<AccountInfo
     verify_account(expected, user.id)?;
     Ok(AccountInfo {
         id: expected,
+        services: None,
         email: user.email,
         verified: user.email_verified,
     })

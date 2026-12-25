@@ -100,6 +100,12 @@ private struct TranscriptLine: View {
   let busy: Bool
   @Environment(WorkStore.self) private var store
 
+  @Environment(WorkVoice.self) private var voice
+  // Reassemble only on an explicit action. Keep the original line endings.
+  private var completeText: String {
+    store.rows.lazy.filter { $0.id == row.id && $0.kind == row.kind }.map(\.text).joined()
+  }
+
   private var first: Bool { row.offset == 0 }
   private var user: Bool { row.kind == .user }
 
@@ -157,15 +163,20 @@ private struct TranscriptLine: View {
         if first { tool }
       }
       if !row.more && (row.kind == .assistant || !first && row.kind == .user) {
-        Button(row.kind == .assistant ? "Copy reply" : "Copy message", systemImage: "doc.on.doc") {
-          // Join only on explicit request. Preserve the original line
-          // endings across layout boundaries. Keep the paste local to iOS.
-          let reply = store.rows.lazy.filter { $0.id == row.id }.map(\.text).joined()
-          UIPasteboard.general.setItems(
-            [["public.utf8-plain-text": reply]], options: [.localOnly: true])
+        HStack(spacing: 18) {
+          Button(row.kind == .assistant ? "Copy reply" : "Copy message", systemImage: "doc.on.doc")
+          {
+            UIPasteboard.general.setItems(
+              [["public.utf8-plain-text": completeText]], options: [.localOnly: true])
+          }
+          .font(.footnote)
+          .accessibilityIdentifier("copy-reply")
+          if row.kind == .assistant && voice.availability?.speech == true && !row.shortened {
+            Button("Read aloud", systemImage: "speaker.wave.2") {
+              voice.speak(row.id, text: completeText)
+            }.font(.footnote).disabled(voice.dictating).accessibilityIdentifier("read-aloud")
+          }
         }
-        .font(.footnote)
-        .accessibilityIdentifier("copy-reply")
       }
       ForEach(row.files, id: \.key) { file in FileChip(file: file, row: row.id).disabled(busy) }
       if row.expandable {

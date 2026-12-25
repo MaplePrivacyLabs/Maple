@@ -256,43 +256,17 @@ pub struct AppSettings {
     /// Chat reading size in px, clamped to 13–18.
     #[serde(default = "default_chat_font_size")]
     pub chat_font_size: u8,
-    /// Text-to-speech voice id; see [`TTS_VOICES`].
+    /// Text-to-speech voice id; see [`maple_work_voice::TTS_VOICES`].
     #[serde(default = "default_tts_voice")]
     pub tts_voice: String,
-    /// Text-to-speech speed multiplier; see [`TTS_SPEEDS`].
+    /// Text-to-speech speed multiplier; see [`maple_work_voice::TTS_SPEEDS`].
     #[serde(default = "default_tts_speed")]
     pub tts_speed: f32,
 }
 
-/// Voxtral voice ids with their labels, in the order the settings menu
-/// lists them. Mirrors the Maple web app.
-pub const TTS_VOICES: [(&str, &str); 20] = [
-    ("neutral_female", "Neutral — Female"),
-    ("neutral_male", "Neutral — Male"),
-    ("casual_female", "Casual — Female"),
-    ("casual_male", "Casual — Male"),
-    ("cheerful_female", "Cheerful — Female"),
-    ("ar_male", "Arabic-accented — Male"),
-    ("de_female", "German-accented — Female"),
-    ("de_male", "German-accented — Male"),
-    ("es_female", "Spanish-accented — Female"),
-    ("es_male", "Spanish-accented — Male"),
-    ("fr_female", "French-accented — Female"),
-    ("fr_male", "French-accented — Male"),
-    ("hi_female", "Hindi-accented — Female"),
-    ("hi_male", "Hindi-accented — Male"),
-    ("it_female", "Italian-accented — Female"),
-    ("it_male", "Italian-accented — Male"),
-    ("nl_female", "Dutch-accented — Female"),
-    ("nl_male", "Dutch-accented — Male"),
-    ("pt_female", "Portuguese-accented — Female"),
-    ("pt_male", "Portuguese-accented — Male"),
-];
-
-/// Speech speeds the settings menu offers.
-pub const TTS_SPEEDS: [f32; 6] = [0.8, 1.0, 1.2, 1.5, 1.8, 2.0];
-const DEFAULT_TTS_VOICE: &str = "casual_female";
-const DEFAULT_TTS_SPEED: f32 = 1.0;
+use maple_work_voice::{DEFAULT_TTS_SPEED, DEFAULT_TTS_VOICE};
+#[cfg(feature = "desktop")]
+pub use maple_work_voice::{TTS_SPEEDS, TTS_VOICES};
 
 fn default_tts_voice() -> String {
     DEFAULT_TTS_VOICE.to_string()

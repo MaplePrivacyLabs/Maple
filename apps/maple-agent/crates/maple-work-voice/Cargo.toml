@@ -1,0 +1,14 @@
+[package]
+name = "maple-work-voice"
+description = "Maple Work speech preparation and audio payloads shared by native clients"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.22"
+serde_json.workspace = true

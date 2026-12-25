@@ -5718,6 +5718,7 @@ dependencies = [
  "maple-agent-kdf",
  "maple-code-mode",
  "maple-sdk",
+ "maple-work-voice",
  "pi-agent-core",
  "pi-ai",
  "pi-coding-agent",
@@ -5782,6 +5783,7 @@ dependencies = [
  "maple-proxy",
  "maple-sdk",
  "maple-work-remote",
+ "maple-work-voice",
  "objc",
  "parking_lot 0.12.5",
  "percent-encoding",
@@ -5940,10 +5942,13 @@ dependencies = [
 name = "maple-work-mobile"
 version = "0.0.35"
 dependencies = [
+ "futures-util",
+ "http",
  "iroh",
  "libc",
  "maple-sdk",
  "maple-work-remote",
+ "maple-work-voice",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "objc2-security",
@@ -5976,6 +5981,14 @@ dependencies = [
  "tokio",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "maple-work-voice"
+version = "0.0.35"
+dependencies = [
+ "base64 0.22.1",
+ "serde_json",
 ]
 
 [[package]]

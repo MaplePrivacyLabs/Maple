@@ -24,6 +24,7 @@ fn chat() -> Snapshot {
 fn user(n: u128) -> AccountInfo {
     AccountInfo {
         id: Uuid::from_u128(n),
+        services: None,
         email: None,
         verified: true,
     }

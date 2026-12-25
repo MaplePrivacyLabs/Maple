@@ -185,6 +185,11 @@ impl Rotation {
 }
 
 #[cfg(test)]
+pub(super) fn simulated_store() -> Storage {
+    tests::slot().0
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -362,18 +367,17 @@ mod tests {
         let (store, _) = slot();
         let client = store.profile.client().unwrap();
         let rotation = Rotation::attach(&store, Uuid::from_u128(1), &client).unwrap();
-        let mut session = Session {
-            id: Uuid::from_u128(1),
-            remote: None,
+        let mut session = Session::verified(
             client,
-            rotation,
-            info: AccountInfo {
+            AccountInfo {
                 id: Uuid::from_u128(1),
+                services: None,
                 email: None,
                 verified: true,
             },
-            retry_after: Some(Instant::now() + Duration::from_secs(60)),
-        };
+            rotation,
+        );
+        session.retry_after = Some(Instant::now() + Duration::from_secs(60));
         assert!(matches!(session.listed().await, Err(Issue::RateLimited)));
     }
 

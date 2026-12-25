@@ -10,6 +10,9 @@ publish = false
 workspace = true
 
 [dependencies]
+maple-work-voice = { path = "../maple-work-voice" }
+futures-util.workspace = true
+http.workspace = true
 libc = "0.2"
 sha2 = "0.10"
 pulldown-cmark = { version = "0.13.6", default-features = false }

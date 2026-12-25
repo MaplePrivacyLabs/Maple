@@ -5,6 +5,7 @@ struct ConversationView: View {
   let chat: Chat
   @Environment(WorkStore.self) private var store
   @State private var reviewID: String?
+  @State private var voice = WorkVoice()
   @State private var queue = false
   @State private var fullAccessRevision: UInt64?
 
@@ -16,6 +17,7 @@ struct ConversationView: View {
       .safeAreaInset(edge: .bottom, spacing: 0) {
         VStack(spacing: 9) {
           StatusMessage(state: state)
+          VoiceBar()
           if let history = chat.history {
             historyControls(history)
           } else {
@@ -57,6 +59,12 @@ struct ConversationView: View {
             .disabled(state.busy || chat.history != nil)
         }
       }
+      .environment(voice)
+      .modifier(
+        VoiceLifetime(
+          voice: voice, client: state.account?.services,
+          target: [state.selected?.endpoint ?? "", chat.id], editor: chat.editor)
+      )
       .modifier(WorkPanel(state: state, enabled: true))
       .sheet(
         isPresented: Binding(
@@ -184,6 +192,7 @@ struct ConversationView: View {
 private struct Composer: View {
   let state: WorkState
   let chat: Chat
+  @Environment(WorkVoice.self) private var voice
   @State private var draft: String
   @State private var preparing = false
   @FocusState private var focus: Bool
@@ -196,6 +205,23 @@ private struct Composer: View {
   }
 
   var body: some View {
+    VStack(spacing: 0) {
+      if voice.dictating {
+        DictationControls { text in
+          guard let active = store.state?.chat, active.editor == chat.editor, active.id == chat.id
+          else { return }
+          if let last = draft.last, !last.isWhitespace { draft += " " }
+          draft += text
+          store.edit(draft, in: chat.editor)
+          focus = true
+        }
+      }
+      content
+    }
+    .onDisappear { if voice.dictating { voice.stop() } }
+  }
+
+  private var content: some View {
     HStack(alignment: .bottom, spacing: 6) {
       AttachmentPicker(chat: chat, preparing: $preparing)
       TextField(
@@ -211,6 +237,15 @@ private struct Composer: View {
       .lineLimit(1...6)
       .padding(.vertical, 13)
       .accessibilityIdentifier("composer")
+      if !voice.dictating, voice.availability?.transcription == true {
+        Button("Dictate", systemImage: "mic.fill") {
+          focus = false
+          voice.record()
+        }
+        .labelStyle(.iconOnly).frame(width: 40, height: 46)
+        .accessibilityIdentifier("dictate").disabled(preparing || state.busy)
+        .accessibilityHint("Record a message for Maple to transcribe into this draft.")
+      }
       if chat.run != nil
         && draft.trimmingCharacters(in: .whitespacesAndNewlines).split(
           whereSeparator: \.isWhitespace
@@ -238,7 +273,8 @@ private struct Composer: View {
   }
 
   private var canSubmit: Bool {
-    !state.busy && !preparing && chat.attachments.allSatisfy { $0.phase == .ready }
+    !state.busy && !preparing && !voice.dictating
+      && chat.attachments.allSatisfy { $0.phase == .ready }
       && (!chat.attachments.isEmpty
         || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
   }
