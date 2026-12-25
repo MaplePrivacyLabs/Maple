@@ -25,6 +25,12 @@ pub(super) struct Stream {
 }
 
 impl Stream {
+    /// Once a gap is reported we cannot apply another append until
+    /// the recovery read has installed a fresh, revisioned baseline.
+    pub fn needs_baseline(&self) -> bool {
+        self.gap
+    }
+
     pub fn due(&self) -> Option<Instant> {
         (self.rows || self.metadata).then(|| self.next.unwrap_or_else(Instant::now))
     }

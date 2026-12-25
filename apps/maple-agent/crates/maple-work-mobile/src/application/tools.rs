@@ -237,7 +237,10 @@ impl Model {
             }
             Intent::ToolDetail { row } => {
                 if self.row(&row).is_none_or(|v| {
-                    !matches!(v.item_type.as_str(), "tool" | "toolCall" | "thinking")
+                    !matches!(
+                        v.item_type.as_str(),
+                        "tool" | "toolCall" | "thinking" | "reasoning"
+                    )
                 }) {
                     return Err(changed);
                 }

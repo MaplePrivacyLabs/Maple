@@ -124,11 +124,27 @@ pub enum TimelineChange {
 }
 
 impl TaskDetail {
+    /// OpenTask keys the summary map by the persisted occurrence (desktop's
+    /// timeline_view_key), not by the legacy merge id, which can repeat.
+    pub fn stored_summary(&self, item: &TimelineItem) -> Option<&String> {
+        let row = item.persisted.as_ref()?;
+        if self.summaries.is_empty()
+            || row.task_id != self.session.id
+            || row.rows_epoch != self.rows_epoch
+        {
+            return None;
+        }
+        self.summaries.get(&format!(
+            "stored:{}:{}:{}",
+            row.task_id, row.rows_epoch, row.row_seq
+        ))
+    }
+
     /// Stored labels are supplied alongside the initial timeline and on
     /// each individual history row. Never initiate another inference here.
     pub fn with_summaries(mut self) -> Self {
-        for row in &mut self.timeline {
-            row.summary = self.summaries.get(&row.id).cloned();
+        for i in 0..self.timeline.len() {
+            self.timeline[i].summary = self.stored_summary(&self.timeline[i]).cloned();
         }
         self
     }

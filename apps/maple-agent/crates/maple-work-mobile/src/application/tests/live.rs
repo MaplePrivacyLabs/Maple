@@ -28,6 +28,7 @@ async fn a_slow_read_does_not_block_the_feed_or_rewind_the_answer() {
         let connected = Update::Connected {
             id,
             feed,
+            summaries: Default::default(),
             state: chat(),
         };
         assert!(ready.send(Reply::Remote(Ok(Box::new(connected)))).is_ok());
@@ -75,6 +76,43 @@ async fn a_slow_read_does_not_block_the_feed_or_rewind_the_answer() {
         assert!(!finished.state.unwrap().busy);
         let reset = client.next_frame(0).await.unwrap();
         assert_eq!(reset.rows.unwrap().insert[0].text, total);
+
+        // A real loss is different. Even if the next append arrives
+        // during recovery, it must wait for the missing prefix.
+        events.send(Change::Resync).await.unwrap();
+        let (request, recovery) = jobs.recv().await.unwrap();
+        assert!(matches!(
+            request,
+            Request::Remote(Action::On(_, Operation::Refresh))
+        ));
+        let busy = client.next_frame(finished.sequence).await.unwrap();
+        assert!(busy.state.unwrap().busy);
+        events.send(token(&task, " suffix", 37)).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), client.next_frame(busy.sequence))
+                .await
+                .is_err()
+        );
+        let mut baseline = chat();
+        let Page::Chat(host) = &mut baseline.page else {
+            panic!()
+        };
+        let host = Arc::make_mut(host);
+        host.timeline[0].text = Some("Missing prefix".into());
+        host.timeline[0].revision = 36;
+        host.timeline_revision = 36;
+        assert!(recovery.send(opened(baseline)).is_ok());
+        seq = busy.sequence;
+        loop {
+            let frame = client.next_frame(seq).await.unwrap();
+            seq = frame.sequence;
+            if let Some(rows) = frame.rows {
+                assert!(rows.insert[0].text.starts_with("Missing prefix"));
+                if rows.insert[0].text == "Missing prefix suffix" {
+                    break;
+                }
+            }
+        }
         client.shutdown();
         let (request, reply) = jobs.recv().await.unwrap();
         assert!(matches!(request, Request::Suspend));

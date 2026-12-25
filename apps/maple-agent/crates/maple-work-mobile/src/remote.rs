@@ -14,6 +14,7 @@ mod history;
 pub mod maintenance;
 mod queue;
 pub mod search;
+pub mod summaries;
 #[cfg(test)]
 pub(crate) mod tests;
 mod work;
@@ -247,6 +248,7 @@ pub enum Update {
     Connected {
         id: LinkId,
         feed: Feed,
+        summaries: Box<summaries::Summaries>,
         state: Snapshot,
     },
     Viewed(Snapshot),
@@ -685,8 +687,14 @@ impl Controller {
             None => link.overview(&self.saved, notice).await?,
         };
         link.check(&self.saved)?;
+        let summaries = Box::new(summaries::Summaries::new(&link));
         self.link = Some(link);
-        Ok(Update::Connected { id, feed, state })
+        Ok(Update::Connected {
+            id,
+            feed,
+            summaries,
+            state,
+        })
     }
 }
 

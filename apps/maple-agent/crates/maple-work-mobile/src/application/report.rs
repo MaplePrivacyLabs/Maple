@@ -119,7 +119,7 @@ impl From<&TimelineItem> for ToolReport {
                 .count() as u32,
             delegation: Delegation::from_value(&output["structuredContent"]["mapleExternalAgent"]),
             shortened: item.truncated.is_some(),
-            thinking: item.item_type == "thinking",
+            thinking: matches!(item.item_type.as_str(), "thinking" | "reasoning"),
         }
     }
 }

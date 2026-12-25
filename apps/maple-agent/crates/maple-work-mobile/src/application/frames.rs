@@ -24,7 +24,7 @@ impl RowKind {
         match item.item_type.as_str() {
             "message" if item.role.as_deref() == Some("user") => Self::User,
             "message" => Self::Assistant,
-            "thinking" => Self::Thinking,
+            "thinking" | "reasoning" => Self::Thinking,
             "tool" | "toolCall" => Self::Tool,
             "system" if label("kind") == Some("stopped") => Self::Stopped,
             "error" if label("name") == Some("cancelled") => Self::Cancelled,

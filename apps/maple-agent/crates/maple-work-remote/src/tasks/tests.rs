@@ -40,6 +40,23 @@ fn detail() -> TaskDetail {
 }
 
 #[test]
+fn the_open_page_resolves_summaries_by_stored_occurrence() {
+    let mut chat = detail();
+    chat.summaries
+        .insert(format!("stored:{TASK}:2:6"), "One".into());
+    chat.summaries.insert("same".into(), "Ambiguous".into());
+    let mut second = chat.timeline[0].clone();
+    second.persisted.as_mut().unwrap().row_seq = 7;
+    chat.timeline.push(second);
+    let mut chat = chat.with_summaries();
+    assert_eq!(chat.timeline[0].summary.as_deref(), Some("One"));
+    assert!(chat.timeline[1].summary.is_none());
+    assert!(chat.timeline[2].summary.is_none());
+    chat.rows_epoch += 1;
+    assert!(chat.with_summaries().timeline[0].summary.is_none());
+}
+
+#[test]
 fn deployed_v7_pages_and_events_decode_without_an_agent_runtime() {
     let mut f = fixture();
     assert_eq!(navigation_bootstrap(ACCOUNT).params, json!([ACCOUNT]));

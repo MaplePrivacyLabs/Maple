@@ -16,12 +16,14 @@ mod events;
 pub mod files;
 pub mod management;
 mod navigation;
+mod summaries;
 mod timeline;
 pub mod tools;
 
 pub use actions::*;
 pub use events::*;
 pub use navigation::*;
+pub use summaries::*;
 pub use timeline::*;
 
 #[cfg(test)]
@@ -77,6 +79,10 @@ impl PeerInfo {
 
     pub fn supports_tool_switches(&self) -> bool {
         self.supports(crate::update::TOOL_SWITCHES_CAPABILITY)
+    }
+
+    pub fn supports_tool_summary_start(&self) -> bool {
+        self.supports(crate::update::TOOL_SUMMARY_START_CAPABILITY)
     }
 
     fn supports(&self, capability: &str) -> bool {

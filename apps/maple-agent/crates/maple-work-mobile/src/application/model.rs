@@ -51,6 +51,7 @@ pub(super) struct Model {
     pub selected: Option<Peer>,
     pub link: Option<LinkId>,
     pub feed: Option<Feed>,
+    pub summaries: Box<crate::remote::summaries::Summaries>,
     pub snapshot: Option<Snapshot>,
     pub issue: Option<Issue>,
     pub panel: Option<PanelState>,
@@ -83,6 +84,7 @@ impl Model {
             selected: None,
             link: None,
             feed: None,
+            summaries: Default::default(),
             snapshot: None,
             issue: None,
             panel: None,
@@ -285,6 +287,7 @@ impl Model {
         self.side = Default::default();
         self.compaction = None;
         self.feed = None;
+        *self.summaries = Default::default();
         self.snapshot = None;
         self.next_model = None;
         self.panel = None;
@@ -478,9 +481,15 @@ impl Model {
                 self.reopen = None;
             }
             Reply::Remote(Ok(update)) => match *update {
-                Update::Connected { id, feed, state } => {
+                Update::Connected {
+                    id,
+                    feed,
+                    summaries,
+                    state,
+                } => {
                     self.link = Some(id);
                     self.feed = Some(feed);
+                    self.summaries = summaries;
                     self.attempts = 0;
                     if let Some(host) = &mut self.selected {
                         host.pairing = PairState::Paired;

@@ -64,6 +64,7 @@ pub struct WorkCore {
     edits: Edits,
     edited: Arc<tokio::sync::Notify>,
     lifecycle: watch::Sender<Lifecycle>,
+    generate_summaries: watch::Sender<bool>,
     frames: Receiver,
 }
 
@@ -164,6 +165,12 @@ impl WorkCore {
         });
     }
 
+    /// The controller's own preference, independent of desktop settings.
+    /// Existing labels in the task history are always readable.
+    pub fn set_summary_generation(&self, enabled: bool) {
+        self.generate_summaries.send_replace(enabled);
+    }
+
     pub async fn next_frame(&self, after: u64) -> Option<WorkFrame> {
         frames::next(self.frames.clone(), after).await
     }
@@ -180,6 +187,8 @@ impl WorkCore {
     fn channels(dev_relay: bool) -> (Self, Driver, mpsc::Receiver<crate::Job>) {
         let (commands, incoming) = mpsc::channel(1);
         let (lifecycle, activity) = watch::channel(Lifecycle::Active);
+        // Wait for the native preference before starting any utility calls.
+        let (generate_summaries, preference) = watch::channel(false);
         let edits = Arc::new(Mutex::new(None));
         let (out, frames) = watch::channel(None);
         let active_ticket = Arc::new(AtomicU64::new(0));
@@ -192,6 +201,7 @@ impl WorkCore {
             commands: incoming,
             ticket: active_ticket.clone(),
             lifecycle: activity,
+            generate_summaries: preference,
             drafts: edits.clone(),
             out,
         };
@@ -201,6 +211,7 @@ impl WorkCore {
             active_ticket,
             edits,
             lifecycle,
+            generate_summaries,
             frames,
         };
         (client, driver, jobs)
@@ -234,6 +245,7 @@ struct Driver {
     commands: mpsc::Receiver<(u64, Intent)>,
     ticket: Arc<AtomicU64>,
     lifecycle: watch::Receiver<Lifecycle>,
+    generate_summaries: watch::Receiver<bool>,
     drafts: Edits,
     edited: Arc<tokio::sync::Notify>,
     out: Publisher,
@@ -256,10 +268,20 @@ impl Driver {
     }
 
     fn publish(&mut self, busy: bool) {
+        if !busy {
+            self.update_summaries();
+        }
         self.model.ticket += 1;
         self.ticket
             .store(if busy { 0 } else { self.model.ticket }, Ordering::Release);
         Publication::publish(&self.out, Some(self.model.state(busy)), self.model.rows());
+    }
+
+    fn update_summaries(&mut self) {
+        let enabled = *self.generate_summaries.borrow_and_update() && self.model.history.is_none();
+        self.model
+            .summaries
+            .update(self.model.snapshot.as_mut().filter(|_| enabled));
     }
 
     async fn suspend(&mut self) -> Option<Request> {
@@ -291,11 +313,16 @@ impl Driver {
         }
     }
 
-    /// Keep one serialized authority request and its ticket. Incoming
-    /// presentation updates must never wait behind that request.
+    /// Keep one serialized authority request and its ticket. Continue
+    /// rendering the current task while its baseline is valid.
     async fn request(&mut self, request: Request, stream: &mut stream::Stream) -> Option<Reply> {
         let signing_out = matches!(request, Request::SignOut);
-        let mut receive = matches!(&request, Request::Remote(Action::On(_, op))
+        // The busy publication just flushed all pending paints. Carry
+        // a hard gap across that boundary: leave subsequent deltas in
+        // the bounded feed until the recovery snapshot has arrived.
+        let recover = std::mem::take(stream).needs_baseline();
+        let mut receive = !recover
+            && matches!(&request, Request::Remote(Action::On(_, op))
             if !matches!(op, Operation::Projects | Operation::Open(_) | Operation::NewTask{..}))
             && self
                 .model
@@ -325,6 +352,7 @@ impl Driver {
         let mut job = Some(Request::Restore);
         let mut heartbeat = Instant::now();
         let mut save_at = None;
+        let mut stream = stream::Stream::default();
         loop {
             if let Some(request) = job.take() {
                 self.publish(true);
@@ -335,7 +363,6 @@ impl Driver {
                     // message as if the user had never tapped Send.
                     self.model.retire_saved_editor();
                 }
-                let mut stream = stream::Stream::default();
                 let result = self.request(request, &mut stream).await;
                 let Some(mut reply) = result else {
                     if self.lifecycle.has_changed().is_err() {
@@ -368,7 +395,7 @@ impl Driver {
                 }
             }
             self.publish(false);
-            let mut stream = stream::Stream::default();
+            stream = stream::Stream::default();
             loop {
                 let deadline = self
                     .model
@@ -436,7 +463,19 @@ impl Driver {
                         continue;
                     }
                     _ = wait_until(stream.due()) => {
+                        self.update_summaries();
                         stream.publish(&self.model, &self.out, false);
+                        continue;
+                    }
+                    _ = self.generate_summaries.changed() => {
+                        self.update_summaries();
+                        continue;
+                    }
+                    _ = self.model.summaries.changed() => {
+                        self.update_summaries();
+                        // An optional label never takes the action ticket
+                        // or forces an authority read on the computer.
+                        Publication::publish(&self.out, None, self.model.rows());
                         continue;
                     }
                     first = next_change(&mut self.model.feed) => {
