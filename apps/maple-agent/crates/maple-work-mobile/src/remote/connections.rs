@@ -254,12 +254,41 @@ async fn pump(
                 let change = change.ok_or(Failure::Offline)?;
                 updates.send_if_modified(|events|events.observe(&change));
                 if !overflow && let Some(tx) = &output {
-                    overflow = matches!(tx.try_send(change),Err(mpsc::error::TrySendError::Full(_)));
+                    overflow = !deliver(tx, change).await;
                 }
             }
             _ = async {
                 if let Some(tx) = &output { let _ = tx.send(Change::Resync).await; }
             }, if overflow => overflow = false,
         }
+    }
+}
+
+/// Let the view drain a burst before discarding anything. Selection
+/// commands share this pump, so a paused view cannot hold it indefinitely.
+/// On sustained lag the pump sends one resync before any further deltas.
+async fn deliver(tx: &mpsc::Sender<Change>, change: Change) -> bool {
+    use std::time::Duration;
+    !matches!(
+        tx.send_timeout(change, Duration::from_millis(32)).await,
+        Err(mpsc::error::SendTimeoutError::Timeout(_))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_full_focus_queue_has_a_bounded_chance_to_drain() {
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(Change::Resync).unwrap();
+        let (delivered, _) = tokio::join!(deliver(&tx, Change::Resync), async {
+            rx.recv().await.unwrap()
+        });
+        assert!(delivered);
+        assert_eq!(rx.len(), 1);
+        assert!(!deliver(&tx, Change::Resync).await);
+        assert_eq!(rx.len(), 1);
     }
 }

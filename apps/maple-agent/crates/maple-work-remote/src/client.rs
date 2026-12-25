@@ -223,16 +223,12 @@ async fn read_events(mut rx: RecvStream, queue: mpsc::Sender<Change>, connection
             Ok(Frame::Resync) => Change::Resync,
             _ => break,
         };
-        // A view that falls behind needs a snapshot, never an unbounded event queue.
-        match queue.try_send(change) {
-            Ok(()) => (),
-            Err(mpsc::error::TrySendError::Closed(_)) => break,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                tokio::select! {
-                    _ = connection.closed() => break,
-                    result = queue.send(Change::Resync) => if result.is_err() {break},
-                }
-            }
+        // The reader already has to wait for space in this bounded queue.
+        // Keep the event while we wait. A burst in a single QUIC read is
+        // not a gap in the stream. Host Resync frames stay in order.
+        tokio::select! {
+            _ = connection.closed() => break,
+            result = queue.send(change) => if result.is_err() { break },
         }
     }
     connection.close(0u32.into(), b"");

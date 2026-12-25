@@ -15,6 +15,7 @@ pub use organization::{Organize, ProjectEdit, TaskEdit, TaskList};
 mod report;
 mod search;
 mod side;
+mod stream;
 pub use search::{HostMatches, Matches};
 mod text;
 mod tools;
@@ -38,7 +39,7 @@ use std::{
 };
 use tokio::{
     sync::{mpsc, watch},
-    time::{Instant, sleep, sleep_until},
+    time::{Instant, sleep_until},
 };
 use zeroize::Zeroizing;
 
@@ -290,6 +291,36 @@ impl Driver {
         }
     }
 
+    /// Keep one serialized authority request and its ticket. Incoming
+    /// presentation updates must never wait behind that request.
+    async fn request(&mut self, request: Request, stream: &mut stream::Stream) -> Option<Reply> {
+        let signing_out = matches!(request, Request::SignOut);
+        let mut receive = matches!(&request, Request::Remote(Action::On(_, op))
+            if !matches!(op, Operation::Projects | Operation::Open(_) | Operation::NewTask{..}))
+            && self
+                .model
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.chat().is_some());
+        let response = self.account.request(request);
+        tokio::pin!(response);
+        loop {
+            tokio::select! {
+                biased;
+                // Drop the waiter before scheduling Suspend on this same worker.
+                _ = self.lifecycle.changed(), if !signing_out => return None,
+                reply = &mut response => return Some(reply.unwrap_or(Reply::Blocked(Issue::Unavailable))),
+                _ = wait_until(stream.due()) => stream.publish(&self.model, &self.out, true),
+                change = next_change(&mut self.model.feed), if receive => match change {
+                    Some(change) => stream.observe(&mut self.model, change),
+                    // The normal idle branch handles a closed feed after
+                    // processing the receipt or RPC error.
+                    None => receive = false,
+                }
+            }
+        }
+    }
+
     async fn run(mut self) {
         let mut job = Some(Request::Restore);
         let mut heartbeat = Instant::now();
@@ -299,41 +330,37 @@ impl Driver {
                 self.publish(true);
                 let sending = matches!(&request, Request::Remote(Action::On(_, Operation::Send { action, .. })) if !matches!(action, crate::tasks::MessageAction::SteerQueued{..}|crate::tasks::MessageAction::EditQueued{..}));
                 let refresh = matches!(request, Request::Remote(Action::On(_, Operation::Refresh)));
-                let signing_out = matches!(request, Request::SignOut);
                 if sending {
                     // A process death after admission must not restore this
                     // message as if the user had never tapped Send.
                     self.model.retire_saved_editor();
                 }
-                let response = self.account.request(request);
-                let result = tokio::select! {
-                    biased;
-                    status = self.lifecycle.changed(), if !signing_out => {
-                        if status.is_err() { return; }
-                        let edited = self.capture();
-                        if sending {
-                            if !edited { self.model.text = Zeroizing::default(); }
-                            self.model.files.active.clear();
-                        }
-                        // Drop the waiter before scheduling Suspend on this same worker.
-                        None
+                let mut stream = stream::Stream::default();
+                let result = self.request(request, &mut stream).await;
+                let Some(mut reply) = result else {
+                    if self.lifecycle.has_changed().is_err() {
+                        return;
                     }
-                    result = response => Some(result),
-                };
-                let Some(reply) = result else {
+                    let edited = self.capture();
+                    if sending {
+                        if !edited {
+                            self.model.text = Zeroizing::default();
+                        }
+                        self.model.files.active.clear();
+                    }
                     job = self.suspend().await;
                     if job.is_none() {
                         return;
                     }
                     continue;
                 };
-                job = self.received(
-                    reply.unwrap_or(Reply::Blocked(Issue::Unavailable)),
-                    refresh,
-                    sending,
-                );
+                stream.reconcile(&self.model, &mut reply);
+                job = self.received(reply, refresh, sending);
                 if sending {
                     self.model.persist_editor()
+                }
+                if stream.refresh() && job.is_none() && self.model.link.is_some() {
+                    job = self.model.on_link(Operation::Refresh);
                 }
                 heartbeat = Instant::now() + Duration::from_secs(60);
                 if job.is_some() {
@@ -341,6 +368,7 @@ impl Driver {
                 }
             }
             self.publish(false);
+            let mut stream = stream::Stream::default();
             loop {
                 let deadline = self
                     .model
@@ -407,31 +435,29 @@ impl Driver {
                         Publication::publish(&self.out, Some(self.model.state(false)), self.model.rows());
                         continue;
                     }
+                    _ = wait_until(stream.due()) => {
+                        stream.publish(&self.model, &self.out, false);
+                        continue;
+                    }
                     first = next_change(&mut self.model.feed) => {
                         self.capture();
                         let Some(first) = first else {
                             self.model.lose(Problem::Offline.into());
                             break;
                         };
-                        let changes = batch(&mut self.model.feed, first).await;
-                        let Some(state) = self.model.snapshot.as_mut() else { break };
-                        let side=state.task().is_some_and(|task|self.model.side.apply(task,&changes));
-                        let focus=state.observe_agents(&changes);
-                        let paint=state.fold(changes);
-                        if paint!=Paint::Refresh && (side || focus || (paint==Paint::Timeline && matches!(self.model.panel,Some(model::PanelState::Tool(_))))) {
-                            Publication::publish(&self.out, Some(self.model.state(false)), self.model.rows());
-                            continue
+                        stream.observe(&mut self.model, first);
+                        if !stream.refresh() {continue}
+                        // A turn ends with adjacent session and terminal events.
+                        // Include just the already queued burst in the same read.
+                        // Never wait for a future event or drain without a bound.
+                        let queued = self.model.feed.as_ref().map_or(0, Feed::len);
+                        for _ in 0..queued {
+                            let Some(change) = self.model.feed.as_mut().and_then(|f| f.try_recv().ok()) else {
+                                break;
+                            };
+                            stream.observe(&mut self.model, change);
                         }
-                        match paint {
-                            Paint::Unchanged => continue,
-                            Paint::Timeline => {
-                                if self.model.history.is_none() {
-                                    Publication::publish(&self.out, None, self.model.rows());
-                                }
-                                continue;
-                            }
-                            Paint::Refresh => job = self.model.on_link(Operation::Refresh),
-                        }
+                        job = self.model.on_link(Operation::Refresh);
                     }
                 }
                 break;
@@ -442,6 +468,7 @@ impl Driver {
 
 async fn wait_until(deadline: Option<Instant>) {
     match deadline {
+        Some(deadline) if deadline <= Instant::now() => (),
         Some(deadline) => sleep_until(deadline).await,
         None => pending().await,
     }
@@ -452,24 +479,6 @@ async fn next_change(feed: &mut Option<Feed>) -> Option<Change> {
         Some(feed) => feed.recv().await,
         None => pending().await,
     }
-}
-
-// Drain while waiting, rather than sleeping with the host's bounded feed full.
-async fn batch(feed: &mut Option<Feed>, first: Change) -> Vec<Change> {
-    let delay = sleep(Duration::from_millis(48));
-    tokio::pin!(delay);
-    let mut changes = vec![first];
-    while changes.len() < 128 {
-        tokio::select! {
-            biased;
-            _ = &mut delay => break,
-            next = next_change(feed) => match next {
-                Some(item) => changes.push(item),
-                None => break,
-            }
-        }
-    }
-    changes
 }
 
 #[cfg(test)]
