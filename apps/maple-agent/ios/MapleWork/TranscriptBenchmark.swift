@@ -33,6 +33,7 @@
       clock.add(to: .main, forMode: .common)
       defer { clock.invalidate() }
       do {
+        try checkNavigation()
         try checkStepGroups()
         let input = try FileHandle(forReadingFrom: directory.appending(path: "input.bin"))
         defer { try? input.close() }
@@ -69,6 +70,7 @@
           if next == .metadata && frame.rows != nil { throw Failure.malformed }
           sequence = store.apply(frame)
           guard sequence == frame.sequence else { throw Failure.incomplete }
+          if next == .first { try checkSending(store) }
           received += 1
         }
         try await Task.sleep(for: .milliseconds(850))
@@ -102,7 +104,16 @@
       layout.update(rows, from: 0)
       let first = layout.entries.first?.id
       guard layout.entries.map(\.range) == [0..<3, 3..<4] else { throw Failure.incomplete }
-      for status in ["waiting", "running", "failed", "denied", "unknown"] {
+      rows[1].shortened = true
+      rows[1].expandable = true
+      for status in ["running", "in_progress", "completed"] {
+        rows[1].status = status
+        layout.update(rows, from: 1)
+        guard layout.entries.map(\.range) == [0..<3, 3..<4],
+          layout.entries.first?.id == first
+        else { throw Failure.incomplete }
+      }
+      for status in ["waiting", "pending", "failed", "denied", "cancelled", "unknown"] {
         rows[1].status = status
         layout.update(rows, from: 1)
         guard layout.entries.map(\.folded) == [true, false, true, false],
@@ -114,6 +125,77 @@
       guard layout.entries.map(\.range) == [0..<2, 2..<3],
         layout.entries.first?.id == first
       else { throw Failure.incomplete }
+    }
+
+    // Exercise the real generated state. A provisional bubble is never
+    // inserted in the history and cannot acknowledge a send on its own.
+    private func checkSending(_ store: WorkStore) throws {
+      guard var screen = store.state, var chat = screen.chat, var user = store.rows.first else {
+        throw Failure.incomplete
+      }
+      chat.run = nil
+      chat.canSend = true
+      chat.history = nil
+      screen.chat = chat
+      screen.busy = false
+      screen.unresolved = false
+      user.kind = .user
+      user.text = "Repeat"
+      let before = [user]
+      guard let pending = OutgoingMessage(text: user.text, from: screen, rows: before),
+        pending.needsPreview(in: before), pending.isPending(in: screen),
+        OutgoingMessage(text: " /btw question", from: screen, rows: before) == nil
+      else { throw Failure.incomplete }
+      screen.ticket += 1
+      guard !pending.isPending(in: screen) else { throw Failure.incomplete }
+      screen.busy = true
+      user.id += "-different-occurrence"
+      guard pending.isPending(in: screen), !pending.needsPreview(in: before + [user])
+      else { throw Failure.incomplete }
+      screen.unresolved = true
+      guard !pending.isPending(in: screen) else { throw Failure.incomplete }
+      screen.unresolved = false
+      screen.chat?.editor += 1
+      guard !pending.isPending(in: screen) else { throw Failure.incomplete }
+      screen.chat = chat
+      screen.selected?.endpoint = "other"
+      guard !pending.isPending(in: screen) else { throw Failure.incomplete }
+    }
+
+    private func checkNavigation() throws {
+      var nav = WorkNavigation()
+      let projects = [WorkNavigation.Page.computer("a")]
+      let chat = projects + [.task("a", "one")]
+      let other = projects + [.task("a", "two")]
+      var attempts = 0
+      func accept(_ action: Intent) -> Bool {
+        attempts += 1
+        return true
+      }
+      // The native pop wins over in-flight stream frames. A busy ticket
+      // defers the read, but a rejected ticket can be tried on its successor.
+      nav.pop(to: projects, from: chat)
+      nav.reconcile(chat, ticket: 1, busy: true, dispatch: accept)
+      guard nav.visible(chat) == projects, attempts == 0 else { throw Failure.incomplete }
+      nav.reconcile(chat, ticket: 2, busy: false) { _ in false }
+      nav.reconcile(chat, ticket: 3, busy: false, dispatch: accept)
+      nav.reconcile(chat, ticket: 3, busy: false, dispatch: accept)
+      guard attempts == 1, nav.visible(chat) == projects, nav.visible(other) == other else {
+        throw Failure.incomplete
+      }
+      // Another Back before the first response must not surface the list twice.
+      nav.pop(to: [], from: chat)
+      nav.reconcile(projects, ticket: 4, busy: false) { intent in
+        guard case .computers = intent else { return false }
+        return accept(intent)
+      }
+      guard attempts == 2, nav.visible(projects).isEmpty else { throw Failure.incomplete }
+      nav.reconcile([], ticket: 5, busy: false, dispatch: accept)
+      guard nav.visible(chat) == chat, attempts == 2 else { throw Failure.incomplete }
+      nav.pop(to: projects, from: chat)
+      nav.reconcile(chat, ticket: 6, busy: false, dispatch: accept)
+      nav.reconcile(chat, ticket: 8, busy: false, dispatch: accept)
+      guard nav.visible(chat) == chat, attempts == 3 else { throw Failure.incomplete }
     }
 
     @objc private func pulse() {

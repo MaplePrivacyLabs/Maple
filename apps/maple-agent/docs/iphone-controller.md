@@ -78,7 +78,14 @@ and manual order. Tap a folder to expand or collapse it.
   the exact ID offered by that computer. You can search by either one.
   If catalog names are unavailable, the IDs still work.
 - The folder appears above the first draft. Typing reveals the send
-  arrow. After you send, the composer stays below the conversation.
+  arrow. Tap it to move the composer below the conversation. **Sending…**
+  shows a local preview of your first message or reply while the Mac
+  confirms delivery. If the Mac refuses it, the draft is still there.
+  A preview never counts as a receipt or causes an automatic retry.
+  Slash commands, queued messages and steers keep their own controls.
+- Swipe back or tap Back to return to the task list. The phone shows the
+  previous list during the slide. Its actions resume when the Mac returns
+  the current list. Leaving a chat lets the agent keep working.
 - When the keyboard leaves little room, the draft takes priority. Tap the
   attachment count or dismiss the keyboard to see the full tray, subagents,
   side question and queued messages. With larger text in landscape, the
@@ -95,9 +102,17 @@ and manual order. Tap a folder to expand or collapse it.
   draft. The phone keeps the live subscription separate from the history
   page and drops that page if the host replaces the history or store.
 - The dotted M shows Maple’s progress. **Reduce Motion** keeps it still.
-  Tap a single step to see its report. Tap a group to see individual
-  steps, then select one. A failed action, a file or shortened output
-  stays in the conversation.
+  Thinking and tool calls start collapsed, with the latest short summary.
+  Tap the step count to read the steps in place. Tap a step to see its
+  report. **View full output** appears below the step when available.
+  Failed actions, files and requests for a decision stay visible.
+- **Settings → This iPhone → Summarize steps** is on by default. It lets
+  the computer use its summary model for missing labels in the latest
+  turn. This can use additional tokens. The phone requests at most three at once
+  and considers only the last 40 rows. An early thinking label stays in
+  memory. The computer saves final labels with the corresponding steps
+  so reopening the task can reuse them.
+  Turning this off leaves saved labels and the desktop preference alone.
 - During a long answer, scroll up to read without following new text.
   Tap the down arrow to jump to the latest message. Tables scroll horizontally.
   Code wraps to fit. **Copy code** includes the whole block.
@@ -287,8 +302,9 @@ never fetched by this benchmark.
   part, use `cargo test --release --locked -p maple-work-mobile --lib profile_native_transcript -- --ignored --nocapture`
   in the desktop shell.
 - The [optimized native replay](../ios/MapleWork/TranscriptBenchmark.swift)
-  checks that pending and failed steps remain visible, then decodes the
-  generated frames and uses the app's ordinary store and views.
+  checks back navigation, provisional message handling and the visibility
+  of pending and failed steps. It decodes the generated frames and uses
+  the app's ordinary store and views.
   It targets 100 ms per history page and 48 ms per live update. It also
   scrolls four round trips through the final answer. Check the last line
   (4607), the file chip and the short replacement summary visually.
@@ -402,6 +418,13 @@ remote protocol. The [mobile account worker](../crates/maple-work-mobile/src)
 owns the SDK session, controller identity, live connections and task commands.
 The phone connects directly without local IPC. Host credentials and desktop
 store files stay on the Mac.
+
+The presentation loop drains the focused event feed during task reads and
+sends. It can publish the first chunk immediately and combines subsequent
+updates within a 16 ms window. A late read can retain newer, versioned
+rows from the same task, store and history epoch. A gap still requires a
+fresh host snapshot. Events never grant permissions, clear a pending send
+or decide whether an operation succeeded.
 
 A separate device-only Keychain record, available while unlocked, binds
 the controller key and per-host grants to this installation, server,

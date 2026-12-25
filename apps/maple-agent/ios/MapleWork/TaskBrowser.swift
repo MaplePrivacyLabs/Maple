@@ -14,6 +14,11 @@ struct TaskBrowser: View {
   @State private var removal: Removal?
   @State private var reopen: TaskSummary?
   @State private var sequence: SequenceEdit?
+  private enum Opening: Equatable {
+    case new
+    case task(String)
+  }
+  @State private var opening: Opening?
   @FocusState private var typing: Bool
 
   // The controller emits either a catalog or a conversation. Keep the last
@@ -127,7 +132,18 @@ struct TaskBrowser: View {
       }
     }
     .scrollDismissesKeyboard(.interactively)
-    .disabled(state.stage != .projects || state.busy)
+    // A retained list is a backdrop for the interactive pop. Disabling
+    // every button tints the whole page gray and then flashes it back
+    // to full contrast when the Mac returns its refreshed catalog.
+    .allowsHitTesting(state.stage == .projects && !state.busy)
+    .accessibilityHidden(state.stage != .projects)
+    .disabled(state.stage == .projects && state.busy && opening == nil)
+    .onChange(of: state.ticket) { _, _ in
+      if !state.busy || state.stage != .projects { opening = nil }
+    }
+    // On return the Mac may insert the just-created task above the old
+    // first row. Animate that handoff only, not every live status update.
+    .animation(still ? nil : .easeOut(duration: 0.22), value: liveCatalog != nil)
     .onChange(of: liveCatalog, initial: true) { _, catalog in
       if let catalog { backdrop = catalog }
     }
@@ -247,13 +263,17 @@ struct TaskBrowser: View {
       Image(systemName: "square.and.pencil").font(.title3).foregroundStyle(.workTint)
       Text("New task").font(.chrome(17, emphasis: true)).foregroundStyle(Color.ink)
       Spacer()
-      Image(systemName: "plus").foregroundStyle(Color.quietInk).accessibilityHidden(true)
+      if opening == .new {
+        ProgressView().controlSize(.small)
+      } else {
+        Image(systemName: "plus").foregroundStyle(Color.quietInk).accessibilityHidden(true)
+      }
     }.padding(.horizontal, 17).padding(.vertical, 10).frame(minHeight: 58)
       .workTile(radius: 18).contentShape(Rectangle())
   }
 
   private func start(_ project: Project) {
-    store.send(.startTask(project: project.root), from: state)
+    if store.send(.startTask(project: project.root), from: state) { opening = .new }
   }
 
   private var filterBar: some View {
@@ -410,14 +430,17 @@ struct TaskBrowser: View {
   @ViewBuilder private func tasks(_ rows: [TaskSummary]) -> some View {
     ForEach(rows, id: \.id) { task in
       Button {
-        store.send(.openTask(id: task.id), from: state)
+        if store.send(.openTask(id: task.id), from: state) { opening = .task(task.id) }
       } label: {
         TaskLine(
           task: task,
           marker: state.activity.first {
             $0.unread && $0.endpoint == peer.endpoint && $0.task == task.id
-          }?.kind, showProject: list.scope != .projects)
+          }?.kind, showProject: list.scope != .projects, opening: opening == .task(task.id))
       }.buttonStyle(.plain).accessibilityIdentifier("open-task")
+        // A newly inserted title fades in beneath the moving row.
+        // An opaque cell keeps the two lines from drawing over each other.
+        .listRowBackground(Color.sidebar)
         .contextMenu { actions(task) }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
           if list.personal && !state.unresolved {

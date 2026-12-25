@@ -1,0 +1,51 @@
+/// Native back gestures own the visible path immediately. The controller
+/// still owns the destination, the work on it and every forward transition.
+struct WorkNavigation {
+  enum Page: Hashable {
+    case computer(String)
+    case task(String, String)
+  }
+
+  private struct Return {
+    let source: [Page]
+    let target: [Page]
+    var sent: UInt64?
+
+    func isPending(on path: [Page]) -> Bool {
+      // A second Back can pass through Projects on the way to Computers.
+      // Never carry the gesture over to a different task or endpoint.
+      source.starts(with: path) && path.count > target.count
+    }
+  }
+
+  private var pending: Return?
+
+  func visible(_ host: [Page]) -> [Page] {
+    guard let pending, pending.isPending(on: host) else { return host }
+    return pending.target
+  }
+
+  mutating func pop(to target: [Page], from host: [Page]) {
+    let current = visible(host)
+    guard target.count < current.count, current.starts(with: target) else { return }
+    pending = Return(source: host, target: target)
+  }
+
+  mutating func reconcile(
+    _ host: [Page], ticket: UInt64, busy: Bool, dispatch: (Intent) -> Bool
+  ) {
+    guard let back = pending else { return }
+    guard back.isPending(on: host) else {
+      pending = nil
+      return
+    }
+    guard !busy else { return }
+    if let sent = back.sent {
+      // The request finished without changing screens. Show the host's
+      // error on the live destination rather than leaving a disabled list.
+      if sent != ticket { pending = nil }
+    } else if dispatch(back.target.isEmpty ? .computers : .projects) {
+      pending?.sent = ticket
+    }
+  }
+}

@@ -37,6 +37,7 @@ enum WorkLanguage: String, CaseIterable {
 enum PhonePreferences {
   static let languageKey = "work.ui.language"
   static let appearanceKey = "work.ui.appearance"
+  static let summariesKey = "work.ui.summaries"
 }
 
 struct WorkLanguagePicker: View {
@@ -60,6 +61,7 @@ struct WorkSettings: View {
   @Environment(\.dismiss) private var dismiss
   @AppStorage(PhonePreferences.languageKey) private var language = WorkLanguage.system
   @AppStorage(PhonePreferences.appearanceKey) private var appearance = PhoneAppearance.system
+  @AppStorage(PhonePreferences.summariesKey) private var summaries = true
   @State private var signOut = false
 
   var body: some View {
@@ -82,7 +84,7 @@ struct WorkSettings: View {
             PreferenceLabel(title: "Usage and billing", icon: "chart.bar")
           }.accessibilityIdentifier("usage-settings")
         }
-        Section("This iPhone") {
+        Section {
           Picker(selection: $appearance) {
             ForEach(PhoneAppearance.allCases, id: \.self) { item in
               Text(item.label).tag(item)
@@ -96,6 +98,15 @@ struct WorkSettings: View {
           } label: {
             PreferenceLabel(title: "Voice", icon: "waveform")
           }.accessibilityIdentifier("voice-settings")
+          Toggle(isOn: $summaries) {
+            PreferenceLabel(title: "Summarize steps", icon: "text.justify.leading")
+          }.accessibilityIdentifier("step-summaries")
+        } header: {
+          Text("This iPhone")
+        } footer: {
+          Text(
+            "Summarizing the latest turn can use extra tokens on the computer. Saved summaries stay visible."
+          )
         }
         Section {
           Button("Sign out", role: .destructive) { signOut = true }

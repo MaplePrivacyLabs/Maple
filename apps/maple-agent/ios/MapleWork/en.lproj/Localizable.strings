@@ -170,6 +170,7 @@
 "Dutch-accented — Female" = "Dutch-accented — Female";
 "Dutch-accented — Male" = "Dutch-accented — Male";
 "Earlier messages" = "Earlier messages";
+"Edit file" = "Edit file";
 "Edit" = "Edit";
 "Edit files" = "Edit files";
 "Edit message" = "Edit message";
@@ -379,6 +380,7 @@
 "Queue" = "Queue";
 "Queued messages" = "Queued messages";
 "Read aloud" = "Read aloud";
+"Read file" = "Read file";
 "Read files" = "Read files";
 "Read images" = "Read images";
 "Read only" = "Read only";
@@ -427,6 +429,7 @@
 "Review project trust" = "Review project trust";
 "Review request" = "Review request";
 "Revoked" = "Revoked";
+"Run command" = "Run command";
 "Running" = "Running";
 "Save" = "Save";
 "Save and send" = "Save and send";
@@ -443,6 +446,7 @@
 "Send" = "Send";
 "Send a follow-up…" = "Send a follow-up…";
 "Send a new code" = "Send a new code";
+"Sending…" = "Sending…";
 "Set up on the computer" = "Set up on the computer";
 "Set up providers and grant system permissions on the computer. Enable agents here, then choose them in Task details. Computer use is a default for new tasks." = "Set up providers and grant system permissions on the computer. Enable agents here, then choose them in Task details. Computer use is a default for new tasks.";
 "Settings" = "Settings";
@@ -495,6 +499,8 @@
 "Subscribed" = "Subscribed";
 "Subscription" = "Subscription";
 "Subscription pass" = "Subscription pass";
+"Summarize steps" = "Summarize steps";
+"Summarizing the latest turn can use extra tokens on the computer. Saved summaries stay visible." = "Summarizing the latest turn can use extra tokens on the computer. Saved summaries stay visible.";
 "System" = "System";
 "Task %@" = "Task %@";
 "Task access" = "Task access";
@@ -615,6 +621,7 @@
 "Waiting for you" = "Waiting for you";
 "We couldn’t confirm this request. Check again or inspect the computer directly before trying another update." = "We couldn’t confirm this request. Check again or inspect the computer directly before trying another update.";
 "Web search and open links" = "Web search and open links";
+"Web search" = "Web search";
 "Work on anything…" = "Work on anything…";
 "Work on this managed host may stop. It will need approval to connect again." = "Work on this managed host may stop. It will need approval to connect again.";
 "Worked" = "Worked";

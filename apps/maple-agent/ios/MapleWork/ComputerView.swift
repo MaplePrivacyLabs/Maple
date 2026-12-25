@@ -72,13 +72,18 @@ struct TaskLine: View {
   let task: TaskSummary
   let marker: ActivityKind?
   var showProject = false
+  var opening = false
   @Environment(\.accessibilityReduceMotion) private var still
   @Environment(\.dynamicTypeSize) private var textSize
 
   var body: some View {
     HStack(spacing: 9) {
       VStack(spacing: 4) {
-        status
+        if opening {
+          ProgressView().controlSize(.small)
+        } else {
+          status
+        }
         if task.pinned {
           Image(systemName: "pin.fill").font(.caption2).accessibilityLabel("Pinned")
         }

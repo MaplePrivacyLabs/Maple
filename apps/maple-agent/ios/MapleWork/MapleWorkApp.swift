@@ -32,12 +32,25 @@ enum WorkBuild {
 final class WorkStore {
   private(set) var state: WorkState?
   private(set) var rows: [TranscriptRow] = []
+  private(set) var outgoing: OutgoingMessage?
   private(set) var layout = TurnLayout()
   private(set) var rowVersion = 0
   private(set) var stopped = false
   @ObservationIgnored private var core: WorkCore?
 
-  func run() async {
+  /// A navigation transition can outlive the host's reply. Share the
+  /// outgoing arrays by value for that slide only, without the live core.
+  func transitionSnapshot() -> WorkStore {
+    let snapshot = WorkStore()
+    snapshot.state = state
+    snapshot.rows = rows
+    snapshot.layout = layout
+    snapshot.rowVersion = rowVersion
+    snapshot.outgoing = outgoing
+    return snapshot
+  }
+
+  func run(generateSummaries: Bool) async {
     guard core == nil else { return }
     WorkFiles.clear()
     guard let client = WorkBuild.startClient() else {
@@ -45,10 +58,12 @@ final class WorkStore {
       return
     }
     core = client
+    client.setSummaryGeneration(enabled: generateSummaries)
     defer {
       client.shutdown()
       core = nil
       state = nil
+      outgoing = nil
       rows = []
       layout = TurnLayout()
       stopped = !Task.isCancelled
@@ -67,6 +82,7 @@ final class WorkStore {
   /// Returning zero requests a reset after an invalid splice.
   func apply(_ frame: WorkFrame) -> UInt64 {
     if let next = frame.state {
+      if let outgoing, !outgoing.isPending(in: next) { self.outgoing = nil }
       state = next
     }
     if let edit = frame.rows {
@@ -79,6 +95,7 @@ final class WorkStore {
       } else {
         // No new intents against an incomplete projection.
         state = nil
+        outgoing = nil
         rows = []
         layout = TurnLayout()
         return 0
@@ -91,14 +108,23 @@ final class WorkStore {
 
   @discardableResult
   func send(_ intent: Intent, from view: WorkState) -> Bool {
-    core?.dispatch(ticket: view.ticket, intent: intent) ?? false
+    guard core?.dispatch(ticket: view.ticket, intent: intent) == true else { return false }
+    if case .submit(let text, .send) = intent {
+      outgoing = OutgoingMessage(text: text, from: view, rows: rows)
+    }
+    return true
   }
 
   func edit(_ text: String, in editor: UInt64) {
     core?.editDraft(editor: editor, text: text)
   }
 
+  func setSummaryGeneration(_ enabled: Bool) {
+    core?.setSummaryGeneration(enabled: enabled)
+  }
+
   func foreground(_ active: Bool) {
+    if !active { outgoing = nil }
     core?.foreground(active: active)
   }
 }
@@ -108,6 +134,7 @@ struct MapleWorkApp: App {
   @State private var store = WorkStore()
   @AppStorage(PhonePreferences.languageKey) private var language = WorkLanguage.system
   @AppStorage(PhonePreferences.appearanceKey) private var appearance = PhoneAppearance.system
+  @AppStorage(PhonePreferences.summariesKey) private var summaries = true
   @Environment(\.scenePhase) private var phase
 
   var body: some Scene {
@@ -139,7 +166,8 @@ struct MapleWorkApp: App {
       #if WORK_TRANSCRIPT_BENCHMARK && targetEnvironment(simulator)
         .task { await TranscriptBenchmark().run(store) }
       #else
-        .task { await store.run() }
+        .task { await store.run(generateSummaries: summaries) }
+        .onChange(of: summaries) { _, enabled in store.setSummaryGeneration(enabled) }
       #endif
       .onChange(of: phase) { _, next in
         if next == .background { store.foreground(false) }

@@ -170,6 +170,7 @@
 "Dutch-accented — Female" = "Con acento neerlandés — Femenina";
 "Dutch-accented — Male" = "Con acento neerlandés — Masculina";
 "Earlier messages" = "Mensajes anteriores";
+"Edit file" = "Editar archivo";
 "Edit" = "Editar";
 "Edit files" = "Editar archivos";
 "Edit message" = "Editar mensaje";
@@ -379,6 +380,7 @@
 "Queue" = "Encolar";
 "Queued messages" = "Mensajes en cola";
 "Read aloud" = "Leer en voz alta";
+"Read file" = "Leer archivo";
 "Read files" = "Leer archivos";
 "Read images" = "Leer imágenes";
 "Read only" = "Solo lectura";
@@ -427,6 +429,7 @@
 "Review project trust" = "Revisar confianza en el proyecto";
 "Review request" = "Revisar solicitud";
 "Revoked" = "Revocada";
+"Run command" = "Ejecutar comando";
 "Running" = "En ejecución";
 "Save" = "Guardar";
 "Save and send" = "Guardar y enviar";
@@ -443,6 +446,7 @@
 "Send" = "Enviar";
 "Send a follow-up…" = "Envía otro mensaje…";
 "Send a new code" = "Enviar otro código";
+"Sending…" = "Enviando…";
 "Set up on the computer" = "Configurar en la computadora";
 "Set up providers and grant system permissions on the computer. Enable agents here, then choose them in Task details. Computer use is a default for new tasks." = "Configura los proveedores y otorga los permisos del sistema en la computadora. Activa los agentes aquí y elígelos en Detalles de la tarea. Uso de la computadora se aplica de forma predeterminada a las tareas nuevas.";
 "Settings" = "Configuración";
@@ -495,6 +499,8 @@
 "Subscribed" = "Suscripción activa";
 "Subscription" = "Suscripción";
 "Subscription pass" = "Pase de suscripción";
+"Summarize steps" = "Resumir pasos";
+"Summarizing the latest turn can use extra tokens on the computer. Saved summaries stay visible." = "Resumir el último turno puede consumir tokens adicionales en la computadora. Los resúmenes guardados seguirán visibles.";
 "System" = "Sistema";
 "Task %@" = "Tarea %@";
 "Task access" = "Acceso de la tarea";
@@ -615,6 +621,7 @@
 "Waiting for you" = "Esperando tu respuesta";
 "We couldn’t confirm this request. Check again or inspect the computer directly before trying another update." = "No pudimos confirmar la solicitud. Antes de volver a actualizar, revisa el estado o compruébalo directamente en la computadora.";
 "Web search and open links" = "Buscar en la web y abrir enlaces";
+"Web search" = "Búsqueda web";
 "Work on anything…" = "Trabaja en lo que quieras…";
 "Work on this managed host may stop. It will need approval to connect again." = "El trabajo en este equipo administrado podría detenerse. Para conectarlo de nuevo se necesitará autorización.";
 "Worked" = "Trabajo realizado";

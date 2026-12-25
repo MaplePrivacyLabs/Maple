@@ -10,47 +10,50 @@ struct RemoteRoot: View {
   @State private var names: [String: String] = [:]
   @State private var nickname: NameChange?
 
-  private enum Page: Hashable {
-    case computer(String)
-    case task(String, String)
-  }
+  @State private var navigation = WorkNavigation()
+  @State private var departure: Departure?
+  private typealias Page = WorkNavigation.Page
 
-  private var path: [Page] {
+  private var hostPath: [Page] {
     guard let peer = state.selected, state.stage != .computers else { return [] }
     var pages: [Page] = [.computer(peer.endpoint)]
     if let chat = state.chat { pages.append(.task(peer.endpoint, chat.id)) }
     return pages
   }
 
+  private func reconcile() {
+    navigation.reconcile(hostPath, ticket: state.ticket, busy: state.busy) { intent in
+      store.send(intent, from: state)
+    }
+    if let departure, navigation.visible(hostPath).contains(departure.page) {
+      self.departure = nil
+    }
+  }
+
   var body: some View {
     NavigationStack(
       path: Binding(
-        get: { path },
+        get: { navigation.visible(hostPath) },
         set: { next in
-          guard next.count < path.count else { return }
-          store.send(next.isEmpty ? .computers : .projects, from: state)
+          // NavigationStack must see the pop in this same transaction.
+          // Let the existing backdrop stay onscreen as its live list loads.
+          let current = navigation.visible(hostPath)
+          navigation.pop(to: next, from: hostPath)
+          if let page = current.last, navigation.visible(hostPath) != current {
+            departure = Departure(page: page, snapshot: store.transitionSnapshot())
+          }
+          reconcile()
         })
     ) {
       computerList
         .navigationDestination(for: Page.self) { page in
-          // NavigationStack retains destinations by path. Subscribe inside
-          // the destination so a pairing or a new event updates it in place.
-          CurrentWork { state in
-            switch page {
-            case .computer(let endpoint):
-              if let peer = state.selected, peer.endpoint == endpoint {
-                ComputerView(state: state, peer: peer, forget: $forget)
-              }
-            case .task(let endpoint, let id):
-              if state.selected?.endpoint == endpoint, let chat = state.chat, chat.id == id {
-                ConversationView(state: state, chat: chat)
-              }
-            }
-          }
+          Destination(page: page, departure: $departure, forget: $forget)
         }
     }
-    // Refresh the cached navigation title without replacing the settings sheet
-    // or the controller. Its destination path comes from WorkState.
+    // A pop can complete during a send or an authority refresh, when
+    // there isn't an available command ticket yet.
+    .onChange(of: state.ticket) { _, _ in reconcile() }
+    // Refresh the cached navigation title without replacing the settings sheet.
     .id(locale.identifier)
     .environment(\.workNames, names)
     // UniFFI creates a new Swift wrapper for the same account on each
@@ -99,6 +102,39 @@ struct RemoteRoot: View {
           WorkSettings(state: current, account: service)
         }
       }.privateWhenInactive()
+    }
+  }
+
+  private struct Departure {
+    let page: Page
+    let snapshot: WorkStore
+  }
+
+  // NavigationStack retains destinations by path. Read the binding here
+  // so an already-pushed page keeps its content for the exit transition.
+  private struct Destination: View {
+    let page: Page
+    @Binding var departure: Departure?
+    @Binding var forget: Peer?
+    @Environment(WorkStore.self) private var store
+
+    var body: some View {
+      let exiting = departure?.page == page ? departure?.snapshot : nil
+      CurrentWork { state in
+        switch page {
+        case .computer(let endpoint):
+          if let peer = state.selected, peer.endpoint == endpoint {
+            ComputerView(state: state, peer: peer, forget: $forget)
+          }
+        case .task(let endpoint, let id):
+          if state.selected?.endpoint == endpoint, let chat = state.chat, chat.id == id {
+            ConversationView(state: state, chat: chat)
+          }
+        }
+      }
+      .environment(exiting ?? store)
+      .allowsHitTesting(exiting == nil)
+      .onDisappear { if departure?.page == page { departure = nil } }
     }
   }
 

@@ -40,22 +40,24 @@ struct TurnLayout {
 
 extension TranscriptRow {
   var foldableStep: Bool {
-    guard files.isEmpty, !shortened, !expandable else { return false }
+    guard files.isEmpty else { return false }
     switch kind {
     case .thinking, .tool:
       // Failed actions, outstanding requests and unknown statuses always
       // get their own visible row.
-      return status == nil || status == "completed"
+      return status == nil || status == "completed" || status == "running"
+        || status == "in_progress"
     default: return false
     }
   }
 }
 
 enum TurnPhase {
-  case resting, working, writing, waiting
+  case resting, sending, working, writing, waiting
 
   var label: LocalizedStringKey {
     switch self {
+    case .sending: "Sending…"
     case .waiting: "Waiting for you"
     case .working: "Maple is working"
     case .writing: "Maple is writing"
@@ -74,7 +76,8 @@ private struct TurnMark: View {
 
   var body: some View {
     Group {
-      if (phase == .working || phase == .writing) && !still && scene == .active {
+      if (phase == .working || phase == .writing || phase == .sending) && !still && scene == .active
+      {
         TimelineView(.animation(minimumInterval: 1.0 / 30)) { tick in
           let elapsed = tick.date.timeIntervalSinceReferenceDate.truncatingRemainder(
             dividingBy: 2.6)
@@ -131,63 +134,99 @@ struct TurnProgress: View {
   }
 }
 
+// A fallback must never put a command, an input path or raw JSON in
+// the transcript. The complete item stays available in Action details.
+extension TranscriptRow {
+  fileprivate var step: (icon: String, label: Text) {
+    let icon: String
+    let fallback: Text
+    // Some versions send “read: path” as the title.
+    let name = title?.prefix(40).prefix { $0 != ":" && !$0.isWhitespace }.lowercased()
+    if kind == .thinking {
+      (icon, fallback) = ("brain", Text("Thinking"))
+    } else {
+      (icon, fallback) =
+        switch name {
+        case "read", "read_file": ("doc.text", Text("Read file"))
+        case "write", "edit", "apply_patch", "write_file": ("square.and.pencil", Text("Edit file"))
+        case "bash", "shell", "terminal": ("terminal", Text("Run command"))
+        case "find", "grep", "ls", "search": ("magnifyingglass", Text("Find files"))
+        case "web_search", "web_fetch": ("globe", Text("Web search"))
+        case "subagent", "agent": ("person.2", Text("Agent"))
+        default: ("wrench.and.screwdriver", Text("Tool"))
+        }
+    }
+    if let summary, !summary.isEmpty { return (icon, Text(verbatim: summary)) }
+    return (icon, fallback)
+  }
+}
+
 struct WorkSteps: View {
   let steps: ArraySlice<TranscriptRow>
   let busy: Bool
   let phase: TurnPhase
-  @Environment(WorkStore.self) private var store
+  let onExpansion: (Bool) -> Void
   @Environment(\.accessibilityReduceMotion) private var still
+  @Environment(\.dynamicTypeSize) private var typeSize
   @State private var expanded = false
 
   var body: some View {
-    if let first = steps.first {
+    if let latest = steps.last(where: { $0.summary?.isEmpty == false }) ?? steps.last {
       VStack(alignment: .leading, spacing: 0) {
         Button {
-          if steps.count == 1 {
-            if let state = store.state { store.send(.toolDetail(row: first.id), from: state) }
-          } else {
-            withAnimation(still ? nil : .easeOut(duration: 0.17)) { expanded.toggle() }
-          }
+          onExpansion(!expanded)
+          withAnimation(still ? nil : .easeOut(duration: 0.17)) { expanded.toggle() }
         } label: {
-          HStack(spacing: 8) {
-            TurnMark(phase: phase)
-            Group {
-              if phase != .resting {
-                Text(phase.label)
-              } else if steps.count == 1 {
-                Text("1 step")
-              } else {
-                Text("\(steps.count) steps")
+          VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 9) {
+              TurnMark(phase: phase)
+              Text(phase.label).font(.chrome(14, emphasis: true))
+            }
+            HStack(spacing: 7) {
+              Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                .rotationEffect(.degrees(expanded ? 90 : 0))
+                .frame(width: 17)
+              Group {
+                if steps.count == 1 {
+                  Text("1 step")
+                } else {
+                  Text("\(steps.count) steps")
+                }
+              }.layoutPriority(1)
+              if !expanded {
+                let caption = latest.step
+                Image(systemName: caption.icon).font(.caption)
+                caption.label.lineLimit(typeSize.isAccessibilitySize ? 3 : 1)
+                  .contentTransition(still ? .identity : .opacity)
               }
             }
-            .font(.chrome(14, emphasis: true)).layoutPriority(1)
-            if phase == .resting, !expanded,
-              let summary = first.summary ?? (first.kind == .tool ? first.title : nil),
-              !summary.isEmpty
-            {
-              Text(verbatim: summary).font(.subheadline).lineLimit(1)
-            }
-            Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
-              .rotationEffect(.degrees(expanded && steps.count > 1 ? 90 : 0))
+            .font(.subheadline)
           }
           .foregroundStyle(Color.quietInk)
           .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+          .padding(.vertical, 5)
         }
-        .buttonStyle(PressSurface()).disabled(busy && steps.count == 1)
-        .accessibilityIdentifier(
-          steps.count > 1
-            ? "work-steps" : (first.kind == .thinking ? "read-thinking" : "inspect-tool"))
-        if expanded && steps.count > 1 {
-          ForEach(steps, id: \.id) { step in
-            ActionLine(row: step, busy: busy)
+        .buttonStyle(PressSurface())
+        .accessibilityIdentifier("work-steps")
+        .accessibilityValue(expanded ? Text("Expanded") : Text("Collapsed"))
+        if expanded {
+          VStack(alignment: .leading, spacing: 0) {
+            ForEach(steps, id: \.id) { step in
+              ActionLine(row: step, busy: busy)
+              RowOutput(row: step, busy: busy)
+            }
           }
           .padding(.leading, 16)
           .overlay(alignment: .leading) {
             Rectangle().fill(Color.workBorder).frame(width: 1).padding(.leading, 8)
           }
           .padding(.bottom, 7)
+          .transition(still ? .identity : .opacity)
         }
       }
+      // The stack below moves as the disclosure grows. Mask the reveal
+      // to that same animated height so its text never covers the reply.
+      .clipped()
     }
   }
 }
@@ -201,34 +240,22 @@ struct ActionLine: View {
     Button {
       if let state = store.state { store.send(.toolDetail(row: row.id), from: state) }
     } label: {
-      VStack(alignment: .leading, spacing: 5) {
-        HStack {
-          Image(systemName: row.kind == .thinking ? "brain" : "wrench.and.screwdriver")
-            .foregroundStyle(Color.quietInk)
-          if row.kind == .thinking {
-            Text("Thinking")
-          } else if let title = row.title {
-            Text(verbatim: title)
-          } else {
-            Text("Tool")
-          }
-          Spacer(minLength: 4)
-          if let status = row.status {
+      HStack(alignment: .firstTextBaseline, spacing: 9) {
+        let caption = row.step
+        Image(systemName: caption.icon).foregroundStyle(Color.quietInk).frame(width: 17)
+        VStack(alignment: .leading, spacing: 3) {
+          caption.label.font(.subheadline).multilineTextAlignment(.leading)
+          if let status = row.status, status != "completed" {
             ActionStatus(value: status).font(.caption).foregroundStyle(Color.quietInk)
           }
-          Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
-            .foregroundStyle(Color.quietInk)
-        }.font(.chrome(14, emphasis: true))
-        if let summary = row.summary {
-          Text(verbatim: summary).font(.subheadline).lineLimit(2)
-        } else if !row.text.isEmpty {
-          Text(verbatim: row.displayed).font(.workMono).lineLimit(2).foregroundStyle(Color.quietInk)
         }
+        Spacer(minLength: 4)
+        Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+          .foregroundStyle(Color.quietInk)
       }
       .foregroundStyle(Color.ink)
-      .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).padding(9)
-      .background(Color.sidebar, in: RoundedRectangle(cornerRadius: 13))
-      .padding(.vertical, 3)
+      .padding(.vertical, 7).padding(.horizontal, 6)
+      .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
     }
     .buttonStyle(PressSurface()).disabled(busy)
     .accessibilityIdentifier(row.kind == .thinking ? "read-thinking" : "inspect-tool")

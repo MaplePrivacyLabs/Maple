@@ -25,7 +25,7 @@ struct ToolDetails: View {
     List {
       if let report {
         Section {
-          if !report.title.isEmpty {
+          if !report.thinking && !report.title.isEmpty {
             Text(verbatim: report.title).font(.chrome(17, emphasis: true))
           }
           if let status = report.status {
@@ -70,7 +70,11 @@ struct ToolDetails: View {
         }
         if let input = report.input { entries("Input", [input]) }
         if let result = report.result {
-          entries(report.thinking ? "Thinking" : "Result", [result])
+          if report.thinking {
+            Section { detail(result, heading: "Thinking") }
+          } else {
+            entries("Result", [result])
+          }
         } else if report.thinking {
           Text("No thinking text was recorded.")
         }

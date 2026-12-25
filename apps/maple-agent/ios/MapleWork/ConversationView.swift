@@ -15,7 +15,7 @@ struct ConversationView: View {
 
   private var fresh: Bool {
     chat.history == nil && !chat.earlier && chat.run == nil && chat.review == nil
-      && chat.canSend && store.rows.isEmpty
+      && chat.canSend && store.rows.isEmpty && store.outgoing == nil
   }
 
   private var title: Text {
@@ -41,6 +41,7 @@ struct ConversationView: View {
               .padding(.horizontal, 18)
               .padding(.bottom, area.size.height >= 520 ? 39 : 15)
               .accessibilityAddTraits(.isHeader)
+              .transition(.identity)
           }
           if area.size.height >= 250 && !voice.dictating {
             Label {
@@ -51,27 +52,34 @@ struct ConversationView: View {
             .font(.chrome(15, emphasis: true)).foregroundStyle(Color.ink)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 22).padding(.bottom, 10)
+            .transition(.identity)
           }
         } else {
           // Reset estimated scroll offsets on compaction. Retain the
           // composer, toolbar and sheets when the timeline is replaced.
           Transcript(earlier: chat.earlier, history: chat.history != nil, busy: state.busy)
             .id(chat.rowsEpoch)
+            .transition(still ? .identity : .opacity.animation(.easeOut(duration: 0.12)))
         }
 
         dock(first: first, height: area.size.height)
+          // Let the keyboard and the new-task layout move the whole tray.
+          // Without a geometry boundary, controls that change identity can
+          // animate in screen coordinates and escape the rounded background.
+          .geometryGroup()
 
         if first {
           if room && area.size.height >= 480 {
             Label("Encrypted and private at every step", systemImage: "lock")
               .font(.footnote).foregroundStyle(Color.quietInk)
               .padding(.horizontal).padding(.top, 18).multilineTextAlignment(.center)
+              .transition(.identity)
           }
           Spacer(minLength: 0)
         }
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
-      .animation(still ? nil : .easeInOut(duration: 0.2), value: first)
+      .animation(still ? nil : .smooth(duration: 0.23), value: first)
       .background(Color.paper.ignoresSafeArea())
     }
     .navigationTitle(title)

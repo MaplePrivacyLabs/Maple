@@ -34,7 +34,7 @@ struct Composer: View {
   }
 
   private var hasContent: Bool {
-    !chat.attachments.isEmpty || draft.contains { !$0.isWhitespace }
+    store.outgoing == nil && (!chat.attachments.isEmpty || draft.contains { !$0.isWhitespace })
   }
 
   private var canSubmit: Bool {
@@ -71,7 +71,7 @@ struct Composer: View {
       ? AnyLayout(HStackLayout(spacing: 0))
       : AnyLayout(VStackLayout(spacing: 0))
     VStack(spacing: 0) {
-      if !chat.attachments.isEmpty && !compactAccessories {
+      if store.outgoing == nil && !chat.attachments.isEmpty && !compactAccessories {
         AttachmentTray(chat: chat, state: state)
           .padding(.horizontal, 8).padding(.top, 6)
       }
@@ -111,11 +111,17 @@ struct Composer: View {
         .strokeBorder(Color.workBorder, lineWidth: 0.6)
         .allowsHitTesting(false)
     }
+    .transaction { transaction in
+      if store.outgoing != nil {
+        transaction.animation = nil
+        transaction.disablesAnimations = true
+      }
+    }
     .toolbar {
       if modeInBar && chat.settingsRevision != nil {
         ToolbarItem(placement: .topBarLeading) { accessButton }
       }
-      if compactAccessories && !chat.attachments.isEmpty {
+      if store.outgoing == nil && compactAccessories && !chat.attachments.isEmpty {
         ToolbarItem(placement: .topBarTrailing) { attachmentSummary }
       }
       if focus && (first || compactAccessories) {
@@ -162,8 +168,11 @@ struct Composer: View {
     TextField(
       prompt,
       text: Binding(
-        get: { draft },
+        // Hide the submitted draft immediately. Only a confirmed change of
+        // editor retires it. On refusal this binding reveals the original.
+        get: { store.outgoing == nil ? draft : "" },
         set: { value in
+          guard store.outgoing == nil else { return }
           draft = value
           store.edit(value, in: chat.editor)
         }),
@@ -182,6 +191,7 @@ struct Composer: View {
     .fixedSize(horizontal: false, vertical: true)
     .contentShape(Rectangle())
     .onTapGesture { focus = true }
+    .disabled(store.outgoing != nil)
     .accessibilityIdentifier("composer")
   }
 
@@ -214,7 +224,9 @@ struct Composer: View {
     .padding(.horizontal, 4).padding(.bottom, narrowHeight ? 0 : 4)
     .foregroundStyle(Color.quietInk)
     .tint(Color.quietInk)
-    .animation(still ? nil : .easeOut(duration: 0.16), value: hasContent)
+    // A send moves the whole editor with the keyboard. Don't also leave
+    // the button fading in its old screen coordinates.
+    .animation(still || store.outgoing != nil ? nil : .easeOut(duration: 0.16), value: hasContent)
   }
 
   @ViewBuilder private var modelButton: some View {
@@ -254,7 +266,10 @@ struct Composer: View {
         .font(.system(size: 17, weight: .medium))
         .foregroundStyle(Color.heading)
         .frame(width: 34, height: 34)
-        .background(hasContent || chat.run != nil ? Color.clear : Color.userBubble, in: Circle())
+        .background(
+          hasContent || chat.run != nil || store.outgoing != nil ? Color.clear : Color.userBubble,
+          in: Circle()
+        )
         .frame(width: 44, height: 44)
     }
     .buttonStyle(PressSurface())
@@ -284,6 +299,9 @@ struct Composer: View {
         }
       }
       StopRun(state: state, run: run)
+    } else if store.outgoing != nil {
+      ProgressView().controlSize(.small).frame(width: 44, height: 44)
+        .accessibilityHidden(true)
     } else if hasContent || voice.availability?.transcription != true {
       Button {
         submit(.send)
@@ -292,7 +310,11 @@ struct Composer: View {
       }
       .buttonStyle(PressSurface()).disabled(!canSubmit)
       .accessibilityLabel("Send").accessibilityIdentifier("send")
-      .transition(still ? .identity : .scale(scale: 0.88).combined(with: .opacity))
+      .transition(
+        still
+          ? .identity
+          : .asymmetric(
+            insertion: .scale(scale: 0.88).combined(with: .opacity), removal: .identity))
     }
   }
 

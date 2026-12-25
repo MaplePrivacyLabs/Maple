@@ -7,6 +7,8 @@ extension ScrollGeometry {
   fileprivate var transcriptEnd: CGFloat {
     contentSize.height - containerSize.height - contentInsets.top
   }
+
+  fileprivate var atEnd: Bool { transcriptEnd - contentOffset.y < 42 }
 }
 
 struct Transcript: View {
@@ -14,23 +16,30 @@ struct Transcript: View {
   let history: Bool
   let busy: Bool
   @Environment(WorkStore.self) private var store
-  @State private var following = true
+  private enum Position: Equatable {
+    case latest, returning, reading
+    case inspecting(TurnLayout.Entry.ID)
+  }
+
+  @State private var position = Position.latest
+  @State private var atEnd = true
+  private var following: Bool { position == .latest }
   @Environment(\.accessibilityReduceMotion) private var still
 
   private var live: TurnPhase {
     guard !history, let chat = store.state?.chat else { return .resting }
     if chat.review != nil { return .waiting }
-    if chat.run == nil { return .resting }
+    if let outgoing = store.outgoing {
+      if outgoing.needsPreview(in: store.rows) { return .sending }
+    } else if chat.run == nil {
+      return .resting
+    }
     return store.rows.last?.kind == .assistant ? .writing : .working
   }
 
   private enum Anchor { case top, end }
 
   var body: some View {
-    GeometryReader { viewport in timeline(height: viewport.size.height) }
-  }
-
-  private func timeline(height: CGFloat) -> some View {
     let rows = store.rows
     let entries = store.layout.entries
     let phase = live
@@ -53,9 +62,19 @@ struct Transcript: View {
               if entry.folded {
                 let next = entry.range.upperBound
                 let active =
-                  next == rows.count || (phase == .writing && rows[next].id == rows.last?.id)
-                WorkSteps(steps: rows[entry.range], busy: busy, phase: active ? phase : .resting)
-                  .padding(.top, 9)
+                  phase != .sending
+                  && (next == rows.count || (phase == .writing && rows[next].id == rows.last?.id))
+                WorkSteps(steps: rows[entry.range], busy: busy, phase: active ? phase : .resting) {
+                  expanded in
+                  // Keep the tapped heading on screen as the details open.
+                  // Closing resumes following unless the reader scrolled away.
+                  if expanded && following {
+                    position = .inspecting(entry.id)
+                  } else if !expanded && position == .inspecting(entry.id) {
+                    position = .latest
+                  }
+                }
+                .padding(.top, 9)
               } else {
                 let row = rows[entry.range.lowerBound]
                 let afterSteps =
@@ -71,47 +90,79 @@ struct Transcript: View {
               }
             }
           }
-          if phase != .resting && phase != .writing && entries.last?.folded != true {
+          if phase == .sending, let message = store.outgoing {
+            VStack(alignment: .trailing, spacing: 6) {
+              if !message.text.isEmpty {
+                UserBubble(text: message.text, first: true, more: false)
+              }
+              ForEach(message.files, id: \.operation) { file in
+                Label {
+                  Text(verbatim: file.name).lineLimit(1).truncationMode(.middle)
+                } icon: {
+                  Image(systemName: "paperclip")
+                }
+                .font(.subheadline).foregroundStyle(Color.quietInk)
+              }
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(.top, 20)
+            .accessibilityIdentifier("outgoing-message")
+            TurnProgress(phase: .sending).padding(.top, 6)
+          } else if phase != .resting && phase != .writing && entries.last?.folded != true {
             TurnProgress(phase: phase).padding(.top, 6)
           }
           Color.clear.frame(height: 6).id(Anchor.end)
         }
-        // Give short turns actual room above the first row. Applying a
-        // bottom alignment anchor to undersized scroll content instead
-        // can double that space when SwiftUI dismisses a sheet.
-        .frame(minHeight: height, alignment: .bottom)
         .padding(.horizontal, 18)
         .foregroundStyle(Color.ink)
       }
       .scrollDismissesKeyboard(.interactively)
       .defaultScrollAnchor(!history ? .bottom : .top, for: .initialOffset)
+      .defaultScrollAnchor(!history ? .bottom : .top, for: .alignment)
       .defaultScrollAnchor(following && !history ? .bottom : nil, for: .sizeChanges)
-      .modifier(FollowEnd(proxy: proxy, history: history, following: $following))
+      .modifier(FollowEnd(proxy: proxy, history: history, following: following))
+      .onScrollGeometryChange(for: Bool.self) {
+        $0.atEnd
+      } action: { _, near in
+        atEnd = near
+        if near && position == .returning { position = .latest }
+      }
       .onScrollPhaseChange { _, phase, context in
-        // Only user scrolling turns off follow mode. A growing response,
+        // Scrolling takes over from a disclosure. A growing response,
         // the keyboard or a larger font can also move the last row.
         if phase == .interacting {
-          following = false
-        } else if phase == .idle {
-          following = context.geometry.transcriptEnd - context.geometry.contentOffset.y < 42
+          position = .reading
+        } else if phase == .idle
+          && (position == .returning || position == .reading && context.geometry.atEnd)
+        {
+          position = .latest
         }
       }
       .onChange(of: store.rowVersion, initial: true) { _, _ in
         if history {
           proxy.scrollTo(Anchor.top, anchor: .top)
-        } else if following {
-          proxy.scrollTo(Anchor.end, anchor: .bottom)
         }
       }
       .onChange(of: history) { _, history in
-        following = !history
+        position = history ? .reading : .latest
         proxy.scrollTo(history ? Anchor.top : Anchor.end, anchor: history ? .top : .bottom)
       }
+      .onChange(of: store.outgoing?.ticket) { _, ticket in
+        guard ticket != nil && !history else { return }
+        if !following {
+          position = .latest
+          proxy.scrollTo(Anchor.end, anchor: .bottom)
+        }
+      }
       .overlay(alignment: .bottom) {
-        if !following && !history && !rows.isEmpty {
+        if !following && position != .returning && !atEnd && !history && !rows.isEmpty {
           Button {
-            following = true
-            proxy.scrollTo(Anchor.end, anchor: .bottom)
+            // Let this one scroll finish before incoming deltas start
+            // tracking the bottom again. A drag can still interrupt it.
+            position = still ? .latest : .returning
+            withAnimation(still ? nil : .smooth(duration: 0.22)) {
+              proxy.scrollTo(Anchor.end, anchor: .bottom)
+            }
           } label: {
             Image(systemName: "arrow.down").font(.body.weight(.semibold))
               .foregroundStyle(Color.heading).frame(width: 42, height: 42)
@@ -134,7 +185,7 @@ struct Transcript: View {
   private struct FollowEnd: ViewModifier {
     let proxy: ScrollViewProxy
     let history: Bool
-    @Binding var following: Bool
+    let following: Bool
     @State private var end: CGFloat = 0
 
     func body(content: Content) -> some View {
@@ -143,15 +194,18 @@ struct Transcript: View {
         // transition and after measuring rich blocks. Keep following that
         // change, even when no new model event arrives.
         .onScrollGeometryChange(for: CGFloat.self) { geometry in
-          geometry.transcriptEnd.rounded()
+          // Small turns already align to the bottom. Scrolling to an
+          // anchor in that space during keyboard movement double-counts
+          // the changing inset and can pull a message under the composer.
+          max(0, geometry.contentSize.height - geometry.containerSize.height).rounded()
         } action: { _, value in
           if following && !history { end = value }
         }
-        .task(id: history ? nil : end) {
+        .task(id: history || !following ? nil : end) {
           // Let navigation and cell sizing finish their layout pass before
           // positioning. Observing the offset here would feed back into it.
           await Task.yield()
-          guard !Task.isCancelled, following && !history else { return }
+          guard !Task.isCancelled, following && !history, end > 0 else { return }
           proxy.scrollTo(Anchor.end, anchor: .bottom)
         }
     }
@@ -193,14 +247,7 @@ private struct TranscriptLine: View {
       switch row.kind {
       case .user:
         if !row.text.isEmpty {
-          Text(verbatim: row.displayed)
-            .lineSpacing(2)
-            .textSelection(.enabled)
-            .frame(maxWidth: first && !row.more ? nil : .infinity, alignment: .leading)
-            .padding(.horizontal, 15)
-            .padding(.top, first ? 11 : 0).padding(.bottom, row.more ? 0 : 11)
-            .background(Color.userBubble, in: bubble(17))
-            .padding(.leading, 28)
+          UserBubble(text: row.displayed, first: first, more: row.more)
         }
       case .assistant:
         RichReply(row: row)
@@ -245,22 +292,46 @@ private struct TranscriptLine: View {
         .padding(user ? .trailing : .leading, -12)
       }
       ForEach(row.files, id: \.key) { file in FileChip(file: file, row: row.id).disabled(busy) }
-      if row.expandable {
-        Button("View full output", systemImage: "doc.text.magnifyingglass") {
-          if let view = store.state { store.send(.expandRow(row: row.id), from: view) }
-        }.font(.footnote).disabled(busy).accessibilityIdentifier("expand-output")
-      } else if row.shortened {
-        Text("Shortened by the host").font(.caption).foregroundStyle(.secondary)
-      }
+      RowOutput(row: row, busy: busy)
     }
     .frame(maxWidth: .infinity, alignment: user ? .trailing : .leading)
   }
+}
 
-  private func bubble(_ radius: CGFloat) -> UnevenRoundedRectangle {
-    let top = first ? radius : 0
-    let bottom = row.more ? 0 : radius
-    return UnevenRoundedRectangle(
+struct RowOutput: View {
+  let row: TranscriptRow
+  let busy: Bool
+  @Environment(WorkStore.self) private var store
+
+  var body: some View {
+    if row.expandable {
+      Button("View full output", systemImage: "doc.text.magnifyingglass") {
+        if let view = store.state { store.send(.expandRow(row: row.id), from: view) }
+      }.font(.footnote).disabled(busy).accessibilityIdentifier("expand-output")
+    } else if row.shortened {
+      Text("Shortened by the host").font(.caption).foregroundStyle(.secondary)
+    }
+  }
+}
+
+private struct UserBubble: View {
+  let text: String
+  let first: Bool
+  let more: Bool
+
+  var body: some View {
+    let top: CGFloat = first ? 17 : 0
+    let bottom: CGFloat = more ? 0 : 17
+    let shape = UnevenRoundedRectangle(
       topLeadingRadius: top, bottomLeadingRadius: bottom, bottomTrailingRadius: bottom,
       topTrailingRadius: top, style: .continuous)
+    Text(verbatim: text)
+      .lineSpacing(2)
+      .textSelection(.enabled)
+      .frame(maxWidth: first && !more ? nil : .infinity, alignment: .leading)
+      .padding(.horizontal, 15)
+      .padding(.top, first ? 11 : 0).padding(.bottom, more ? 0 : 11)
+      .background(Color.userBubble, in: shape)
+      .padding(.leading, 28)
   }
 }
