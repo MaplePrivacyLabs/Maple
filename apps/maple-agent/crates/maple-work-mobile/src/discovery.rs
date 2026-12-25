@@ -143,7 +143,7 @@ impl Session {
                     self.client
                         .get_tokens()
                         .is_ok_and(|tokens| tokens.is_some()),
-                    self.info.verified,
+                    self.info.email_verified(),
                 );
                 if issue == Issue::RateLimited {
                     // The SDK exposes the status but drops the headers. Wait

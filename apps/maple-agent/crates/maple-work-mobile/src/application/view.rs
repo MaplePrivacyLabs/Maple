@@ -249,7 +249,7 @@ impl From<&AccountInfo> for User {
         Self {
             email: info.email.clone(),
             services: info.services.clone(),
-            verified: info.verified,
+            verified: info.email_verified(),
         }
     }
 }

@@ -5,7 +5,7 @@ struct RemoteRoot: View {
   @Environment(WorkStore.self) private var store
   @State private var pairing: Peer?
   @State private var forget: Peer?
-  @State private var signOut = false
+  @State private var settings = false
   @State private var nickname: NameChange?
 
   private enum Page: Hashable {
@@ -77,12 +77,12 @@ struct RemoteRoot: View {
         "Remove the pairing and unresolved receipt for \(host.suffix) from this iPhone. Tasks keep running. Revoke this iPhone on the computer to remove its access."
       )
     }
-    .alert("Sign out of Maple Work?", isPresented: $signOut) {
-      Button("Cancel", role: .cancel) {}
-      Button("Sign out", role: .destructive) { store.send(.signOut, from: state) }
-        .accessibilityIdentifier("confirm-sign-out")
-    } message: {
-      Text("Unsent drafts will be cleared. Your paired computers stay saved for this account.")
+    .sheet(isPresented: $settings) {
+      CurrentWork { current in
+        if let service = current.account?.services {
+          WorkSettings(state: current, account: service)
+        }
+      }.privateWhenInactive()
     }
   }
 
@@ -170,20 +170,14 @@ struct RemoteRoot: View {
           Label("Find computers", systemImage: "arrow.clockwise")
         }.accessibilityIdentifier("discover")
       }
-      Section {
-        if let user = state.account {
-          DisclosureGroup("Account") {
-            if let email = user.email { Text(verbatim: email).privacySensitive() }
-            Text(state.devRelay ? "Dev relay" : "Local server").foregroundStyle(.secondary)
-          }
-        }
-        Button("Sign out", role: .destructive) { signOut = true }
-          .accessibilityIdentifier("sign-out")
-      }
     }
     .disabled(state.busy)
     .navigationTitle("Computers")
     .toolbar {
+      ToolbarItem(placement: .topBarLeading) {
+        Button("Settings", systemImage: "gearshape") { settings = true }
+          .accessibilityIdentifier("settings").disabled(state.account?.services == nil)
+      }
       ToolbarItem(placement: .topBarTrailing) {
         if state.computers.contains(where: { $0.pairing == .paired }) {
           ActivityButton(state: state)

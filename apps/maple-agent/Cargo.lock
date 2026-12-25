@@ -5946,6 +5946,7 @@ dependencies = [
  "http",
  "iroh",
  "libc",
+ "maple-billing",
  "maple-sdk",
  "maple-work-remote",
  "maple-work-voice",
@@ -5960,6 +5961,7 @@ dependencies = [
  "tokio",
  "unicode-segmentation",
  "uniffi",
+ "url",
  "uuid",
  "zeroize",
 ]

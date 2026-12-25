@@ -9,6 +9,8 @@ use tokio::{
     time::timeout,
 };
 
+mod account;
+mod billing;
 mod voice;
 
 type Work = Box<
@@ -18,6 +20,9 @@ type Work = Box<
 
 #[derive(uniffi::Object)]
 pub struct AccountServices {
+    route: crate::Route,
+    user: uuid::Uuid,
+    verified: std::sync::atomic::AtomicBool,
     queue: mpsc::Sender<Work>,
     voice: watch::Sender<u64>,
     availability: tokio::sync::OnceCell<voice::VoiceAvailability>,
@@ -38,6 +43,14 @@ impl Drop for Worker {
     }
 }
 
+impl AccountInfo {
+    pub(crate) fn email_verified(&self) -> bool {
+        self.services.as_ref().map_or(self.verified, |s| {
+            s.verified.load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+}
+
 impl Session {
     pub(super) fn verified(
         client: OpenSecretClient,
@@ -45,7 +58,7 @@ impl Session {
         rotation: Arc<Rotation>,
     ) -> Self {
         let client = Arc::new(client);
-        let (service, worker) = AccountServices::start(client.clone(), rotation.clone());
+        let (service, worker) = AccountServices::start(client.clone(), rotation.clone(), &info);
         info.services = Some(Arc::new(service));
         Self {
             id: info.id,
@@ -60,7 +73,12 @@ impl Session {
 }
 
 impl AccountServices {
-    fn start(client: Arc<OpenSecretClient>, rotation: Arc<Rotation>) -> (Self, Worker) {
+    fn start(
+        client: Arc<OpenSecretClient>,
+        rotation: Arc<Rotation>,
+        info: &AccountInfo,
+    ) -> (Self, Worker) {
+        let route = rotation.route();
         let (queue, mut incoming) = mpsc::channel::<Work>(4);
         let worker = tokio::spawn(async move {
             while let Some(job) = incoming.recv().await {
@@ -75,6 +93,9 @@ impl AccountServices {
         (
             Self {
                 queue,
+                user: info.id,
+                route,
+                verified: info.verified.into(),
                 voice: watch::channel(0).0,
                 availability: tokio::sync::OnceCell::new(),
             },

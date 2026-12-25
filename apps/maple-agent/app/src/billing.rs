@@ -6,16 +6,18 @@
 // there by design.
 #![cfg_attr(not(feature = "desktop"), allow(dead_code))]
 
+#[cfg(all(feature = "desktop", test))]
+pub use maple_billing::UsageCounts;
 pub use maple_billing::{
     ApiKeyBillingItem, ApiKeyBillingList, BillingClient, BillingError, BillingStatus,
     CREDITS_PER_DOLLAR, CheckoutRequest, CreditPurchaseRequest, MAX_CREDIT_PURCHASE_DOLLARS,
     MIN_CREDIT_PURCHASE_DOLLARS, PaymentMethod, Product, UpdateApiKeyCapsRequest, UsagePrices,
     UsageQuery, UsageRequestsPage, UsageSummary,
 };
-/// Usage history rows, read only by the desktop Usage page.
+/// Usage history rows used by the desktop Usage page.
 #[cfg(feature = "desktop")]
 pub use maple_billing::{
-    UsageApiKeySummary, UsageCounts, UsageDayRow, UsageModelLabels, UsageMonthRow, UsageRequest,
+    UsageApiKeySummary, UsageDayRow, UsageModelLabels, UsageMonthRow, UsageRequest,
 };
 
 /// Where checkout and the customer portal send the browser afterwards.
@@ -137,12 +139,7 @@ fn names_free_plan(status: &BillingStatus) -> bool {
 /// The plan name to show. Billing's display name can differ from
 /// `product_name`, which older builds parse.
 pub fn plan_display_name(status: &BillingStatus) -> Option<String> {
-    [&status.plan_display_name, &status.product_name]
-        .into_iter()
-        .flatten()
-        .map(|name| name.trim())
-        .find(|name| !name.is_empty())
-        .map(str::to_string)
+    status.display_name()
 }
 
 /// The name to show for a product on sale.
@@ -323,22 +320,13 @@ impl PlanUsage {
         status: &BillingStatus,
         now: chrono::DateTime<chrono::Local>,
     ) -> Option<Self> {
-        let total = status.total_tokens.filter(|total| *total > 0)?;
-        let used = status.used_tokens?.max(0);
-        let percent = ((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
         Some(Self {
             // The name shown is billing's display name. `plan_label` keeps the
             // name every host parses to tell a paid plan, so it must not follow.
             product_name: plan_display_name(status),
             reset_at: status.usage_reset_date.clone(),
             plan_label: plan_name_label(status.product_name.as_deref()),
-            // 100% means used up: just short of it reads 99%, so the
-            // credits never look in use while allowance remains.
-            percent_used: if used >= total {
-                100
-            } else {
-                (percent.round() as u8).min(99)
-            },
+            percent_used: status.percent_used()?,
             resets_label: reset_label(status.usage_reset_date.as_deref(), now),
             credit_balance: status.api_credit_balance,
         })

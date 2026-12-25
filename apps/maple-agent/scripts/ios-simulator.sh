@@ -11,7 +11,7 @@ fi
 
 udid="$1"
 mode="$2"
-unset WORK_SIMULATOR_API WORK_SIMULATOR_PROJECT WORK_SIMULATOR_PROFILE
+unset WORK_SIMULATOR_BILLING WORK_SIMULATOR_API WORK_SIMULATOR_PROJECT WORK_SIMULATOR_PROFILE
 case "$mode" in
     --local|--local-test)
         if [[ ! "${MAPLE_API_URL:-}" =~ ^http://127\.0\.0\.1:[1-9][0-9]{0,4}$ ||
@@ -24,6 +24,14 @@ case "$mode" in
             exit 1
         fi
         export WORK_SIMULATOR_API="$MAPLE_API_URL" WORK_SIMULATOR_PROJECT="$MAPLE_CLIENT_ID"
+        if [[ -n "${MAPLE_BILLING_API_URL:-}" ]]; then
+            if [[ ! "$MAPLE_BILLING_API_URL" =~ ^http://127\.0\.0\.1:[1-9][0-9]{0,4}$ ]] ||
+                (( ${MAPLE_BILLING_API_URL##*:} > 65535 )); then
+                echo "Use the Local billing port on http://127.0.0.1 or leave MAPLE_BILLING_API_URL unset." >&2
+                exit 1
+            fi
+            export WORK_SIMULATOR_BILLING="$MAPLE_BILLING_API_URL"
+        fi
         lane=local
         name="Work Local"
         ;;

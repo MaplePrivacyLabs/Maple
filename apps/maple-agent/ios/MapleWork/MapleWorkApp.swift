@@ -85,6 +85,7 @@ final class WorkStore {
 @main
 struct MapleWorkApp: App {
   @State private var store = WorkStore()
+  @AppStorage(PhonePreferences.appearanceKey) private var appearance = PhoneAppearance.system
   @Environment(\.scenePhase) private var phase
 
   var body: some Scene {
@@ -108,6 +109,7 @@ struct MapleWorkApp: App {
         }
       }
       .environment(store)
+      .preferredColorScheme(appearance.scheme)
       .tint(.workTint)
       .privateWhenInactive()
       #if WORK_TRANSCRIPT_BENCHMARK && targetEnvironment(simulator)
