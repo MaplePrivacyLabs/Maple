@@ -15,7 +15,6 @@ struct Transcript: View {
   let busy: Bool
   @Environment(WorkStore.self) private var store
   @State private var following = true
-  @State private var end: CGFloat = 0
   @Environment(\.accessibilityReduceMotion) private var still
 
   private var live: TurnPhase {
@@ -49,7 +48,8 @@ struct Transcript: View {
             .padding(.top, 18)
           }
           ForEach(entries) { entry in
-            Group {
+            // One lazy cell per entry, whether it shows steps or a message.
+            VStack(alignment: .leading, spacing: 0) {
               if entry.folded {
                 let next = entry.range.upperBound
                 let active =
@@ -86,21 +86,7 @@ struct Transcript: View {
       .scrollDismissesKeyboard(.interactively)
       .defaultScrollAnchor(!history ? .bottom : .top, for: .initialOffset)
       .defaultScrollAnchor(following && !history ? .bottom : nil, for: .sizeChanges)
-      // A lazy stack replaces its height estimate after the navigation
-      // transition and after measuring rich blocks. Keep following that
-      // change, even when no new model event arrives.
-      .onScrollGeometryChange(for: CGFloat.self) { geometry in
-        geometry.transcriptEnd.rounded()
-      } action: { _, value in
-        end = value
-      }
-      .task(id: end) {
-        // Let navigation and cell sizing finish their layout pass before
-        // positioning. Observing the offset here would feed back into it.
-        await Task.yield()
-        guard !Task.isCancelled, following && !history else { return }
-        proxy.scrollTo(Anchor.end, anchor: .bottom)
-      }
+      .modifier(FollowEnd(proxy: proxy, history: history, following: $following))
       .onScrollPhaseChange { _, phase, context in
         // Only user scrolling turns off follow mode. A growing response,
         // the keyboard or a larger font can also move the last row.
@@ -140,6 +126,34 @@ struct Transcript: View {
         }
       }
       .animation(still ? nil : .easeOut(duration: 0.16), value: following)
+    }
+  }
+
+  // Growing text changes the estimated end even between model updates.
+  // Keep those adjustments local so they don't rebuild the timeline.
+  private struct FollowEnd: ViewModifier {
+    let proxy: ScrollViewProxy
+    let history: Bool
+    @Binding var following: Bool
+    @State private var end: CGFloat = 0
+
+    func body(content: Content) -> some View {
+      content
+        // A lazy stack replaces its height estimate after the navigation
+        // transition and after measuring rich blocks. Keep following that
+        // change, even when no new model event arrives.
+        .onScrollGeometryChange(for: CGFloat.self) { geometry in
+          geometry.transcriptEnd.rounded()
+        } action: { _, value in
+          if following && !history { end = value }
+        }
+        .task(id: history ? nil : end) {
+          // Let navigation and cell sizing finish their layout pass before
+          // positioning. Observing the offset here would feed back into it.
+          await Task.yield()
+          guard !Task.isCancelled, following && !history else { return }
+          proxy.scrollTo(Anchor.end, anchor: .bottom)
+        }
     }
   }
 
