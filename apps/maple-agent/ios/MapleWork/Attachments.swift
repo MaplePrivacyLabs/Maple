@@ -121,7 +121,11 @@ struct AttachmentPicker: View {
       }
     } label: {
       Group {
-        if preparing { ProgressView() } else { Image(systemName: "plus").font(.title3) }
+        if preparing {
+          ProgressView()
+        } else {
+          Image(systemName: "plus").font(.title3).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+        }
       }
       .frame(width: 44, height: 44).contentShape(Rectangle())
     }

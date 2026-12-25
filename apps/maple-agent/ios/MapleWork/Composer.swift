@@ -7,6 +7,7 @@ struct Composer: View {
   let chat: Chat
   let first: Bool
   let height: CGFloat
+  let narrowHeight: Bool
   @Binding var fullAccessRevision: UInt64?
   @Environment(WorkVoice.self) private var voice
   @Environment(WorkStore.self) private var store
@@ -20,13 +21,14 @@ struct Composer: View {
   @FocusState private var focus: Bool
 
   init(
-    state: WorkState, chat: Chat, first: Bool, height: CGFloat,
+    state: WorkState, chat: Chat, first: Bool, height: CGFloat, narrowHeight: Bool,
     fullAccessRevision: Binding<UInt64?>
   ) {
     self.state = state
     self.chat = chat
     self.first = first
     self.height = height
+    self.narrowHeight = narrowHeight
     _fullAccessRevision = fullAccessRevision
     _draft = State(initialValue: chat.draft)
   }
@@ -45,9 +47,10 @@ struct Composer: View {
     return chat.run == nil ? "Reply to Maple…" : "Send a follow-up…"
   }
 
-  private var narrowHeight: Bool {
-    verticalSize == .compact && height < 180
-  }
+  // At accessibility sizes a long access label can leave only a few
+  // characters for the draft. Keep the whole control visible in the bar.
+  // Opening a menu can lower the keyboard. Its placement must stay stable.
+  private var modeInBar: Bool { verticalSize == .compact && typeSize >= .xxLarge }
 
   private var maxLines: Int {
     if height < 260 { return 1 }
@@ -63,7 +66,7 @@ struct Composer: View {
       ? AnyLayout(HStackLayout(spacing: 0))
       : AnyLayout(VStackLayout(spacing: 0))
     VStack(spacing: 0) {
-      if !chat.attachments.isEmpty {
+      if !chat.attachments.isEmpty && !narrowHeight {
         AttachmentTray(chat: chat, state: state)
           .padding(.horizontal, 8).padding(.top, 6)
       }
@@ -104,7 +107,15 @@ struct Composer: View {
         .allowsHitTesting(false)
     }
     .toolbar {
-      if focus && (first || verticalSize == .compact) {
+      if modeInBar && chat.settingsRevision != nil {
+        ToolbarItem(placement: .topBarLeading) {
+          ModeMenu(state: state, chat: chat, fullAccessRevision: $fullAccessRevision)
+        }
+      }
+      if narrowHeight && !chat.attachments.isEmpty {
+        ToolbarItem(placement: .topBarTrailing) { attachmentSummary }
+      }
+      if focus && (first || narrowHeight) {
         ToolbarItem(placement: .topBarTrailing) {
           Button("Dismiss keyboard", systemImage: "keyboard.chevron.compact.down") {
             focus = false
@@ -114,6 +125,34 @@ struct Composer: View {
       }
     }
     .onDisappear { if voice.dictating { voice.stop() } }
+  }
+
+  // Don't silently hide an attachment when the keyboard covers its tray.
+  private var attachmentSummary: some View {
+    let icon: String
+    let label: LocalizedStringKey
+    if chat.attachments.contains(where: { $0.phase == .failed }) {
+      icon = "exclamationmark.triangle"
+      label = "Upload failed. Remove and retry."
+    } else if chat.attachments.contains(where: { $0.phase == .uploading }) {
+      icon = "arrow.up.circle"
+      label = "Uploading…"
+    } else {
+      icon = "paperclip"
+      label = "Includes attachments"
+    }
+    return Button {
+      focus = false
+    } label: {
+      HStack(spacing: 3) {
+        Image(systemName: icon)
+        Text(chat.attachments.count, format: .number)
+      }
+    }
+    .tint(Color.ink).accessibilityLabel(Text(label))
+    .accessibilityValue(Text(chat.attachments.count, format: .number))
+    .accessibilityHint("Dismiss keyboard")
+    .accessibilityIdentifier("show-attachments")
   }
 
   private var field: some View {
@@ -186,7 +225,9 @@ struct Composer: View {
       .accessibilityValue(Text(verbatim: model))
       .accessibilityIdentifier("next-model")
     }
-    ModeMenu(state: state, chat: chat, fullAccessRevision: $fullAccessRevision)
+    if !modeInBar {
+      ModeMenu(state: state, chat: chat, fullAccessRevision: $fullAccessRevision)
+    }
   }
 
   private var dictate: some View {
@@ -217,8 +258,10 @@ struct Composer: View {
           Button {
             submit(.queue(run: run))
           } label: {
-            Image(systemName: "text.badge.plus").font(.title3)
-              .frame(width: 44, height: 44)
+            Image(systemName: "text.badge.plus").font(.title3).dynamicTypeSize(
+              ...DynamicTypeSize.xxxLarge
+            )
+            .frame(width: 44, height: 44)
           }
           .buttonStyle(PressSurface())
           .accessibilityLabel("Queue").accessibilityIdentifier("queue-message")

@@ -9,6 +9,7 @@ struct ConversationView: View {
   @State private var queue = false
   @State private var fullAccessRevision: UInt64?
 
+  @Environment(\.verticalSizeClass) private var verticalSize
   @Environment(\.dynamicTypeSize) private var typeSize
   @Environment(\.accessibilityReduceMotion) private var still
 
@@ -152,15 +153,20 @@ struct ConversationView: View {
   }
 
   private func dock(first: Bool, height: CGFloat) -> some View {
-    VStack(spacing: 6) {
+    let narrowHeight = verticalSize == .compact && height < 180
+    let editing = chat.review == nil && chat.canSend
+    let tools =
+      chat.compacting || chat.aside != nil || !(chat.agents?.isEmpty ?? true)
+      || !chat.queued.isEmpty
+    return VStack(spacing: 6) {
       StatusMessage(state: state)
       VoiceBar()
       if let history = chat.history {
         historyControls(history)
       } else {
-        if chat.compacting || chat.aside != nil || !(chat.agents?.isEmpty ?? true)
-          || !chat.queued.isEmpty
-        {
+        // Leave enough room for the field and its controls above a landscape
+        // keyboard. Dismissing it restores agents, side questions and the queue.
+        if tools && (!editing || !narrowHeight) {
           HStack(spacing: 8) {
             ConversationTools(state: state, chat: chat)
             if !chat.queued.isEmpty {
@@ -175,10 +181,10 @@ struct ConversationView: View {
             }
           }.padding(.horizontal, 6)
         }
-        if chat.review == nil, chat.canSend {
+        if editing {
           Composer(
             state: state, chat: chat, first: first, height: height,
-            fullAccessRevision: $fullAccessRevision
+            narrowHeight: narrowHeight, fullAccessRevision: $fullAccessRevision
           )
           .id(chat.editor)
         } else {

@@ -74,7 +74,11 @@ and manual order. Tap a folder to expand or collapse it.
   If catalog names are unavailable, the IDs still work.
 - The folder appears above the first draft. Typing reveals the send
   arrow. After you send, the composer stays below the conversation.
-  Tap the task title above the computer name for **Task details**.
+- In landscape, the keyboard can leave only one line for the draft.
+  Tap the attachment count or dismiss the keyboard to see the full tray,
+  subagents, side question and queued messages. With larger text, the access
+  menu moves to the top bar to leave more room for the draft.
+- Tap the task title above the computer name for **Task details**.
   Inspect the model, context usage, thinking effort and active subagents.
   Refresh for current figures. Effort is a Mac
   task setting. **Change model** previews a choice for the next ordinary
