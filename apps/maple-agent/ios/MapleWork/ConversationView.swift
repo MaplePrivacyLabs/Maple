@@ -153,7 +153,8 @@ struct ConversationView: View {
   }
 
   private func dock(first: Bool, height: CGFloat) -> some View {
-    let narrowHeight = verticalSize == .compact && height < 180
+    let compactAccessories =
+      verticalSize == .compact ? height < 180 : typeSize.isAccessibilitySize && height < 420
     let editing = chat.review == nil && chat.canSend
     let tools =
       chat.compacting || chat.aside != nil || !(chat.agents?.isEmpty ?? true)
@@ -164,9 +165,9 @@ struct ConversationView: View {
       if let history = chat.history {
         historyControls(history)
       } else {
-        // Leave enough room for the field and its controls above a landscape
-        // keyboard. Dismissing it restores agents, side questions and the queue.
-        if tools && (!editing || !narrowHeight) {
+        // At larger text sizes even a portrait keyboard can leave too little
+        // room. Dismissing it restores agents, side questions and the queue.
+        if tools && (!editing || !compactAccessories) {
           HStack(spacing: 8) {
             ConversationTools(state: state, chat: chat)
             if !chat.queued.isEmpty {
@@ -184,7 +185,7 @@ struct ConversationView: View {
         if editing {
           Composer(
             state: state, chat: chat, first: first, height: height,
-            narrowHeight: narrowHeight, fullAccessRevision: $fullAccessRevision
+            compactAccessories: compactAccessories, fullAccessRevision: $fullAccessRevision
           )
           .id(chat.editor)
         } else {

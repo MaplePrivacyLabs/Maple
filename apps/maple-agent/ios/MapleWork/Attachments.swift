@@ -198,10 +198,19 @@ struct AttachmentPicker: View {
 }
 
 struct AttachmentTray: View {
+  @Environment(\.verticalSizeClass) private var verticalSize
+  @Environment(\.dynamicTypeSize) private var typeSize
   let chat: Chat
   let state: WorkState
   @Environment(WorkStore.self) private var store
   var body: some View {
+    // Put the filename and status side by side when tall text would push
+    // the draft controls off the bottom of a landscape phone.
+    let inline = verticalSize == .compact && typeSize.isAccessibilitySize
+    let layout =
+      inline
+      ? AnyLayout(HStackLayout(spacing: 10))
+      : AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
     ScrollView(.horizontal) {
       HStack(spacing: 8) {
         ForEach(chat.attachments, id: \.operation) { file in
@@ -216,7 +225,7 @@ struct AttachmentTray: View {
               )
               .foregroundStyle(file.phase == .ready ? Color.finishedDot : Color.workTint)
             }
-            VStack(alignment: .leading, spacing: 2) {
+            layout {
               Text(verbatim: file.name).font(.chrome(14, emphasis: true)).foregroundStyle(
                 Color.heading
               ).lineLimit(1).truncationMode(
@@ -224,14 +233,22 @@ struct AttachmentTray: View {
               Group {
                 switch file.phase {
                 case .uploading: Text("Uploading…")
-                case .failed: Text("Upload failed. Remove and retry.")
+                case .failed:
+                  if typeSize.isAccessibilitySize {
+                    Text("Failed").accessibilityLabel("Upload failed. Remove and retry.")
+                  } else {
+                    Text("Upload failed. Remove and retry.")
+                  }
                 case .ready:
                   Text(
                     "Ready · \(ByteCountFormatter.string(fromByteCount:Int64(file.total), countStyle:.file))"
                   )
                 }
-              }.font(.caption).foregroundStyle(Color.quietInk)
-            }.frame(maxWidth: 180, alignment: .leading)
+              }.font(.caption).foregroundStyle(Color.quietInk).lineLimit(
+                typeSize.isAccessibilitySize ? 1 : nil
+              )
+              .minimumScaleFactor(typeSize.isAccessibilitySize ? 0.5 : 1)
+            }.frame(maxWidth: inline ? 440 : 180, alignment: .leading)
             Button {
               store.send(.discardFile(operation: file.operation), from: state)
             } label: {

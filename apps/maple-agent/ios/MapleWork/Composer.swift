@@ -7,7 +7,7 @@ struct Composer: View {
   let chat: Chat
   let first: Bool
   let height: CGFloat
-  let narrowHeight: Bool
+  let compactAccessories: Bool
   @Binding var fullAccessRevision: UInt64?
   @Environment(WorkVoice.self) private var voice
   @Environment(WorkStore.self) private var store
@@ -21,14 +21,14 @@ struct Composer: View {
   @FocusState private var focus: Bool
 
   init(
-    state: WorkState, chat: Chat, first: Bool, height: CGFloat, narrowHeight: Bool,
+    state: WorkState, chat: Chat, first: Bool, height: CGFloat, compactAccessories: Bool,
     fullAccessRevision: Binding<UInt64?>
   ) {
     self.state = state
     self.chat = chat
     self.first = first
     self.height = height
-    self.narrowHeight = narrowHeight
+    self.compactAccessories = compactAccessories
     _fullAccessRevision = fullAccessRevision
     _draft = State(initialValue: chat.draft)
   }
@@ -52,10 +52,15 @@ struct Composer: View {
   // Opening a menu can lower the keyboard. Its placement must stay stable.
   private var modeInBar: Bool { verticalSize == .compact && typeSize >= .xxLarge }
 
+  private var narrowHeight: Bool { verticalSize == .compact && compactAccessories }
+
   private var maxLines: Int {
+    if typeSize.isAccessibilitySize {
+      if verticalSize == .compact || compactAccessories { return 1 }
+      return height < 570 ? 2 : 3
+    }
     if height < 260 { return 1 }
-    if height < 400 || typeSize.isAccessibilitySize { return 3 }
-    return 6
+    return height < 400 ? 3 : 6
   }
 
   var body: some View {
@@ -66,7 +71,7 @@ struct Composer: View {
       ? AnyLayout(HStackLayout(spacing: 0))
       : AnyLayout(VStackLayout(spacing: 0))
     VStack(spacing: 0) {
-      if !chat.attachments.isEmpty && !narrowHeight {
+      if !chat.attachments.isEmpty && !compactAccessories {
         AttachmentTray(chat: chat, state: state)
           .padding(.horizontal, 8).padding(.top, 6)
       }
@@ -108,14 +113,12 @@ struct Composer: View {
     }
     .toolbar {
       if modeInBar && chat.settingsRevision != nil {
-        ToolbarItem(placement: .topBarLeading) {
-          ModeMenu(state: state, chat: chat, fullAccessRevision: $fullAccessRevision)
-        }
+        ToolbarItem(placement: .topBarLeading) { accessButton }
       }
-      if narrowHeight && !chat.attachments.isEmpty {
+      if compactAccessories && !chat.attachments.isEmpty {
         ToolbarItem(placement: .topBarTrailing) { attachmentSummary }
       }
-      if focus && (first || narrowHeight) {
+      if focus && (first || compactAccessories) {
         ToolbarItem(placement: .topBarTrailing) {
           Button("Dismiss keyboard", systemImage: "keyboard.chevron.compact.down") {
             focus = false
@@ -174,22 +177,32 @@ struct Composer: View {
     .padding(.horizontal, 14)
     .padding(.top, narrowHeight ? 6 : 13).padding(.bottom, narrowHeight ? 6 : 9)
     .frame(minHeight: 44)
+    // Reserve the full editor height, including its insets. A 44 pt
+    // proposal can otherwise leave large text overlapping the menu below.
+    .fixedSize(horizontal: false, vertical: true)
     .contentShape(Rectangle())
     .onTapGesture { focus = true }
     .accessibilityIdentifier("composer")
   }
 
   private var controls: some View {
-    VStack(spacing: 0) {
-      if typeSize >= .xxLarge && !narrowHeight {
+    // With large text the access label can otherwise squeeze the model
+    // down to its chevron. Keep the access mode beside the attachment
+    // button unless a running draft needs that space for Steer and Queue.
+    let modelAbove = typeSize >= .xxLarge && !modeInBar
+    let modeAbove = modelAbove && (!typeSize.isAccessibilitySize || (chat.run != nil && hasContent))
+    return VStack(spacing: 0) {
+      if modelAbove {
         HStack(spacing: 8) {
-          selection
+          modelButton
+          if modeAbove { accessButton }
           Spacer(minLength: 0)
         }.padding(.horizontal, 11)
       }
       HStack(spacing: 0) {
         AttachmentPicker(chat: chat, preparing: $preparing)
-        if narrowHeight || typeSize < .xxLarge { selection }
+        if !modelAbove { modelButton }
+        if !modeAbove && !modeInBar { accessButton }
         if !narrowHeight { Spacer(minLength: 0) }
         if !voice.dictating, voice.availability?.transcription == true {
           dictate
@@ -204,7 +217,7 @@ struct Composer: View {
     .animation(still ? nil : .easeOut(duration: 0.16), value: hasContent)
   }
 
-  @ViewBuilder private var selection: some View {
+  @ViewBuilder private var modelButton: some View {
     if !narrowHeight, let model = chat.nextModel ?? chat.model, chat.run == nil || !hasContent {
       Button {
         store.send(.chooseModel(project: nil), from: state)
@@ -212,8 +225,9 @@ struct Composer: View {
         HStack(spacing: 4) {
           if chat.nextModel != nil { Image(systemName: "arrow.forward.circle") }
           Text(verbatim: names[model] ?? model)
-            .lineLimit(typeSize >= .xxLarge ? 2 : 1)
-            .multilineTextAlignment(.leading).truncationMode(.middle).minimumScaleFactor(0.9)
+            .lineLimit(typeSize >= .xxLarge && !modeInBar ? 2 : 1)
+            .multilineTextAlignment(.leading).truncationMode(.middle)
+            .minimumScaleFactor(typeSize.isAccessibilitySize ? 0.72 : 0.9)
           if chat.canChooseModel { Image(systemName: "chevron.down").font(.caption2) }
         }
         .font(.chrome(13, emphasis: true))
@@ -225,9 +239,10 @@ struct Composer: View {
       .accessibilityValue(Text(verbatim: model))
       .accessibilityIdentifier("next-model")
     }
-    if !modeInBar {
-      ModeMenu(state: state, chat: chat, fullAccessRevision: $fullAccessRevision)
-    }
+  }
+
+  private var accessButton: some View {
+    ModeMenu(state: state, chat: chat, fullAccessRevision: $fullAccessRevision)
   }
 
   private var dictate: some View {
@@ -286,6 +301,7 @@ struct Composer: View {
       submit(delivery)
     } label: {
       Text(title).font(.chrome(14, emphasis: true)).lineLimit(1)
+        .minimumScaleFactor(0.7)
         .foregroundStyle(.black.opacity(0.86)).padding(.horizontal, 12)
         .frame(minHeight: 34).background(.maple, in: Capsule()).frame(minHeight: 44)
     }
@@ -323,7 +339,7 @@ struct ModeMenu: View {
       } label: {
         HStack(spacing: 4) {
           Image(systemName: chat.mode.icon)
-          Text(chat.mode.label).lineLimit(1)
+          Text(chat.mode.label).lineLimit(1).minimumScaleFactor(0.65)
         }
         .font(.chrome(13, emphasis: true))
         .foregroundStyle(chat.mode == .fullAccess ? Color.workTint : Color.quietInk)
