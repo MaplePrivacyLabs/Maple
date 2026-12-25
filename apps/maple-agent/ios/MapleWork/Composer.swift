@@ -1,0 +1,317 @@
+import SwiftUI
+
+/// One editor for the first prompt, replies, and requests that arrive
+/// mid-turn. Only a change to the Rust editor ID replaces its draft.
+struct Composer: View {
+  let state: WorkState
+  let chat: Chat
+  let first: Bool
+  let height: CGFloat
+  @Binding var fullAccessRevision: UInt64?
+  @Environment(WorkVoice.self) private var voice
+  @Environment(WorkStore.self) private var store
+  @Environment(\.workNames) private var names
+  @Environment(\.dynamicTypeSize) private var typeSize
+  @Environment(\.verticalSizeClass) private var verticalSize
+  @Environment(\.accessibilityReduceMotion) private var still
+  @Environment(\.colorSchemeContrast) private var contrast
+  @State private var draft: String
+  @State private var preparing = false
+  @FocusState private var focus: Bool
+
+  init(
+    state: WorkState, chat: Chat, first: Bool, height: CGFloat,
+    fullAccessRevision: Binding<UInt64?>
+  ) {
+    self.state = state
+    self.chat = chat
+    self.first = first
+    self.height = height
+    _fullAccessRevision = fullAccessRevision
+    _draft = State(initialValue: chat.draft)
+  }
+
+  private var hasContent: Bool {
+    !chat.attachments.isEmpty || draft.contains { !$0.isWhitespace }
+  }
+
+  private var canSubmit: Bool {
+    !state.busy && !preparing && !voice.dictating && hasContent
+      && chat.attachments.allSatisfy { $0.phase == .ready }
+  }
+
+  private var prompt: LocalizedStringKey {
+    if first { return "Ask Maple to work in this folder…" }
+    return chat.run == nil ? "Reply to Maple…" : "Send a follow-up…"
+  }
+
+  private var narrowHeight: Bool {
+    verticalSize == .compact && height < 180
+  }
+
+  private var maxLines: Int {
+    if height < 260 { return 1 }
+    if height < 400 || typeSize.isAccessibilitySize { return 3 }
+    return 6
+  }
+
+  var body: some View {
+    // The landscape keyboard can leave less than 100 pt. Reposition the
+    // existing field without changing its identity or losing the selection.
+    let layout =
+      narrowHeight
+      ? AnyLayout(HStackLayout(spacing: 0))
+      : AnyLayout(VStackLayout(spacing: 0))
+    VStack(spacing: 0) {
+      if !chat.attachments.isEmpty {
+        AttachmentTray(chat: chat, state: state)
+          .padding(.horizontal, 8).padding(.top, 6)
+      }
+      if voice.dictating {
+        DictationControls { text in
+          guard let active = store.state?.chat, active.editor == chat.editor, active.id == chat.id
+          else { return }
+          if let last = draft.last, !last.isWhitespace { draft += " " }
+          draft += text
+          store.edit(draft, in: chat.editor)
+          focus = true
+        }.padding(.horizontal, 12)
+      }
+      layout {
+        field
+        controls
+      }
+    }
+    .background(Color.inputWell, in: RoundedRectangle(cornerRadius: 20))
+    .overlay {
+      RoundedRectangle(cornerRadius: 20)
+        .strokeBorder(
+          focus ? Color.workFocus : Color.workBorder,
+          lineWidth: contrast == .increased ? 1.5 : 0.8
+        )
+        .allowsHitTesting(false)
+        .animation(still ? nil : .easeOut(duration: 0.16), value: focus)
+    }
+    .padding(5)
+    .background {
+      RoundedRectangle(cornerRadius: 25)
+        .fill(Color.tray)
+        .shadow(color: .black.opacity(0.08), radius: 15, y: 3)
+    }
+    .overlay {
+      RoundedRectangle(cornerRadius: 25)
+        .strokeBorder(Color.workBorder, lineWidth: 0.6)
+        .allowsHitTesting(false)
+    }
+    .toolbar {
+      if focus && (first || verticalSize == .compact) {
+        ToolbarItem(placement: .topBarTrailing) {
+          Button("Dismiss keyboard", systemImage: "keyboard.chevron.compact.down") {
+            focus = false
+          }
+          .tint(Color.ink).accessibilityIdentifier("dismiss-keyboard")
+        }
+      }
+    }
+    .onDisappear { if voice.dictating { voice.stop() } }
+  }
+
+  private var field: some View {
+    TextField(
+      prompt,
+      text: Binding(
+        get: { draft },
+        set: { value in
+          draft = value
+          store.edit(value, in: chat.editor)
+        }),
+      prompt: Text(prompt).foregroundColor(.quietInk),
+      axis: .vertical
+    )
+    .font(.body)
+    .foregroundStyle(Color.ink)
+    .focused($focus)
+    .lineLimit(1...maxLines)
+    .padding(.horizontal, 14)
+    .padding(.top, narrowHeight ? 6 : 13).padding(.bottom, narrowHeight ? 6 : 9)
+    .frame(minHeight: 44)
+    .contentShape(Rectangle())
+    .onTapGesture { focus = true }
+    .accessibilityIdentifier("composer")
+  }
+
+  private var controls: some View {
+    VStack(spacing: 0) {
+      if typeSize >= .xxLarge && !narrowHeight {
+        HStack(spacing: 8) {
+          selection
+          Spacer(minLength: 0)
+        }.padding(.horizontal, 11)
+      }
+      HStack(spacing: 0) {
+        AttachmentPicker(chat: chat, preparing: $preparing)
+        if narrowHeight || typeSize < .xxLarge { selection }
+        if !narrowHeight { Spacer(minLength: 0) }
+        if !voice.dictating, voice.availability?.transcription == true {
+          dictate
+        }
+        delivery
+      }
+    }
+    .fixedSize(horizontal: narrowHeight, vertical: false)
+    .padding(.horizontal, 4).padding(.bottom, narrowHeight ? 0 : 4)
+    .foregroundStyle(Color.quietInk)
+    .tint(Color.quietInk)
+    .animation(still ? nil : .easeOut(duration: 0.16), value: hasContent)
+  }
+
+  @ViewBuilder private var selection: some View {
+    if !narrowHeight, let model = chat.nextModel ?? chat.model, chat.run == nil || !hasContent {
+      Button {
+        store.send(.chooseModel(project: nil), from: state)
+      } label: {
+        HStack(spacing: 4) {
+          if chat.nextModel != nil { Image(systemName: "arrow.forward.circle") }
+          Text(verbatim: names[model] ?? model).lineLimit(1).truncationMode(.middle)
+            .minimumScaleFactor(0.9)
+          if chat.canChooseModel { Image(systemName: "chevron.down").font(.caption2) }
+        }
+        .font(.chrome(13, emphasis: true))
+        .frame(minWidth: 44, minHeight: 44)
+        .padding(.trailing, 4)
+      }
+      .buttonStyle(PressSurface())
+      .disabled(state.busy || !chat.canChooseModel)
+      .accessibilityValue(Text(verbatim: model))
+      .accessibilityIdentifier("next-model")
+    }
+    ModeMenu(state: state, chat: chat, fullAccessRevision: $fullAccessRevision)
+  }
+
+  private var dictate: some View {
+    Button {
+      focus = false
+      voice.record()
+    } label: {
+      Image(systemName: "mic")
+        .font(.system(size: 17, weight: .medium))
+        .foregroundStyle(Color.heading)
+        .frame(width: 34, height: 34)
+        .background(hasContent || chat.run != nil ? Color.clear : Color.userBubble, in: Circle())
+        .frame(width: 44, height: 44)
+    }
+    .buttonStyle(PressSurface())
+    .accessibilityLabel("Dictate").accessibilityIdentifier("dictate")
+    .disabled(preparing || state.busy)
+    .accessibilityHint("Record a message for Maple to transcribe into this draft.")
+  }
+
+  @ViewBuilder private var delivery: some View {
+    if let run = chat.run {
+      if hasContent {
+        if draft.split(maxSplits: 1, whereSeparator: \.isWhitespace).first == "/btw" {
+          action("Ask", .send).accessibilityIdentifier("ask-command")
+        } else {
+          action("Steer", .steer(run: run)).accessibilityIdentifier("steer")
+          Button {
+            submit(.queue(run: run))
+          } label: {
+            Image(systemName: "text.badge.plus").font(.title3)
+              .frame(width: 44, height: 44)
+          }
+          .buttonStyle(PressSurface())
+          .accessibilityLabel("Queue").accessibilityIdentifier("queue-message")
+          .disabled(!canSubmit)
+        }
+      }
+      StopRun(state: state, run: run)
+    } else if hasContent || voice.availability?.transcription != true {
+      Button {
+        submit(.send)
+      } label: {
+        Image(systemName: "arrow.up").font(.system(size: 18, weight: .bold))
+          .foregroundStyle(canSubmit ? Color.black.opacity(0.86) : Color.quietInk)
+          .frame(width: 34, height: 34)
+          .background(canSubmit ? Color.maple : Color.userBubble, in: Circle())
+          .frame(width: 44, height: 44)
+      }
+      .buttonStyle(PressSurface()).disabled(!canSubmit)
+      .accessibilityLabel("Send").accessibilityIdentifier("send")
+      .transition(still ? .identity : .scale(scale: 0.88).combined(with: .opacity))
+    }
+  }
+
+  private func action(_ title: LocalizedStringKey, _ delivery: Delivery) -> some View {
+    Button {
+      submit(delivery)
+    } label: {
+      Text(title).font(.chrome(14, emphasis: true)).lineLimit(1)
+        .foregroundStyle(.black.opacity(0.86)).padding(.horizontal, 12)
+        .frame(minHeight: 34).background(.maple, in: Capsule()).frame(minHeight: 44)
+    }
+    .buttonStyle(PressSurface()).disabled(!canSubmit)
+  }
+
+  private func submit(_ delivery: Delivery) {
+    guard canSubmit, store.send(.submit(text: draft, delivery: delivery), from: state) else {
+      return
+    }
+    focus = false
+  }
+}
+
+struct ModeMenu: View {
+  let state: WorkState
+  let chat: Chat
+  @Binding var fullAccessRevision: UInt64?
+  @Environment(WorkStore.self) private var store
+
+  var body: some View {
+    if let revision = chat.settingsRevision {
+      Menu {
+        ForEach([Access.readOnly, .auto, .fullAccess], id: \.self) { mode in
+          Button {
+            if mode == .fullAccess {
+              fullAccessRevision = revision
+            } else {
+              store.send(.setAccess(mode: mode, revision: revision, confirmed: false), from: state)
+            }
+          } label: {
+            Label(mode.label, systemImage: chat.mode == mode ? "checkmark" : mode.icon)
+          }
+        }
+      } label: {
+        HStack(spacing: 4) {
+          Image(systemName: chat.mode.icon)
+          Text(chat.mode.label).lineLimit(1)
+        }
+        .font(.chrome(13, emphasis: true))
+        .foregroundStyle(chat.mode == .fullAccess ? Color.workTint : Color.quietInk)
+        .padding(.horizontal, 5).frame(minWidth: 44, minHeight: 44)
+        .contentShape(Rectangle())
+      }
+      .layoutPriority(1).disabled(state.busy)
+      .accessibilityLabel(Text(chat.mode.label)).accessibilityIdentifier("task-mode")
+    }
+  }
+}
+
+struct StopRun: View {
+  let state: WorkState
+  let run: String
+  @Environment(WorkStore.self) private var store
+
+  var body: some View {
+    Button {
+      store.send(.stop(run: run), from: state)
+    } label: {
+      Image(systemName: "stop.fill").font(.system(size: 14, weight: .bold))
+        .foregroundStyle(Color.paper)
+        .frame(width: 34, height: 34)
+        .background(Color.heading, in: Circle())
+        .frame(width: 44, height: 44)
+    }
+    .buttonStyle(PressSurface()).disabled(state.busy)
+    .accessibilityLabel("Stop").accessibilityIdentifier("stop-run")
+  }
+}

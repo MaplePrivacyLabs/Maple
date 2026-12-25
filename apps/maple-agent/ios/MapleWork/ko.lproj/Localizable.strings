@@ -4,9 +4,11 @@
 "%lld" = "%lld";
 "%lld of %lld tokens" = "토큰 %lld / %lld개";
 "%lld running" = "%lld개 실행 중";
+"%lld steps" = "단계 %lld개";
 "%lld unread" = "읽지 않음 %lld개";
 "%llus at last check" = "마지막 확인 시 %llu초";
 "%u turns" = "%u턴";
+"1 step" = "단계 1개";
 "1 turn" = "1턴";
 "Account" = "계정";
 "Account details changed. Refresh and try again." = "계정 정보가 변경됐어요. 새로 고침 후 다시 시도하세요.";
@@ -35,6 +37,7 @@
 "Archived (%llu)" = "보관됨 (%llu)";
 "Ask" = "질문";
 "Ask a side question" = "별도 질문하기";
+"Ask Maple to work in this folder…" = "이 폴더에서 할 작업을 Maple에 요청하세요…";
 "Ask questions" = "질문하기";
 "Ask the computer to check for a new release. Its automatic download settings still apply. Installation requires separate confirmation." = "컴퓨터에서 새 버전을 확인하도록 요청해요. 자동 다운로드 설정은 그대로 적용돼요. 설치는 별도로 확인해야 해요.";
 "Attachments and commands" = "첨부 파일 및 명령";
@@ -111,6 +114,7 @@
 "Contacting computer…" = "컴퓨터에 연결하는 중…";
 "Context" = "컨텍스트";
 "Conversation" = "대화";
+"Copied" = "복사됨";
 "Copy code" = "코드 복사";
 "Copy message" = "메시지 복사";
 "Copy reply" = "답변 복사";
@@ -160,6 +164,7 @@
 "Dictate" = "받아쓰기";
 "Dictation" = "받아쓰기";
 "Dismiss" = "닫기";
+"Dismiss keyboard" = "키보드 내리기";
 "Done" = "완료";
 "Download this update on the computer first." = "먼저 컴퓨터에서 이 업데이트를 다운로드하세요.";
 "Downloading…" = "다운로드 중…";
@@ -172,6 +177,7 @@
 "Edit message" = "메시지 편집";
 "Email" = "이메일";
 "Email status" = "이메일 상태";
+"Encrypted and private at every step" = "모든 단계에서 암호화되고 비공개로 유지돼요";
 "Ended sessions" = "종료된 세션";
 "English" = "English";
 "Enter your email and password." = "이메일과 비밀번호를 입력하세요.";
@@ -247,6 +253,8 @@
 "Maple couldn’t check your plan. Try again in a moment." = "Maple이 요금제를 확인하지 못했어요. 잠시 후 다시 시도하세요.";
 "Maple couldn’t confirm this change. Check your account before trying again." = "Maple에서 변경 사항을 확인하지 못했어요. 다시 시도하기 전에 계정을 확인하세요.";
 "Maple couldn’t process this audio. Try again." = "Maple이 이 오디오를 처리하지 못했어요. 다시 시도하세요.";
+"Maple is working" = "Maple이 작업하는 중이에요";
+"Maple is writing" = "Maple이 작성하는 중이에요";
 "Maple isn’t sure this is safe to run." = "Maple이 이 동작을 실행해도 안전한지 판단할 수 없어요.";
 "Maple reads replies aloud using this voice and speed on your iPhone. Code blocks are skipped." = "Maple이 iPhone에서 이 음성과 속도로 답변을 읽어 줘요. 코드 블록은 건너뛰어요.";
 "Maple session" = "Maple 세션";
@@ -258,7 +266,6 @@
 "Maximum" = "최대";
 "Measure" = "지표";
 "Medium" = "보통";
-"Message Maple" = "Maple에 메시지 보내기";
 "Message wasn’t sent." = "메시지를 보내지 못했어요.";
 "Minimal" = "최소";
 "Model" = "모델";
@@ -377,7 +384,6 @@
 "Read only" = "읽기 전용";
 "Reading from computer…" = "컴퓨터에서 읽는 중…";
 "Reading voice" = "읽기 음성";
-"Ready" = "준비됨";
 "Ready to install" = "설치 준비 완료";
 "Ready · %@" = "준비됨 · %@";
 "Reconnecting…" = "다시 연결하는 중…";
@@ -401,6 +407,7 @@
 "Reorder pins" = "고정된 작업 순서 변경";
 "Reorder projects" = "프로젝트 순서 변경";
 "Reorder tasks" = "작업 순서 변경";
+"Reply to Maple…" = "Maple에 답하세요…";
 "Reported status" = "보고된 상태";
 "Request cancelled" = "요청 취소됨";
 "Request closed on another device." = "다른 기기에서 요청을 닫았어요.";
@@ -433,6 +440,7 @@
 "Search tasks and projects" = "작업 및 프로젝트 검색";
 "Selected" = "선택됨";
 "Send" = "보내기";
+"Send a follow-up…" = "후속 메시지 보내기…";
 "Send a new code" = "새 코드 보내기";
 "Set up on the computer" = "컴퓨터에서 설정";
 "Set up providers and grant system permissions on the computer. Enable agents here, then choose them in Task details. Computer use is a default for new tasks." = "컴퓨터에서 제공업체를 설정하고 시스템 권한을 허용하세요. 여기에서 에이전트를 활성화한 후 작업 세부사항에서 선택하세요. 컴퓨터 사용 설정은 새 작업에 기본으로 적용돼요.";
@@ -470,7 +478,6 @@
 "Spanish-accented — Female" = "스페인어 억양 — 여성";
 "Spanish-accented — Male" = "스페인어 억양 — 남성";
 "Speed" = "속도";
-"Start a conversation" = "대화 시작";
 "Status unavailable" = "상태를 확인할 수 없음";
 "Steer" = "방향 조정";
 "Stop" = "중지";
@@ -602,9 +609,12 @@
 "Voice" = "음성";
 "Voice isn’t available on this plan." = "이 요금제에서는 음성 기능을 사용할 수 없어요.";
 "Waiting" = "대기 중";
+"Waiting for you" = "응답을 기다리고 있어요";
 "We couldn’t confirm this request. Check again or inspect the computer directly before trying another update." = "요청을 확인할 수 없어요. 다른 업데이트를 시도하기 전에 다시 확인하거나 컴퓨터에서 직접 확인하세요.";
 "Web search and open links" = "웹 검색 및 링크 열기";
+"Work on anything…" = "무엇이든 작업해 보세요…";
 "Work on this managed host may stop. It will need approval to connect again." = "이 관리형 호스트의 작업이 중단될 수 있어요. 다시 연결하려면 승인이 필요해요.";
+"Worked" = "작업 완료";
 "Working" = "작업 중";
 "Write files" = "파일 쓰기";
 "you@example.com" = "you@example.com";
@@ -613,6 +623,5 @@
 "Your own answer" = "직접 답변";
 "Your selection applies to the next message you send." = "다음에 보내는 메시지부터 적용돼요.";
 "Your session expired. Sign in again." = "세션이 만료됐어요. 다시 로그인하세요.";
-"·" = "·";
 "· %lld unread" = "· 읽지 않음 %lld개";
 "한국어" = "한국어";

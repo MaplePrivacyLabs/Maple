@@ -11,7 +11,7 @@ struct RichReply: View {
   var body: some View {
     Group {
       if let blocks = row.blocks {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 11) {
           ForEach(blocks.indices, id: \.self) { index in
             let block = blocks[index]
             if case .table = block.style {
@@ -58,8 +58,9 @@ struct RichReply: View {
       switch block.style {
       case .heading(let level):
         Text(block.spans.styled)
-          .font(level == 1 ? .title2 : level == 2 ? .title3 : .headline)
-          .fontWeight(.semibold).accessibilityAddTraits(.isHeader)
+          .font(.chrome(level == 1 ? 22 : level == 2 ? 20 : 17, emphasis: true))
+          .foregroundStyle(Color.heading)
+          .accessibilityAddTraits(.isHeader)
       case .paragraph:
         Text(block.spans.styled).lineSpacing(3)
       case .code(let language, let start):
@@ -70,18 +71,18 @@ struct RichReply: View {
     }
     .padding(.leading, CGFloat(max(0, Int(block.indent) - 1)) * 12 + (block.quote ? 12 : 0))
     .overlay(alignment: .leading) {
-      if block.quote { RoundedRectangle(cornerRadius: 2).fill(.workTint).frame(width: 3) }
+      if block.quote { RoundedRectangle(cornerRadius: 2).fill(Color.runningDot).frame(width: 3) }
     }
   }
 
   private func code(_ block: RichBlock, language: String, start: UInt64) -> some View {
     let body = block.spans.map(\.text).joined()
-    return VStack(alignment: .leading, spacing: 6) {
+    return VStack(alignment: .leading, spacing: 0) {
       if start >= row.offset {
         HStack {
           if language.isEmpty { Text("Code") } else { Text(verbatim: language) }
           Spacer()
-          Button("Copy code", systemImage: "doc.on.doc") {
+          CopyAction(title: "Copy code") {
             // A single code fence can span many layout pieces.
             var all = ""
             for piece in store.rows where piece.id == row.id {
@@ -89,45 +90,106 @@ struct RichReply: View {
                 for span in part.spans { all += span.text }
               }
             }
-            UIPasteboard.general.setItems(
-              [["public.utf8-plain-text": all]], options: [.localOnly: true])
+            return all
           }.accessibilityIdentifier("copy-code")
-        }.font(.caption.weight(.medium)).foregroundStyle(.secondary)
+        }
+        .font(.chrome(13, emphasis: true)).foregroundStyle(Color.quietInk)
+        .padding(.leading, 13).padding(.trailing, 3)
+        .background(Color.tray)
+        Divider()
       }
       Text(verbatim: body.last?.isNewline == true ? String(body.dropLast()) : body)
-        .font(.footnote.monospaced()).fixedSize(horizontal: false, vertical: true)
+        .font(.workMono).lineSpacing(2)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .environment(\.layoutDirection, .leftToRight)
     }
-    .padding(.horizontal, 12).padding(.vertical, 9)
-    .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+    .background(Color.codeWell).clipShape(RoundedRectangle(cornerRadius: 13))
+    .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(Color.workBorder) }
   }
 
   private func table(_ slice: ArraySlice<RichBlock>) -> some View {
     let end =
       slice.indices.dropFirst().first { !slice[$0].isTable || slice[$0].isHeader } ?? slice.endIndex
+    return ReplyTable(rows: slice[..<end])
+  }
+}
+
+private struct ReplyTable: View {
+  let rows: ArraySlice<RichBlock>
+  @ScaledMetric(relativeTo: .subheadline) private var em: CGFloat = 15
+  @State private var more: HorizontalEdge.Set = []
+
+  var body: some View {
+    let widths = columnWidths
+    // Preserve short labels. Let descriptions take the remaining width.
+    let minimums = widths.map { $0 < 8 * em ? $0 : max(5.5 * em, $0 * 0.57) }
+    let minimum = minimums.reduce(0, +)
+    let extra = max(1, widths.reduce(0, +) - minimum)
     return ScrollView(.horizontal) {
-      Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
-        ForEach(slice.startIndex..<end, id: \.self) { index in
-          let block = slice[index]
-          if case .table(let head, let count) = block.style {
-            GridRow {
-              ForEach(0..<Int(count), id: \.self) { column in
-                Text(block.spans.filter { Int($0.column) == column }.styled)
-                  .font(.subheadline).fontWeight(head ? .semibold : .regular)
-                  .frame(minWidth: 55, maxWidth: 225, alignment: .leading)
-                  .fixedSize(horizontal: false, vertical: true)
-                  .padding(9)
-              }
+      VStack(alignment: .leading, spacing: 0) {
+        ForEach(rows.indices, id: \.self) { index in
+          let row = rows[index]
+          HStack(alignment: .top, spacing: 0) {
+            ForEach(widths.indices, id: \.self) { column in
+              let width = widths[column]
+              Text(row.spans.filter { Int($0.column) == column }.styled)
+                .font(row.isHeader ? .chrome(14, emphasis: true) : .subheadline)
+                .foregroundStyle(row.isHeader ? Color.heading : Color.ink)
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 9).padding(.vertical, 10)
+                .containerRelativeFrame(.horizontal, alignment: .leading) { viewport, _ in
+                  // Use the same proposal when measuring and drawing every
+                  // cell. An unconstrained Grid can overlap wrapped rows.
+                  let fraction = min(1, max(0, (viewport - minimum) / extra))
+                  let low = minimums[column]
+                  return floor(low + fraction * (width - low))
+                }
             }
-            .background(head ? Color.secondary.opacity(0.12) : Color.clear, in: Rectangle())
-            Divider().gridCellUnsizedAxes(.horizontal)
           }
+          .background(row.isHeader ? Color.tray : Color.paper)
+          .overlay(alignment: .top) { if index != rows.startIndex { Divider() } }
         }
       }
-      .background(Color(uiColor: .secondarySystemBackground))
       .clipShape(RoundedRectangle(cornerRadius: 12))
+      .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(Color.workBorder) }
     }
+    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+    .onScrollGeometryChange(for: HorizontalEdge.Set.self) { geometry in
+      var edges: HorizontalEdge.Set = []
+      if geometry.visibleRect.minX > 1 { edges.insert(.leading) }
+      if geometry.visibleRect.maxX + 1 < geometry.contentSize.width { edges.insert(.trailing) }
+      return edges
+    } action: { _, edges in
+      more = edges
+    }
+    .mask {
+      HStack(spacing: 0) {
+        if more.contains(.leading) { fade(from: .leading, to: .trailing) }
+        Color.black
+        if more.contains(.trailing) { fade(from: .trailing, to: .leading) }
+      }
+    }
+  }
+
+  private func fade(from start: UnitPoint, to end: UnitPoint) -> some View {
+    LinearGradient(colors: [.clear, .black], startPoint: start, endPoint: end).frame(width: 24)
+  }
+
+  private var columnWidths: [CGFloat] {
+    guard let first = rows.first, case .table(_, let columns) = first.style else { return [] }
+    let font = UIFont.systemFont(ofSize: em)
+    var widths = Array(repeating: 5.5 * em, count: Int(columns))
+    for row in rows {
+      for column in widths.indices {
+        let value = row.spans.filter { Int($0.column) == column }.map(\.text).joined()
+        let ideal = ceil((value as NSString).size(withAttributes: [.font: font]).width) + 23
+        widths[column] = max(widths[column], min(ideal, 16 * em))
+      }
+    }
+    return widths
   }
 }
 
@@ -153,13 +215,43 @@ extension Array where Element == RichSpan {
       if span.strike { intent.insert(.strikethrough) }
       if span.mono {
         intent.insert(.code)
-        text.font = .body.monospaced()
-        text.backgroundColor = Color.secondary.opacity(0.12)
+        text.font = .custom("GeistMono-Regular", size: 15, relativeTo: .body)
+        text.backgroundColor = Color.userBubble
       }
       if !intent.isEmpty { text.inlinePresentationIntent = intent }
       if let target = span.link, let url = URL(string: target) { text.link = url }
       result.append(text)
     }
     return result
+  }
+}
+
+struct CopyAction: View {
+  let title: LocalizedStringKey
+  let content: () -> String
+  @State private var copied = false
+
+  var body: some View {
+    Button {
+      UIPasteboard.general.setItems(
+        [["public.utf8-plain-text": content()]], options: [.localOnly: true])
+      copied = true
+    } label: {
+      Group {
+        if copied {
+          Image(systemName: "checkmark").fontWeight(.semibold)
+            .task {
+              try? await Task.sleep(for: .milliseconds(1600))
+              copied = false
+            }
+        } else {
+          Image(systemName: "doc.on.doc")
+        }
+      }
+      .font(.subheadline).frame(width: 44, height: 44)
+    }
+    .buttonStyle(PressSurface())
+    .accessibilityLabel(copied ? "Copied" : title)
+    .sensoryFeedback(.success, trigger: copied) { _, new in new }
   }
 }

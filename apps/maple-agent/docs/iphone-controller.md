@@ -72,8 +72,11 @@ and manual order. Tap a folder to expand or collapse it.
   in the project’s menu. The picker shows both the Maple catalog name and
   the exact ID offered by that computer. You can search by either one.
   If catalog names are unavailable, the IDs still work.
-- Tap the info button for **Task details**. Inspect the model, context usage, thinking
-  effort and active subagents. Refresh for current figures. Effort is a Mac
+- The folder appears above the first draft. Typing reveals the send
+  arrow. After you send, the composer stays below the conversation.
+  Tap the task title above the computer name for **Task details**.
+  Inspect the model, context usage, thinking effort and active subagents.
+  Refresh for current figures. Effort is a Mac
   task setting. **Change model** previews a choice for the next ordinary
   send in this conversation. Leaving the task or losing contact with the
   computer clears that preview. A queued message or a steer stays on the
@@ -82,6 +85,10 @@ and manual order. Tap a folder to expand or collapse it.
   to browse. **Back to task** returns to the live conversation and your
   draft. The phone keeps the live subscription separate from the history
   page and drops that page if the host replaces the history or store.
+- The dotted M shows Maple’s progress. **Reduce Motion** keeps it still.
+  Tap a single step to see its report. Tap a group to see individual
+  steps, then select one. A failed action, a file or shortened output
+  stays in the conversation.
 - During a long answer, scroll up to read without following new text.
   Tap the down arrow to jump to the latest message. Tables scroll horizontally.
   Code wraps to fit. **Copy code** includes the whole block.
@@ -102,8 +109,9 @@ and manual order. Tap a folder to expand or collapse it.
   from another controller closes the request here. Ordinary questions use
   their own options and answer field. **Skip question** lets the run
   continue without an answer. It cannot grant permission to a tool.
-- While the Mac is working, **Queue** schedules a follow-up and **Steer**
-  asks the current run to use the message at its next opportunity. Under
+- While the Mac is working, start typing or attach a file to see **Steer**
+  and **Queue**. The list with a plus queues a follow-up. **Steer** asks
+  the current run to use the message at its next opportunity. Under
   **Queued messages**, edit or remove a waiting message, or steer it into
   this run. As on desktop, editing pauses automatic promotion of the queue.
   Cancel or save before closing it. Saving while idle can start a new

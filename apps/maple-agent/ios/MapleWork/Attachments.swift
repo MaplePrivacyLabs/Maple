@@ -120,9 +120,11 @@ struct AttachmentPicker: View {
         if let current = store.state { store.send(.commands, from: current) }
       }
     } label: {
-      if preparing { ProgressView() } else { Image(systemName: "plus.circle").font(.title3) }
+      Group {
+        if preparing { ProgressView() } else { Image(systemName: "plus").font(.title3) }
+      }
+      .frame(width: 44, height: 44).contentShape(Rectangle())
     }
-    .frame(width: 40, height: 46)
     .accessibilityLabel("Attachments and commands").accessibilityIdentifier("add-file")
     .disabled(preparing || chat.attachments.count >= 10 || store.state?.busy != false)
     .popover(isPresented: $pasteImage) {

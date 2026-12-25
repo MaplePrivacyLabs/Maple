@@ -4,9 +4,11 @@
 "%lld" = "%lld";
 "%lld of %lld tokens" = "%lld of %lld tokens";
 "%lld running" = "%lld running";
+"%lld steps" = "%lld steps";
 "%lld unread" = "%lld unread";
 "%llus at last check" = "%llus at last check";
 "%u turns" = "%u turns";
+"1 step" = "1 step";
 "1 turn" = "1 turn";
 "Account" = "Account";
 "Account details changed. Refresh and try again." = "Account details changed. Refresh and try again.";
@@ -35,6 +37,7 @@
 "Archived (%llu)" = "Archived (%llu)";
 "Ask" = "Ask";
 "Ask a side question" = "Ask a side question";
+"Ask Maple to work in this folder…" = "Ask Maple to work in this folder…";
 "Ask questions" = "Ask questions";
 "Ask the computer to check for a new release. Its automatic download settings still apply. Installation requires separate confirmation." = "Ask the computer to check for a new release. Its automatic download settings still apply. Installation requires separate confirmation.";
 "Attachments and commands" = "Attachments and commands";
@@ -111,6 +114,7 @@
 "Contacting computer…" = "Contacting computer…";
 "Context" = "Context";
 "Conversation" = "Conversation";
+"Copied" = "Copied";
 "Copy code" = "Copy code";
 "Copy message" = "Copy message";
 "Copy reply" = "Copy reply";
@@ -160,6 +164,7 @@
 "Dictate" = "Dictate";
 "Dictation" = "Dictation";
 "Dismiss" = "Dismiss";
+"Dismiss keyboard" = "Dismiss keyboard";
 "Done" = "Done";
 "Download this update on the computer first." = "Download this update on the computer first.";
 "Downloading…" = "Downloading…";
@@ -172,6 +177,7 @@
 "Edit message" = "Edit message";
 "Email" = "Email";
 "Email status" = "Email status";
+"Encrypted and private at every step" = "Encrypted and private at every step";
 "Ended sessions" = "Ended sessions";
 "English" = "English";
 "Enter your email and password." = "Enter your email and password.";
@@ -247,6 +253,8 @@
 "Maple couldn’t check your plan. Try again in a moment." = "Maple couldn’t check your plan. Try again in a moment.";
 "Maple couldn’t confirm this change. Check your account before trying again." = "Maple couldn’t confirm this change. Check your account before trying again.";
 "Maple couldn’t process this audio. Try again." = "Maple couldn’t process this audio. Try again.";
+"Maple is working" = "Maple is working";
+"Maple is writing" = "Maple is writing";
 "Maple isn’t sure this is safe to run." = "Maple isn’t sure this is safe to run.";
 "Maple reads replies aloud using this voice and speed on your iPhone. Code blocks are skipped." = "Maple reads replies aloud using this voice and speed on your iPhone. Code blocks are skipped.";
 "Maple session" = "Maple session";
@@ -258,7 +266,6 @@
 "Maximum" = "Maximum";
 "Measure" = "Measure";
 "Medium" = "Medium";
-"Message Maple" = "Message Maple";
 "Message wasn’t sent." = "Message wasn’t sent.";
 "Minimal" = "Minimal";
 "Model" = "Model";
@@ -377,7 +384,6 @@
 "Read only" = "Read only";
 "Reading from computer…" = "Reading from computer…";
 "Reading voice" = "Reading voice";
-"Ready" = "Ready";
 "Ready to install" = "Ready to install";
 "Ready · %@" = "Ready · %@";
 "Reconnecting…" = "Reconnecting…";
@@ -401,6 +407,7 @@
 "Reorder pins" = "Reorder pins";
 "Reorder projects" = "Reorder projects";
 "Reorder tasks" = "Reorder tasks";
+"Reply to Maple…" = "Reply to Maple…";
 "Reported status" = "Reported status";
 "Request cancelled" = "Request cancelled";
 "Request closed on another device." = "Request closed on another device.";
@@ -433,6 +440,7 @@
 "Search tasks and projects" = "Search tasks and projects";
 "Selected" = "Selected";
 "Send" = "Send";
+"Send a follow-up…" = "Send a follow-up…";
 "Send a new code" = "Send a new code";
 "Set up on the computer" = "Set up on the computer";
 "Set up providers and grant system permissions on the computer. Enable agents here, then choose them in Task details. Computer use is a default for new tasks." = "Set up providers and grant system permissions on the computer. Enable agents here, then choose them in Task details. Computer use is a default for new tasks.";
@@ -470,7 +478,6 @@
 "Spanish-accented — Female" = "Spanish-accented — Female";
 "Spanish-accented — Male" = "Spanish-accented — Male";
 "Speed" = "Speed";
-"Start a conversation" = "Start a conversation";
 "Status unavailable" = "Status unavailable";
 "Steer" = "Steer";
 "Stop" = "Stop";
@@ -602,9 +609,12 @@
 "Voice" = "Voice";
 "Voice isn’t available on this plan." = "Voice isn’t available on this plan.";
 "Waiting" = "Waiting";
+"Waiting for you" = "Waiting for you";
 "We couldn’t confirm this request. Check again or inspect the computer directly before trying another update." = "We couldn’t confirm this request. Check again or inspect the computer directly before trying another update.";
 "Web search and open links" = "Web search and open links";
+"Work on anything…" = "Work on anything…";
 "Work on this managed host may stop. It will need approval to connect again." = "Work on this managed host may stop. It will need approval to connect again.";
+"Worked" = "Worked";
 "Working" = "Working";
 "Write files" = "Write files";
 "you@example.com" = "you@example.com";
@@ -613,6 +623,5 @@
 "Your own answer" = "Your own answer";
 "Your selection applies to the next message you send." = "Your selection applies to the next message you send.";
 "Your session expired. Sign in again." = "Your session expired. Sign in again.";
-"·" = "·";
 "· %lld unread" = "· %lld unread";
 "한국어" = "한국어";

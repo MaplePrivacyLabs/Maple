@@ -7,6 +7,7 @@ import SwiftUI
 final class WorkStore {
   private(set) var state: WorkState?
   private(set) var rows: [TranscriptRow] = []
+  private(set) var layout = TurnLayout()
   private(set) var rowVersion = 0
   private(set) var stopped = false
   @ObservationIgnored private var core: WorkCore?
@@ -32,6 +33,7 @@ final class WorkStore {
       core = nil
       state = nil
       rows = []
+      layout = TurnLayout()
       stopped = !Task.isCancelled
     }
     await withTaskCancellationHandler {
@@ -61,8 +63,10 @@ final class WorkStore {
         // No new intents against an incomplete projection.
         state = nil
         rows = []
+        layout = TurnLayout()
         return 0
       }
+      layout.update(rows, from: edit.reset ? 0 : first)
       rowVersion &+= 1
     }
     return frame.sequence

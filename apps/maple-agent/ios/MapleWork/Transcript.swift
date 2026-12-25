@@ -15,10 +15,22 @@ struct Transcript: View {
   let busy: Bool
   @Environment(WorkStore.self) private var store
   @State private var following = true
+  @State private var end: CGFloat = 0
+  @Environment(\.accessibilityReduceMotion) private var still
+
+  private var live: TurnPhase {
+    guard !history, let chat = store.state?.chat else { return .resting }
+    if chat.review != nil { return .waiting }
+    if chat.run == nil { return .resting }
+    return store.rows.last?.kind == .assistant ? .writing : .working
+  }
 
   private enum Anchor { case top, end }
 
   var body: some View {
+    let rows = store.rows
+    let entries = store.layout.entries
+    let phase = live
     ScrollViewReader { proxy in
       ScrollView {
         // Each long answer arrives as stable, independently laid out pieces.
@@ -32,16 +44,36 @@ struct Transcript: View {
             .buttonStyle(.bordered).disabled(busy).frame(maxWidth: .infinity)
             .padding(.top, 18)
           }
-          if store.rows.isEmpty && !busy {
-            ContentUnavailableView("Start a conversation", systemImage: "text.bubble")
+          ForEach(entries) { entry in
+            Group {
+              if entry.folded {
+                let next = entry.range.upperBound
+                let active =
+                  next == rows.count || (phase == .writing && rows[next].id == rows.last?.id)
+                WorkSteps(steps: rows[entry.range], busy: busy, phase: active ? phase : .resting)
+                  .padding(.top, 9)
+              } else {
+                let row = rows[entry.range.lowerBound]
+                let afterSteps =
+                  entry.range.lowerBound > 0 && rows[entry.range.lowerBound - 1].foldableStep
+                let writing = phase == .writing && row.id == rows.last?.id
+                VStack(alignment: .leading, spacing: 0) {
+                  if writing && !afterSteps && row.offset == 0 {
+                    TurnProgress(phase: .writing)
+                  }
+                  TranscriptLine(row: row, busy: busy, writing: writing)
+                }
+                .padding(.top, spacing(row, afterSteps: afterSteps))
+              }
+            }
           }
-          ForEach(store.rows, id: \.pieceID) { row in
-            TranscriptLine(row: row, busy: busy)
-              .padding(.top, row.offset == 0 ? 18 : (row.kind == .assistant ? 3 : 0))
+          if phase != .resting && phase != .writing && entries.last?.folded != true {
+            TurnProgress(phase: phase).padding(.top, 6)
           }
-          Color.clear.frame(height: 1).id(Anchor.end)
+          Color.clear.frame(height: 6).id(Anchor.end)
         }
-        .padding(.horizontal, 17).padding(.bottom, 12)
+        .padding(.horizontal, 18)
+        .foregroundStyle(Color.ink)
       }
       .scrollDismissesKeyboard(.interactively)
       .defaultScrollAnchor(!history ? .bottom : .top, for: .initialOffset)
@@ -51,9 +83,16 @@ struct Transcript: View {
       // transition and after measuring rich blocks. Keep following that
       // change, even when no new model event arrives.
       .onScrollGeometryChange(for: CGFloat.self) { geometry in
-        geometry.transcriptEnd
-      } action: { _, _ in
-        if following && !history { proxy.scrollTo(Anchor.end, anchor: .bottom) }
+        geometry.transcriptEnd.rounded()
+      } action: { _, value in
+        end = value
+      }
+      .task(id: end) {
+        // Let navigation and cell sizing finish their layout pass before
+        // positioning. Observing the offset here would feed back into it.
+        await Task.yield()
+        guard !Task.isCancelled, following && !history else { return }
+        proxy.scrollTo(Anchor.end, anchor: .bottom)
       }
       .onScrollPhaseChange { _, phase, context in
         // Only user scrolling turns off follow mode. A growing response,
@@ -75,27 +114,36 @@ struct Transcript: View {
         following = !history
         proxy.scrollTo(history ? Anchor.top : Anchor.end, anchor: history ? .top : .bottom)
       }
-      .overlay(alignment: .bottomTrailing) {
-        if !following && !history && !store.rows.isEmpty {
-          Button("Latest message", systemImage: "arrow.down") {
+      .overlay(alignment: .bottom) {
+        if !following && !history && !rows.isEmpty {
+          Button {
             following = true
             proxy.scrollTo(Anchor.end, anchor: .bottom)
-          }.labelStyle(.iconOnly).buttonStyle(.bordered).buttonBorderShape(.circle)
-            .padding()
+          } label: {
+            Image(systemName: "arrow.down").font(.body.weight(.semibold))
+              .foregroundStyle(Color.heading).frame(width: 42, height: 42)
+              .background(.regularMaterial, in: Circle())
+              .overlay { Circle().strokeBorder(Color.workBorder) }
+              .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
+              .frame(width: 46, height: 46)
+          }
+          .buttonStyle(PressSurface()).accessibilityLabel("Latest message")
+          .padding(.bottom, 6)
+          .transition(.opacity)
         }
       }
+      .animation(still ? nil : .easeOut(duration: 0.16), value: following)
     }
+  }
+
+  private func spacing(_ row: TranscriptRow, afterSteps: Bool) -> CGFloat {
+    if row.offset != 0 { return row.kind == .assistant ? 3 : 0 }
+    if row.kind == .assistant && afterSteps { return 4 }
+    return row.kind == .user ? 20 : 12
   }
 }
 
-private struct PieceID: Hashable {
-  let item: String
-  let offset: UInt64
-}
-
 extension TranscriptRow {
-  fileprivate var pieceID: PieceID { PieceID(item: id, offset: offset) }
-
   // Adjacent text views already start on separate lines. Retain every
   // byte in the model, including CRLF, for copying the complete reply.
   var displayed: String {
@@ -107,6 +155,7 @@ extension TranscriptRow {
 private struct TranscriptLine: View {
   let row: TranscriptRow
   let busy: Bool
+  let writing: Bool
   @Environment(WorkStore.self) private var store
 
   @Environment(WorkVoice.self) private var voice
@@ -124,32 +173,18 @@ private struct TranscriptLine: View {
       case .user:
         if !row.text.isEmpty {
           Text(verbatim: row.displayed)
+            .lineSpacing(2)
             .textSelection(.enabled)
             .frame(maxWidth: first && !row.more ? nil : .infinity, alignment: .leading)
             .padding(.horizontal, 15)
             .padding(.top, first ? 11 : 0).padding(.bottom, row.more ? 0 : 11)
-            .background(.maple.opacity(0.19), in: bubble(19))
+            .background(Color.userBubble, in: bubble(17))
             .padding(.leading, 28)
         }
       case .assistant:
-        if first {
-          HStack(spacing: 6) {
-            Image("MapleMark").resizable().frame(width: 16, height: 16).accessibilityHidden(true)
-            Text("Maple").font(.caption.weight(.semibold))
-          }.foregroundStyle(.secondary)
-        }
         RichReply(row: row)
-      case .thinking:
-        Button {
-          if let view = store.state { store.send(.toolDetail(row: row.id), from: view) }
-        } label: {
-          HStack {
-            Label("Thinking", systemImage: "brain")
-            if let summary = row.summary { Text(verbatim: summary).lineLimit(2) }
-            Image(systemName: "chevron.right").font(.caption)
-          }.frame(minHeight: 40)
-        }.font(.subheadline).foregroundStyle(.secondary).disabled(busy)
-          .accessibilityIdentifier("read-thinking")
+      case .thinking, .tool:
+        ActionLine(row: row, busy: busy)
       case .stopped:
         Label("Stopped by user", systemImage: "stop.circle")
           .font(.subheadline).foregroundStyle(.secondary)
@@ -168,24 +203,25 @@ private struct TranscriptLine: View {
             .opacity(first ? 1 : 0)
         }
         .font(.subheadline)
-      case .tool:
-        if first { tool }
       }
-      if !row.more && (row.kind == .assistant || !first && row.kind == .user) {
-        HStack(spacing: 18) {
-          Button(row.kind == .assistant ? "Copy reply" : "Copy message", systemImage: "doc.on.doc")
-          {
-            UIPasteboard.general.setItems(
-              [["public.utf8-plain-text": completeText]], options: [.localOnly: true])
-          }
-          .font(.footnote)
-          .accessibilityIdentifier("copy-reply")
+      if !writing && !row.more && (row.kind == .assistant || !first && row.kind == .user) {
+        HStack(spacing: 0) {
+          CopyAction(title: row.kind == .assistant ? "Copy reply" : "Copy message") {
+            completeText
+          }.accessibilityIdentifier("copy-reply")
           if row.kind == .assistant && voice.availability?.speech == true && !row.shortened {
-            Button("Read aloud", systemImage: "speaker.wave.2") {
+            Button {
               voice.speak(row.id, text: completeText)
-            }.font(.footnote).disabled(voice.dictating).accessibilityIdentifier("read-aloud")
+            } label: {
+              Image(systemName: "speaker.wave.2").frame(width: 44, height: 44)
+            }
+            .disabled(voice.dictating).accessibilityLabel("Read aloud")
+            .accessibilityIdentifier("read-aloud")
           }
         }
+        .buttonStyle(PressSurface()).font(.subheadline)
+        .foregroundStyle(Color.quietInk)
+        .padding(user ? .trailing : .leading, -12)
       }
       ForEach(row.files, id: \.key) { file in FileChip(file: file, row: row.id).disabled(busy) }
       if row.expandable {
@@ -205,33 +241,5 @@ private struct TranscriptLine: View {
     return UnevenRoundedRectangle(
       topLeadingRadius: top, bottomLeadingRadius: bottom, bottomTrailingRadius: bottom,
       topTrailingRadius: top, style: .continuous)
-  }
-
-  private var tool: some View {
-    Button {
-      if let view = store.state { store.send(.toolDetail(row: row.id), from: view) }
-    } label: {
-      VStack(alignment: .leading, spacing: 5) {
-        HStack {
-          Image(systemName: "wrench.and.screwdriver")
-          if let title = row.title { Text(verbatim: title) } else { Text("Tool") }
-          Spacer()
-          if let status = row.status {
-            ActionStatus(value: status).font(.caption).foregroundStyle(.secondary)
-          }
-          Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
-        }.font(.subheadline.weight(.medium))
-        if let summary = row.summary {
-          Text(verbatim: summary).font(.subheadline).lineLimit(2)
-        } else if !row.text.isEmpty {
-          Text(verbatim: row.displayed).font(.footnote.monospaced()).lineLimit(2).foregroundStyle(
-            .secondary)
-        }
-      }
-      .frame(maxWidth: .infinity, alignment: .leading).padding(12)
-      .background(
-        Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
-    }.buttonStyle(.plain).disabled(busy).accessibilityIdentifier("inspect-tool")
-      .accessibilityHint("Inspect action")
   }
 }

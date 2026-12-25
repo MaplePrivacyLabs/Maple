@@ -4,9 +4,11 @@
 "%lld" = "%lld";
 "%lld of %lld tokens" = "%lld de %lld tokens";
 "%lld running" = "En curso (%lld)";
+"%lld steps" = "%lld pasos";
 "%lld unread" = "Sin leer (%lld)";
 "%llus at last check" = "%llu s en la última consulta";
 "%u turns" = "%u turnos";
+"1 step" = "1 paso";
 "1 turn" = "1 turno";
 "Account" = "Cuenta";
 "Account details changed. Refresh and try again." = "Cambiaron los datos de la cuenta. Actualiza la información e inténtalo de nuevo.";
@@ -35,6 +37,7 @@
 "Archived (%llu)" = "Archivadas (%llu)";
 "Ask" = "Preguntar";
 "Ask a side question" = "Hacer una pregunta aparte";
+"Ask Maple to work in this folder…" = "¿Qué hará Maple en esta carpeta?";
 "Ask questions" = "Hacer preguntas";
 "Ask the computer to check for a new release. Its automatic download settings still apply. Installation requires separate confirmation." = "Pide a la computadora que busque una versión nueva. Se conservará su configuración de descarga automática. La instalación requiere una confirmación aparte.";
 "Attachments and commands" = "Archivos adjuntos y comandos";
@@ -111,6 +114,7 @@
 "Contacting computer…" = "Contactando a la computadora…";
 "Context" = "Contexto";
 "Conversation" = "Conversación";
+"Copied" = "Copiado";
 "Copy code" = "Copiar código";
 "Copy message" = "Copiar mensaje";
 "Copy reply" = "Copiar respuesta";
@@ -160,6 +164,7 @@
 "Dictate" = "Dictar";
 "Dictation" = "Dictado";
 "Dismiss" = "Descartar";
+"Dismiss keyboard" = "Ocultar teclado";
 "Done" = "Listo";
 "Download this update on the computer first." = "Primero descarga la actualización en la computadora.";
 "Downloading…" = "Descargando…";
@@ -172,6 +177,7 @@
 "Edit message" = "Editar mensaje";
 "Email" = "Correo electrónico";
 "Email status" = "Estado del correo";
+"Encrypted and private at every step" = "Cifrado y privado en cada paso";
 "Ended sessions" = "Sesiones finalizadas";
 "English" = "English";
 "Enter your email and password." = "Ingresa tu correo electrónico y contraseña.";
@@ -247,6 +253,8 @@
 "Maple couldn’t check your plan. Try again in a moment." = "Maple no pudo consultar tu plan. Inténtalo en un momento.";
 "Maple couldn’t confirm this change. Check your account before trying again." = "Maple no pudo confirmar este cambio. Revisa tu cuenta antes de volver a intentarlo.";
 "Maple couldn’t process this audio. Try again." = "Maple no pudo procesar este audio. Inténtalo de nuevo.";
+"Maple is working" = "Maple está trabajando";
+"Maple is writing" = "Maple está escribiendo";
 "Maple isn’t sure this is safe to run." = "Maple no tiene certeza de que sea seguro ejecutar esta acción.";
 "Maple reads replies aloud using this voice and speed on your iPhone. Code blocks are skipped." = "Maple lee las respuestas en voz alta en tu iPhone con esta voz y velocidad. Omite los bloques de código.";
 "Maple session" = "Sesión de Maple";
@@ -258,7 +266,6 @@
 "Maximum" = "Máximo";
 "Measure" = "Métrica";
 "Medium" = "Medio";
-"Message Maple" = "Escribe a Maple";
 "Message wasn’t sent." = "No se envió el mensaje.";
 "Minimal" = "Mínimo";
 "Model" = "Modelo";
@@ -377,7 +384,6 @@
 "Read only" = "Solo lectura";
 "Reading from computer…" = "Leyendo desde la computadora…";
 "Reading voice" = "Voz de lectura";
-"Ready" = "Listo";
 "Ready to install" = "Lista para instalar";
 "Ready · %@" = "Listo · %@";
 "Reconnecting…" = "Reconectando…";
@@ -401,6 +407,7 @@
 "Reorder pins" = "Reordenar tareas fijadas";
 "Reorder projects" = "Reordenar proyectos";
 "Reorder tasks" = "Reordenar tareas";
+"Reply to Maple…" = "Responde a Maple…";
 "Reported status" = "Estado informado";
 "Request cancelled" = "Solicitud cancelada";
 "Request closed on another device." = "La solicitud se cerró en otro dispositivo.";
@@ -433,6 +440,7 @@
 "Search tasks and projects" = "Buscar tareas y proyectos";
 "Selected" = "Seleccionado";
 "Send" = "Enviar";
+"Send a follow-up…" = "Envía otro mensaje…";
 "Send a new code" = "Enviar otro código";
 "Set up on the computer" = "Configurar en la computadora";
 "Set up providers and grant system permissions on the computer. Enable agents here, then choose them in Task details. Computer use is a default for new tasks." = "Configura los proveedores y otorga los permisos del sistema en la computadora. Activa los agentes aquí y elígelos en Detalles de la tarea. Uso de la computadora se aplica de forma predeterminada a las tareas nuevas.";
@@ -470,7 +478,6 @@
 "Spanish-accented — Female" = "Con acento español — Femenina";
 "Spanish-accented — Male" = "Con acento español — Masculina";
 "Speed" = "Velocidad";
-"Start a conversation" = "Inicia una conversación";
 "Status unavailable" = "Estado no disponible";
 "Steer" = "Guiar";
 "Stop" = "Detener";
@@ -602,9 +609,12 @@
 "Voice" = "Voz";
 "Voice isn’t available on this plan." = "Las funciones de voz no están disponibles con este plan.";
 "Waiting" = "En espera";
+"Waiting for you" = "Esperando tu respuesta";
 "We couldn’t confirm this request. Check again or inspect the computer directly before trying another update." = "No pudimos confirmar la solicitud. Antes de volver a actualizar, revisa el estado o compruébalo directamente en la computadora.";
 "Web search and open links" = "Buscar en la web y abrir enlaces";
+"Work on anything…" = "Trabaja en lo que quieras…";
 "Work on this managed host may stop. It will need approval to connect again." = "El trabajo en este equipo administrado podría detenerse. Para conectarlo de nuevo se necesitará autorización.";
+"Worked" = "Trabajo realizado";
 "Working" = "En curso";
 "Write files" = "Escribir archivos";
 "you@example.com" = "tu@example.com";
@@ -613,6 +623,5 @@
 "Your own answer" = "Tu respuesta";
 "Your selection applies to the next message you send." = "Tu selección se aplicará al siguiente mensaje que envíes.";
 "Your session expired. Sign in again." = "Tu sesión venció. Vuelve a iniciar sesión.";
-"·" = "·";
 "· %lld unread" = "· Sin leer (%lld)";
 "한국어" = "한국어";

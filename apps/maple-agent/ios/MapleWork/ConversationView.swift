@@ -9,173 +9,199 @@ struct ConversationView: View {
   @State private var queue = false
   @State private var fullAccessRevision: UInt64?
 
-  var body: some View {
-    // Drop the old lazy stack's estimated offsets when compaction replaces
-    // the transcript. Leave the draft, toolbar and sheets alone.
-    Transcript(earlier: chat.earlier, history: chat.history != nil, busy: state.busy)
-      .id(chat.rowsEpoch)
-      .safeAreaInset(edge: .bottom, spacing: 0) {
-        VStack(spacing: 9) {
-          StatusMessage(state: state)
-          VoiceBar()
-          if let history = chat.history {
-            historyControls(history)
-          } else {
-            controls
-          }
-        }
-        .padding(.horizontal, 14).padding(.vertical, 8).frame(maxWidth: .infinity)
-        .background(.bar)
-      }
-      .navigationTitle(chat.title.isEmpty ? Text("New task") : Text(verbatim: chat.title))
-      .navigationBarTitleDisplayMode(.inline)
-      .toolbar {
-        ToolbarItem(placement: .principal) {
-          VStack(spacing: 1) {
-            if chat.title.isEmpty {
-              Text("New task").font(.headline)
-            } else {
-              Text(verbatim: chat.title).font(.headline).lineLimit(1)
-            }
-            HStack(spacing: 4) {
-              if let peer = state.selected {
-                Text(verbatim: peer.name).lineLimit(1)
-                Text("·")
-              }
-              if chat.review != nil {
-                Text("Needs review").foregroundStyle(.workTint)
-              } else if chat.run != nil {
-                Text("Working").foregroundStyle(.green)
-              } else {
-                Text("Ready")
-              }
-            }.font(.caption2).foregroundStyle(.secondary)
-          }.accessibilityElement(children: .combine)
-        }
-        ToolbarItem(placement: .topBarTrailing) { ActivityButton(state: state) }
-        ToolbarItem(placement: .topBarTrailing) {
-          Button("Task details", systemImage: "info.circle") { store.send(.inspect, from: state) }
-            .accessibilityIdentifier("task-details")
-            .disabled(state.busy || chat.history != nil)
-        }
-      }
-      .environment(voice)
-      .modifier(
-        VoiceLifetime(
-          voice: voice, client: state.account?.services,
-          target: [state.selected?.endpoint ?? "", chat.id], editor: chat.editor)
-      )
-      .modifier(WorkPanel(state: state, enabled: true))
-      .sheet(
-        isPresented: Binding(
-          get: { reviewID != nil && reviewID == chat.review?.id },
-          set: { if !$0 { reviewID = nil } })
-      ) {
-        CurrentWork { current in
-          if let active = current.chat, active.id == chat.id,
-            let review = active.review, review.id == reviewID
-          {
-            ReviewSheet(state: current, chat: active, review: review)
-              .id(review.id).privateWhenInactive()
-          }
-        }
-      }
-      .onChange(of: chat.review?.id) { _, id in
-        if id != reviewID { reviewID = nil }
-      }
-      .sheet(isPresented: $queue) {
-        CurrentWork { current in
-          if let active = current.chat, active.id == chat.id {
-            QueueSheet(state: current, chat: active)
-          }
-        }
-        .presentationDetents([.medium, .large]).privateWhenInactive()
-      }
-      .alert(
-        "Use full access?",
-        isPresented: Binding(
-          get: { fullAccessRevision != nil && fullAccessRevision == chat.settingsRevision },
-          set: { if !$0 { fullAccessRevision = nil } }
-        ), presenting: fullAccessRevision
-      ) { revision in
-        Button("Cancel", role: .cancel) {}
-        Button("Use full access", role: .destructive) {
-          store.send(
-            .setAccess(mode: .fullAccess, revision: revision, confirmed: true), from: state)
-        }
-      } message: { _ in
-        Text(
-          "This agent can act on the computer without asking, including making changes outside this project."
-        )
-      }
+  @Environment(\.dynamicTypeSize) private var typeSize
+  @Environment(\.accessibilityReduceMotion) private var still
+
+  private var fresh: Bool {
+    chat.history == nil && !chat.earlier && chat.run == nil && chat.review == nil
+      && chat.canSend && store.rows.isEmpty
   }
 
-  @ViewBuilder private var controls: some View {
-    if chat.compacting || chat.aside != nil || !(chat.agents?.isEmpty ?? true) {
-      ConversationTools(state: state, chat: chat)
-    }
-    if let review = chat.review {
-      Button {
-        reviewID = review.id
-      } label: {
-        Label("Review request", systemImage: "hand.raised")
+  private var title: Text {
+    // The host supplies its English placeholder before the first prompt.
+    // Localize the empty state only. Keep named conversations verbatim.
+    if chat.title.isEmpty || (fresh && chat.title == "New task") { return Text("New task") }
+    return Text(verbatim: chat.title)
+  }
+
+  var body: some View {
+    GeometryReader { area in
+      let first = fresh
+      let room =
+        first && area.size.height >= 320 && !typeSize.isAccessibilitySize
+        && state.issue == nil && chat.attachments.isEmpty && !voice.dictating
+      VStack(spacing: 0) {
+        if first {
+          Spacer(minLength: 0)
+          if room {
+            Text("Work on anything…")
+              .font(.display(33)).foregroundStyle(Color.displayInk)
+              .multilineTextAlignment(.center).minimumScaleFactor(0.83)
+              .padding(.horizontal, 18)
+              .padding(.bottom, area.size.height >= 520 ? 39 : 15)
+              .accessibilityAddTraits(.isHeader)
+          }
+          if area.size.height >= 250 && !voice.dictating {
+            Label {
+              Text(verbatim: chat.project).lineLimit(1).truncationMode(.middle)
+            } icon: {
+              Image(systemName: "folder")
+            }
+            .font(.chrome(15, emphasis: true)).foregroundStyle(Color.ink)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 22).padding(.bottom, 10)
+          }
+        } else {
+          // Reset estimated scroll offsets on compaction. Retain the
+          // composer, toolbar and sheets when the timeline is replaced.
+          Transcript(earlier: chat.earlier, history: chat.history != nil, busy: state.busy)
+            .id(chat.rowsEpoch)
+        }
+
+        dock(first: first, height: area.size.height)
+
+        if first {
+          if room && area.size.height >= 480 {
+            Label("Encrypted and private at every step", systemImage: "lock")
+              .font(.footnote).foregroundStyle(Color.quietInk)
+              .padding(.horizontal).padding(.top, 18).multilineTextAlignment(.center)
+          }
+          Spacer(minLength: 0)
+        }
       }
-      .buttonStyle(PrimaryAction()).accessibilityIdentifier("review-request")
-    } else if chat.canSend {
-      if !chat.attachments.isEmpty { AttachmentTray(chat: chat, state: state) }
-      Composer(state: state, chat: chat)
-        .id(chat.editor)
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .animation(still ? nil : .easeInOut(duration: 0.2), value: first)
+      .background(Color.paper.ignoresSafeArea())
     }
-    HStack(spacing: 12) {
-      if let revision = chat.settingsRevision {
-        Menu {
-          ForEach([Access.readOnly, .auto, .fullAccess], id: \.self) { mode in
-            Button {
-              if mode == .fullAccess {
-                fullAccessRevision = revision
-              } else {
-                store.send(
-                  .setAccess(mode: mode, revision: revision, confirmed: false), from: state)
+    .navigationTitle(title)
+    .navigationBarTitleDisplayMode(.inline)
+    .toolbar {
+      ToolbarItem(placement: .principal) {
+        Button {
+          store.send(.inspect, from: state)
+        } label: {
+          VStack(spacing: 1) {
+            HStack(spacing: 5) {
+              title
+                .font(.chrome(16, emphasis: true)).foregroundStyle(Color.heading).lineLimit(1)
+              if chat.history == nil {
+                Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+                  .foregroundStyle(Color.quietInk)
               }
+            }
+            if let peer = state.selected {
+              Text(verbatim: peer.name).font(.caption2).foregroundStyle(Color.quietInk).lineLimit(1)
+            }
+          }.frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).accessibilityIdentifier("task-details")
+        .accessibilityHint("Task details")
+        .disabled(state.busy || chat.history != nil)
+      }
+      ToolbarItem(placement: .topBarTrailing) { ActivityButton(state: state) }
+    }
+    .environment(voice)
+    .modifier(
+      VoiceLifetime(
+        voice: voice, client: state.account?.services,
+        target: [state.selected?.endpoint ?? "", chat.id], editor: chat.editor)
+    )
+    .modifier(WorkPanel(state: state, enabled: true))
+    .sheet(
+      isPresented: Binding(
+        get: { reviewID != nil && reviewID == chat.review?.id },
+        set: { if !$0 { reviewID = nil } })
+    ) {
+      CurrentWork { current in
+        if let active = current.chat, active.id == chat.id,
+          let review = active.review, review.id == reviewID
+        {
+          ReviewSheet(state: current, chat: active, review: review)
+            .id(review.id).privateWhenInactive()
+        }
+      }
+    }
+    .onChange(of: chat.review?.id) { _, id in
+      if id != reviewID { reviewID = nil }
+    }
+    .sheet(isPresented: $queue) {
+      CurrentWork { current in
+        if let active = current.chat, active.id == chat.id {
+          QueueSheet(state: current, chat: active)
+        }
+      }
+      .presentationDetents([.medium, .large]).privateWhenInactive()
+    }
+    .alert(
+      "Use full access?",
+      isPresented: Binding(
+        get: { fullAccessRevision != nil && fullAccessRevision == chat.settingsRevision },
+        set: { if !$0 { fullAccessRevision = nil } }
+      ), presenting: fullAccessRevision
+    ) { revision in
+      Button("Cancel", role: .cancel) {}
+      Button("Use full access", role: .destructive) {
+        store.send(
+          .setAccess(mode: .fullAccess, revision: revision, confirmed: true), from: state)
+      }
+    } message: { _ in
+      Text(
+        "This agent can act on the computer without asking, including making changes outside this project."
+      )
+    }
+  }
+
+  private func dock(first: Bool, height: CGFloat) -> some View {
+    VStack(spacing: 6) {
+      StatusMessage(state: state)
+      VoiceBar()
+      if let history = chat.history {
+        historyControls(history)
+      } else {
+        if chat.compacting || chat.aside != nil || !(chat.agents?.isEmpty ?? true)
+          || !chat.queued.isEmpty
+        {
+          HStack(spacing: 8) {
+            ConversationTools(state: state, chat: chat)
+            if !chat.queued.isEmpty {
+              Button {
+                queue = true
+              } label: {
+                Label("\(chat.queued.count)", systemImage: "text.badge.plus")
+                  .frame(minWidth: 44, minHeight: 44)
+              }
+              .disabled(state.busy)
+              .accessibilityLabel("Queued messages").accessibilityIdentifier("queued")
+            }
+          }.padding(.horizontal, 6)
+        }
+        if chat.review == nil, chat.canSend {
+          Composer(
+            state: state, chat: chat, first: first, height: height,
+            fullAccessRevision: $fullAccessRevision
+          )
+          .id(chat.editor)
+        } else {
+          if chat.review != nil {
+            Button {
+              reviewID = chat.review?.id
             } label: {
-              Label(mode.label, systemImage: chat.mode == mode ? "checkmark" : mode.icon)
+              Label("Review request", systemImage: "hand.raised")
+            }
+            .buttonStyle(PrimaryAction()).accessibilityIdentifier("review-request")
+          }
+          if chat.settingsRevision != nil || chat.run != nil {
+            HStack {
+              ModeMenu(state: state, chat: chat, fullAccessRevision: $fullAccessRevision)
+              Spacer()
+              if let run = chat.run { StopRun(state: state, run: run) }
             }
           }
-        } label: {
-          Label(chat.mode.label, systemImage: chat.mode.icon).lineLimit(1)
         }
-        .accessibilityIdentifier("task-mode")
-      }
-      if !chat.queued.isEmpty {
-        Button {
-          queue = true
-        } label: {
-          Label("\(chat.queued.count)", systemImage: "text.badge.plus")
-        }
-        .accessibilityLabel("Queued messages").accessibilityIdentifier("queued")
-      }
-      Spacer(minLength: 0)
-      if let run = chat.run {
-        Button("Stop", systemImage: "stop.circle.fill", role: .destructive) {
-          store.send(.stop(run: run), from: state)
-        }.accessibilityIdentifier("stop-run")
-      } else if let model = chat.nextModel ?? chat.model {
-        Button {
-          store.send(.chooseModel(project: nil), from: state)
-        } label: {
-          HStack(spacing: 3) {
-            if chat.nextModel != nil { Image(systemName: "arrow.forward.circle") }
-            Text(verbatim: model).lineLimit(1).truncationMode(.middle)
-            if chat.canChooseModel { Image(systemName: "chevron.down").font(.caption2) }
-          }
-        }
-        .disabled(!chat.canChooseModel)
-        .accessibilityIdentifier("next-model")
       }
     }
-    .font(.subheadline.weight(.medium))
-    .frame(minHeight: 36)
-    .disabled(state.busy)
+    .frame(maxWidth: .infinity)
+    .padding(.horizontal, 12).padding(.vertical, first ? 0 : 6)
   }
 
   private func historyControls(_ history: HistoryPosition) -> some View {
@@ -186,104 +212,6 @@ struct ConversationView: View {
       Spacer()
       Button("Newer") { store.send(.newer, from: state) }.disabled(!history.newer)
     }.disabled(state.busy)
-  }
-}
-
-private struct Composer: View {
-  let state: WorkState
-  let chat: Chat
-  @Environment(WorkVoice.self) private var voice
-  @State private var draft: String
-  @State private var preparing = false
-  @FocusState private var focus: Bool
-  @Environment(WorkStore.self) private var store
-
-  init(state: WorkState, chat: Chat) {
-    self.state = state
-    self.chat = chat
-    _draft = State(initialValue: chat.draft)
-  }
-
-  var body: some View {
-    VStack(spacing: 0) {
-      if voice.dictating {
-        DictationControls { text in
-          guard let active = store.state?.chat, active.editor == chat.editor, active.id == chat.id
-          else { return }
-          if let last = draft.last, !last.isWhitespace { draft += " " }
-          draft += text
-          store.edit(draft, in: chat.editor)
-          focus = true
-        }
-      }
-      content
-    }
-    .onDisappear { if voice.dictating { voice.stop() } }
-  }
-
-  private var content: some View {
-    HStack(alignment: .bottom, spacing: 6) {
-      AttachmentPicker(chat: chat, preparing: $preparing)
-      TextField(
-        "Message Maple",
-        text: Binding(
-          get: { draft },
-          set: { value in
-            draft = value
-            store.edit(value, in: chat.editor)
-          }), axis: .vertical
-      )
-      .focused($focus)
-      .lineLimit(1...6)
-      .padding(.vertical, 13)
-      .accessibilityIdentifier("composer")
-      if !voice.dictating, voice.availability?.transcription == true {
-        Button("Dictate", systemImage: "mic.fill") {
-          focus = false
-          voice.record()
-        }
-        .labelStyle(.iconOnly).frame(width: 40, height: 46)
-        .accessibilityIdentifier("dictate").disabled(preparing || state.busy)
-        .accessibilityHint("Record a message for Maple to transcribe into this draft.")
-      }
-      if chat.run != nil
-        && draft.trimmingCharacters(in: .whitespacesAndNewlines).split(
-          whereSeparator: \.isWhitespace
-        ).first == "/btw"
-      {
-        Button("Ask") { submit(.send) }.frame(minHeight: 44)
-          .accessibilityIdentifier("ask-command").disabled(!canSubmit)
-      } else if let run = chat.run {
-        Button("Steer") { submit(.steer(run: run)) }
-          .font(.subheadline.bold()).frame(minHeight: 44)
-          .accessibilityIdentifier("steer").disabled(!canSubmit)
-        Button("Queue", systemImage: "text.badge.plus") { submit(.queue(run: run)) }
-          .accessibilityIdentifier("queue-message").labelStyle(.iconOnly)
-          .font(.title3.weight(.semibold)).frame(width: 44, height: 46)
-          .disabled(!canSubmit)
-      } else {
-        Button("Send", systemImage: "arrow.up.circle.fill") { submit(.send) }
-          .labelStyle(.iconOnly).font(.system(size: 32))
-          .frame(width: 46, height: 46)
-          .accessibilityIdentifier("send").disabled(!canSubmit)
-      }
-    }
-    .background(Color(uiColor: .systemBackground), in: RoundedRectangle(cornerRadius: 23))
-    .overlay { RoundedRectangle(cornerRadius: 23).strokeBorder(.quaternary) }
-  }
-
-  private var canSubmit: Bool {
-    !state.busy && !preparing && !voice.dictating
-      && chat.attachments.allSatisfy { $0.phase == .ready }
-      && (!chat.attachments.isEmpty
-        || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-  }
-
-  private func submit(_ delivery: Delivery) {
-    guard canSubmit, store.send(.submit(text: draft, delivery: delivery), from: state) else {
-      return
-    }
-    focus = false
   }
 }
 
