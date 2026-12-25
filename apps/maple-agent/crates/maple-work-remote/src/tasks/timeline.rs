@@ -65,6 +65,7 @@ impl TimelineRow {
     /// Like desktop's persisted_item, restore the envelope identity on older
     /// history rows before displaying them. Check the page's epoch first.
     pub fn into_item(mut self, task: &str) -> TimelineItem {
+        self.item.summary = self.summary;
         self.item.persisted = Some(StoredRow {
             task_id: task.to_owned(),
             rows_epoch: self.rows_epoch,
@@ -78,6 +79,8 @@ impl TimelineRow {
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelineItem {
+    #[serde(skip)]
+    pub summary: Option<String>,
     pub id: String,
     pub item_type: String,
     pub role: Option<String>,
@@ -121,6 +124,15 @@ pub enum TimelineChange {
 }
 
 impl TaskDetail {
+    /// Stored labels are supplied alongside the initial timeline and on
+    /// each individual history row. Never initiate another inference here.
+    pub fn with_summaries(mut self) -> Self {
+        for row in &mut self.timeline {
+            row.summary = self.summaries.get(&row.id).cloned();
+        }
+        self
+    }
+
     /// Use only on the selected account, grant, connection and task generation,
     /// in event-stream order. After lag, overflow or replacement discard the
     /// partial view and request a fresh snapshot. Do not append old deltas to it.
@@ -229,4 +241,64 @@ impl TaskDetail {
         old.label = item.label.or_else(|| old.label.take());
         Applied
     }
+}
+
+/// Read only the occurrence the user requested. Each range is addressed by
+/// both epoch and update sequence. Reject mixed versions or partial results.
+pub async fn full_row(
+    client: &crate::client::Client,
+    account: &str,
+    row: &StoredRow,
+) -> Result<TimelineItem, crate::client::Failure> {
+    use crate::client::Failure;
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    let mut total = None;
+    loop {
+        let chunk = client
+            .request(read_row(account, row, bytes.len() as u64))
+            .await?;
+        if chunk.update_seq != row.update_seq || total.is_some_and(|n| n != chunk.total) {
+            return Err(Failure::Invalid);
+        }
+        total = Some(chunk.total);
+        if append_range(&mut bytes, chunk)? {
+            break;
+        }
+    }
+    let mut item: TimelineItem = serde_json::from_slice(&bytes).map_err(|_| Failure::Invalid)?;
+    item.persisted = Some(row.clone());
+    Ok(item)
+}
+
+fn append_range(bytes: &mut Vec<u8>, chunk: RowRange) -> Result<bool, crate::client::Failure> {
+    use crate::client::Failure;
+    use base64::Engine;
+    if chunk.total > 32 * 1024 * 1024 {
+        return Err(Failure::Invalid);
+    }
+    let part = base64::engine::general_purpose::STANDARD
+        .decode(chunk.data)
+        .map_err(|_| Failure::Invalid)?;
+    if part.is_empty() || part.len() > 262144 || bytes.len() + part.len() > chunk.total as usize {
+        return Err(Failure::Invalid);
+    }
+    bytes.extend(part);
+    Ok(bytes.len() == chunk.total as usize)
+}
+
+#[test]
+fn output_requires_complete_bounded_ranges() {
+    let chunk = |total, data: &str| RowRange {
+        total,
+        data: data.into(),
+        update_seq: 1,
+    };
+    let mut bytes = Vec::new();
+    assert!(append_range(&mut bytes, chunk(4, "")).is_err());
+    assert!(append_range(&mut bytes, chunk(4, "!")).is_err());
+    assert!(append_range(&mut bytes, chunk(1, "YWJj")).is_err());
+    assert!(append_range(&mut bytes, chunk(u64::MAX, "YWJj")).is_err());
+    assert!(!append_range(&mut bytes, chunk(4, "YWJj")).unwrap());
+    assert!(append_range(&mut bytes, chunk(4, "ZA==")).unwrap());
+    assert_eq!(&bytes, b"abcd");
 }

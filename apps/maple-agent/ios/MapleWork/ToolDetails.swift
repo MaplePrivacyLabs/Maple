@@ -47,11 +47,15 @@ struct ToolDetails: View {
           entries("Tools", child.tools)
         }
         if let input = report.input { entries("Input", [input]) }
-        if let result = report.result { entries("Result", [result]) }
+        if let result = report.result {
+          entries(report.thinking ? "Thinking" : "Result", [result])
+        } else if report.thinking {
+          Text("No thinking text was recorded.")
+        }
       } else {
         Text("This action is no longer on the current page.").foregroundStyle(.secondary)
       }
-    }.navigationTitle("Action details")
+    }.navigationTitle(report?.thinking == true ? "Thinking" : "Action details")
   }
   // A single enormous SwiftUI label can render blank. Reuse the file
   // reader for long results without copying the whole report into a row.
@@ -75,6 +79,33 @@ struct ToolDetails: View {
           detail(values[i], heading: heading).font(.footnote.monospaced())
         }
       }
+    }
+  }
+}
+
+struct FullOutput: View {
+  let reader: OutputReader
+  @State private var report: ToolReport?
+  @State private var failed = false
+
+  var body: some View {
+    Group {
+      if let report {
+        ToolDetails(report: report)
+      } else if failed {
+        ContentUnavailableView(
+          "Full output unavailable", systemImage: "doc",
+          description: Text("Reopen the task if it changed. Full output is limited to 32 MiB."))
+      } else {
+        ProgressView("Loading full output…")
+      }
+    }
+    .navigationTitle("Full output")
+    .task {
+      let result = await reader.read()
+      guard !Task.isCancelled else { return }
+      report = result
+      failed = result == nil
     }
   }
 }

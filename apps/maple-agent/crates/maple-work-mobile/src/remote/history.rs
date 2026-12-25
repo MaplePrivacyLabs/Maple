@@ -90,3 +90,48 @@ impl History {
         Some(address)
     }
 }
+
+/// A full output belongs to the current sheet. Closing it cancels the
+/// transfer without delaying an approval or Stop on the account worker.
+pub struct Expansion {
+    pub row: tasks::StoredRow,
+    pub reader: Arc<OutputReader>,
+    worker: tokio::task::JoinHandle<()>,
+}
+impl Drop for Expansion {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct OutputReader(tokio::sync::Mutex<tokio::sync::mpsc::Receiver<tasks::TimelineItem>>);
+
+#[uniffi::export]
+impl OutputReader {
+    pub async fn read(&self) -> Option<crate::application::ToolReport> {
+        let item = self.0.lock().await.recv().await?;
+        Some(crate::application::ToolReport::from(&item))
+    }
+}
+
+impl Expansion {
+    pub(super) fn start(
+        client: Arc<maple_work_remote::client::Client>,
+        account: String,
+        row: tasks::StoredRow,
+    ) -> Self {
+        let (send, receive) = tokio::sync::mpsc::channel(1);
+        let target = row.clone();
+        let worker = tokio::spawn(async move {
+            if let Ok(item) = tasks::full_row(&client, &account, &target).await {
+                let _ = send.send(item).await;
+            }
+        });
+        Self {
+            row,
+            worker,
+            reader: Arc::new(OutputReader(tokio::sync::Mutex::new(receive))),
+        }
+    }
+}

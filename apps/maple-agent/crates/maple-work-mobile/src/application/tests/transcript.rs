@@ -371,20 +371,26 @@ async fn long_inputs_and_tools_have_one_heading_and_retire_together_on_compactio
     let first = frames::next(frames.clone(), 0).await.unwrap();
     let rows = first.rows.unwrap().insert;
     let epoch = first.state.unwrap().chat.unwrap().rows_epoch;
-    assert_eq!(rows.len(), 9);
+    assert_eq!(rows.len(), 6);
     assert_eq!(rows[4].kind, RowKind::Thinking);
     assert!(rows[4].text.is_empty());
-    for (first, kind) in [(0, RowKind::User), (5, RowKind::Tool)] {
-        let block = &rows[first..first + 4];
-        assert!(block.iter().all(|r| r.id == block[0].id && r.kind == kind));
+    {
+        let block = &rows[..4];
+        assert!(
+            block
+                .iter()
+                .all(|r| r.id == block[0].id && r.kind == RowKind::User)
+        );
         assert_eq!(block.iter().filter(|r| r.title.is_some()).count(), 1);
         assert_eq!(
             block.iter().map(|r| r.text.as_str()).collect::<String>(),
             value
         );
     }
-    assert!(rows[8].shortened && !rows[8].more && rows[5].status.is_some());
-    assert!(!rows[5].shortened && rows[5].more && rows[8].status.is_none());
+    assert!(rows[5].shortened && !rows[5].more && rows[5].status.is_some());
+    assert_eq!(rows[5].kind, RowKind::Tool);
+    assert_eq!(rows[5].text, super::super::text::first(&value));
+    assert_eq!(ToolReport::from(&model.rows()[2]).result, Some(value));
     let mut compacted = chat();
     let Page::Chat(detail) = &mut compacted.page else {
         unreachable!()
@@ -395,5 +401,108 @@ async fn long_inputs_and_tools_have_one_heading_and_retire_together_on_compactio
     let next = frames::next(frames, 1).await.unwrap();
     assert_eq!(next.state.unwrap().chat.unwrap().rows_epoch, epoch + 1);
     let patch = next.rows.unwrap();
-    assert_eq!((patch.start, patch.remove, patch.insert.len()), (0, 9, 1));
+    assert_eq!((patch.start, patch.remove, patch.insert.len()), (0, 6, 1));
+}
+
+#[tokio::test]
+async fn rich_text_carries_structure_across_pieces_without_rewriting_source() {
+    let source = format!(
+        "# Deployment\n\n1. **Fast** and *safe*\n2. `literal`\n\n> [Docs](https://example.org)\n\n| A | B |\n|---|---|\n|alpha|beta|\n\n```swift\n{}```\n\n[No](javascript:alert) [Project](notes.md)\n",
+        "let name = \"👨🏽‍💻\"\n".repeat(120)
+    );
+    let mut item = entry(2).into_item("task");
+    item.text = Some(source.clone());
+    let (out, rx) = watch::channel(None);
+    Publication::publish(&out, Some(model(chat()).state(false)), &[item]);
+    let rows = frames::next(rx, 0).await.unwrap().rows.unwrap().insert;
+    assert_eq!(
+        rows.iter().map(|r| r.text.as_str()).collect::<String>(),
+        source
+    );
+    let blocks: Vec<_> = rows
+        .iter()
+        .flat_map(|r| r.blocks.as_ref().unwrap())
+        .collect();
+    let spans: Vec<_> = blocks.iter().flat_map(|b| b.spans.iter()).collect();
+    assert_eq!(blocks[0].style, BlockStyle::Heading { level: 1 });
+    assert!(blocks.iter().any(|b| b.marker.as_deref() == Some("2.")));
+    assert!(blocks.iter().any(|b| b.quote));
+    assert!(spans.iter().any(|s| s.mono && s.text == "literal"));
+    assert!(spans.iter().any(|s| s.bold && s.text == "Fast"));
+    assert!(spans.iter().any(|s| s.italic && s.text == "safe"));
+    assert!(spans.iter().any(|s| s.column == 1 && s.text == "beta"));
+    assert_eq!(
+        spans
+            .iter()
+            .filter_map(|s| s.link.as_deref())
+            .collect::<Vec<_>>(),
+        vec!["https://example.org"]
+    );
+    assert_eq!(rows.last().unwrap().files[0].key, "notes.md");
+    let code: Vec<_> = blocks
+        .iter()
+        .filter(|b| matches!(b.style, BlockStyle::Code { .. }))
+        .collect();
+    assert!(code.len() >= 4);
+    assert!(code.iter().all(|b| b.style == code[0].style));
+    assert_eq!(
+        code.iter()
+            .flat_map(|b| &b.spans)
+            .map(|s| s.text.as_str())
+            .collect::<String>(),
+        "let name = \"👨🏽‍💻\"\n".repeat(120)
+    );
+}
+
+#[tokio::test]
+async fn only_an_explicit_skip_on_the_current_ordinary_card_can_clear_it() {
+    let mut s = chat();
+    let t = s.task().unwrap().to_owned();
+    s.navigation.pending_questions.push(
+        serde_json::from_value(json!({"Question":{
+            "session_id":t,"request_id":"current","questions":[{"id":"topic","header":"Pick",
+            "question":"Which?","multiSelect":false,"options":[]}]
+        }}))
+        .unwrap(),
+    );
+    let mut m = model(s);
+    assert!(
+        m.accept(Intent::SkipQuestion {
+            request: "stale".into()
+        })
+        .is_none()
+    );
+    assert!(m.accept(Intent::DismissPanel).is_none());
+    assert!(
+        matches!(m.accept(Intent::SkipQuestion{request:"current".into()}),Some(Request::Remote(Action::On(_, Operation::Skip{task,..}))) if task==t)
+    );
+}
+
+#[tokio::test]
+async fn fence_header_follows_its_body_into_the_next_layout_piece() {
+    let mut item = entry(2).into_item("task");
+    let prefix = format!("{}```rust\n", "a\n".repeat(31));
+    item.text = Some(format!("{prefix}fn main() {{}}\n```"));
+    let (out, rx) = watch::channel(None);
+    Publication::publish(&out, Some(model(chat()).state(false)), &[item]);
+    let rows = frames::next(rx, 0).await.unwrap().rows.unwrap().insert;
+    assert_eq!(
+        rows[1].blocks.as_ref().unwrap()[0].style,
+        BlockStyle::Code {
+            language: "rust".into(),
+            start: rows[1].offset
+        }
+    );
+}
+
+#[test]
+fn action_reads_only_text_from_mixed_content() {
+    let mut item = entry(11).into_item("task");
+    item.text = None;
+    item.output = Some(
+        json!({"content":[{"type":"text","text":"done"},{"type":"image","dataOmitted":true},{"type":"text","text":"ok"}]}),
+    );
+    let report = ToolReport::from(&item);
+    assert_eq!(report.omitted_images, 1);
+    assert_eq!(report.result.as_deref(), Some("done\nok"));
 }

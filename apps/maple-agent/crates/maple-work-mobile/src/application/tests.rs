@@ -263,6 +263,12 @@ fn approval() -> Snapshot {
 #[test]
 fn approval_cannot_survive_a_second_controller_or_use_free_text() {
     let mut m = model(approval());
+    assert!(
+        m.accept(Intent::SkipQuestion {
+            request: "review".into()
+        })
+        .is_none()
+    );
     let allow = || Intent::Decide {
         request: "review".into(),
         allow: true,

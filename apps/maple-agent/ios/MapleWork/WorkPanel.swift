@@ -19,6 +19,7 @@ struct WorkPanel: ViewModifier {
             case .side(let turns): SideConversation(state: current, turns: turns)
             case .commands(let choices): TaskCommands(state: current, choices: choices)
             case .agents: AgentList(state: current)
+            case .fullOutput(let reader): FullOutput(reader: reader)
             case .previewTool(let report): ToolDetails(report: report)
             case .folders(let page): ProjectFolders(state: current, page: page)
             case .trust(let info): ProjectTrustView(state: current, info: info)

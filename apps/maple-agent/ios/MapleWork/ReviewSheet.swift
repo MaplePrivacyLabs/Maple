@@ -39,6 +39,9 @@ struct ReviewSheet: View {
             Questions(cards: cards) { answers in
               store.send(.answer(request: review.id, answers: answers), from: state)
             }.disabled(state.busy)
+            Button("Skip question") {
+              store.send(.skipQuestion(request: review.id), from: state)
+            }.disabled(state.busy).accessibilityIdentifier("skip-question")
           case .unsupported:
             Text("Open this request on the computer to see more details.")
           }

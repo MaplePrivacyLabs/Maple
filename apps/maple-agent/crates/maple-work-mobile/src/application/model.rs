@@ -19,6 +19,7 @@ use crate::{
 pub(super) enum PanelState {
     Agents,
     Tool(String),
+    Output(crate::remote::Expansion),
     Side,
     Commands(Vec<crate::tasks::tools::Command>),
     Folders {
@@ -169,6 +170,9 @@ impl Model {
             chat,
             panel: self.panel.as_ref().and_then(|panel| match panel {
                 PanelState::Choosing(_) => None,
+                PanelState::Output(output) => Some(Panel::FullOutput {
+                    reader: output.reader.clone(),
+                }),
                 PanelState::Tool(id) => Some(Panel::PreviewTool {
                     report: self.row(id).map(super::ToolReport::from),
                 }),
@@ -343,6 +347,10 @@ impl Model {
                 state.notice = Some(Notice::Changed);
             }
             let stale = match &self.panel {
+                Some(PanelState::Output(output)) => state.chat().is_none_or(|chat| {
+                    chat.session.id != output.row.task_id
+                        || chat.rows_epoch != output.row.rows_epoch
+                }),
                 Some(PanelState::Details(info)) => {
                     !info.is_current(old, &state, self.next_model.as_deref())
                 }
@@ -511,6 +519,7 @@ impl Model {
                 Update::Discarded => (),
                 Update::Downloading(file) => self.panel = Some(PanelState::Preview(file)),
                 Update::Details(info) => self.panel = Some(PanelState::Details(info)),
+                Update::Expanded(output) => self.panel = Some(PanelState::Output(output)),
                 Update::History(page) => {
                     if self.snapshot.as_ref().is_some_and(|s| page.is_current(s)) {
                         self.history = Some(page);

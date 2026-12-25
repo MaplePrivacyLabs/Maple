@@ -38,6 +38,14 @@ struct Transcript: View {
       .defaultScrollAnchor(!history ? .bottom : .top, for: .initialOffset)
       .defaultScrollAnchor(following && !history ? .bottom : nil, for: .sizeChanges)
       .defaultScrollAnchor(.bottom, for: .alignment)
+      // A lazy stack replaces its height estimate after the navigation
+      // transition and after measuring rich blocks. Keep following that
+      // change, even when no new model event arrives.
+      .onScrollGeometryChange(for: CGFloat.self) { geometry in
+        geometry.contentSize.height + geometry.contentInsets.bottom - geometry.containerSize.height
+      } action: { _, _ in
+        if following && !history { proxy.scrollTo(Anchor.end, anchor: .bottom) }
+      }
       .onScrollPhaseChange { _, phase, context in
         // Only user scrolling turns off follow mode. A growing response,
         // the keyboard or a larger font can also move the last row.
@@ -47,7 +55,7 @@ struct Transcript: View {
           following = context.geometry.contentSize.height - context.geometry.visibleRect.maxY < 42
         }
       }
-      .onChange(of: store.rowVersion) { _, _ in
+      .onChange(of: store.rowVersion, initial: true) { _, _ in
         if history {
           proxy.scrollTo(Anchor.top, anchor: .top)
         } else if following {
@@ -81,7 +89,7 @@ extension TranscriptRow {
 
   // Adjacent text views already start on separate lines. Retain every
   // byte in the model, including CRLF, for copying the complete reply.
-  fileprivate var displayed: String {
+  var displayed: String {
     guard more, text.last?.isNewline == true else { return text }
     return String(text.dropLast())
   }
@@ -115,9 +123,18 @@ private struct TranscriptLine: View {
             Text("Maple").font(.caption.weight(.semibold))
           }.foregroundStyle(.secondary)
         }
-        Text(verbatim: row.displayed).textSelection(.enabled).lineSpacing(3)
+        RichReply(row: row)
       case .thinking:
-        Label("Thinking", systemImage: "brain").font(.subheadline).foregroundStyle(.secondary)
+        Button {
+          if let view = store.state { store.send(.toolDetail(row: row.id), from: view) }
+        } label: {
+          HStack {
+            Label("Thinking", systemImage: "brain")
+            if let summary = row.summary { Text(verbatim: summary).lineLimit(2) }
+            Image(systemName: "chevron.right").font(.caption)
+          }.frame(minHeight: 40)
+        }.font(.subheadline).foregroundStyle(.secondary).disabled(busy)
+          .accessibilityIdentifier("read-thinking")
       case .stopped:
         Label("Stopped by user", systemImage: "stop.circle")
           .font(.subheadline).foregroundStyle(.secondary)
@@ -137,9 +154,9 @@ private struct TranscriptLine: View {
         }
         .font(.subheadline)
       case .tool:
-        tool
+        if first { tool }
       }
-      if !row.more && !first {
+      if !row.more && (row.kind == .assistant || !first && row.kind == .user) {
         Button(row.kind == .assistant ? "Copy reply" : "Copy message", systemImage: "doc.on.doc") {
           // Join only on explicit request. Preserve the original line
           // endings across layout boundaries. Keep the paste local to iOS.
@@ -151,7 +168,13 @@ private struct TranscriptLine: View {
         .accessibilityIdentifier("copy-reply")
       }
       ForEach(row.files, id: \.key) { file in FileChip(file: file, row: row.id).disabled(busy) }
-      if row.shortened { Text("Shortened by the host").font(.caption).foregroundStyle(.secondary) }
+      if row.expandable {
+        Button("View full output", systemImage: "doc.text.magnifyingglass") {
+          if let view = store.state { store.send(.expandRow(row: row.id), from: view) }
+        }.font(.footnote).disabled(busy).accessibilityIdentifier("expand-output")
+      } else if row.shortened {
+        Text("Shortened by the host").font(.caption).foregroundStyle(.secondary)
+      }
     }
     .frame(maxWidth: .infinity, alignment: user ? .trailing : .leading)
   }
@@ -165,28 +188,30 @@ private struct TranscriptLine: View {
   }
 
   private var tool: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      if first {
+    Button {
+      if let view = store.state { store.send(.toolDetail(row: row.id), from: view) }
+    } label: {
+      VStack(alignment: .leading, spacing: 5) {
         HStack {
           Image(systemName: "wrench.and.screwdriver")
           if let title = row.title { Text(verbatim: title) } else { Text("Tool") }
           Spacer()
-          if let status = row.status { Text(verbatim: status).font(.caption) }
+          if let status = row.status {
+            Text(verbatim: status).font(.caption).foregroundStyle(.secondary)
+          }
+          Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
         }.font(.subheadline.weight(.medium))
+        if let summary = row.summary {
+          Text(verbatim: summary).font(.subheadline).lineLimit(2)
+        } else if !row.text.isEmpty {
+          Text(verbatim: row.displayed).font(.footnote.monospaced()).lineLimit(2).foregroundStyle(
+            .secondary)
+        }
       }
-      if !row.text.isEmpty {
-        Text(verbatim: row.displayed).font(.footnote.monospaced()).textSelection(.enabled)
-      }
-      if !row.more {
-        Button("Inspect action", systemImage: "list.bullet.rectangle") {
-          if let view = store.state { store.send(.toolDetail(row: row.id), from: view) }
-        }.font(.footnote).foregroundStyle(.workTint)
-          .accessibilityIdentifier("inspect-tool")
-      }
-    }
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .foregroundStyle(.secondary).padding(.horizontal, 12)
-    .padding(.top, first ? 12 : 0).padding(.bottom, row.more ? 0 : 12)
-    .background(Color(uiColor: .secondarySystemBackground), in: bubble(14))
+      .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+      .background(
+        Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+    }.buttonStyle(.plain).disabled(busy).accessibilityIdentifier("inspect-tool")
+      .accessibilityHint("Inspect action")
   }
 }

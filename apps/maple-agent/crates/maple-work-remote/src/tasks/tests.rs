@@ -436,6 +436,11 @@ fn only_an_explicit_choice_can_populate_the_approval_slot() {
         "questions":[{"id":"topic","header":"Topic","question":"Which?","multiSelect":false,"options":[]}]
     }})).unwrap();
     assert!(answer_permission(ACCOUNT, &ordinary, PermissionDecision::AllowOnce).is_err());
+    assert!(skip_question(ACCOUNT, &card).is_err());
+    assert_eq!(
+        skip_question(ACCOUNT, &ordinary).unwrap().params,
+        json!([ACCOUNT, "ordinary", ""])
+    );
     let answer = answer_question(ACCOUNT, &ordinary, &[vec!["Topic A".into()]]).unwrap();
     assert_eq!(
         answer.params,

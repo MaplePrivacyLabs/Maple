@@ -101,6 +101,7 @@ struct AttachmentPicker: View {
   let chat: Chat
   @Binding var preparing: Bool
   @Environment(WorkStore.self) private var store
+  @State private var pasteImage = false
   @State private var photoPicker = false
   @State private var documents = false
   @State private var photos: [PhotosPickerItem] = []
@@ -110,6 +111,7 @@ struct AttachmentPicker: View {
     Menu {
       Button("Photo Library", systemImage: "photo") { photoPicker = true }
       Button("Choose Files", systemImage: "folder") { documents = true }
+      Button("Paste image", systemImage: "doc.on.clipboard") { pasteImage = true }
       Divider()
       Button("Ask a side question", systemImage: "bubble.left.and.bubble.right") {
         if let current = store.state { store.send(.ask(question: ""), from: current) }
@@ -123,6 +125,19 @@ struct AttachmentPicker: View {
     .frame(width: 40, height: 46)
     .accessibilityLabel("Attachments and commands").accessibilityIdentifier("add-file")
     .disabled(preparing || chat.attachments.count >= 10 || store.state?.busy != false)
+    .popover(isPresented: $pasteImage) {
+      VStack(spacing: 14) {
+        Text("Paste image").font(.headline)
+        PasteButton(payloadType: Photo.self) { selection in
+          pasteImage = false
+          guard !selection.isEmpty && selection.count + chat.attachments.count <= 10 else {
+            failed = true
+            return
+          }
+          attach { selection.map(\.handle) }
+        }.accessibilityIdentifier("paste-image")
+      }.padding(24).presentationCompactAdaptation(.popover)
+    }
     .photosPicker(
       isPresented: $photoPicker, selection: $photos,
       maxSelectionCount: max(1, 10 - chat.attachments.count), matching: .images,

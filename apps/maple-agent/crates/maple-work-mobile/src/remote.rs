@@ -14,7 +14,7 @@ mod queue;
 pub(crate) mod tests;
 mod work;
 pub use display::{Drafts, Paint};
-pub use history::{History, HistoryRequest};
+pub use history::{Expansion, History, HistoryRequest, OutputReader};
 
 use std::{
     future::ready,
@@ -131,6 +131,11 @@ pub enum Operation {
     Projects,
     Open(String),
     History(HistoryRequest),
+    Expand(tasks::StoredRow),
+    Skip {
+        task: String,
+        request: String,
+    },
     NextProjects,
     MoreTasks(String, tasks::Section),
     Cancel {
@@ -246,6 +251,7 @@ pub enum Update {
     Models(Vec<String>),
     Details(Box<Details>),
     History(Box<History>),
+    Expanded(Expansion),
     Left,
     Forgotten,
 }

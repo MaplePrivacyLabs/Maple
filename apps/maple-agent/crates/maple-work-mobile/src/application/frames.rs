@@ -41,8 +41,11 @@ pub struct TranscriptRow {
     pub offset: u64,
     pub more: bool,
     pub kind: RowKind,
+    pub blocks: Option<Vec<super::RichBlock>>,
+    pub expandable: bool,
     pub text: String,
     pub title: Option<String>,
+    pub summary: Option<String>,
     pub status: Option<String>,
     pub shortened: bool,
     pub files: Vec<crate::remote::files::FileReference>,
@@ -64,6 +67,9 @@ impl TranscriptRow {
         let kind = RowKind::identify(item);
         let source = match kind {
             RowKind::Thinking | RowKind::Stopped | RowKind::Cancelled => "",
+            // Details come from the original item on demand. Don't ship
+            // invisible layout rows for thousands of lines of tool output.
+            RowKind::Tool => super::text::first(item.text.as_deref().unwrap_or_default()),
             _ => item.text.as_deref().unwrap_or_default(),
         };
         let mut title = if kind == RowKind::Tool {
@@ -72,6 +78,7 @@ impl TranscriptRow {
             item.title.as_deref().or(item.role.as_deref())
         };
         let mut status = item.status.as_deref();
+        let start = rows.len();
         let mut remaining = source;
         loop {
             let piece = super::text::first(remaining);
@@ -83,9 +90,18 @@ impl TranscriptRow {
                 offset,
                 more,
                 kind,
+                blocks: None,
+                expandable: !more && item.truncated.is_some() && item.persisted.is_some(),
                 text: piece.to_owned(),
                 // One heading per source. Links can refer to text in an
                 // earlier piece, so resolve those just once on the full item.
+                summary: (start == rows.len() && matches!(kind, RowKind::Tool | RowKind::Thinking))
+                    .then(|| {
+                        item.summary
+                            .as_deref()
+                            .map(|s| s.chars().take(300).collect())
+                    })
+                    .flatten(),
                 title: title.take().map(str::to_owned),
                 status: status.take().map(str::to_owned),
                 shortened: !more && item.truncated.is_some(),
@@ -98,6 +114,9 @@ impl TranscriptRow {
             if !more {
                 break;
             }
+        }
+        if kind == RowKind::Assistant {
+            super::markdown::project(source, &mut rows[start..]);
         }
     }
 }

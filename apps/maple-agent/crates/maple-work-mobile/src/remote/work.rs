@@ -145,7 +145,7 @@ impl Link {
         if chat.session.id != task {
             return Err(Problem::Invalid.into());
         }
-        self.chat = Some(Arc::new(chat));
+        self.chat = Some(Arc::new(chat.with_summaries()));
         self.groups = None;
         self.show(store, notice).await
     }
@@ -230,7 +230,7 @@ impl Link {
             if &latest.session.id != id {
                 return Err(Problem::Invalid.into());
             }
-            self.chat = Some(Arc::new(latest));
+            self.chat = Some(Arc::new(latest.with_summaries()));
         } else {
             self.groups = Some(
                 self.client
@@ -455,6 +455,17 @@ impl Link {
             Operation::Refresh => self.refresh(store, None).await?,
             Operation::Projects => self.overview(store, None).await?,
             Operation::Open(task) => self.open(store, task, None).await?,
+            Operation::Expand(row) => {
+                let chat = self.active(&row.task_id)?;
+                if row.rows_epoch != chat.rows_epoch {
+                    return Err(Problem::Changed.into());
+                }
+                return Ok(Update::Expanded(super::Expansion::start(
+                    self.client.transport(),
+                    self.account.clone(),
+                    row,
+                )));
+            }
             Operation::History(request) => {
                 let chat = self.active(&request.task)?;
                 if !request.matches(&chat) {
@@ -623,6 +634,20 @@ impl Link {
                     Notice::Changed
                 };
                 self.refresh(store, Some(notice)).await?
+            }
+            Operation::Skip { task, request } => {
+                let command = tasks::skip_question(&self.account, self.question(&task, &request)?)
+                    .map_err(task_error)?;
+                let accepted = self.client.request(command).await?;
+                self.refresh(
+                    store,
+                    Some(if accepted {
+                        Notice::Answered
+                    } else {
+                        Notice::Changed
+                    }),
+                )
+                .await?
             }
             Operation::Answer {
                 task,

@@ -48,6 +48,12 @@ pub enum Intent {
     },
     DismissPanel,
     Inspect,
+    SkipQuestion {
+        request: String,
+    },
+    ExpandRow {
+        row: String,
+    },
     ToolDetail {
         row: String,
     },
@@ -344,6 +350,9 @@ pub struct WaitingMessage {
 #[derive(Clone, uniffi::Enum)]
 pub enum Panel {
     Agents,
+    FullOutput {
+        reader: std::sync::Arc<crate::remote::OutputReader>,
+    },
     PreviewTool {
         report: Option<super::ToolReport>,
     },

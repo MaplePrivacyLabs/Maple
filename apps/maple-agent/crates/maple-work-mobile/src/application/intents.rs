@@ -231,6 +231,18 @@ impl Model {
             };
             return Ok(Operation::History(page.ok_or(changed)?));
         }
+        if let Intent::ExpandRow { row } = intent {
+            let item = self
+                .row(&row)
+                .filter(|item| item.truncated.is_some())
+                .ok_or(changed)?;
+            return Ok(Operation::Expand(
+                item.persisted
+                    .clone()
+                    .filter(|r| r.task_id == task && r.rows_epoch == chat.rows_epoch)
+                    .ok_or(changed)?,
+            ));
+        }
         if let Intent::OpenFile { row, file } = intent {
             let item = self.row(&row).ok_or(changed)?;
             if !super::files::references(item).contains(&file) {
@@ -393,6 +405,13 @@ impl Model {
                         PermissionDecision::Deny
                     },
                 }
+            }
+            Intent::SkipQuestion { request } => {
+                if !matches!(super::Review::current(state),Some(super::Review{id,kind:super::ReviewKind::Questions{..}}) if id == request)
+                {
+                    return Err(changed);
+                }
+                Operation::Skip { task, request }
             }
             Intent::Answer { request, answers } => {
                 let Some(Event::Question {

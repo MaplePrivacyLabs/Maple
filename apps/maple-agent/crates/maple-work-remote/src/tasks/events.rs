@@ -323,3 +323,28 @@ fn answer(account: &str, request_id: &str, batch: Value) -> Request<bool> {
         json!([account, request_id, payload]),
     )
 }
+
+/// Desktop sends an empty string for Skip. This is distinct from dismissing
+/// the sheet, answering with empty fields, or denying a permission request.
+pub fn skip_question(account: &str, request: &Event) -> Result<Request<bool>, TaskError> {
+    let Event::Question {
+        request_id,
+        questions,
+        ..
+    } = request
+    else {
+        return Err(TaskError::InvalidQuestion);
+    };
+    if request_id.is_empty()
+        || questions.is_empty()
+        || questions
+            .iter()
+            .any(|q| q.id.is_empty() || q.id == "permission" || q.permission.is_some())
+    {
+        return Err(TaskError::InvalidQuestion);
+    }
+    Ok(super::request(
+        Method::AnswerQuestion,
+        json!([account, request_id, ""]),
+    ))
+}

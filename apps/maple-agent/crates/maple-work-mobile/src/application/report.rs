@@ -12,6 +12,7 @@ pub struct ToolReport {
     pub omitted_images: u32,
     pub delegation: Option<Delegation>,
     pub shortened: bool,
+    pub thinking: bool,
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -103,12 +104,22 @@ impl From<&TimelineItem> for ToolReport {
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .map(String::from)
-                .or_else(|| item.text.clone()),
+                .or_else(|| item.text.clone().filter(|s| !s.trim().is_empty()))
+                .or_else(|| {
+                    let body = contents
+                        .clone()
+                        .filter(|it| it["type"] == "text")
+                        .filter_map(|it| it["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    (!body.is_empty()).then_some(body)
+                }),
             omitted_images: contents
                 .filter(|it| it["type"] == "image" && it["dataOmitted"] == true)
                 .count() as u32,
             delegation: Delegation::from_value(&output["structuredContent"]["mapleExternalAgent"]),
             shortened: item.truncated.is_some(),
+            thinking: item.item_type == "thinking",
         }
     }
 }
