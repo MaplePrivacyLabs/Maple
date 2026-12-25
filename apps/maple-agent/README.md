@@ -512,7 +512,9 @@ cleared. No other environment values or credentials are copied into the bundle.
 Use **Maple Work Dev** on both devices. Sign in with the same Dev account
 using email and password, then [pair the computer](docs/iphone-controller.md#pair-and-switch-computers).
 The phone uses the packaged Dev channel. It can connect to the installed
-Dev desktop app over the Dev relay. The computer runs the agent.
+Dev desktop app over the Dev relay. The computer runs the agent. See
+[Maple Work Dev on TestFlight](docs/ios-dev-testflight.md) for device
+installation, archiving and export verification.
 
 To rehearse this setup on an Apple Silicon Mac with Xcode, choose a dedicated
 iPhone simulator running iOS 18 or later and run this from `apps/maple-agent`.
