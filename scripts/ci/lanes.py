@@ -49,10 +49,10 @@ GITHUB = Runner("ubuntu-latest")  # free GitHub runner for lanes that compile no
 # lacks and cannot download (its MobileAsset catalog fetch fails).
 GITHUB_XCODE = Runner("xcode-27")
 # The org's 16-core GitHub-hosted Windows 2025 runner (GitHub's cache store), for the
-# Windows packaging lanes, whose bundles gain from cores;
+# Windows packaging lanes and the Agent's full Windows suite, whose builds gain from cores;
 # CI_WINDOWS_GITHUB_RUNNER=windows-2025 falls back to the standard one.
 GITHUB_WINDOWS = Runner("maple-windows-2025-16core", "CI_WINDOWS_GITHUB_RUNNER")
-# The free standard runner, for the Agent's native Windows suites: Blacksmith's workspace
+# The free standard runner, for the Agent's Windows updater suite: Blacksmith's workspace
 # inherits a foreign write ACE the updater rejects.
 GITHUB_WINDOWS_FREE = Runner("windows-2025")
 GITHUB_WINDOWS_ARM64 = Runner("windows-11-arm")  # native ARM64 Windows packaging
@@ -272,12 +272,13 @@ LANES: Tuple[Lane, ...] = (
              " && ./scripts/macos-debug-app.sh && python3 scripts/prepare-python.py"
              f" && cargo test --workspace --locked {RUNTIME_SHADERS}",
          cache="agent-full-macos", timeout=45, gate=False, **AGENT_MACOS),
-    # The native Windows suite: nightly (which saves its cache) and by label, on the free runner.
+    # The native Windows suite: nightly (which saves its cache) and by label. It builds the whole
+    # workspace, which a slow free runner could not finish within the timeout.
     Lane("agent-full-windows", AGENT, also=RUST_SDK + PROXY_RUNTIME, pr_paths=(), labels=("ci:windows", "ci:full"),
          events=PR_AND_NIGHTLY,
          run="python3 scripts/test_git_metadata.py && cargo build --workspace --all-targets --locked"
              " && python3 scripts/prepare-python.py && cargo test --workspace --locked",
-         cache="agent-full-windows", timeout=90, gate=False, **dict(AGENT_WIN, runner=GITHUB_WINDOWS_FREE)),
+         cache="agent-full-windows", timeout=90, gate=False, **dict(AGENT_WIN, runner=GITHUB_WINDOWS)),
     # Pinned SQLCipher sources, per-target advisories and bans.
     Lane("agent-supply-chain", AGENT_DEPENDENCIES, run="just supply-chain", timeout=30, **AGENT_CARGO_HOME),
     # Released rusqlite's own tests against the static SQLCipher provider (nightly.yml: all three OSes).
