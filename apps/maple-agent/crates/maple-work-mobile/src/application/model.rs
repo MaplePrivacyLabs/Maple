@@ -559,9 +559,7 @@ impl Model {
                 Update::Selected { view, root } => {
                     self.install(view, false);
                     self.panel = None;
-                    return self.accept(Intent::ChooseModel {
-                        project: Some(root),
-                    });
+                    return self.accept(Intent::StartTask { project: root });
                 }
                 Update::Uploading(files) => self.files.active.extend(files),
                 Update::Discarded => (),

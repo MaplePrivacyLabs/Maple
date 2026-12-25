@@ -33,6 +33,24 @@ fn decision_notice(decision: SendDecision) -> Notice {
     }
 }
 
+// The phone opens an empty session before its first prompt. Desktop still
+// calls that composer New Task. Only a deliberate override used for that
+// first send should carry over to other tasks on this computer.
+pub(super) fn remember_first_pick(
+    chat: &TaskDetail,
+    action: &tasks::MessageAction,
+    picked: Option<&str>,
+    notice: Notice,
+) -> bool {
+    notice == Notice::Sent
+        && matches!(action, tasks::MessageAction::Send)
+        && picked.is_some()
+        && chat.session.message_count == 0
+        && chat.before.is_none()
+        && !chat.live_has_more
+        && chat.timeline.is_empty()
+}
+
 // A host restart, restore or unlock can change the authority incarnation.
 // Never infer non-delivery from the absence of a receipt in a different store.
 pub(super) fn missing_send(previous: Option<Uuid>, current: Option<&str>) -> Notice {
@@ -358,7 +376,21 @@ impl Link {
             }
         };
         store.resolve_send(&self.host, id)?;
+        if remember_first_pick(&chat, &action, next_model.as_deref(), notice)
+            && self.remember_model(model).await.is_err()
+        {
+            return Ok(Notice::DefaultUnavailable);
+        }
         Ok(notice)
+    }
+
+    // Saving a preference is best effort. A failure must never retry a
+    // session creation or a message that the host already accepted.
+    async fn remember_model(&self, model: &str) -> Result<(), Notice> {
+        self.client
+            .request(tasks::save_default_model(&self.account, model))
+            .await
+            .map_err(|_| Notice::DefaultUnavailable)
     }
 
     // An unavailable optional statistic must not block the conversation.
@@ -752,18 +784,18 @@ impl Link {
                     return Err(Problem::Changed.into());
                 }
                 let remember = model.is_some();
+                self.ensure_runtime().await?;
                 let model = match model {
-                    Some(id) => {
-                        self.ensure_runtime().await?;
-                        id
-                    }
-                    None => {
-                        let (models, saved) = self.models().await?;
-                        let Some(id) = saved else {
-                            return Ok(Update::Models(models, None));
-                        };
-                        id
-                    }
+                    Some(id) => id,
+                    // The host orders the available choices with its saved
+                    // pick first, or the catalog default if that pick is gone.
+                    None => self
+                        .client
+                        .request(tasks::available_model_ids(&self.account))
+                        .await?
+                        .into_iter()
+                        .next()
+                        .ok_or(Problem::NoModel)?,
                 };
                 let entry = self
                     .client
@@ -779,14 +811,8 @@ impl Link {
                         Some(&entry),
                     ))
                     .await?;
-                // Like desktop, only an explicit New task choice becomes
-                // the default. Never retry session creation to save a setting.
                 let notice = if remember {
-                    self.client
-                        .request(tasks::save_default_model(&self.account, &model))
-                        .await
-                        .err()
-                        .map(|_| Notice::DefaultUnavailable)
+                    self.remember_model(&model).await.err()
                 } else {
                     None
                 };

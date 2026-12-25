@@ -208,7 +208,7 @@ pub enum Operation {
     Resolve,
     NewTask {
         root: String,
-        /// None means use the saved choice, never guess a model or change the default.
+        /// None asks for the host's resolved new-task default without changing it.
         model: Option<String>,
     },
     Models,

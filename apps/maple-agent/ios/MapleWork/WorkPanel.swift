@@ -87,7 +87,7 @@ private struct ModelPicker: View {
           .accessibilityIdentifier("select-model")
         }
       } header: {
-        if project == nil {
+        if project == nil && (!store.rows.isEmpty || state.chat?.earlier != false) {
           Text("Your selection applies to the next message you send.")
         } else {
           Text("Your choice becomes the default for new tasks on this computer.")

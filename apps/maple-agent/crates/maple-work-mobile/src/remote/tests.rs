@@ -33,6 +33,44 @@ pub(crate) fn detail() -> Snapshot {
 }
 
 #[test]
+fn only_an_explicit_admitted_first_send_remembers_the_chosen_model() {
+    use tasks::MessageAction::{Enqueue, Send};
+    use work::remember_first_pick;
+    let mut chat = detail().chat().unwrap().as_ref().clone();
+    chat.session.message_count = 0;
+    assert!(!remember_first_pick(
+        &chat,
+        &Send,
+        Some("other"),
+        Notice::Sent
+    ));
+    chat.timeline.clear();
+    assert!(remember_first_pick(
+        &chat,
+        &Send,
+        Some("other"),
+        Notice::Sent
+    ));
+    assert!(!remember_first_pick(&chat, &Send, None, Notice::Sent));
+    assert!(!remember_first_pick(
+        &chat,
+        &Enqueue,
+        Some("other"),
+        Notice::Queued
+    ));
+    for notice in [Notice::Changed, Notice::Pending, Notice::Refused] {
+        assert!(!remember_first_pick(&chat, &Send, Some("other"), notice));
+    }
+    chat.session.message_count = 2;
+    assert!(!remember_first_pick(
+        &chat,
+        &Send,
+        Some("other"),
+        Notice::Sent
+    ));
+}
+
+#[test]
 fn model_preview_is_distinct_from_an_effort_change_on_the_host() {
     let snapshot = |level: &str| {
         let mut view = detail();

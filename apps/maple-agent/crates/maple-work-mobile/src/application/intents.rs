@@ -166,14 +166,15 @@ impl Model {
                 Operation::Open(id)
             }
             Intent::StartTask { project } => {
-                self.prepare_models(Some(project.clone()))?;
+                self.validate_models(Some(&project))?;
                 Operation::NewTask {
                     root: project,
                     model: None,
                 }
             }
             Intent::ChooseModel { project } => {
-                self.prepare_models(project)?;
+                self.validate_models(project.as_deref())?;
+                self.panel = Some(PanelState::Choosing(project));
                 Operation::Models
             }
             Intent::PickModel { model } => {
@@ -219,23 +220,22 @@ impl Model {
         self.on_link(operation).map(Some).ok_or(changed)
     }
 
-    fn prepare_models(&mut self, project: Option<String>) -> Result<(), Issue> {
+    fn validate_models(&self, project: Option<&str>) -> Result<(), Issue> {
         let changed = Issue::Remote(Problem::Changed);
         let state = self.snapshot.as_ref().ok_or(changed)?;
         if !state.can_send || state.unresolved || self.history.is_some() {
             return Err(changed);
         }
-        match (&project, &state.page) {
+        match (project, &state.page) {
             (Some(root), Page::Projects(groups))
                 if groups
                     .groups
                     .iter()
-                    .any(|g| g.project.root == *root && !g.project.truncated) => {}
+                    .any(|g| g.project.root == root && !g.project.truncated) => {}
             (None, Page::Chat(_)) if state.run().is_none() && state.question().is_none() => {}
             _ => return Err(changed),
         }
 
-        self.panel = Some(PanelState::Choosing(project));
         Ok(())
     }
 

@@ -15,7 +15,8 @@ the phone app does not stop a run.
    if necessary. Enable access under **Settings → Remote computers**.
 2. On the iPhone tap **Find computers**. Match the endpoint suffix, including
    when two computers have the same name. Generate a fresh code on that Mac,
-   choose **Pair** and enter it in the secure field. Each window allows one
+   choose **Pair** and type or paste the eight characters. Letters are
+   capitalized for you and the middle dash is optional. Each window allows one
    attempt within five minutes. If interrupted during confirmation, try
    **Finish pairing** before opening a new window.
 3. Go back from **Tasks** to **Computers** to switch. Repeat pairing for each Mac.
@@ -68,8 +69,10 @@ and manual order. Tap a folder to expand or collapse it.
 - Open a project task to follow the conversation. Return to **Tasks** to
   see new tasks from the Mac. Tap **New task** and choose a project if
   there is more than one. The Mac starts its runtime if needed and opens
-  an empty task with its saved model. If it has no available saved choice,
-  the picker opens. No message is sent until you submit the draft.
+  an empty task with its last available starting model or the computer’s
+  default, normally DeepSeek. No message is sent until you submit the draft.
+  Changing the model before sending the first message remembers that
+  choice for new tasks on the same computer once the message is accepted.
 - To choose a new default for a computer, use **Choose starting model**
   in the project’s menu. The picker shows both the Maple catalog name and
   the exact ID offered by that computer. You can search by either one.
@@ -83,7 +86,7 @@ and manual order. Tap a folder to expand or collapse it.
 - Tap the task title above the computer name for **Task details**.
   Inspect the model, context usage, thinking effort and active subagents.
   Refresh for current figures. Effort is a Mac
-  task setting. **Change model** previews a choice for the next ordinary
+  task setting. In an existing conversation, **Change model** previews a choice for the next ordinary
   send in this conversation. Leaving the task or losing contact with the
   computer clears that preview. A queued message or a steer stays on the
   current model.

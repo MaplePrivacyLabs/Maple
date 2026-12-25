@@ -275,15 +275,11 @@ private struct PairComputer: View {
             "On this computer, open Remote computers and choose Show pairing code. Each code works once."
           )
           .font(.subheadline).foregroundStyle(.secondary)
-          SecureField("Pairing code", text: $code)
-            .textContentType(.oneTimeCode).keyboardType(.asciiCapable)
-            .textInputAutocapitalization(.characters).autocorrectionDisabled()
-            .accessibilityIdentifier("pairing-code")
+          PairingCodeField(code: $code, focused: focus)
             .focused($focus).submitLabel(.go).onSubmit(pair)
-            .inputSurface(focused: focus)
           Button("Pair", action: pair).buttonStyle(PrimaryAction())
             .accessibilityIdentifier("pair")
-            .disabled(code.isEmpty || state.busy)
+            .disabled(!canPair)
         }.padding(22)
       }
       .background(Color.paper)
@@ -296,10 +292,74 @@ private struct PairComputer: View {
     .onDisappear { code.removeAll() }
   }
 
+  private var canPair: Bool { code.count == 8 && !state.busy }
+
   private func pair() {
-    guard !code.isEmpty && store.send(.pair(endpoint: peer.endpoint, code: code), from: state)
+    guard canPair && store.send(.pair(endpoint: peer.endpoint, code: code), from: state)
     else { return }
     code.removeAll()
     dismiss()
+  }
+}
+
+/// A single secure editor keeps paste, deletion, AutoFill and VoiceOver native.
+/// The cells mirror the computer's four-and-four grouping, never eight fields.
+private struct PairingCodeField: View {
+  @Binding var code: String
+  let focused: Bool
+  @Environment(\.isSceneCaptured) private var captured
+  @Environment(\.scenePhase) private var phase
+
+  var body: some View {
+    SecureField("Pairing code", text: Binding(get: { code }, set: edit))
+      .textContentType(.oneTimeCode).keyboardType(.asciiCapable)
+      .textInputAutocapitalization(.characters).autocorrectionDisabled()
+      .accessibilityIdentifier("pairing-code")
+      .frame(height: 52)
+      .tint(.clear)
+      .overlay {
+        let characters = Array(code)
+        HStack(spacing: 5) {
+          ForEach(0..<8, id: \.self) { index in
+            if index == 4 {
+              Capsule().fill(Color.quietInk).frame(width: 10, height: 2)
+            }
+            let active = focused && index == min(characters.count, 7)
+            let visible = focused && phase == .active && !captured
+            Text(
+              verbatim: index < characters.count ? (visible ? String(characters[index]) : "•") : ""
+            )
+            .font(.system(.title3, design: .monospaced, weight: .medium))
+            .lineLimit(1).minimumScaleFactor(0.5)
+            .foregroundStyle(Color.ink)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.inputWell, in: RoundedRectangle(cornerRadius: 10))
+            .overlay {
+              RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(
+                  active ? Color.workFocus : Color.workBorder, lineWidth: active ? 2 : 1)
+            }
+          }
+        }
+        .background(Color.paper)
+        .privacySensitive()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+      }
+      .frame(maxWidth: 415)
+      .environment(\.layoutDirection, .leftToRight)
+  }
+
+  private func edit(_ input: String) {
+    // Software keyboard capitalization doesn't cover hardware keyboards
+    // or paste. Match the host's ASCII alphabet and never truncate a paste.
+    var value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+    if value.count == 9, value.dropFirst(4).first == "-" {
+      value.remove(at: value.index(value.startIndex, offsetBy: 4))
+    }
+    guard value.utf8.count <= 8,
+      value.allSatisfy({ $0.isASCII && ($0.isLetter || ("2"..."7").contains($0)) })
+    else { return }
+    code = value.uppercased()
   }
 }

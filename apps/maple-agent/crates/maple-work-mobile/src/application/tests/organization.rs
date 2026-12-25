@@ -298,7 +298,7 @@ fn computer_controls_require_projects_and_cannot_write_from_a_stale_screen() {
 }
 
 #[test]
-fn new_task_uses_the_project_and_falls_back_to_the_explicit_picker() {
+fn new_task_uses_the_host_default_unless_the_picker_was_requested() {
     let mut m = model(collection());
     let start = |root: &str| Intent::StartTask {
         project: root.into(),
@@ -309,6 +309,23 @@ fn new_task_uses_the_project_and_falls_back_to_the_explicit_picker() {
         matches!(job,Some(Request::Remote(Action::On(_,Operation::NewTask{root,model:None}))) if root == "/garden")
     );
     assert!(m.state(true).panel.is_none());
+    assert!(m.panel.is_none());
+    let selected = Reply::Remote(Ok(Box::new(Update::Selected {
+        view: collection(),
+        root: "/garden".into(),
+    })));
+    assert!(matches!(
+        m.received(selected, false, false, false),
+        Some(Request::Remote(Action::On(_, Operation::NewTask { root, model: None }))) if root == "/garden"
+    ));
+    assert!(m.panel.is_none());
+    let choose = m.accept(Intent::ChooseModel {
+        project: Some("/garden".into()),
+    });
+    assert!(matches!(
+        choose,
+        Some(Request::Remote(Action::On(_, Operation::Models)))
+    ));
     let reply = Reply::Remote(Ok(Box::new(Update::Models(vec!["offered".into()], None))));
     assert!(m.received(reply, false, false, false).is_none());
     assert!(
