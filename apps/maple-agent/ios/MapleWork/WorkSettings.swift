@@ -48,7 +48,7 @@ struct WorkLanguagePicker: View {
         Text(item.label).tag(item)
       }
     } label: {
-      Label("Language", systemImage: "globe")
+      PreferenceLabel(title: "Language", icon: "globe")
     }.accessibilityIdentifier("language")
   }
 }
@@ -69,17 +69,17 @@ struct WorkSettings: View {
           NavigationLink {
             AccountSettings(service: account)
           } label: {
-            Label("Account", systemImage: "person.crop.circle")
+            PreferenceLabel(title: "Account", icon: "person.crop.circle")
           }.accessibilityIdentifier("account-settings")
           NavigationLink {
             SessionsSettings(service: account)
           } label: {
-            Label("Signed-in devices", systemImage: "laptopcomputer.and.iphone")
+            PreferenceLabel(title: "Signed-in devices", icon: "laptopcomputer.and.iphone")
           }.accessibilityIdentifier("device-settings")
           NavigationLink {
             UsageSettings(service: account)
           } label: {
-            Label("Usage and billing", systemImage: "chart.bar")
+            PreferenceLabel(title: "Usage and billing", icon: "chart.bar")
           }.accessibilityIdentifier("usage-settings")
         }
         Section("This iPhone") {
@@ -88,13 +88,13 @@ struct WorkSettings: View {
               Text(item.label).tag(item)
             }
           } label: {
-            Label("Appearance", systemImage: "circle.lefthalf.filled")
+            PreferenceLabel(title: "Appearance", icon: "circle.lefthalf.filled")
           }.accessibilityIdentifier("appearance")
           WorkLanguagePicker()
           NavigationLink {
             SpeechSettings(service: account)
           } label: {
-            Label("Voice", systemImage: "waveform")
+            PreferenceLabel(title: "Voice", icon: "waveform")
           }.accessibilityIdentifier("voice-settings")
         }
         Section {
@@ -104,7 +104,7 @@ struct WorkSettings: View {
           Text(state.devRelay ? "Dev relay" : "Local server")
         }
       }
-      .navigationTitle("Settings")
+      .workList().navigationTitle("Settings")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .confirmationAction) {
@@ -173,7 +173,7 @@ private struct SpeechSettings: View {
         )
       }
     }
-    .navigationTitle("Voice")
+    .workList().navigationTitle("Voice")
     .task { await load() }
   }
 
@@ -181,5 +181,18 @@ private struct SpeechSettings: View {
     loading = true
     availability = await service.workCatalog()
     loading = false
+  }
+}
+
+private struct PreferenceLabel: View {
+  let title: LocalizedStringKey
+  let icon: String
+  var body: some View {
+    Label {
+      Text(title).font(.chrome(16, emphasis: true)).foregroundStyle(Color.heading)
+    } icon: {
+      Image(systemName: icon).font(.body).foregroundStyle(Color.displayInk)
+        .frame(width: 28, height: 28)
+    }.padding(.vertical, 3)
   }
 }

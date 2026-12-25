@@ -1,56 +1,115 @@
 import SwiftUI
 
+// The card and its options also use integer IDs. Address the field,
+// not the enclosing card, when revealing a custom response.
+private struct AnswerField: Hashable {
+  let index: Int
+}
+
 struct ReviewSheet: View {
   let state: WorkState
   let chat: Chat
   let review: Review
   @Environment(WorkStore.self) private var store
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.dynamicTypeSize) private var textSize
+  @Environment(\.verticalSizeClass) private var height
+  @State private var responses = QuestionResponses()
+  @FocusState private var custom: Int?
+
+  // Keep the choice and its action visible together on small phones. Leave
+  // more space to scroll in landscape and at larger text sizes. File
+  // approvals always follow the full proposal in the scrollable content.
+  private var asking: Bool {
+    if case .questions = review.kind { return true }
+    return false
+  }
+  private var pinAnswers: Bool { height != .compact && textSize < .xxLarge }
 
   var body: some View {
     NavigationStack {
-      ScrollView {
-        VStack(alignment: .leading, spacing: 18) {
-          if let host = state.selected {
-            Label {
-              Text(verbatim: host.name + " · " + host.suffix)
-            } icon: {
-              Image(systemName: "desktopcomputer")
-            }
-            .font(.caption).foregroundStyle(.secondary)
-          }
-          if !chat.title.isEmpty { Text(verbatim: chat.title).font(.headline) }
-          StatusMessage(state: state)
-          switch review.kind {
-          case .permission(let prompt):
-            ApprovalView(prompt: prompt)
-            HStack {
-              Button("Deny", role: .destructive) { decide(false) }
-                .buttonStyle(.bordered).controlSize(.large)
-                .accessibilityIdentifier("deny")
-              if prompt.canAllow {
-                Button("Allow once") { decide(true) }
-                  .buttonStyle(PrimaryAction())
-                  .accessibilityIdentifier("allow-once")
+      VStack(spacing: 0) {
+        ScrollViewReader { proxy in
+          ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+              VStack(alignment: .leading, spacing: 6) {
+                if let host = state.selected {
+                  Label {
+                    Text(verbatim: host.name + " · " + host.suffix)
+                  } icon: {
+                    Image(systemName: "desktopcomputer")
+                  }.font(.subheadline).foregroundStyle(Color.quietInk)
+                }
+                if !chat.title.isEmpty {
+                  Text(verbatim: chat.title).font(.chrome(17, emphasis: true))
+                }
+              }
+              Divider()
+              StatusMessage(state: state)
+              switch review.kind {
+              case .permission(let prompt):
+                ApprovalView(prompt: prompt)
+                let actions =
+                  textSize.isAccessibilitySize
+                  ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 12))
+                actions {
+                  Button("Deny", role: .destructive) { decide(false) }
+                    .buttonStyle(.bordered).controlSize(.large)
+                    .accessibilityIdentifier("deny")
+                  if prompt.canAllow {
+                    Button("Allow once") { decide(true) }
+                      .buttonStyle(PrimaryAction())
+                      .accessibilityIdentifier("allow-once")
+                  }
+                }.disabled(state.busy)
+              case .questions(let cards):
+                Questions(cards: cards, responses: $responses, custom: $custom).disabled(state.busy)
+                if !pinAnswers { questionActions(cards) }
+              case .unsupported:
+                Text("Open this request on the computer to see more details.")
               }
             }
-            .disabled(state.busy)
-          case .questions(let cards):
-            Questions(cards: cards) { answers in
-              store.send(.answer(request: review.id, answers: answers), from: state)
-            }.disabled(state.busy)
-            Button("Skip question") {
-              store.send(.skipQuestion(request: review.id), from: state)
-            }.disabled(state.busy).accessibilityIdentifier("skip-question")
-          case .unsupported:
-            Text("Open this request on the computer to see more details.")
+            .padding(20).frame(maxWidth: .infinity, alignment: .leading)
+          }
+          .scrollDismissesKeyboard(.interactively)
+          // Follow the field as the keyboard changes the space above
+          // the answer bar. Keep the bottom in bounds as it closes.
+          .defaultScrollAnchor(asking ? .bottom : nil, for: .sizeChanges)
+          .onScrollGeometryChange(for: CGFloat.self) {
+            $0.containerSize.height
+          } action: { before, after in
+            if after < before, let custom {
+              proxy.scrollTo(AnswerField(index: custom), anchor: .center)
+            }
           }
         }
-        .padding(20).frame(maxWidth: .infinity, alignment: .leading)
+        if pinAnswers, case .questions(let cards) = review.kind {
+          questionActions(cards)
+            .padding(.horizontal, 20).padding(.vertical, 12)
+            .background(.regularMaterial)
+        }
       }
+      .background(Color.paper)
       .navigationTitle("Review request").navigationBarTitleDisplayMode(.inline)
       .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
     }
+  }
+
+  private func questionActions(_ cards: [QuestionCard]) -> some View {
+    let answers = responses.values(for: cards)
+    let layout =
+      pinAnswers ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(spacing: 8))
+    return layout {
+      Button {
+        store.send(.skipQuestion(request: review.id), from: state)
+      } label: {
+        Text("Skip question").font(.chrome(15, emphasis: true)).multilineTextAlignment(.center)
+          .foregroundStyle(Color.quietInk).padding(.horizontal, 6).frame(minHeight: 44)
+      }.buttonStyle(PressSurface()).accessibilityIdentifier("skip-question")
+      Button("Submit answer") {
+        store.send(.answer(request: review.id, answers: answers), from: state)
+      }.buttonStyle(PrimaryAction()).disabled(answers.isEmpty || answers.contains(where: \.isEmpty))
+    }.disabled(state.busy)
   }
 
   private func decide(_ allow: Bool) {
@@ -67,27 +126,28 @@ private struct ApprovalView: View {
     } icon: {
       Image(systemName: "hand.raised.fill").foregroundStyle(.workTint)
     }
-    .font(.headline)
+    .font(.chrome(17, emphasis: true))
     VStack(alignment: .leading, spacing: 9) {
       LabeledContent("Tool", value: prompt.tool)
       if let mode = prompt.mode { LabeledContent("Task access") { Text(mode.label) } }
       if let agent = prompt.subagent { LabeledContent("Subagent", value: agent) }
-      Text(verbatim: prompt.action).font(.body.monospaced()).textSelection(.enabled)
+      Divider()
+      Text(verbatim: prompt.action).font(.workMono).textSelection(.enabled)
         .fixedSize(horizontal: false, vertical: true)
     }
     .padding(14).background(
-      Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 15))
+      Color.sidebar, in: RoundedRectangle(cornerRadius: 15))
     if let source = prompt.proposedWrite {
-      Text("Proposed file contents").font(.headline)
+      Text("Proposed file contents").font(.chrome(17, emphasis: true))
       if source.isEmpty {
         Text("This would write an empty file.")
       } else {
-        Text(verbatim: source).font(.footnote.monospaced()).textSelection(.enabled)
+        Text(verbatim: source).font(.workMono).textSelection(.enabled)
           .fixedSize(horizontal: false, vertical: true)
           .environment(\.layoutDirection, .leftToRight)
           .frame(maxWidth: .infinity, alignment: .leading).padding(14)
           .background(
-            Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 15))
+            Color.codeWell, in: RoundedRectangle(cornerRadius: 15))
       }
     } else if !prompt.canAllow {
       Text("Open this request on the computer to see the complete action.")
@@ -120,51 +180,84 @@ private struct ApprovalView: View {
 
 private struct Questions: View {
   let cards: [QuestionCard]
-  let submit: ([[String]]) -> Void
-  @State private var picks: [Int: [String]] = [:]
-  @State private var answers: [Int: String] = [:]
+  @Binding var responses: QuestionResponses
+  @FocusState.Binding var custom: Int?
 
   var body: some View {
     ForEach(cards.indices, id: \.self) { index in
       let card = cards[index]
-      VStack(alignment: .leading, spacing: 12) {
-        Text(verbatim: card.header).font(.headline)
-        Text(verbatim: card.prompt)
+      VStack(alignment: .leading, spacing: 10) {
+        if !card.header.isEmpty {
+          Text(verbatim: card.header).font(.chrome(14, emphasis: true)).foregroundStyle(
+            Color.quietInk)
+        }
+        Text(verbatim: card.prompt).font(.chrome(20, emphasis: true))
+          .accessibilityAddTraits(.isHeader).padding(.bottom, 4)
         ForEach(card.options.indices, id: \.self) { option in
           let item = card.options[option]
+          let picked = responses.picks[index]?.contains(item.label) == true
           Button {
-            select(item.label, at: index)
+            custom = nil
+            responses.select(item.label, at: index, multiple: card.multiple)
           } label: {
-            HStack {
+            HStack(alignment: .top, spacing: 12) {
               Image(
-                systemName: (picks[index] ?? []).contains(item.label)
-                  ? "checkmark.circle.fill" : "circle")
-              VStack(alignment: .leading) {
-                Text(verbatim: item.label)
+                systemName: card.multiple
+                  ? (picked ? "checkmark.square.fill" : "square")
+                  : (picked ? "checkmark.circle.fill" : "circle")
+              )
+              .font(.body).foregroundStyle(picked ? Color.workTint : Color.quietInk)
+              .padding(.top, 2).accessibilityHidden(true)
+              VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: item.label).font(.chrome(16, emphasis: true))
                 if !item.detail.isEmpty {
-                  Text(verbatim: item.detail).font(.caption).foregroundStyle(.secondary)
+                  Text(verbatim: item.detail).font(.subheadline).foregroundStyle(Color.quietInk)
                 }
-              }
-            }.frame(minHeight: 44)
+              }.fixedSize(horizontal: false, vertical: true)
+            }
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading).padding(14)
+            .background(
+              picked ? Color.accentTile : Color.paper, in: RoundedRectangle(cornerRadius: 16)
+            )
+            .overlay {
+              RoundedRectangle(cornerRadius: 16).strokeBorder(
+                picked ? Color.workFocus : Color.workBorder, lineWidth: picked ? 1.5 : 1)
+            }
           }
+          .buttonStyle(PressSurface())
+          .accessibilityAddTraits(picked ? .isSelected : [])
+          .accessibilityIdentifier("question-option")
         }
         TextField(
           "Your own answer",
           text: Binding(
-            get: { answers[index] ?? "" },
+            get: { responses.answers[index] ?? "" },
             set: { text in
-              answers[index] = text
-              if !card.multiple && !text.isEmpty { picks[index] = [] }
+              responses.answers[index] = text
+              if !card.multiple && !text.isEmpty { responses.picks[index] = [] }
             }
           ), axis: .vertical
-        ).inputSurface()
+        ).focused($custom, equals: index).inputSurface(focused: custom == index)
+          .accessibilityIdentifier("custom-answer").id(AnswerField(index: index))
       }
     }
-    Button("Submit answer") { submit(values) }
-      .buttonStyle(PrimaryAction()).disabled(values.contains(where: \.isEmpty))
+    .toolbar {
+      if custom != nil {
+        ToolbarItem(placement: .topBarTrailing) {
+          Button("Dismiss keyboard", systemImage: "keyboard.chevron.compact.down") { custom = nil }
+            .accessibilityIdentifier("dismiss-keyboard")
+        }
+      }
+    }
   }
+}
 
-  private var values: [[String]] {
+private struct QuestionResponses {
+  var picks: [Int: [String]] = [:]
+  var answers: [Int: String] = [:]
+
+  func values(for cards: [QuestionCard]) -> [[String]] {
     cards.indices.map { index in
       let extra = answers[index] ?? ""
       var values = picks[index] ?? []
@@ -175,10 +268,10 @@ private struct Questions: View {
     }
   }
 
-  private func select(_ option: String, at index: Int) {
+  mutating func select(_ option: String, at index: Int, multiple: Bool) {
     if let offset = picks[index]?.firstIndex(of: option) {
       picks[index]?.remove(at: offset)
-    } else if cards[index].multiple {
+    } else if multiple {
       picks[index, default: []].append(option)
     } else {
       picks[index] = [option]

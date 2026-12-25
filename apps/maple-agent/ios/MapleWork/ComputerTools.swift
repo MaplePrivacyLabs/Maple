@@ -47,7 +47,7 @@ struct ComputerTools: View {
       Button("Refresh", systemImage: "arrow.clockwise") {
         store.send(.features(action: .read), from: state)
       }
-    }.navigationTitle("Tools and integrations")
+    }.workList().navigationTitle("Tools and integrations")
   }
 
   @ViewBuilder private func switches(_ rows: [ComputerSwitch]) -> some View {
@@ -61,9 +61,9 @@ struct ComputerTools: View {
           })
       ) {
         VStack(alignment: .leading, spacing: 4) {
-          item.title
+          item.title.font(.chrome(16, emphasis: true)).foregroundStyle(Color.heading)
           if let hint = item.hint {
-            Text(hint).font(.footnote).foregroundStyle(.secondary)
+            Text(hint).font(.footnote).foregroundStyle(Color.quietInk)
           }
         }
       }

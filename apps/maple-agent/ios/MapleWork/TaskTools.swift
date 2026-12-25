@@ -8,7 +8,7 @@ struct ConversationTools: View {
   @Environment(WorkStore.self) private var store
 
   var body: some View {
-    HStack(spacing: 14) {
+    HStack(spacing: 8) {
       if chat.compacting {
         ProgressView().controlSize(.small)
         Text("Compacting…").foregroundStyle(.secondary)
@@ -18,7 +18,7 @@ struct ConversationTools: View {
           store.send(.agents, from: state)
         } label: {
           Label("\(agents.count) running", systemImage: "person.2.fill")
-        }.accessibilityIdentifier("show-agents")
+        }.frame(minHeight: 44).accessibilityIdentifier("show-agents")
       }
       if let phase = chat.aside {
         Button {
@@ -26,10 +26,10 @@ struct ConversationTools: View {
         } label: {
           Label(
             "Side question", systemImage: phase == .streaming ? "ellipsis.bubble" : "bubble.left")
-        }.accessibilityIdentifier("reopen-aside")
+        }.frame(minHeight: 44).accessibilityIdentifier("reopen-aside")
       }
       Spacer(minLength: 0)
-    }.font(.subheadline.weight(.medium)).lineLimit(1)
+    }.font(.chrome(14, emphasis: true)).lineLimit(2).tint(Color.ink)
       .disabled(state.busy)
   }
 }
@@ -42,13 +42,14 @@ struct AgentList: View {
       StatusMessage(state: state)
       Section("Active on this computer") { AgentRows(state: state) }
       Button("Refresh") { store.send(.refresh, from: state) }
-    }.navigationTitle("Subagents")
+    }.workList().navigationTitle("Subagents")
   }
 }
 
 struct AgentRows: View {
   let state: WorkState
   @Environment(WorkStore.self) private var store
+  @Environment(\.workNames) private var names
   @State private var stopping: ActiveAgent?
 
   var body: some View {
@@ -58,7 +59,7 @@ struct AgentRows: View {
         VStack(alignment: .leading, spacing: 7) {
           HStack {
             if let name = child.provider {
-              Text(verbatim: name.capitalized).font(.headline).lineLimit(1)
+              Text(verbatim: name.capitalized).font(.chrome(16, emphasis: true)).lineLimit(2)
             }
             if child.background {
               Label("Background", systemImage: "moon").font(.caption).foregroundStyle(.secondary)
@@ -71,7 +72,7 @@ struct AgentRows: View {
             }
           }
           if let model = child.model {
-            Text(verbatim: model).font(.caption).foregroundStyle(.secondary)
+            Text(verbatim: names[model] ?? model).font(.caption).foregroundStyle(Color.quietInk)
           }
           Text(verbatim: child.task).font(.subheadline).textSelection(.enabled)
           HStack(spacing: 8) {
@@ -203,7 +204,7 @@ struct TaskCommands: View {
           } label: {
             VStack(alignment: .leading, spacing: 6) {
               HStack {
-                Text(verbatim: "/" + choice.name).font(.body.monospaced().weight(.medium))
+                Text(verbatim: "/" + choice.name).font(.workMono).foregroundStyle(Color.heading)
                 if let hint = choice.hint {
                   Text(verbatim: hint).font(.caption).foregroundStyle(.secondary)
                 }
@@ -224,7 +225,7 @@ struct TaskCommands: View {
         store.send(.projectTrust, from: state)
       }
       .accessibilityIdentifier("trust-project")
-    }.navigationTitle("Commands")
+    }.workList().navigationTitle("Commands")
       .searchable(text: $search, prompt: "Search skills and templates")
   }
 }
@@ -236,29 +237,34 @@ struct SideConversation: View {
   @Environment(WorkStore.self) private var store
   @FocusState private var focused: Bool
   private var busy: Bool { turns.last?.status == .streaming }
+  private var ready: Bool { !busy && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       Text(
         "Uses this task’s context and model without adding messages to the task. Leaving the task closes the side conversation."
       )
-      .font(.footnote).foregroundStyle(.secondary)
+      .font(.footnote).foregroundStyle(Color.quietInk)
       StatusMessage(state: state)
       if state.chat?.run != nil {
         Label("Main task working", systemImage: "waveform").font(.footnote.weight(.medium))
-          .foregroundStyle(.green)
+          .foregroundStyle(Color.quietInk)
       }
       ScrollView {
         VStack(alignment: .leading, spacing: 16) {
           ForEach(turns.indices, id: \.self) { index in
             let turn = turns[index]
             Text(verbatim: turn.question)
-              .padding(12).background(.maple.opacity(0.17), in: RoundedRectangle(cornerRadius: 14))
+              .foregroundStyle(Color.ink).textSelection(.enabled)
+              .padding(.horizontal, 15).padding(.vertical, 11).background(
+                Color.userBubble, in: RoundedRectangle(cornerRadius: 17)
+              ).padding(.leading, 28)
               .frame(maxWidth: .infinity, alignment: .trailing)
             if !turn.answer.isEmpty {
-              Text(verbatim: turn.answer).textSelection(.enabled).lineSpacing(3)
+              Text(verbatim: turn.answer).foregroundStyle(Color.ink).textSelection(.enabled)
+                .lineSpacing(3)
             }
             switch turn.status {
-            case .streaming: ProgressView()
+            case .streaming: TurnProgress(phase: .writing)
             case .failed: Text("Couldn’t finish this answer.").foregroundStyle(.secondary)
             case .interrupted:
               Text("Connection interrupted. This answer may be incomplete.").foregroundStyle(
@@ -268,21 +274,28 @@ struct SideConversation: View {
           }
         }.frame(maxWidth: .infinity, alignment: .leading)
       }.defaultScrollAnchor(.bottom).scrollDismissesKeyboard(.interactively)
-      HStack(alignment: .bottom) {
+      HStack(alignment: .bottom, spacing: 4) {
         TextField("Side question", text: $text, axis: .vertical)
-          .lineLimit(1...5).padding(.horizontal, 14).padding(.vertical, 12)
-          .background(.quaternary, in: RoundedRectangle(cornerRadius: 18))
+          .lineLimit(1...5).padding(.leading, 14).padding(.vertical, 12)
+          .foregroundStyle(Color.ink).frame(minHeight: 44)
           .focused($focused).accessibilityIdentifier("aside-input")
-        Button("Ask", systemImage: "arrow.up.circle.fill") {
+        Button {
           if store.send(.ask(question: text), from: state) {
             text = ""
             focused = false
           }
-        }.labelStyle(.iconOnly).font(.system(size: 32)).frame(width: 44, height: 44)
-          .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
-          .accessibilityIdentifier("ask-side")
-      }
-    }.padding(.horizontal, 18).padding(.vertical, 12)
+        } label: {
+          SendGlyph(active: ready)
+        }
+        .buttonStyle(PressSurface()).accessibilityLabel("Ask").disabled(!ready)
+        .accessibilityIdentifier("ask-side")
+      }.padding(4).background(Color.inputWell, in: RoundedRectangle(cornerRadius: 22))
+        .overlay {
+          RoundedRectangle(cornerRadius: 22).strokeBorder(
+            focused ? Color.workFocus : Color.workBorder, lineWidth: 1
+          ).allowsHitTesting(false)
+        }
+    }.padding(.horizontal, 18).padding(.vertical, 12).background(Color.paper)
       .navigationTitle("Side question")
       .toolbar {
         if !turns.isEmpty {

@@ -160,6 +160,7 @@ struct FilePreview: View {
         ProgressView("Reading from computer…", value: progress, total: 1).padding(30)
       }
     }
+    .background(Color.paper)
     .navigationTitle(file.map { Text(verbatim: $0.url.lastPathComponent) } ?? Text("Preview"))
     .toolbar {
       if let file {
@@ -198,7 +199,10 @@ struct CodePreview: UIViewRepresentable {
     viewer.isEditable = false
     viewer.adjustsFontForContentSizeCategory = true
     viewer.font = UIFontMetrics.default.scaledFont(
-      for: .monospacedSystemFont(ofSize: 14, weight: .regular))
+      for: UIFont(name: "GeistMono-Regular", size: 14)
+        ?? .monospacedSystemFont(ofSize: 14, weight: .regular))
+    viewer.backgroundColor = UIColor(Color.codeWell)
+    viewer.textColor = UIColor(Color.ink)
     viewer.textContainerInset = UIEdgeInsets(top: 16, left: 12, bottom: 16, right: 12)
     viewer.text = text
     viewer.accessibilityIdentifier = "text-preview"

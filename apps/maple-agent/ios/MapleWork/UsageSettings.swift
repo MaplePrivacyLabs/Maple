@@ -74,7 +74,7 @@ struct UsageSettings: View {
               Text(end, style: .date)
             }.font(.caption).foregroundStyle(.secondary)
           }
-          UsageNumbers(total: report.total)
+          UsageNumbers(total: report.total).monospacedDigit()
           if report.included > 0 || report.extra > 0 {
             LabeledContent("Plan credits used") { CreditValue(report.included) }
             LabeledContent("Extra credits used") { CreditValue(report.extra) }
@@ -100,7 +100,7 @@ struct UsageSettings: View {
           }
         }
       }
-    }.privacySensitive()
+    }.workList().privacySensitive()
       .navigationTitle("Usage and billing")
       .refreshable { await load() }
       .task(id: [month, zone.identifier, String(retry)]) { await load() }
@@ -132,7 +132,7 @@ private struct PlanSection: View {
         status.foregroundStyle(.secondary)
       } label: {
         if let name = plan.plan {
-          Text(verbatim: name).font(.headline)
+          Text(verbatim: name).font(.chrome(18, emphasis: true)).foregroundStyle(Color.heading)
         } else {
           Text("Subscription")
         }
@@ -264,12 +264,12 @@ private struct UsageBreakdown: View {
   var body: some View {
     DisclosureGroup {
       if !app && row.label != row.key {
-        Text(verbatim: row.key).font(.caption.monospaced()).textSelection(.enabled)
+        Text(verbatim: row.key).font(.workMono).textSelection(.enabled)
       }
-      UsageNumbers(total: row.total)
+      UsageNumbers(total: row.total).monospacedDigit()
     } label: {
       VStack(alignment: .leading, spacing: 5) {
-        name.font(.subheadline.bold()).lineLimit(3)
+        name.font(.chrome(16, emphasis: true)).lineLimit(3)
         HStack(spacing: 4) {
           Text("Credits")
           CreditValue(row.total.credits)
@@ -333,7 +333,9 @@ private struct DailyUsage: View {
           BarMark(
             x: .value("Day", day.date, unit: .day),
             y: .value(Text(metric.name), metric.reading(day.total))
-          ).foregroundStyle(Color.workTint)
+          ).cornerRadius(3).foregroundStyle(Color.workTint)
+            .opacity(
+              selected.map { Calendar.current.isDate(day.date, inSameDayAs: $0) ? 1 : 0.54 } ?? 1)
         }
         .chartXSelection(value: $selected)
         .chartXScale(domain: start...finish)

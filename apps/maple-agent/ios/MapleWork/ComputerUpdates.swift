@@ -32,7 +32,8 @@ struct ComputerUpdates: View {
         if info.stale && state.busy {
           ProgressView("Contacting computer…")
         } else {
-          Text(info.state.label).font(.headline).accessibilityIdentifier("computer-update-state")
+          Text(info.state.label).font(.chrome(17, emphasis: true)).accessibilityIdentifier(
+            "computer-update-state")
         }
         if let version = info.offered {
           LabeledContent("Offered version", value: version)
@@ -85,7 +86,7 @@ struct ComputerUpdates: View {
         Text("Check for new releases directly on this computer.")
       }
     }
-    .navigationTitle("Computer updates")
+    .workList().navigationTitle("Computer updates")
     .alert(
       "Update the remote computer?",
       isPresented: Binding(get: { proposed != nil }, set: { if !$0 { proposed = nil } }),

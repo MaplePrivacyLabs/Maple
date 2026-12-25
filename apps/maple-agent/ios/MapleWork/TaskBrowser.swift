@@ -9,13 +9,28 @@ struct TaskBrowser: View {
   @State private var search = ""
   @State private var finding = false
   @Environment(\.accessibilityReduceMotion) private var still
+  @Environment(\.dynamicTypeSize) private var textSize
   @State private var edit: NameChange?
   @State private var removal: Removal?
   @State private var reopen: TaskSummary?
   @State private var sequence: SequenceEdit?
   @FocusState private var typing: Bool
 
-  private var list: TaskList { state.list }
+  // The controller emits either a catalog or a conversation. Keep the last
+  // visible rows behind the pushed screen, including during an interactive
+  // swipe back. Never target an action at that presentation snapshot.
+  private struct Catalog: Equatable {
+    let projects: [Project]
+    let list: TaskList
+    let more: Bool
+  }
+  @State private var backdrop: Catalog?
+  private var liveCatalog: Catalog? {
+    guard state.stage == .projects else { return nil }
+    return Catalog(projects: state.projects, list: state.list, more: state.moreProjects)
+  }
+  private var projects: [Project] { (liveCatalog ?? backdrop)?.projects ?? [] }
+  private var list: TaskList { (liveCatalog ?? backdrop)?.list ?? state.list }
 
   var body: some View {
     List {
@@ -23,9 +38,16 @@ struct TaskBrowser: View {
         VStack(spacing: 14) {
           HStack(spacing: 9) {
             Image(systemName: "desktopcomputer").font(.body).accessibilityHidden(true)
-            Text(verbatim: peer.name).font(.chrome(17, emphasis: true)).lineLimit(2)
-            Spacer(minLength: 0)
-            Text(verbatim: peer.suffix).font(.caption.monospaced()).foregroundStyle(Color.quietInk)
+            let identity =
+              textSize >= .xxxLarge
+              ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
+              : AnyLayout(HStackLayout(spacing: 9))
+            identity {
+              Text(verbatim: peer.name).font(.chrome(17, emphasis: true)).lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+              Text(verbatim: peer.suffix).font(.caption.monospaced()).lineLimit(1)
+                .foregroundStyle(Color.quietInk).layoutPriority(1)
+            }
             Circle().fill(Color.finishedDot).frame(width: 8, height: 8).accessibilityLabel(
               "Connected")
           }.foregroundStyle(Color.ink).padding(.top, 8)
@@ -39,7 +61,7 @@ struct TaskBrowser: View {
 
         filterBar.listRowSeparator(.hidden)
         if list.scope == .projects {
-          if state.projects.isEmpty && !state.busy {
+          if state.stage == .projects && projects.isEmpty && !state.busy {
             ContentUnavailableView {
               Label("No projects", systemImage: "folder")
             } description: {
@@ -50,7 +72,7 @@ struct TaskBrowser: View {
             }
             .listRowSeparator(.hidden)
           }
-          ForEach(state.projects, id: \.root) { project in
+          ForEach(projects, id: \.root) { project in
             Group {
               header(project)
               if !project.collapsed {
@@ -73,11 +95,11 @@ struct TaskBrowser: View {
             }.listRowSeparator(.hidden)
               .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
           }
-          if state.moreProjects {
+          if (liveCatalog ?? backdrop)?.more == true {
             Button("More projects") { store.send(.moreProjects, from: state) }
           }
         } else {
-          if list.rows.isEmpty && !state.busy {
+          if state.stage == .projects && list.rows.isEmpty && !state.busy {
             ContentUnavailableView("No tasks here", systemImage: "tray").listRowSeparator(.hidden)
           }
           tasks(list.rows)
@@ -105,7 +127,10 @@ struct TaskBrowser: View {
       }
     }
     .scrollDismissesKeyboard(.interactively)
-    .disabled(state.busy)
+    .disabled(state.stage != .projects || state.busy)
+    .onChange(of: liveCatalog, initial: true) { _, catalog in
+      if let catalog { backdrop = catalog }
+    }
     .sheet(item: $edit) { target in
       NameForm(target: target) { title in
         switch target {
@@ -184,7 +209,7 @@ struct TaskBrowser: View {
   }
 
   @ViewBuilder private var newTask: some View {
-    let targets = state.projects.filter(\.canCreate)
+    let targets = projects.filter(\.canCreate)
     if let project = targets.first {
       if targets.count == 1 {
         Button {
@@ -255,9 +280,9 @@ struct TaskBrowser: View {
           Button("Manual order", systemImage: list.manual ? "checkmark" : "list.number") {
             send(.manual(enabled: true))
           }
-          if state.projects.count > 1 {
+          if projects.count > 1 {
             Button("Reorder projects", systemImage: "folder") {
-              sequence = SequenceEdit(projects: state.projects)
+              sequence = SequenceEdit(projects: projects)
             }
           }
           if list.rows.count > 1 { orderMenu(list.rows) }
@@ -265,7 +290,8 @@ struct TaskBrowser: View {
           Label(
             list.manual ? "Manual order" : "Last updated", systemImage: "arrow.up.arrow.down"
           )
-          .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
+          .labelStyle(.iconOnly).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+          .frame(minWidth: 44, minHeight: 44)
         }
         .accessibilityIdentifier("task-sort")
       }
@@ -278,7 +304,8 @@ struct TaskBrowser: View {
           store.send(.folder(action: .newProject), from: state)
         }
       } label: {
-        Image(systemName: "folder.badge.plus").frame(minWidth: 44, minHeight: 44)
+        Image(systemName: "folder.badge.plus").dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+          .frame(minWidth: 44, minHeight: 44)
       }.accessibilityLabel("Add project").accessibilityIdentifier("add-project")
     }
     .buttonStyle(.borderless).tint(Color.quietInk)
@@ -317,7 +344,7 @@ struct TaskBrowser: View {
 
   private func header(_ project: Project) -> some View {
     VStack(spacing: 0) {
-      if project.root != state.projects.first?.root { Divider().padding(.vertical, 6) }
+      if project.root != projects.first?.root { Divider().padding(.vertical, 6) }
       HStack(spacing: 6) {
         Button {
           send(.project(root: project.root, action: .fold(collapsed: !project.collapsed)))

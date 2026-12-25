@@ -28,10 +28,14 @@ struct Transcript: View {
   private enum Anchor { case top, end }
 
   var body: some View {
+    GeometryReader { viewport in timeline(height: viewport.size.height) }
+  }
+
+  private func timeline(height: CGFloat) -> some View {
     let rows = store.rows
     let entries = store.layout.entries
     let phase = live
-    ScrollViewReader { proxy in
+    return ScrollViewReader { proxy in
       ScrollView {
         // Each long answer arrives as stable, independently laid out pieces.
         // Only the tail changes while the user reads earlier messages.
@@ -72,13 +76,16 @@ struct Transcript: View {
           }
           Color.clear.frame(height: 6).id(Anchor.end)
         }
+        // Give short turns actual room above the first row. Applying a
+        // bottom alignment anchor to undersized scroll content instead
+        // can double that space when SwiftUI dismisses a sheet.
+        .frame(minHeight: height, alignment: .bottom)
         .padding(.horizontal, 18)
         .foregroundStyle(Color.ink)
       }
       .scrollDismissesKeyboard(.interactively)
       .defaultScrollAnchor(!history ? .bottom : .top, for: .initialOffset)
       .defaultScrollAnchor(following && !history ? .bottom : nil, for: .sizeChanges)
-      .defaultScrollAnchor(.bottom, for: .alignment)
       // A lazy stack replaces its height estimate after the navigation
       // transition and after measuring rich blocks. Keep following that
       // change, even when no new model event arrives.

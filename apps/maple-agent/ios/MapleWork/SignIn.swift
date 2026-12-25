@@ -89,24 +89,3 @@ struct SignIn: View {
     password.removeAll()
   }
 }
-
-extension View {
-  func inputSurface(focused: Bool = false) -> some View {
-    modifier(WorkInputSurface(focused: focused))
-  }
-}
-
-private struct WorkInputSurface: ViewModifier {
-  let focused: Bool
-  @Environment(\.accessibilityReduceMotion) private var still
-
-  func body(content: Content) -> some View {
-    content.padding(.horizontal, 16).padding(.vertical, 10).frame(minHeight: 52)
-      .background(focused ? Color.inputWell : Color.sidebar, in: RoundedRectangle(cornerRadius: 16))
-      .overlay {
-        RoundedRectangle(cornerRadius: 16)
-          .strokeBorder(focused ? Color.workFocus : Color.workBorder, lineWidth: 1)
-          .animation(still ? nil : .easeOut(duration: 0.14), value: focused).allowsHitTesting(false)
-      }
-  }
-}

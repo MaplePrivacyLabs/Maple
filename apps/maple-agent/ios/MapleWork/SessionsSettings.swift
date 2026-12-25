@@ -90,7 +90,7 @@ struct SessionsSettings: View {
       }
     }
     .privacySensitive()
-    .navigationTitle("Signed-in devices")
+    .workList().navigationTitle("Signed-in devices")
     .disabled(changing || loading)
     .interactiveDismissDisabled(changing)
     .navigationBarBackButtonHidden(changing)
@@ -157,7 +157,7 @@ private struct DeviceRow: View {
         } else {
           Text("Maple session")
         }
-      }.font(.headline)
+      }.font(.chrome(17, emphasis: true)).foregroundStyle(Color.heading)
       if let client = item.client, !client.isEmpty { Text(verbatim: client).font(.subheadline) }
       Group {
         LabeledContent("Signed in") { stamp(item.signedIn) }
@@ -169,7 +169,7 @@ private struct DeviceRow: View {
         } else {
           LabeledContent("Expired") { stamp(item.expires) }
         }
-      }.font(.caption).foregroundStyle(.secondary)
+      }.font(.caption).foregroundStyle(Color.quietInk)
     }.padding(.vertical, 5)
   }
 

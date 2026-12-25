@@ -107,7 +107,9 @@ and manual order. Tap a folder to expand or collapse it.
   large write can leave only the summary. A path alone does not describe
   the contents. Inspect the full action on the Mac when needed. An answer
   from another controller closes the request here. Ordinary questions use
-  their own options and answer field. **Skip question** lets the run
+  their own options and answer field. Selecting a circle replaces your
+  single answer. Square choices let you select more than one option.
+  **Skip question** lets the run
   continue without an answer. It cannot grant permission to a tool.
 - While the Mac is working, start typing or attach a file to see **Steer**
   and **Queue**. The list with a plus queues a follow-up. **Steer** asks
@@ -276,7 +278,8 @@ never fetched by this benchmark.
   part, use `cargo test --release --locked -p maple-work-mobile --lib profile_native_transcript -- --ignored --nocapture`
   in the desktop shell.
 - The [optimized native replay](../ios/MapleWork/TranscriptBenchmark.swift)
-  decodes the generated frames and uses the app's ordinary store and views.
+  checks that pending and failed steps remain visible, then decodes the
+  generated frames and uses the app's ordinary store and views.
   It targets 100 ms per history page and 48 ms per live update. It also
   scrolls four round trips through the final answer. Check the last line
   (4607), the file chip and the short replacement summary visually.

@@ -25,8 +25,12 @@ struct ToolDetails: View {
     List {
       if let report {
         Section {
-          if !report.title.isEmpty { Text(verbatim: report.title).font(.headline) }
-          if let status = report.status { ActionStatus(value: status).foregroundStyle(.secondary) }
+          if !report.title.isEmpty {
+            Text(verbatim: report.title).font(.chrome(17, emphasis: true))
+          }
+          if let status = report.status {
+            ActionStatus(value: status).foregroundStyle(Color.quietInk)
+          }
           if report.shortened {
             Label("Shortened by the host", systemImage: "info.circle").font(.footnote)
           }
@@ -46,7 +50,7 @@ struct ToolDetails: View {
         if let child = report.delegation {
           Section("Agent") {
             HStack {
-              Text(verbatim: child.provider.capitalized).font(.headline)
+              Text(verbatim: child.provider.capitalized).font(.chrome(17, emphasis: true))
               Spacer()
               ActionStatus(value: child.status)
             }
@@ -73,7 +77,7 @@ struct ToolDetails: View {
       } else {
         Text("This action is no longer on the current page.").foregroundStyle(.secondary)
       }
-    }.navigationTitle(report?.thinking == true ? "Thinking" : "Action details")
+    }.workList().navigationTitle(report?.thinking == true ? "Thinking" : "Action details")
   }
   // A single enormous SwiftUI label can render blank. Reuse the file
   // reader for long results without copying the whole report into a row.
@@ -94,7 +98,7 @@ struct ToolDetails: View {
     if !values.isEmpty {
       Section(heading) {
         ForEach(values.indices, id: \.self) { i in
-          detail(values[i], heading: heading).font(.footnote.monospaced())
+          detail(values[i], heading: heading).font(.workMono).foregroundStyle(Color.ink)
         }
       }
     }

@@ -45,7 +45,7 @@ struct AccountSettings: View {
               .accessibilityIdentifier("account-email")
             LabeledContent("Email status") {
               if profile.verified {
-                Label("Verified", systemImage: "checkmark.seal")
+                Label("Verified", systemImage: "checkmark.seal.fill").foregroundStyle(Color.ink)
               } else {
                 Text("Unverified")
               }
@@ -78,7 +78,7 @@ struct AccountSettings: View {
         SettingsProblem(message: "Couldn’t load your account.") { reload += 1 }
       }
     }
-    .navigationTitle("Account")
+    .workList().navigationTitle("Account")
     .refreshable { await load() }
     .task(id: reload) { await load() }
   }
@@ -189,7 +189,7 @@ private struct ChangePassword: View {
     .textInputAutocapitalization(.never)
     .autocorrectionDisabled()
     .privacySensitive()
-    .navigationTitle("Change password")
+    .workList().navigationTitle("Change password")
     .onDisappear(perform: clear)
   }
 

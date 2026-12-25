@@ -272,9 +272,11 @@ struct VoiceBar: View {
     if let problem = voice.problem {
       HStack {
         Label(problem, systemImage: "exclamationmark.circle")
-          .font(.footnote).foregroundStyle(.red).accessibilityIdentifier("voice-error")
+          .font(.footnote).foregroundStyle(Color.heading).accessibilityIdentifier("voice-error")
         Spacer()
-        Button("Dismiss", systemImage: "xmark") { voice.problem = nil }.labelStyle(.iconOnly)
+        Button("Dismiss", systemImage: "xmark") { voice.problem = nil }.labelStyle(.iconOnly).tint(
+          Color.quietInk
+        ).frame(width: 44, height: 44)
       }
     }
     if !voice.dictating && voice.phase != .idle {
@@ -287,12 +289,13 @@ struct VoiceBar: View {
           Button(paused ? "Resume" : "Pause", systemImage: paused ? "play.fill" : "pause.fill") {
             voice.playPause()
           }.accessibilityIdentifier("voice-play-pause")
-            .frame(minHeight: 40)
+            .frame(minHeight: 44)
         }
         Spacer()
         Button("Stop reading", systemImage: "stop.fill") { voice.stop() }
-          .accessibilityIdentifier("stop-reading").frame(minHeight: 40)
-      }.font(.subheadline)
+          .accessibilityIdentifier("stop-reading").frame(minHeight: 44)
+      }.font(.chrome(14, emphasis: true)).tint(Color.heading)
+        .padding(.horizontal, 14).background(Color.sidebar, in: RoundedRectangle(cornerRadius: 18))
     }
   }
 }
@@ -305,9 +308,10 @@ struct DictationControls: View {
       switch voice.phase {
       case .recording, .recorded:
         if voice.phase == .recording {
-          Image(systemName: "waveform").foregroundStyle(.red)
+          Image(systemName: "waveform").foregroundStyle(.workTint)
           Text(Duration.seconds(voice.seconds).formatted(.time(pattern: .minuteSecond)))
-            .monospacedDigit().accessibilityIdentifier("recording-time")
+            .monospacedDigit().foregroundStyle(Color.heading).accessibilityIdentifier(
+              "recording-time")
         } else {
           Text("Recording stopped")
         }
@@ -321,8 +325,8 @@ struct DictationControls: View {
       default: EmptyView()
       }
       Button("Cancel", role: .cancel) { voice.stop() }
-        .accessibilityIdentifier("cancel-dictation")
-    }.font(.subheadline).frame(minHeight: 44)
+        .foregroundStyle(Color.quietInk).accessibilityIdentifier("cancel-dictation")
+    }.font(.chrome(14, emphasis: true)).frame(minHeight: 44)
   }
 }
 

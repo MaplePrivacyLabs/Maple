@@ -10,7 +10,7 @@ struct ProjectFolders: View {
     List {
       StatusMessage(state: state)
       Section {
-        Text(verbatim: page.path).font(.footnote.monospaced()).textSelection(.enabled)
+        Text(verbatim: page.path).font(.workMono).textSelection(.enabled)
         Button("Use this folder", systemImage: "folder.badge.checkmark") {
           store.send(.folder(action: .review), from: state)
         }.accessibilityIdentifier("review-folder")
@@ -53,7 +53,7 @@ struct ProjectFolders: View {
           Button("More folders") { store.send(.folder(action: .more), from: state) }
         }
       }
-    }.id(page.path).navigationTitle("Browse folders")
+    }.workList().id(page.path).navigationTitle("Browse folders")
       .alert("Create folder", isPresented: $creating) {
         TextField("Folder name", text: $folder).autocorrectionDisabled()
         Button("Cancel", role: .cancel) {}
@@ -81,10 +81,10 @@ struct ProjectTrustView: View {
             Image(systemName: "desktopcomputer")
           }
         }
-        Text(verbatim: info.path).font(.footnote.monospaced()).textSelection(.enabled)
+        Text(verbatim: info.path).font(.workMono).textSelection(.enabled)
         if let trusted = info.trusted {
           if trusted {
-            Label("Trusted", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+            Label("Trusted", systemImage: "checkmark.circle.fill").foregroundStyle(Color.ink)
           } else {
             Label("Restricted", systemImage: "lock.fill")
           }
@@ -136,7 +136,7 @@ struct ProjectTrustView: View {
           .accessibilityIdentifier("trusted-commands")
       }
     }
-    .navigationTitle("Project trust")
+    .workList().navigationTitle("Project trust")
     .alert("Trust project instructions?", isPresented: $confirm) {
       Button("Cancel", role: .cancel) {}
       Button("Trust") { store.send(.setTrust(path: info.path, trusted: true), from: state) }
@@ -144,5 +144,7 @@ struct ProjectTrustView: View {
       Text(verbatim: info.path)
     }
   }
-  private func nameText(_ name: String) -> some View { Text(verbatim: name).font(.headline) }
+  private func nameText(_ name: String) -> some View {
+    Text(verbatim: name).font(.chrome(17, emphasis: true))
+  }
 }

@@ -210,10 +210,12 @@ struct AttachmentTray: View {
                 systemName: file.phase == .ready
                   ? "checkmark.circle.fill" : "exclamationmark.triangle"
               )
-              .foregroundStyle(file.phase == .ready ? Color.green : Color.orange)
+              .foregroundStyle(file.phase == .ready ? Color.finishedDot : Color.workTint)
             }
             VStack(alignment: .leading, spacing: 2) {
-              Text(verbatim: file.name).font(.footnote.weight(.medium)).lineLimit(1).truncationMode(
+              Text(verbatim: file.name).font(.chrome(14, emphasis: true)).foregroundStyle(
+                Color.heading
+              ).lineLimit(1).truncationMode(
                 .middle)
               Group {
                 switch file.phase {
@@ -224,16 +226,17 @@ struct AttachmentTray: View {
                     "Ready · \(ByteCountFormatter.string(fromByteCount:Int64(file.total), countStyle:.file))"
                   )
                 }
-              }.font(.caption2).foregroundStyle(.secondary)
+              }.font(.caption).foregroundStyle(Color.quietInk)
             }.frame(maxWidth: 180, alignment: .leading)
             Button {
               store.send(.discardFile(operation: file.operation), from: state)
             } label: {
-              Image(systemName: "xmark.circle.fill").frame(width: 40, height: 44)
+              Image(systemName: "xmark.circle.fill").foregroundStyle(Color.quietInk).frame(
+                width: 44, height: 44)
             }
             .accessibilityLabel("Remove \(file.name)").accessibilityIdentifier("discard-file")
             .disabled(state.busy)
-          }.padding(.leading, 10).background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
+          }.padding(.leading, 10).background(Color.sidebar, in: RoundedRectangle(cornerRadius: 12))
         }
       }
     }.scrollIndicators(.hidden)

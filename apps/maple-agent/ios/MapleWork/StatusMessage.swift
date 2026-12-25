@@ -9,9 +9,9 @@ struct StatusMessage: View {
       Label {
         Text(issue.label).fixedSize(horizontal: false, vertical: true)
       } icon: {
-        Image(systemName: "exclamationmark.circle")
+        Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.workTint)
       }
-      .font(.subheadline).foregroundStyle(.red)
+      .font(.subheadline).foregroundStyle(Color.heading)
       .accessibilityIdentifier("work-issue")
     }
     if state.preferencesUnsaved {
@@ -29,7 +29,9 @@ struct StatusMessage: View {
           .buttonStyle(.bordered).disabled(state.busy)
       }
       .font(.subheadline)
-    } else if state.issue == nil, let notice = state.notice, let copy = notice.label {
+    } else if state.issue == nil, let notice = state.notice,
+      notice != .cancelled || state.chat?.run != nil, let copy = notice.label
+    {
       Text(copy).font(.footnote).foregroundStyle(.secondary)
         .accessibilityIdentifier("work-notice")
     }

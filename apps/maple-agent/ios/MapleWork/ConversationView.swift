@@ -231,9 +231,9 @@ private struct QueueSheet: View {
             if chat.editing == item.id && !item.preview {
               QueueEditor(state: state, chat: chat, item: item)
             } else {
-              Text(verbatim: item.text)
+              Text(verbatim: item.text).foregroundStyle(Color.ink)
               if item.preview { Text("Preview only").font(.caption).foregroundStyle(.secondary) }
-              HStack {
+              QueueActions {
                 if chat.canSend {
                   Button("Edit") {
                     store.send(.beginEdit(id: item.id, revision: chat.queueRevision), from: state)
@@ -248,9 +248,9 @@ private struct QueueSheet: View {
                 }
                 Button("Remove", role: .destructive) {
                   store.send(.removeQueued(id: item.id, revision: chat.queueRevision), from: state)
-                }
-              }.buttonStyle(.bordered)
-                .disabled(state.busy || state.unresolved || chat.editing != nil)
+                }.tint(.red)
+              }
+              .disabled(state.busy || state.unresolved || chat.editing != nil)
             }
             if item.attachments {
               Label("Includes attachments", systemImage: "paperclip").font(.caption)
@@ -258,7 +258,7 @@ private struct QueueSheet: View {
           }
         }
       }
-      .navigationTitle("Queued messages").navigationBarTitleDisplayMode(.inline)
+      .workList().navigationTitle("Queued messages").navigationBarTitleDisplayMode(.inline)
       .toolbar {
         if chat.editing == nil {
           Button("Done") { dismiss() }.disabled(state.busy)
@@ -268,12 +268,25 @@ private struct QueueSheet: View {
   }
 }
 
+private struct QueueActions<Actions: View>: View {
+  @ViewBuilder let actions: Actions
+
+  var body: some View {
+    ViewThatFits(in: .horizontal) {
+      HStack { actions }.fixedSize(horizontal: true, vertical: true)
+      VStack(alignment: .leading) { actions }
+    }
+    .buttonStyle(.bordered).controlSize(.large).font(.subheadline)
+  }
+}
+
 private struct QueueEditor: View {
   let state: WorkState
   let chat: Chat
   let item: WaitingMessage
   @Environment(WorkStore.self) private var store
   @State private var replacement: String
+  @FocusState private var focused: Bool
 
   init(state: WorkState, chat: Chat, item: WaitingMessage) {
     self.state = state
@@ -284,7 +297,9 @@ private struct QueueEditor: View {
 
   var body: some View {
     TextField("Edit message", text: $replacement, axis: .vertical)
-      .lineLimit(1...5).textFieldStyle(.roundedBorder).accessibilityIdentifier("edit-message")
+      .lineLimit(2...5).fixedSize(horizontal: false, vertical: true)
+      .focused($focused).inputSurface(focused: focused)
+      .accessibilityIdentifier("edit-message").onAppear { focused = true }
     Group {
       if chat.run == nil {
         Text("Saving will start a new turn with the waiting messages.")
@@ -292,7 +307,7 @@ private struct QueueEditor: View {
         Text("The queue is paused while you edit. Leaving the app cancels the edit.")
       }
     }.font(.footnote).foregroundStyle(.secondary)
-    HStack {
+    QueueActions {
       Button("Cancel") {
         store.send(.endEdit(id: item.id), from: state)
       }.accessibilityIdentifier("cancel-queued-edit")
@@ -302,6 +317,6 @@ private struct QueueEditor: View {
       }.accessibilityIdentifier("save-queued")
         .disabled(
           !chat.canSend || replacement.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-    }.buttonStyle(.bordered).disabled(state.busy)
+    }.disabled(state.busy)
   }
 }

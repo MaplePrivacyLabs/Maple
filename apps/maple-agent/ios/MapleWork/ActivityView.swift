@@ -142,6 +142,7 @@ private struct ActivityList: View {
 struct ActivityBanner: View {
   let state: WorkState
   @Environment(WorkStore.self) private var store
+  @Environment(\.verticalSizeClass) private var verticalSize
   @State private var shown: UInt64 = 0
   @State private var visible: UInt64?
   @Environment(\.accessibilityReduceMotion) private var still
@@ -179,7 +180,10 @@ struct ActivityBanner: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
         .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
         .padding(.horizontal, 12)
-        .padding(state.chat == nil ? .bottom : .top, state.chat == nil ? 10 : 54)
+        .padding(
+          state.chat == nil ? .bottom : .top,
+          state.chat == nil ? 10 : (verticalSize == .compact ? 68 : 54)
+        )
         .transition(
           still
             ? .opacity : .move(edge: state.chat == nil ? .bottom : .top).combined(with: .opacity))

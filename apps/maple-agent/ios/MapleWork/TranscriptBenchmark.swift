@@ -33,6 +33,7 @@
       clock.add(to: .main, forMode: .common)
       defer { clock.invalidate() }
       do {
+        try checkStepGroups()
         let input = try FileHandle(forReadingFrom: directory.appending(path: "input.bin"))
         defer { try? input.close() }
         try await Task.sleep(for: .milliseconds(450))
@@ -82,6 +83,37 @@
         try? Data("Replay failed".utf8).write(
           to: directory.appending(path: "failed"), options: .atomic)
       }
+    }
+
+    // Exercise the same incremental layout before collecting timings. An
+    // in-place status change must reveal a blocked action, even between
+    // two steps that previously shared a single disclosure.
+    private func checkStepGroups() throws {
+      func step(_ id: String, _ kind: RowKind) -> TranscriptRow {
+        TranscriptRow(
+          id: id, offset: 0, more: false, kind: kind, blocks: nil, expandable: false,
+          text: "", title: nil, summary: nil, status: nil, shortened: false, files: [])
+      }
+      var layout = TurnLayout()
+      var rows = [
+        step("a", .thinking), step("b", .tool), step("c", .thinking), step("d", .assistant),
+      ]
+      rows[1].status = "completed"
+      layout.update(rows, from: 0)
+      let first = layout.entries.first?.id
+      guard layout.entries.map(\.range) == [0..<3, 3..<4] else { throw Failure.incomplete }
+      for status in ["waiting", "running", "failed", "denied", "unknown"] {
+        rows[1].status = status
+        layout.update(rows, from: 1)
+        guard layout.entries.map(\.folded) == [true, false, true, false],
+          layout.entries[1].id.item == "b"
+        else { throw Failure.incomplete }
+      }
+      rows.remove(at: 1)
+      layout.update(rows, from: 1)
+      guard layout.entries.map(\.range) == [0..<2, 2..<3],
+        layout.entries.first?.id == first
+      else { throw Failure.incomplete }
     }
 
     @objc private func pulse() {

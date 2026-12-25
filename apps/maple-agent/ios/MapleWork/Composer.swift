@@ -172,8 +172,9 @@ struct Composer: View {
       } label: {
         HStack(spacing: 4) {
           if chat.nextModel != nil { Image(systemName: "arrow.forward.circle") }
-          Text(verbatim: names[model] ?? model).lineLimit(1).truncationMode(.middle)
-            .minimumScaleFactor(0.9)
+          Text(verbatim: names[model] ?? model)
+            .lineLimit(typeSize >= .xxLarge ? 2 : 1)
+            .multilineTextAlignment(.leading).truncationMode(.middle).minimumScaleFactor(0.9)
           if chat.canChooseModel { Image(systemName: "chevron.down").font(.caption2) }
         }
         .font(.chrome(13, emphasis: true))
@@ -229,11 +230,7 @@ struct Composer: View {
       Button {
         submit(.send)
       } label: {
-        Image(systemName: "arrow.up").font(.system(size: 18, weight: .bold))
-          .foregroundStyle(canSubmit ? Color.black.opacity(0.86) : Color.quietInk)
-          .frame(width: 34, height: 34)
-          .background(canSubmit ? Color.maple : Color.userBubble, in: Circle())
-          .frame(width: 44, height: 44)
+        SendGlyph(active: canSubmit)
       }
       .buttonStyle(PressSurface()).disabled(!canSubmit)
       .accessibilityLabel("Send").accessibilityIdentifier("send")
@@ -313,5 +310,16 @@ struct StopRun: View {
     }
     .buttonStyle(PressSurface()).disabled(state.busy)
     .accessibilityLabel("Stop").accessibilityIdentifier("stop-run")
+  }
+}
+
+struct SendGlyph: View {
+  let active: Bool
+  var body: some View {
+    Image(systemName: "arrow.up").font(.system(size: 18, weight: .bold))
+      .foregroundStyle(active ? Color.black.opacity(0.86) : Color.quietInk)
+      .frame(width: 34, height: 34)
+      .background(active ? Color.maple : Color.userBubble, in: Circle())
+      .frame(width: 44, height: 44)
   }
 }
