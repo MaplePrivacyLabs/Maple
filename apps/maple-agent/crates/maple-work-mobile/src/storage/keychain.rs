@@ -83,6 +83,17 @@ impl Keychain {
         }
     }
 
+    pub(super) fn library(profile: Profile, installation: Uuid, user: Uuid) -> Self {
+        Self {
+            service: if profile.is_dev_relay() {
+                "cloud.opensecret.maple.agent.dev-relay-simulator.library.v1"
+            } else {
+                "cloud.opensecret.maple.agent.local-simulator.library.v1"
+            },
+            account: format!("{}/{installation}/{user}", profile.keychain_scope()),
+        }
+    }
+
     fn query(&self, extra: &[(&CFString, &CFType)]) -> CFRetained<CFDictionary<CFString, CFType>> {
         let service = CFString::from_str(self.service);
         let profile = CFString::from_str(&self.account);

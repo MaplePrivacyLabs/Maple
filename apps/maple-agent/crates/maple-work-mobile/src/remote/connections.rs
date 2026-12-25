@@ -64,6 +64,21 @@ impl Connections {
         self.board.subscribe()
     }
 
+    /// A directory read can only use an already admitted, live connection.
+    pub(super) fn reader(&self, host: &str, grant: [u8; 16]) -> Option<Arc<Client>> {
+        let live = self
+            .live
+            .get(host)
+            .filter(|h| h.grant == grant && !h.task.is_finished())?;
+        live.ready
+            .borrow()
+            .as_ref()?
+            .as_ref()
+            .ok()
+            .filter(|c| c.is_open())
+            .cloned()
+    }
+
     pub fn remove(&mut self, host: &str) {
         self.live.remove(host);
         self.board

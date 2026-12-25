@@ -297,3 +297,88 @@ pub struct QueuedMessage {
     pub created_ms: u64,
     pub attachments: Vec<Value>,
 }
+
+/// Search uses the owner's indexed catalog, including pages that have not
+/// been loaded by the controller. The host binds a cursor to its query.
+pub fn search_tasks(account: &str, text: &str, cursor: Option<&str>) -> Request<TaskPage> {
+    request(
+        Method::SearchTasks,
+        json!([account,{"text":text,"cursor":cursor,"limit":50}]),
+    )
+}
+
+pub fn rename_task(account: &str, task: &str, title: &str) -> Request<Session> {
+    request(Method::RenameSession, json!([account, task, title]))
+}
+
+pub fn set_task_state(account: &str, task: &str, section: Section) -> Request<Session> {
+    request(Method::SetSessionState, json!([account, task, section]))
+}
+
+pub fn delete_task(account: &str, task: &str) -> Request<()> {
+    request(Method::DeleteSession, json!([account, task]))
+}
+
+#[derive(Deserialize)]
+pub struct RenamedProject {
+    pub path: String,
+    pub name: String,
+}
+
+pub fn rename_project(account: &str, root: &str, name: &str) -> Request<RenamedProject> {
+    request(Method::RenameProjectRoot, json!([account, root, name]))
+}
+
+/// Archive the project's conversations without removing the folder on disk.
+pub fn archive_project(account: &str, root: &str, fallback: Option<&str>) -> Request<()> {
+    request(Method::ArchiveProjectRoot, json!([account, root, fallback]))
+}
+
+pub fn saved_model(account: &str) -> Request<Option<String>> {
+    request(Method::SavedModel, json!([account]))
+}
+
+pub fn save_default_model(account: &str, model: &str) -> Request<()> {
+    request(Method::SaveDefaultModel, json!([account, model]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_uses_the_same_account_and_arguments_as_a_desktop_controller() {
+        let page = search_tasks("me", "abc", Some("after"));
+        assert_eq!(page.method, Method::SearchTasks);
+        assert_eq!(
+            page.params,
+            json!(["me",{"text":"abc","limit":50,"cursor":"after"}])
+        );
+        assert_eq!(
+            set_task_state("me", "t", Section::Settled).params,
+            json!(["me", "t", "settled"])
+        );
+        assert_eq!(
+            rename_task("me", "t", "new").params,
+            json!(["me", "t", "new"])
+        );
+        assert_eq!(delete_task("me", "t").params, json!(["me", "t"]));
+        assert_eq!(
+            rename_project("me", "/work", "lab").params,
+            json!(["me", "/work", "lab"])
+        );
+        assert_eq!(
+            archive_project("me", "/work", None).params,
+            json!(["me", "/work", null])
+        );
+        assert_eq!(
+            archive_project("me", "/work", Some("/scratch")).params,
+            json!(["me", "/work", "/scratch"])
+        );
+        assert_eq!(saved_model("me").params, json!(["me"]));
+        assert_eq!(
+            save_default_model("me", "custom").params,
+            json!(["me", "custom"])
+        );
+    }
+}

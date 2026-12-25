@@ -10,6 +10,7 @@ use zeroize::Zeroizing;
 use super::{Issue, Profile};
 
 pub(super) mod controller;
+pub(crate) mod library;
 
 #[cfg(all(target_os = "ios", target_env = "sim"))]
 mod keychain;

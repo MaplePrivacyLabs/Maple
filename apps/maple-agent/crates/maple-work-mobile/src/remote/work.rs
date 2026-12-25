@@ -162,10 +162,11 @@ impl Link {
                 .await?,
         );
         self.chat = None;
+        self.refresh_catalog().await?;
         self.show(store, notice).await
     }
 
-    async fn show(
+    pub(super) async fn show(
         &mut self,
         store: &ControllerStore,
         notice: Option<Notice>,
@@ -203,6 +204,7 @@ impl Link {
             None
         };
         Ok(Snapshot {
+            catalog: self.catalog.clone().filter(|_| self.chat.is_none()),
             editing: self.hold.as_ref().map(|hold| hold.id().to_owned()),
             children,
             navigation,
@@ -232,6 +234,7 @@ impl Link {
             }
             self.chat = Some(Arc::new(latest.with_summaries()));
         } else {
+            self.refresh_catalog().await?;
             self.groups = Some(
                 self.client
                     .request(tasks::list_project_groups(&self.account, None))
@@ -452,6 +455,13 @@ impl Link {
                     .await?;
                 return Ok(Update::Asked);
             }
+            Operation::ListTasks { shelf, pins, more } => {
+                return self.browse_tasks(store, shelf, pins, more).await;
+            }
+            Operation::Organize {
+                incarnation,
+                change,
+            } => return self.organize(store, incarnation, change).await,
             Operation::Refresh => self.refresh(store, None).await?,
             Operation::Projects => self.overview(store, None).await?,
             Operation::Open(task) => self.open(store, task, None).await?,
@@ -711,7 +721,15 @@ impl Link {
                     .client
                     .request(tasks::available_model_ids(&self.account))
                     .await?;
-                return Ok(Update::Models(models));
+                let saved = if self.chat.is_none() {
+                    self.optional(tasks::saved_model(&self.account))
+                        .await?
+                        .flatten()
+                        .filter(|id| models.contains(id))
+                } else {
+                    None
+                };
+                return Ok(Update::Models(models, saved));
             }
             Operation::NewTask { root, model } => {
                 if !self.groups.as_ref().is_some_and(|g| {
@@ -736,7 +754,15 @@ impl Link {
                         Some(&entry),
                     ))
                     .await?;
-                self.open(store, session.session.id, None).await?
+                // Like desktop, only an explicit New task choice becomes
+                // the default. Never retry session creation to save a setting.
+                let notice = self
+                    .client
+                    .request(tasks::save_default_model(&self.account, &model))
+                    .await
+                    .err()
+                    .map(|_| Notice::DefaultUnavailable);
+                self.open(store, session.session.id, notice).await?
             }
         };
         Ok(Update::Viewed(snapshot))

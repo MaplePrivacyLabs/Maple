@@ -6,6 +6,7 @@ struct RemoteRoot: View {
   @State private var pairing: Peer?
   @State private var forget: Peer?
   @State private var signOut = false
+  @State private var nickname: NameChange?
 
   private enum Page: Hashable {
     case computer(String)
@@ -56,6 +57,11 @@ struct RemoteRoot: View {
     .onChange(of: state.stage) { _, stage in
       if stage != .computers { pairing = nil }
     }
+    .sheet(item: $nickname) { target in
+      NameForm(target: target) { name in
+        store.send(.nickname(endpoint: target.id, value: name), from: state)
+      }.privateWhenInactive()
+    }
     .alert(
       "Forget this computer?",
       isPresented: Binding(
@@ -95,6 +101,7 @@ struct RemoteRoot: View {
         }
         .padding(.vertical, 10)
       }
+      if !state.connected.isEmpty || state.matches != nil { ComputerSearch(state: state) }
       if let issue = state.issue {
         Section {
           Label {
@@ -143,6 +150,11 @@ struct RemoteRoot: View {
             }
             if peer.pairing != .new {
               Menu {
+                if peer.pairing == .paired {
+                  Button("Nickname", systemImage: "character.cursor.ibeam") {
+                    nickname = .computer(peer)
+                  }
+                }
                 Button("Forget computer", role: .destructive) { forget = peer }
               } label: {
                 Image(systemName: "ellipsis.circle")

@@ -29,7 +29,7 @@ struct ComputerView: View {
           Button("Computers") { store.send(.computers, from: state) }
         }
       default:
-        projects
+        TaskBrowser(state: state, peer: peer)
       }
     }
     .navigationTitle("Tasks")
@@ -70,91 +70,35 @@ struct ComputerView: View {
     .modifier(WorkPanel(state: state, enabled: state.stage == .projects))
   }
 
-  private var projects: some View {
-    List {
-      Section {
-        HStack(spacing: 14) {
-          Image(systemName: "desktopcomputer").font(.title2).accessibilityHidden(true)
-          VStack(alignment: .leading, spacing: 4) {
-            Text(verbatim: peer.name).font(.headline)
-            Text(verbatim: peer.suffix).font(.caption.monospaced()).foregroundStyle(.secondary)
-          }
-          Spacer()
-          Label("Connected", systemImage: "checkmark.circle.fill")
-            .labelStyle(.iconOnly).foregroundStyle(.green)
-        }
-        .padding(.vertical, 4)
-        StatusMessage(state: state)
-      }
-
-      if state.projects.isEmpty && !state.busy {
-        ContentUnavailableView(
-          "No projects", systemImage: "folder",
-          description: Text("Open a project on this computer to get started."))
-      }
-      ForEach(state.projects, id: \.root) { project in
-        Section {
-          if project.tasks.isEmpty { Text("No tasks yet").foregroundStyle(.secondary) }
-          ForEach(project.tasks, id: \.id) { task in
-            Button {
-              store.send(.openTask(id: task.id), from: state)
-            } label: {
-              TaskLine(
-                task: task,
-                marker: state.activity.first {
-                  $0.unread && $0.endpoint == peer.endpoint && $0.task == task.id
-                }?.kind)
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("open-task")
-          }
-          if project.moreActive {
-            Button("More active tasks") {
-              store.send(.moreTasks(root: project.root, active: true), from: state)
-            }
-          }
-          if project.moreSettled {
-            Button("More completed tasks") {
-              store.send(.moreTasks(root: project.root, active: false), from: state)
-            }
-          }
-        } header: {
-          HStack {
-            Label {
-              Text(verbatim: project.name)
-            } icon: {
-              Image(systemName: "folder")
-            }
-            .font(.headline).lineLimit(2)
-            Spacer()
-            if project.canCreate {
-              Button("New task", systemImage: "plus.circle.fill") {
-                store.send(.chooseModel(project: project.root), from: state)
-              }
-              .font(.title2).labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
-              .accessibilityIdentifier("new-task")
-            }
-          }
-          .textCase(nil)
-        }
-      }
-      if state.moreProjects {
-        Button("More projects") { store.send(.moreProjects, from: state) }
-      }
-    }
-    .disabled(state.busy)
-  }
 }
 
-private struct TaskLine: View {
+struct TaskLine: View {
   let task: TaskSummary
   let marker: ActivityKind?
+  var showProject = false
   var body: some View {
     HStack(spacing: 10) {
       VStack(alignment: .leading, spacing: 6) {
-        if task.title.isEmpty { Text("New task") } else { Text(verbatim: task.title).lineLimit(2) }
+        if showProject {
+          Text(verbatim: task.project).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        }
+        HStack(spacing: 6) {
+          if task.pinned {
+            Image(systemName: "pin.fill").foregroundStyle(.workTint).accessibilityLabel("Pinned")
+          }
+          if task.title.isEmpty {
+            Text("New task")
+          } else {
+            Text(verbatim: task.title).lineLimit(2)
+          }
+          if task.draft {
+            Image(systemName: "pencil").foregroundStyle(.secondary).accessibilityLabel("Draft")
+          }
+        }
         HStack {
-          if task.waiting {
+          if task.archived {
+            Label("Archived", systemImage: "archivebox")
+          } else if task.waiting {
             Label("Needs review", systemImage: "hand.raised.fill").foregroundStyle(.workTint)
           } else if task.working {
             Label("Working", systemImage: "waveform").foregroundStyle(.green)
@@ -162,6 +106,8 @@ private struct TaskLine: View {
             Label("Finished", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
           } else if marker == .failed {
             Label("Failed", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
+          } else if task.settled {
+            Label("Settled", systemImage: "checkmark.circle")
           } else if let model = task.model {
             Text(verbatim: model).lineLimit(1).truncationMode(.middle)
           }

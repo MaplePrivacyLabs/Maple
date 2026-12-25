@@ -8,9 +8,14 @@ mod frames;
 mod intents;
 mod markdown;
 mod model;
+mod organization;
+pub use crate::remote::catalog::Shelf;
 pub use markdown::{BlockStyle, RichBlock, RichSpan};
+pub use organization::{Organize, ProjectEdit, TaskEdit, TaskList};
 mod report;
+mod search;
 mod side;
+pub use search::{HostMatches, Matches};
 mod text;
 mod tools;
 pub use report::{Delegation, ToolReport};
@@ -56,6 +61,7 @@ pub struct WorkCore {
     commands: mpsc::Sender<(u64, Intent)>,
     active_ticket: Arc<AtomicU64>,
     edits: Edits,
+    edited: Arc<tokio::sync::Notify>,
     lifecycle: watch::Sender<Lifecycle>,
     frames: Receiver,
 }
@@ -122,6 +128,7 @@ impl WorkCore {
             && let Ok(mut edit) = self.edits.lock()
         {
             *edit = Some((editor, Zeroizing::new(text)));
+            self.edited.notify_one();
         }
     }
 
@@ -163,7 +170,9 @@ impl WorkCore {
         let (out, frames) = watch::channel(None);
         let active_ticket = Arc::new(AtomicU64::new(0));
         let (sender, jobs) = mpsc::channel(2);
+        let edited = Arc::new(tokio::sync::Notify::new());
         let driver = Driver {
+            edited: edited.clone(),
             account: Account(sender),
             model: Model::new(dev_relay),
             commands: incoming,
@@ -173,6 +182,7 @@ impl WorkCore {
             out,
         };
         let client = Self {
+            edited,
             commands,
             active_ticket,
             edits,
@@ -183,7 +193,8 @@ impl WorkCore {
     }
 
     fn start(profile: Profile) -> Option<Arc<Self>> {
-        let (client, driver, jobs) = Self::channels(profile.is_dev_relay());
+        let (client, mut driver, jobs) = Self::channels(profile.is_dev_relay());
+        driver.model.profile = Some(profile);
         std::thread::Builder::new()
             .name("work-mobile".into())
             .spawn(move || {
@@ -210,6 +221,7 @@ struct Driver {
     ticket: Arc<AtomicU64>,
     lifecycle: watch::Receiver<Lifecycle>,
     drafts: Edits,
+    edited: Arc<tokio::sync::Notify>,
     out: Publisher,
 }
 
@@ -268,12 +280,18 @@ impl Driver {
     async fn run(mut self) {
         let mut job = Some(Request::Restore);
         let mut heartbeat = Instant::now();
+        let mut save_at = None;
         loop {
             if let Some(request) = job.take() {
                 self.publish(true);
                 let sending = matches!(&request, Request::Remote(Action::On(_, Operation::Send { action, .. })) if !matches!(action, crate::tasks::MessageAction::SteerQueued{..}|crate::tasks::MessageAction::EditQueued{..}));
                 let refresh = matches!(request, Request::Remote(Action::On(_, Operation::Refresh)));
                 let signing_out = matches!(request, Request::SignOut);
+                if sending {
+                    // A process death after admission must not restore this
+                    // message as if the user had never tapped Send.
+                    self.model.retire_saved_editor();
+                }
                 let response = self.account.request(request);
                 let result = tokio::select! {
                     biased;
@@ -301,6 +319,9 @@ impl Driver {
                     refresh,
                     sending,
                 );
+                if sending {
+                    self.model.persist_editor()
+                }
                 heartbeat = Instant::now() + Duration::from_secs(60);
                 if job.is_some() {
                     continue;
@@ -334,6 +355,16 @@ impl Driver {
                         if ticket != self.model.ticket { continue; }
                         self.capture();
                         job = self.model.accept(intent);
+                    }
+                    _ = self.edited.notified() => {
+                        save_at=Some(Instant::now()+Duration::from_millis(650));
+                        continue;
+                    }
+                    _ = wait_until(save_at) => {
+                        self.capture();
+                        self.model.persist_editor();
+                        save_at=None;
+                        continue;
                     }
                     _ = wait_until(deadline) => {
                         self.capture();

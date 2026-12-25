@@ -136,28 +136,36 @@ impl Model {
             .into_iter()
             .find(|row| row.id == id)
             .ok_or(changed)?;
+        self.jump_to(item.endpoint, item.task)
+    }
+    pub(super) fn jump_to(
+        &mut self,
+        endpoint: String,
+        task: String,
+    ) -> Result<Option<Request>, Issue> {
+        let changed = Issue::Remote(Problem::Changed);
         let computer = self
             .peers
             .iter()
-            .find(|p| p.endpoint() == item.endpoint && p.state == PairState::Paired)
+            .find(|p| p.endpoint() == endpoint && p.state == PairState::Paired)
             .ok_or(changed)?;
         if self.link.is_some()
             && self
                 .selected
                 .as_ref()
-                .is_some_and(|h| h.endpoint == item.endpoint)
+                .is_some_and(|h| h.endpoint == endpoint)
         {
-            if self.snapshot.as_ref().and_then(|s| s.task()) == Some(&item.task) {
+            if self.snapshot.as_ref().and_then(|s| s.task()) == Some(&task) {
                 self.history = None;
                 self.read_visible();
                 return Ok(None);
             }
-            return Ok(self.on_link(Operation::Open(item.task)));
+            return Ok(self.on_link(Operation::Open(task)));
         }
         let target = Peer::new(computer, &self.peers);
         self.detach();
         self.selected = Some(target);
-        self.reopen = Some(item.task);
+        self.reopen = Some(task);
         self.attempts = 0;
         Ok(self.join(None))
     }

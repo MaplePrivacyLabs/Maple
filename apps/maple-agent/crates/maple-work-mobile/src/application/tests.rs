@@ -830,3 +830,5 @@ fn editing_requires_the_matching_hold_and_full_text_and_preserves_an_unsent_draf
 }
 
 mod transcript;
+
+mod organization;

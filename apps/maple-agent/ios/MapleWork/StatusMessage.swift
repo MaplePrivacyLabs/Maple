@@ -14,6 +14,12 @@ struct StatusMessage: View {
       .font(.subheadline).foregroundStyle(.red)
       .accessibilityIdentifier("work-issue")
     }
+    if state.preferencesUnsaved {
+      Label(
+        "Changes to drafts and preferences couldn’t be saved on this iPhone.",
+        systemImage: "externaldrive.badge.exclamationmark"
+      ).font(.footnote).foregroundStyle(.secondary)
+    }
     if state.unresolved {
       VStack(alignment: .leading, spacing: 8) {
         Label(
@@ -86,6 +92,7 @@ extension Notice {
     case .sent, .queued, .steered, .removed, .answered, .updated: nil
     case .pending: "Delivery is uncertain."
     case .changed: "The task changed. Review it again."
+    case .defaultUnavailable: "Task created. Couldn’t confirm the new default model."
     case .notSent: "Message wasn’t sent."
     case .interrupted: "Delivery was interrupted. Check the conversation before sending again."
     case .refused: "The computer declined this action."

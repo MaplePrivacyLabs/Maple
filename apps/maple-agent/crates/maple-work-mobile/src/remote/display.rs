@@ -38,6 +38,11 @@ impl Drafts {
         self.0.remove(&Self::key(host, view)?)
     }
 
+    pub fn remove(&mut self, host: &str, store: &str, task: &str) {
+        self.0
+            .remove(&(host.to_owned(), store.to_owned(), task.to_owned()));
+    }
+
     pub fn forget(&mut self, host: &str) {
         self.0.retain(|(key, _, _), _| key != host);
     }

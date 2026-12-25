@@ -21,6 +21,7 @@ pub(crate) fn detail() -> Snapshot {
     }))
     .unwrap();
     Snapshot {
+        catalog: None,
         editing: None,
         navigation: serde_json::from_value(fixture["bootstrap"].take()).unwrap(),
         page: Page::Chat(Arc::new(chat)),

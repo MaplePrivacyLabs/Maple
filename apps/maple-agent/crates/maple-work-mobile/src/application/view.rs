@@ -15,6 +15,21 @@ pub enum Intent {
     Restore,
     SignOut,
     Discover,
+    Find {
+        text: String,
+        more: Option<String>,
+    },
+    OpenMatch {
+        endpoint: String,
+        task: String,
+    },
+    Nickname {
+        endpoint: String,
+        value: String,
+    },
+    Organize {
+        action: super::Organize,
+    },
     Connect {
         endpoint: String,
     },
@@ -201,11 +216,14 @@ pub struct WorkState {
     pub account: Option<User>,
     pub computers: Vec<Peer>,
     pub connected: Vec<String>,
+    pub matches: Option<super::Matches>,
     pub activity: Vec<super::ActivityItem>,
     pub selected: Option<Peer>,
     pub retrying: bool,
     pub projects: Vec<Project>,
     pub more_projects: bool,
+    pub list: super::TaskList,
+    pub preferences_unsaved: bool,
     pub chat: Option<Chat>,
     pub panel: Option<Panel>,
     pub issue: Option<Issue>,
@@ -254,6 +272,8 @@ pub struct Project {
     pub root: String,
     pub name: String,
     pub can_create: bool,
+    pub editable: bool,
+    pub collapsed: bool,
     pub tasks: Vec<TaskSummary>,
     pub more_active: bool,
     pub more_settled: bool,
@@ -261,6 +281,12 @@ pub struct Project {
 
 #[derive(Clone, uniffi::Record)]
 pub struct TaskSummary {
+    pub settled: bool,
+    pub archived: bool,
+    pub reopen: Option<String>,
+    pub pinned: bool,
+    pub draft: bool,
+    pub project: String,
     pub id: String,
     pub title: String,
     pub model: Option<String>,
@@ -269,34 +295,55 @@ pub struct TaskSummary {
     pub updated_ms: i64,
 }
 
+impl TaskSummary {
+    pub(super) fn new(task: &tasks::TaskSummary, state: &Snapshot) -> Self {
+        Self::summary(task, Some(state))
+    }
+
+    pub(super) fn summary(task: &tasks::TaskSummary, state: Option<&Snapshot>) -> Self {
+        let nav = state.map(|s| &s.navigation);
+        let waiting = nav.is_some_and(|nav| {
+            nav.pending_questions.iter().any(
+                |q| matches!(q, Event::Question { session_id, .. } if session_id == &task.uuid),
+            )
+        });
+        Self {
+            settled: task.state == "settled",
+            archived: task.state == "archived",
+            reopen: state.and_then(|s| s.reopen_root(task)).map(str::to_owned),
+            pinned: false,
+            draft: false,
+            project: project_name(task.project_display_name.as_deref(), &task.project_root),
+            id: task.uuid.clone(),
+            title: task.title.clone(),
+            model: task.model.clone(),
+            working: nav.is_some_and(|nav| nav.runtime_status.active_runs.contains_key(&task.uuid)),
+            waiting,
+            updated_ms: task.updated_ms,
+        }
+    }
+}
+
+fn project_name(name: Option<&str>, root: &str) -> String {
+    name.filter(|s| !s.is_empty())
+        .or_else(|| root.rsplit(['/', '\\']).find(|s| !s.is_empty()))
+        .unwrap_or(root)
+        .into()
+}
+
 impl Project {
     pub(super) fn new(group: &tasks::ProjectGroup, state: &Snapshot) -> Self {
         let project = &group.project;
-        let name = project
-            .display_name
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| project.root.rsplit('/').find(|s| !s.is_empty()))
-            .unwrap_or(&project.root)
-            .into();
-        let nav = &state.navigation;
+        let name = project_name(project.display_name.as_deref(), &project.root);
         let tasks = group
             .tasks
             .iter()
-            .map(|task| TaskSummary {
-                id: task.uuid.clone(),
-                title: task.title.clone(),
-                model: task.model.clone(),
-                working: nav.runtime_status.active_runs.contains_key(&task.uuid),
-                waiting: nav.pending_questions.iter().any(|question| {
-                    matches!(
-                question, Event::Question { session_id, .. } if session_id == &task.uuid)
-                }),
-                updated_ms: task.updated_ms,
-            })
+            .map(|t| TaskSummary::new(t, state))
             .collect();
         Self {
             root: project.root.clone(),
+            editable: !project.truncated && !state.unresolved,
+            collapsed: false,
             name,
             tasks,
             can_create: !project.truncated && state.can_send && !state.unresolved,
@@ -374,6 +421,7 @@ pub enum Panel {
     Models {
         project: Option<String>,
         choices: Vec<String>,
+        saved: Option<String>,
     },
     Details {
         info: Inspection,

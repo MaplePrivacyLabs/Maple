@@ -2,6 +2,7 @@
 //! its Keychain records. Selecting a computer moves the detailed subscription,
 //! never its siblings' grants, task identities, or uncertain send receipts.
 pub(crate) mod activity;
+pub mod catalog;
 mod connections;
 pub mod controls;
 pub use activity::ActivityKind;
@@ -10,6 +11,7 @@ mod display;
 pub mod files;
 mod history;
 mod queue;
+pub mod search;
 #[cfg(test)]
 pub(crate) mod tests;
 mod work;
@@ -94,6 +96,7 @@ impl From<Failure> for Issue {
 pub struct LinkId(pub(crate) Uuid);
 
 pub enum Action {
+    Search(search::Query),
     Join {
         host: String,
         code: Option<Zeroizing<String>>,
@@ -127,6 +130,15 @@ pub enum Operation {
         control: controls::Control,
     },
     Project(controls::ProjectCommand),
+    ListTasks {
+        shelf: catalog::Shelf,
+        pins: Vec<String>,
+        more: bool,
+    },
+    Organize {
+        incarnation: String,
+        change: catalog::Change,
+    },
     Refresh,
     Projects,
     Open(String),
@@ -211,6 +223,7 @@ pub enum Notice {
     Cancelled,
     Answered,
     RequestClosed,
+    DefaultUnavailable,
     Updated,
 }
 
@@ -223,6 +236,7 @@ pub struct Details {
 }
 
 pub enum Update {
+    Matches(search::Results),
     Connected {
         id: LinkId,
         feed: Feed,
@@ -248,7 +262,11 @@ pub enum Update {
     Uploading(Vec<files::Transfer>),
     Discarded,
     Downloading(files::Download),
-    Models(Vec<String>),
+    Models(Vec<String>, Option<String>),
+    Organized {
+        view: Snapshot,
+        change: catalog::Change,
+    },
     Details(Box<Details>),
     History(Box<History>),
     Expanded(Expansion),
@@ -261,6 +279,7 @@ pub struct Snapshot {
     pub children: Option<Vec<tasks::Subagent>>,
     pub navigation: tasks::NavigationBootstrap,
     pub page: Page,
+    pub catalog: Option<Arc<catalog::Catalog>>,
     pub notice: Option<Notice>,
     pub unresolved: bool,
     pub can_send: bool,
@@ -294,6 +313,7 @@ struct Link {
     chat: Option<Arc<tasks::TaskDetail>>,
     questions: Vec<tasks::Event>,
     groups: Option<tasks::GroupPage>,
+    catalog: Option<Arc<catalog::Catalog>>,
 }
 
 impl Session {
@@ -356,6 +376,7 @@ impl Session {
         self.controller(storage)?;
         let ctrl = self.remote.as_mut().unwrap();
         match action {
+            Action::Search(query) => ctrl.search(query).await.map(Update::Matches),
             Action::Join { host, code, reopen } => {
                 let (peers, devices) = listed.unwrap();
                 if !peers
@@ -640,6 +661,7 @@ impl Controller {
             chat: None,
             questions: Vec::new(),
             groups: None,
+            catalog: None,
         };
         link.check(&self.saved)?;
         let notice = link.recover(&mut self.saved).await?;

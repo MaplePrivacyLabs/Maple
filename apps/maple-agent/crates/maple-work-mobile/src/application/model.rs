@@ -31,17 +31,20 @@ pub(super) enum PanelState {
         selecting: bool,
     },
     Choosing(Option<String>),
-    Models(Option<String>, Vec<String>),
+    Models(Option<String>, Vec<String>, Option<String>),
     Details(Box<Details>),
     Preview(crate::remote::files::Download),
 }
 
 pub(super) struct Model {
+    pub profile: Option<crate::Profile>,
+    pub library: crate::storage::library::Library,
     pub stage: Stage,
     pub ticket: u64,
     pub dev_relay: bool,
     pub account: Option<AccountInfo>,
     pub peers: Vec<Computer>,
+    pub matches: Option<crate::remote::search::Results>,
     pub activity: super::activity::Activity,
     pub selected: Option<Peer>,
     pub link: Option<LinkId>,
@@ -66,11 +69,14 @@ pub(super) struct Model {
 impl Model {
     pub fn new(dev_relay: bool) -> Self {
         Self {
+            profile: None,
+            library: Default::default(),
             stage: Stage::Restoring,
             ticket: 0,
             dev_relay,
             account: None,
             peers: vec![],
+            matches: None,
             activity: Default::default(),
             selected: None,
             link: None,
@@ -99,6 +105,9 @@ impl Model {
             Page::Projects(groups) => Some((state, groups)),
             _ => None,
         });
+        let (projects, list) = page
+            .map(|(state, groups)| self.list(state, groups))
+            .unwrap_or_default();
         let chat = snapshot.and_then(|state| {
             let detail = state.chat()?;
             let can_edit = state.can_send && !state.unresolved && self.history.is_none();
@@ -157,16 +166,22 @@ impl Model {
             computers: self
                 .peers
                 .iter()
-                .map(|p| Peer::new(p, &self.peers))
+                .map(|p| self.display(Peer::new(p, &self.peers)))
                 .collect(),
             connected: self.activity.connected.clone(),
+            matches: self.show_matches(),
             activity: self.activity.items(),
-            selected: self.selected.clone().filter(|_| self.account.is_some()),
+            selected: self
+                .selected
+                .clone()
+                .filter(|_| self.account.is_some())
+                .map(|p| self.display(p)),
             retrying: self.retry_at.is_some(),
-            projects: page
-                .map(|(state, p)| p.groups.iter().map(|g| Project::new(g, state)).collect())
-                .unwrap_or_default(),
-            more_projects: page.is_some_and(|(_, p)| p.next_cursor.is_some()),
+            projects,
+            list,
+            preferences_unsaved: self.library.unsaved,
+            more_projects: page
+                .is_some_and(|(s, p)| s.catalog.is_none() && p.next_cursor.is_some()),
             chat,
             panel: self.panel.as_ref().and_then(|panel| match panel {
                 PanelState::Choosing(_) => None,
@@ -192,7 +207,8 @@ impl Model {
                 PanelState::Preview(file) => Some(Panel::Preview {
                     stream: file.stream.clone(),
                 }),
-                PanelState::Models(project, choices) => Some(Panel::Models {
+                PanelState::Models(project, choices, saved) => Some(Panel::Models {
+                    saved: saved.clone(),
                     project: project.clone(),
                     choices: choices.clone(),
                 }),
@@ -221,6 +237,7 @@ impl Model {
         // Invalidate every existing action and editor, even on the same account.
         *self = Self {
             ticket: self.ticket,
+            profile: self.profile,
             editor: self.editor + 1,
             stage,
             issue,
@@ -238,6 +255,7 @@ impl Model {
     }
 
     fn save_draft(&mut self) {
+        self.persist_editor();
         if let Some((host, view)) = self.selected.as_ref().zip(self.snapshot.as_ref()) {
             self.files.save(&host.endpoint, view);
             self.drafts
@@ -267,6 +285,7 @@ impl Model {
         self.issue = None;
         self.account = None;
         self.peers.clear();
+        self.matches = None;
         self.activity = Default::default();
         // Preserve only the target identity for the same verified account.
         if let Some(host) = &mut self.selected {
@@ -326,7 +345,11 @@ impl Model {
             self.compaction = None;
             if let Some(host) = &self.selected {
                 self.files.restore(&host.endpoint, &state);
-                self.text = self.drafts.take(&host.endpoint, &state).unwrap_or_default();
+                self.text = self
+                    .drafts
+                    .take(&host.endpoint, &state)
+                    .or_else(|| self.saved_draft(&state))
+                    .unwrap_or_default();
             }
             self.panel = None;
             self.history = None;
@@ -354,13 +377,13 @@ impl Model {
                 Some(PanelState::Details(info)) => {
                     !info.is_current(old, &state, self.next_model.as_deref())
                 }
-                Some(PanelState::Models(None, _)) => {
+                Some(PanelState::Models(None, _, _)) => {
                     model_changed
                         || state.run().is_some()
                         || state.unresolved
                         || state.question().is_some()
                 }
-                Some(PanelState::Models(Some(root), _)) => {
+                Some(PanelState::Models(Some(root), _, _)) => {
                     !matches!(&state.page, Page::Projects(page) if page.groups.iter().any(|g| g.project.root == *root && !g.project.truncated))
                 }
                 _ => false,
@@ -380,6 +403,7 @@ impl Model {
         {
             self.next_model = None;
         }
+        self.remember_order(&state);
         self.reopen = state.task().map(String::from);
         self.stage = if state.chat().is_some() {
             Stage::Conversation
@@ -403,6 +427,9 @@ impl Model {
             Reply::SignedIn(info) => {
                 if self.signed_in_as != Some(info.id) {
                     self.clear_session(Stage::Computers, None);
+                    if let Some(profile) = self.profile {
+                        self.library = crate::storage::library::Library::load(profile, info.id);
+                    }
                 }
                 self.signed_in_as = Some(info.id);
                 self.account = Some(info);
@@ -468,12 +495,17 @@ impl Model {
                     }
                     self.install(state, refresh);
                 }
-                Update::Models(models) => {
+                Update::Matches(results) => self.found(results),
+                Update::Organized { view, change } => {
+                    self.finished_change(&view, &change);
+                    self.install(view, false);
+                }
+                Update::Models(models, saved) => {
                     if let Some(PanelState::Choosing(project)) = self.panel.take() {
                         if models.is_empty() {
                             self.issue = Some(Problem::NoModel.into());
                         } else {
-                            self.panel = Some(PanelState::Models(project, models));
+                            self.panel = Some(PanelState::Models(project, models, saved));
                         }
                     }
                 }
@@ -532,6 +564,8 @@ impl Model {
                         && let Some(host) = &self.selected
                     {
                         self.drafts.forget(&host.endpoint);
+                        self.library.forget(&host.endpoint);
+                        self.matches = None;
                         self.files.forget(&host.endpoint);
                     }
                     self.selected = None;

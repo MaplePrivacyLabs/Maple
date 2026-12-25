@@ -263,6 +263,7 @@ impl Link {
                 self.client.request(command).await?
             }
         };
+        self.catalog = None;
         let view = self.overview(store, None).await?;
         Ok(Update::Selected {
             view,

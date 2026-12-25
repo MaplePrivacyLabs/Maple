@@ -24,8 +24,8 @@ struct WorkPanel: ViewModifier {
             case .folders(let page): ProjectFolders(state: current, page: page)
             case .trust(let info): ProjectTrustView(state: current, info: info)
             case .preview(let stream): FilePreview(stream: stream)
-            case .models(let project, let choices):
-              ModelPicker(state: current, project: project, choices: choices)
+            case .models(let project, let choices, let saved):
+              ModelPicker(state: current, project: project, choices: choices, saved: saved)
             case .details(let info):
               InspectionView(state: current, info: info)
             case nil: EmptyView()
@@ -50,6 +50,7 @@ private struct ModelPicker: View {
   let state: WorkState
   let project: String?
   let choices: [String]
+  let saved: String?
   @Environment(WorkStore.self) private var store
   @State private var search = ""
 
@@ -57,7 +58,9 @@ private struct ModelPicker: View {
     List {
       Section {
         ForEach(
-          choices.filter { search.isEmpty || $0.localizedCaseInsensitiveContains(search) },
+          ((saved.map { [$0] } ?? []) + choices.filter { $0 != saved }).filter {
+            search.isEmpty || $0.localizedCaseInsensitiveContains(search)
+          },
           id: \.self
         ) { model in
           Button {
@@ -66,7 +69,9 @@ private struct ModelPicker: View {
             HStack {
               Text(verbatim: model).foregroundStyle(.primary)
               Spacer()
-              if model == (state.chat?.nextModel ?? state.chat?.model) {
+              if model == saved {
+                Label("Default", systemImage: "checkmark.circle.fill").font(.caption)
+              } else if model == (state.chat?.nextModel ?? state.chat?.model) {
                 Image(systemName: "checkmark").accessibilityLabel("Selected")
               }
             }.padding(.vertical, 5)
@@ -77,7 +82,7 @@ private struct ModelPicker: View {
         if project == nil {
           Text("Your selection applies to the next message you send.")
         } else {
-          Text("Choose a model to create a task on this computer.")
+          Text("Your choice becomes the default for new tasks on this computer.")
         }
       }
     }

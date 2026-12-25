@@ -41,8 +41,15 @@ impl Model {
                     return Ok(Some(Request::Restore));
                 }
                 Intent::SignOut if self.account.is_some() || self.stage == Stage::Blocked => {
+                    self.library.clear_drafts();
                     self.clear_session(Stage::Restoring, None);
                     return Ok(Some(Request::SignOut));
+                }
+                Intent::Find { text, more } => return self.find(text, more),
+                Intent::OpenMatch { endpoint, task } => return self.open_found(endpoint, task),
+                Intent::Nickname { endpoint, value } => return self.nickname(endpoint, value),
+                Intent::Organize { action } if self.stage == Stage::Projects => {
+                    return self.organize(action);
                 }
                 Intent::Discover if self.stage == Stage::Computers => {
                     return Ok(Some(Request::Discover));
@@ -122,14 +129,14 @@ impl Model {
                 }
                 Intent::OpenActivity { id } => return self.jump(id),
                 Intent::OpenTask { id } => {
-                    let Page::Projects(page) = &self.snapshot.as_ref().ok_or(changed)?.page else {
-                        return Err(changed);
-                    };
-                    if !page.groups.iter().any(|g| {
-                        g.tasks
-                            .iter()
-                            .any(|task| task.uuid == id && task.project_root == g.project.root)
-                    }) {
+                    if self.stage != Stage::Projects
+                        || !self
+                            .snapshot
+                            .as_ref()
+                            .ok_or(changed)?
+                            .visible_tasks()
+                            .any(|task| task.uuid == id)
+                    {
                         return Err(changed);
                     }
                     Operation::Open(id)
@@ -153,7 +160,7 @@ impl Model {
                     Operation::Models
                 }
                 Intent::PickModel { model } => {
-                    let Some(PanelState::Models(project, choices)) = &self.panel else {
+                    let Some(PanelState::Models(project, choices, _)) = &self.panel else {
                         return Err(changed);
                     };
                     let state = self.snapshot.as_ref().ok_or(changed)?;
