@@ -373,6 +373,24 @@ impl Link {
         }
     }
 
+    async fn models(&mut self) -> Result<(Vec<String>, Option<String>), Issue> {
+        self.ensure_runtime().await?;
+        let models = self
+            .client
+            .request(tasks::available_model_ids(&self.account))
+            .await?;
+        let saved = if self.chat.is_none() {
+            self.optional(tasks::saved_model(&self.account))
+                .await?
+                .flatten()
+                .filter(|id| models.contains(id))
+        } else {
+            None
+        };
+
+        Ok((models, saved))
+    }
+
     pub(super) async fn details(
         &mut self,
         task: String,
@@ -722,19 +740,7 @@ impl Link {
                 self.refresh(store, Some(notice)).await?
             }
             Operation::Models => {
-                self.ensure_runtime().await?;
-                let models = self
-                    .client
-                    .request(tasks::available_model_ids(&self.account))
-                    .await?;
-                let saved = if self.chat.is_none() {
-                    self.optional(tasks::saved_model(&self.account))
-                        .await?
-                        .flatten()
-                        .filter(|id| models.contains(id))
-                } else {
-                    None
-                };
+                let (models, saved) = self.models().await?;
                 return Ok(Update::Models(models, saved));
             }
             Operation::NewTask { root, model } => {
@@ -745,7 +751,20 @@ impl Link {
                 }) {
                     return Err(Problem::Changed.into());
                 }
-                self.ensure_runtime().await?;
+                let remember = model.is_some();
+                let model = match model {
+                    Some(id) => {
+                        self.ensure_runtime().await?;
+                        id
+                    }
+                    None => {
+                        let (models, saved) = self.models().await?;
+                        let Some(id) = saved else {
+                            return Ok(Update::Models(models, None));
+                        };
+                        id
+                    }
+                };
                 let entry = self
                     .client
                     .request(tasks::model_catalog_entry(&self.account, &model))
@@ -762,12 +781,15 @@ impl Link {
                     .await?;
                 // Like desktop, only an explicit New task choice becomes
                 // the default. Never retry session creation to save a setting.
-                let notice = self
-                    .client
-                    .request(tasks::save_default_model(&self.account, &model))
-                    .await
-                    .err()
-                    .map(|_| Notice::DefaultUnavailable);
+                let notice = if remember {
+                    self.client
+                        .request(tasks::save_default_model(&self.account, &model))
+                        .await
+                        .err()
+                        .map(|_| Notice::DefaultUnavailable)
+                } else {
+                    None
+                };
                 self.open(store, session.session.id, notice).await?
             }
         };

@@ -20,7 +20,7 @@ struct ComputerSearch: View {
             find()
           }.buttonStyle(.borderless).labelStyle(.iconOnly)
         }
-      }
+      }.frame(minHeight: 38)
     } footer: {
       if let matches = state.matches {
         if matches.hosts.isEmpty {
@@ -29,7 +29,9 @@ struct ComputerSearch: View {
           Text("Results for “\(matches.text)” from connected computers.")
         }
       }
-    }.onAppear { if let current = state.matches { text = current.text } }
+    }.listRowBackground(Color.surface).onAppear {
+      if let current = state.matches { text = current.text }
+    }
     if let matches = state.matches {
       ForEach(matches.hosts, id: \.peer.endpoint) { result in
         Section {
@@ -57,7 +59,7 @@ struct ComputerSearch: View {
           }
         } header: {
           Text(verbatim: result.peer.name + " · " + result.peer.suffix).textCase(nil)
-        }
+        }.listRowBackground(Color.surface)
       }
     }
   }

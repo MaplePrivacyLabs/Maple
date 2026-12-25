@@ -56,28 +56,33 @@ private struct ModelPicker: View {
   let saved: String?
   @Environment(WorkStore.self) private var store
   @State private var search = ""
+  @Environment(\.workNames) private var names
+
+  private var results: [String] {
+    let ordered = (saved.map { [$0] } ?? []) + choices.filter { $0 != saved }
+    if search.isEmpty { return ordered }
+    return ordered.filter { id in
+      id.localizedCaseInsensitiveContains(search)
+        || names[id]?.localizedCaseInsensitiveContains(search) == true
+    }
+  }
 
   var body: some View {
     List {
       Section {
-        ForEach(
-          ((saved.map { [$0] } ?? []) + choices.filter { $0 != saved }).filter {
-            search.isEmpty || $0.localizedCaseInsensitiveContains(search)
-          },
-          id: \.self
-        ) { model in
+        ForEach(results, id: \.self) { model in
           Button {
             store.send(.pickModel(model: model), from: state)
           } label: {
             HStack {
-              Text(verbatim: model).foregroundStyle(.primary)
+              ModelName(model: model)
               Spacer()
               if model == saved {
                 Label("Default", systemImage: "checkmark.circle.fill").font(.caption)
               } else if model == (state.chat?.nextModel ?? state.chat?.model) {
                 Image(systemName: "checkmark").accessibilityLabel("Selected")
               }
-            }.padding(.vertical, 5)
+            }.padding(.vertical, 5).frame(minHeight: 46).contentShape(Rectangle())
           }
           .accessibilityIdentifier("select-model")
         }
@@ -89,6 +94,7 @@ private struct ModelPicker: View {
         }
       }
     }
+    .workList()
     .searchable(text: $search, prompt: "Search models")
     .navigationTitle(project == nil ? "Change model" : "New task")
   }
@@ -116,7 +122,7 @@ private struct InspectionView: View {
     List {
       StatusMessage(state: state)
       Section("Model") {
-        if let model = info.model { Text(verbatim: model) }
+        if let model = info.model { ModelName(model: model) }
         if let next = state.chat?.nextModel { LabeledContent("Next turn", value: next) }
         if state.chat?.canChooseModel == true {
           Button("Change model") { store.send(.chooseModel(project: nil), from: state) }
@@ -156,6 +162,22 @@ private struct InspectionView: View {
           .accessibilityIdentifier("show-commands")
       }
       Button("Refresh details") { store.send(.inspect, from: state) }
-    }.navigationTitle("Task details")
+    }.workList().navigationTitle("Task details")
+  }
+}
+
+private struct ModelName: View {
+  let model: String
+  @Environment(\.workNames) private var names
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 5) {
+      if let name = names[model], name != model {
+        Text(verbatim: name).font(.chrome(16, emphasis: true)).foregroundStyle(Color.ink)
+        Text(verbatim: model).font(.caption.monospaced()).foregroundStyle(Color.quietInk)
+      } else {
+        Text(verbatim: model).font(.chrome()).foregroundStyle(Color.ink)
+      }
+    }.multilineTextAlignment(.leading)
   }
 }

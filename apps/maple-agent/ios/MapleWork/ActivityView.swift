@@ -23,7 +23,8 @@ extension ActivityKind {
 
   fileprivate var color: Color {
     switch self {
-    case .working, .completed: .green
+    case .working: .displayInk
+    case .completed: .finishedDot
     case .failed: .red
     case .permission, .question: .workTint
     }
@@ -45,6 +46,7 @@ struct ActivityButton: View {
         .accessibilityLabel("Activity")
         .accessibilityValue("\(unread) unread")
     }
+    .tint(unread > 0 ? .workTint : Color.ink)
     .accessibilityIdentifier("show-activity")
     .sheet(isPresented: $presenting) {
       CurrentWork { current in ActivityList(state: current) }
@@ -90,7 +92,7 @@ private struct ActivityList: View {
                     } else {
                       Text(verbatim: item.title).lineLimit(2)
                     }
-                    Text(item.kind.title).font(.subheadline).foregroundStyle(.secondary)
+                    Text(item.kind.title).font(.subheadline).foregroundStyle(Color.quietInk)
                   }
                   Spacer(minLength: 0)
                   if item.unread {
@@ -105,6 +107,7 @@ private struct ActivityList: View {
               .buttonStyle(.plain).disabled(state.busy)
               .accessibilityIdentifier("activity-task")
               .accessibilityHint(Text(verbatim: computer.name + " · " + computer.suffix))
+              .listRowBackground(Color.surface)
             }
           } header: {
             Label {
@@ -120,10 +123,11 @@ private struct ActivityList: View {
             } icon: {
               Image(systemName: "desktopcomputer")
             }
-            .textCase(nil)
+            .textCase(nil).foregroundStyle(Color.quietInk)
           }
         }
       }
+      .workList()
       .navigationTitle("Activity")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
@@ -140,6 +144,7 @@ struct ActivityBanner: View {
   @Environment(WorkStore.self) private var store
   @State private var shown: UInt64 = 0
   @State private var visible: UInt64?
+  @Environment(\.accessibilityReduceMotion) private var still
 
   var body: some View {
     let newest = state.activity.filter(\.unread).max { $0.id < $1.id }
@@ -152,10 +157,13 @@ struct ActivityBanner: View {
             if store.send(.openActivity(id: item.id), from: state) { visible = nil }
           } label: {
             HStack(spacing: 12) {
-              Image(systemName: item.kind.symbol).font(.title2).foregroundStyle(item.kind.color)
+              Image(systemName: item.kind.symbol).font(.headline).foregroundStyle(item.kind.color)
+                .frame(width: 36, height: 36).background(
+                  item.kind.color.opacity(0.10), in: Circle()
+                )
                 .accessibilityHidden(true)
               VStack(alignment: .leading, spacing: 3) {
-                Text(item.kind.title).font(.subheadline.weight(.semibold))
+                Text(item.kind.title).font(.chrome(15, emphasis: true))
                 Text(verbatim: peer.name + " · " + peer.suffix)
                   .font(.caption).foregroundStyle(.secondary).lineLimit(1)
               }
@@ -170,9 +178,14 @@ struct ActivityBanner: View {
         .buttonStyle(.plain).padding(.leading, 16).padding(.trailing, 4).padding(.vertical, 8)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
         .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
-        .padding(.horizontal, 12).padding(.top, 54)
+        .padding(.horizontal, 12)
+        .padding(state.chat == nil ? .bottom : .top, state.chat == nil ? 10 : 54)
+        .transition(
+          still
+            ? .opacity : .move(edge: state.chat == nil ? .bottom : .top).combined(with: .opacity))
       }
     }
+    .animation(still ? nil : .easeOut(duration: 0.18), value: visible)
     .task(id: newest?.id) {
       guard let id = newest?.id, id > shown else { return }
       shown = id

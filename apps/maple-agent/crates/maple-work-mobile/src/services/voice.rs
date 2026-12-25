@@ -42,12 +42,6 @@ pub fn spoken_chunks(markdown: String) -> Vec<String> {
     audio::speech_chunks(&markdown)
 }
 
-#[derive(Clone, Copy, uniffi::Record)]
-pub struct VoiceAvailability {
-    pub speech: bool,
-    pub transcription: bool,
-}
-
 #[derive(uniffi::Enum)]
 pub enum VoiceReply {
     Clip { bytes: Vec<u8> },
@@ -178,32 +172,6 @@ impl AccountServices {
 impl AccountServices {
     pub fn cancel_voice(&self) {
         self.voice.send_modify(|id| *id = id.wrapping_add(1));
-    }
-
-    pub async fn voice_availability(&self) -> Option<VoiceAvailability> {
-        self.availability
-            .get_or_try_init(|| async {
-                self.run(20, |client| async move {
-                    let audio = client
-                        .get_model_catalog()
-                        .await
-                        .ok()?
-                        .audio
-                        .unwrap_or_default();
-                    Some(VoiceAvailability {
-                        speech: audio.speech.is_some_and(|endpoint| endpoint.available),
-                        transcription: audio
-                            .transcription
-                            .is_some_and(|endpoint| endpoint.available),
-                    })
-                })
-                .await
-                .flatten()
-                .ok_or(())
-            })
-            .await
-            .ok()
-            .copied()
     }
 
     pub async fn transcribe(&self, wav: Vec<u8>) -> VoiceReply {

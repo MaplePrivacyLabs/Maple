@@ -11,6 +11,7 @@ use tokio::{
 
 mod account;
 mod billing;
+mod catalog;
 mod voice;
 
 type Work = Box<
@@ -25,7 +26,7 @@ pub struct AccountServices {
     verified: std::sync::atomic::AtomicBool,
     queue: mpsc::Sender<Work>,
     voice: watch::Sender<u64>,
-    availability: tokio::sync::OnceCell<voice::VoiceAvailability>,
+    catalog: tokio::sync::OnceCell<catalog::WorkCatalog>,
 }
 
 pub(super) struct Worker(JoinHandle<()>);
@@ -97,7 +98,7 @@ impl AccountServices {
                 route,
                 verified: info.verified.into(),
                 voice: watch::channel(0).0,
-                availability: tokio::sync::OnceCell::new(),
+                catalog: tokio::sync::OnceCell::new(),
             },
             Worker(worker),
         )

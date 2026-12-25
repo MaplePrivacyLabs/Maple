@@ -44,9 +44,10 @@ doesn't start an agent or confirm a pending pairing.
 
 Search from **Computers** to see results grouped by connected computer.
 A computer that could not answer is listed separately. Pick a result to
-open that task on its original host. Within **Tasks**, search one computer,
-filter by status or show pinned tasks. Use the sort menu to switch between
-recent activity and a manual order. Expand a project for more tasks.
+open that task on its original host. In **Tasks**, the magnifying glass
+searches that computer. The **Projects** menu switches between projects,
+pinned tasks and task states. The sort menu switches between recent activity
+and manual order. Tap a folder to expand or collapse it.
 
 - Long press a task for actions. Pins, manual order, collapsed projects
   and computer nicknames apply to this iPhone. They do not rearrange
@@ -63,10 +64,14 @@ recent activity and a manual order. Expand a project for more tasks.
 ## Work with a task
 
 - Open a project task to follow the conversation. Return to **Tasks** to
-  see new tasks from the Mac. Tap **+** on a known project and choose a
-  model to start a task. This explicit choice becomes the default for new
-  tasks on that computer. Work lists it first while it remains available.
-  The Mac starts its runtime when required.
+  see new tasks from the Mac. Tap **New task** and choose a project if
+  there is more than one. The Mac starts its runtime if needed and opens
+  an empty task with its saved model. If it has no available saved choice,
+  the picker opens. No message is sent until you submit the draft.
+- To choose a new default for a computer, use **Choose starting model**
+  in the project’s menu. The picker shows both the Maple catalog name and
+  the exact ID offered by that computer. You can search by either one.
+  If catalog names are unavailable, the IDs still work.
 - Tap the info button for **Task details**. Inspect the model, context usage, thinking
   effort and active subagents. Refresh for current figures. Effort is a Mac
   task setting. **Change model** previews a choice for the next ordinary

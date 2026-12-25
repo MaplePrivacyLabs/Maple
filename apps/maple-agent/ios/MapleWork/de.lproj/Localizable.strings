@@ -82,13 +82,16 @@
 "Choose Files" = "Dateien auswählen";
 "Choose Finish pairing to confirm the connection." = "Wähle „Kopplung abschließen“, um die Verbindung zu bestätigen.";
 "Choose model for new task" = "Modell für neue Aufgabe wählen";
+"Choose starting model" = "Startmodell auswählen";
 "Choose up to 10 files. Each image can be up to 10 MiB and other files up to 30 MiB. Try again when the task is ready." = "Wähle bis zu 10 Dateien aus. Pro Bild sind bis zu 10 MiB erlaubt, pro sonstiger Datei bis zu 30 MiB. Versuche es erneut, sobald die Aufgabe bereit ist.";
 "Clear" = "Leeren";
 "Clear result" = "Ergebnis löschen";
 "Clear search" = "Suche löschen";
 "Clear the unconfirmed result?" = "Unbestätigtes Ergebnis löschen?";
 "Close" = "Schließen";
+"Close search" = "Suche schließen";
 "Code" = "Code";
+"Collapsed" = "Eingeklappt";
 "Commands" = "Befehle";
 "Compact context" = "Kontext komprimieren";
 "Compacting…" = "Wird komprimiert…";
@@ -173,6 +176,7 @@
 "English" = "English";
 "Enter your email and password." = "Gib deine E-Mail-Adresse und dein Passwort ein.";
 "Español" = "Español";
+"Expanded" = "Ausgeklappt";
 "Expired" = "Abgelaufen";
 "Expires" = "Läuft ab";
 "Extra credits" = "Zusätzliches Guthaben";

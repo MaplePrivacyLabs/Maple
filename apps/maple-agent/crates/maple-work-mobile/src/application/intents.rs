@@ -165,22 +165,15 @@ impl Model {
                 }
                 Operation::Open(id)
             }
+            Intent::StartTask { project } => {
+                self.prepare_models(Some(project.clone()))?;
+                Operation::NewTask {
+                    root: project,
+                    model: None,
+                }
+            }
             Intent::ChooseModel { project } => {
-                let state = self.snapshot.as_ref().ok_or(changed)?;
-                if !state.can_send || state.unresolved || self.history.is_some() {
-                    return Err(changed);
-                }
-                match (&project, &state.page) {
-                    (Some(root), Page::Projects(groups))
-                        if groups
-                            .groups
-                            .iter()
-                            .any(|g| g.project.root == *root && !g.project.truncated) => {}
-                    (None, Page::Chat(_))
-                        if state.run().is_none() && state.question().is_none() => {}
-                    _ => return Err(changed),
-                }
-                self.panel = Some(PanelState::Choosing(project));
+                self.prepare_models(project)?;
                 Operation::Models
             }
             Intent::PickModel { model } => {
@@ -194,7 +187,7 @@ impl Model {
                 if let Some(root) = project {
                     let op = Operation::NewTask {
                         root: root.clone(),
-                        model,
+                        model: Some(model),
                     };
                     self.panel = None;
                     op
@@ -224,6 +217,26 @@ impl Model {
             other => self.chat_command(other)?,
         };
         self.on_link(operation).map(Some).ok_or(changed)
+    }
+
+    fn prepare_models(&mut self, project: Option<String>) -> Result<(), Issue> {
+        let changed = Issue::Remote(Problem::Changed);
+        let state = self.snapshot.as_ref().ok_or(changed)?;
+        if !state.can_send || state.unresolved || self.history.is_some() {
+            return Err(changed);
+        }
+        match (&project, &state.page) {
+            (Some(root), Page::Projects(groups))
+                if groups
+                    .groups
+                    .iter()
+                    .any(|g| g.project.root == *root && !g.project.truncated) => {}
+            (None, Page::Chat(_)) if state.run().is_none() && state.question().is_none() => {}
+            _ => return Err(changed),
+        }
+
+        self.panel = Some(PanelState::Choosing(project));
+        Ok(())
     }
 
     fn connect(

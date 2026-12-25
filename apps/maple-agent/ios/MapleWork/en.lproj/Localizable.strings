@@ -82,13 +82,16 @@
 "Choose Files" = "Choose Files";
 "Choose Finish pairing to confirm the connection." = "Choose Finish pairing to confirm the connection.";
 "Choose model for new task" = "Choose model for new task";
+"Choose starting model" = "Choose starting model";
 "Choose up to 10 files. Each image can be up to 10 MiB and other files up to 30 MiB. Try again when the task is ready." = "Choose up to 10 files. Each image can be up to 10 MiB and other files up to 30 MiB. Try again when the task is ready.";
 "Clear" = "Clear";
 "Clear result" = "Clear result";
 "Clear search" = "Clear search";
 "Clear the unconfirmed result?" = "Clear the unconfirmed result?";
 "Close" = "Close";
+"Close search" = "Close search";
 "Code" = "Code";
+"Collapsed" = "Collapsed";
 "Commands" = "Commands";
 "Compact context" = "Compact context";
 "Compacting…" = "Compacting…";
@@ -173,6 +176,7 @@
 "English" = "English";
 "Enter your email and password." = "Enter your email and password.";
 "Español" = "Español";
+"Expanded" = "Expanded";
 "Expired" = "Expired";
 "Expires" = "Expires";
 "Extra credits" = "Extra credits";

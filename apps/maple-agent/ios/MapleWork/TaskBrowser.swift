@@ -7,6 +7,8 @@ struct TaskBrowser: View {
   let peer: Peer
   @Environment(WorkStore.self) private var store
   @State private var search = ""
+  @State private var finding = false
+  @Environment(\.accessibilityReduceMotion) private var still
   @State private var edit: NameChange?
   @State private var removal: Removal?
   @State private var reopen: TaskSummary?
@@ -17,105 +19,89 @@ struct TaskBrowser: View {
 
   var body: some View {
     List {
-      Section {
-        HStack(spacing: 12) {
-          Image(systemName: "desktopcomputer").foregroundStyle(.secondary)
-          Text(verbatim: peer.name).font(.headline)
-          Text(verbatim: peer.suffix).font(.caption.monospaced()).foregroundStyle(.secondary)
-          Spacer()
-          Label("Connected", systemImage: "checkmark.circle.fill").labelStyle(.iconOnly)
-            .foregroundStyle(.green)
-        }
-        HStack {
-          Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-          TextField("Search tasks and projects", text: $search)
-            .textInputAutocapitalization(.never).autocorrectionDisabled().focused($typing)
-            .submitLabel(.search)
-            .onSubmit { find() }.accessibilityIdentifier("search-tasks")
-          if !search.isEmpty {
-            Button("Clear search", systemImage: "xmark.circle.fill") {
-              search = ""
-              if case .search = list.scope { show(.projects) }
-            }.labelStyle(.iconOnly).buttonStyle(.borderless)
+      Group {
+        VStack(spacing: 14) {
+          HStack(spacing: 9) {
+            Image(systemName: "desktopcomputer").font(.body).accessibilityHidden(true)
+            Text(verbatim: peer.name).font(.chrome(17, emphasis: true)).lineLimit(2)
+            Spacer(minLength: 0)
+            Text(verbatim: peer.suffix).font(.caption.monospaced()).foregroundStyle(Color.quietInk)
+            Circle().fill(Color.finishedDot).frame(width: 8, height: 8).accessibilityLabel(
+              "Connected")
+          }.foregroundStyle(Color.ink).padding(.top, 8)
+          if finding {
+            searchField
+          } else if list.scope == .projects {
+            newTask
           }
-        }
-        HStack {
-          Menu {
-            Button("Projects", systemImage: "folder") { show(.projects) }
-            Button("Pinned (\(list.pinCount))", systemImage: "pin") { show(.pinned) }
-            Button("Active tasks", systemImage: "circle") { show(.active) }
-            Button("Settled", systemImage: "checkmark.circle") { show(.settled) }
-            Button("Archived (\(list.archived))", systemImage: "archivebox") { show(.archived) }
-          } label: {
-            Label {
-              title
-            } icon: {
-              Image(systemName: "line.3.horizontal.decrease.circle")
-            }
-          }
-          .accessibilityIdentifier("task-filter")
-          Spacer()
-          if list.personal {
-            Menu {
-              Button("Last updated", systemImage: list.manual ? "clock" : "checkmark") {
-                send(.manual(enabled: false))
-              }
-              Button("Manual order", systemImage: list.manual ? "checkmark" : "list.number") {
-                send(.manual(enabled: true))
-              }
-              if state.projects.count > 1 {
-                Button("Reorder projects", systemImage: "folder") {
-                  sequence = SequenceEdit(projects: state.projects)
-                }
-              }
-              if list.rows.count > 1 { orderMenu(list.rows) }
-            } label: {
-              Label(
-                list.manual ? "Manual order" : "Last updated", systemImage: "arrow.up.arrow.down")
-            }
-            .accessibilityIdentifier("task-sort")
-          }
-        }.buttonStyle(.borderless).font(.subheadline)
-        StatusMessage(state: state)
-      }
+          StatusMessage(state: state)
+        }.listRowSeparator(.hidden)
 
-      if list.scope == .projects {
-        if state.projects.isEmpty && !state.busy {
-          ContentUnavailableView(
-            "No projects", systemImage: "folder",
-            description: Text("Open a project on this computer to get started."))
-        }
-        ForEach(state.projects, id: \.root) { project in
-          Section {
-            if !project.collapsed {
-              if project.tasks.isEmpty { Text("No tasks yet").foregroundStyle(.secondary) }
-              tasks(project.tasks)
-              if project.moreActive {
-                Button("More active tasks") {
-                  store.send(.moreTasks(root: project.root, active: true), from: state)
-                }
-              }
-              if project.moreSettled {
-                Button("More completed tasks") {
-                  store.send(.moreTasks(root: project.root, active: false), from: state)
-                }
-              }
+        filterBar.listRowSeparator(.hidden)
+        if list.scope == .projects {
+          if state.projects.isEmpty && !state.busy {
+            ContentUnavailableView {
+              Label("No projects", systemImage: "folder")
+            } description: {
+              Text("Open a project on this computer to get started.")
+            } actions: {
+              Button("Browse folders") { store.send(.folder(action: .home), from: state) }
+                .buttonStyle(.bordered)
             }
-          } header: {
-            header(project)
+            .listRowSeparator(.hidden)
           }
-        }
-        if state.moreProjects { Button("More projects") { store.send(.moreProjects, from: state) } }
-      } else {
-        Section {
+          ForEach(state.projects, id: \.root) { project in
+            Group {
+              header(project)
+              if !project.collapsed {
+                if project.tasks.isEmpty {
+                  Text("No tasks yet").font(.subheadline).foregroundStyle(Color.quietInk)
+                    .padding(.leading, 27)
+                }
+                tasks(project.tasks)
+                if project.moreActive {
+                  Button("More active tasks") {
+                    store.send(.moreTasks(root: project.root, active: true), from: state)
+                  }
+                }
+                if project.moreSettled {
+                  Button("More completed tasks") {
+                    store.send(.moreTasks(root: project.root, active: false), from: state)
+                  }
+                }
+              }
+            }.listRowSeparator(.hidden)
+              .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
+          }
+          if state.moreProjects {
+            Button("More projects") { store.send(.moreProjects, from: state) }
+          }
+        } else {
           if list.rows.isEmpty && !state.busy {
-            ContentUnavailableView("No tasks here", systemImage: "tray")
+            ContentUnavailableView("No tasks here", systemImage: "tray").listRowSeparator(.hidden)
           }
           tasks(list.rows)
+            .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
+            .listRowSeparator(.hidden)
           if list.more { Button("More tasks") { send(.more) } }
-        } header: {
-          if case .search(let text) = list.scope { Text(verbatim: text).textCase(nil) }
         }
+      }.listRowBackground(Color.clear)
+    }
+    .listStyle(.plain).workList()
+    .environment(\.defaultMinListRowHeight, 44)
+    .toolbar {
+      ToolbarItem(placement: .topBarTrailing) {
+        Button(
+          finding ? "Close search" : "Search tasks and projects",
+          systemImage: finding ? "xmark" : "magnifyingglass"
+        ) {
+          if finding {
+            closeSearch()
+          } else {
+            withAnimation(still ? nil : .easeOut(duration: 0.16)) { finding = true }
+          }
+        }
+        .tint(Color.ink).accessibilityIdentifier("find-tasks").disabled(state.busy)
       }
     }
     .scrollDismissesKeyboard(.interactively)
@@ -166,8 +152,137 @@ struct TaskBrowser: View {
       )
     }
     .onChange(of: list.scope, initial: true) { _, scope in
-      if case .search(let text) = scope { search = text }
+      if case .search(let text) = scope {
+        search = text
+        finding = true
+      }
     }
+  }
+
+  private func closeSearch() {
+    typing = false
+    withAnimation(still ? nil : .easeOut(duration: 0.14)) { finding = false }
+    search = ""
+    if case .search = list.scope { show(.projects) }
+  }
+
+  private var searchField: some View {
+    HStack(spacing: 9) {
+      Image(systemName: "magnifyingglass").foregroundStyle(Color.quietInk)
+      TextField("Search tasks and projects", text: $search)
+        .textInputAutocapitalization(.never).autocorrectionDisabled().focused($typing)
+        .submitLabel(.search).onSubmit { find() }.accessibilityIdentifier("search-tasks")
+        .onAppear { if search.isEmpty { typing = true } }
+      if !search.isEmpty {
+        Button("Clear search", systemImage: "xmark.circle.fill") {
+          search = ""
+          if case .search = list.scope { show(.projects) }
+          typing = true
+        }.buttonStyle(.borderless).labelStyle(.iconOnly).frame(width: 44, height: 44)
+      }
+    }.padding(.leading, 14).padding(.trailing, 4).frame(minHeight: 50).workTile()
+  }
+
+  @ViewBuilder private var newTask: some View {
+    let targets = state.projects.filter(\.canCreate)
+    if let project = targets.first {
+      if targets.count == 1 {
+        Button {
+          start(project)
+        } label: {
+          startLabel
+        }
+        .buttonStyle(PressSurface()).accessibilityIdentifier("new-task")
+        .accessibilityHint(Text(verbatim: project.name))
+      } else {
+        Menu {
+          Section("Projects") {
+            ForEach(targets, id: \.root) { project in
+              Button {
+                start(project)
+              } label: {
+                Label {
+                  Text(verbatim: project.name)
+                } icon: {
+                  Image(systemName: "folder")
+                }
+              }.accessibilityIdentifier("start-in-project")
+            }
+          }
+        } label: {
+          startLabel
+        }
+        .buttonStyle(.borderless).accessibilityIdentifier("new-task")
+      }
+    }
+  }
+
+  private var startLabel: some View {
+    HStack(spacing: 11) {
+      Image(systemName: "square.and.pencil").font(.title3).foregroundStyle(.workTint)
+      Text("New task").font(.chrome(17, emphasis: true)).foregroundStyle(Color.ink)
+      Spacer()
+      Image(systemName: "plus").foregroundStyle(Color.quietInk).accessibilityHidden(true)
+    }.padding(.horizontal, 17).padding(.vertical, 10).frame(minHeight: 58)
+      .workTile(radius: 18).contentShape(Rectangle())
+  }
+
+  private func start(_ project: Project) {
+    store.send(.startTask(project: project.root), from: state)
+  }
+
+  private var filterBar: some View {
+    HStack(spacing: 0) {
+      Menu {
+        Button("Projects", systemImage: "folder") { show(.projects) }
+        Button("Pinned (\(list.pinCount))", systemImage: "pin") { show(.pinned) }
+        Button("Active tasks", systemImage: "circle") { show(.active) }
+        Button("Settled", systemImage: "checkmark.circle") { show(.settled) }
+        Button("Archived (\(list.archived))", systemImage: "archivebox") { show(.archived) }
+      } label: {
+        HStack(spacing: 6) {
+          title.font(.chrome(16, emphasis: true))
+          Image(systemName: "chevron.down").font(.caption2.bold())
+        }.frame(minHeight: 44)
+      }
+      .accessibilityIdentifier("task-filter")
+      Spacer()
+      if list.personal {
+        Menu {
+          Button("Last updated", systemImage: list.manual ? "clock" : "checkmark") {
+            send(.manual(enabled: false))
+          }
+          Button("Manual order", systemImage: list.manual ? "checkmark" : "list.number") {
+            send(.manual(enabled: true))
+          }
+          if state.projects.count > 1 {
+            Button("Reorder projects", systemImage: "folder") {
+              sequence = SequenceEdit(projects: state.projects)
+            }
+          }
+          if list.rows.count > 1 { orderMenu(list.rows) }
+        } label: {
+          Label(
+            list.manual ? "Manual order" : "Last updated", systemImage: "arrow.up.arrow.down"
+          )
+          .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
+        }
+        .accessibilityIdentifier("task-sort")
+      }
+
+      Menu {
+        Button("Browse folders", systemImage: "folder") {
+          store.send(.folder(action: .home), from: state)
+        }
+        Button("New project", systemImage: "plus") {
+          store.send(.folder(action: .newProject), from: state)
+        }
+      } label: {
+        Image(systemName: "folder.badge.plus").frame(minWidth: 44, minHeight: 44)
+      }.accessibilityLabel("Add project").accessibilityIdentifier("add-project")
+    }
+    .buttonStyle(.borderless).tint(Color.quietInk)
+    .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 9))
   }
 
   private func find() {
@@ -177,7 +292,11 @@ struct TaskBrowser: View {
 
   private func show(_ scope: Shelf) {
     typing = false
-    if case .search = scope {} else { search = "" }
+    if case .search = scope {
+    } else {
+      search = ""
+      finding = false
+    }
     send(.show(shelf: scope))
   }
 
@@ -197,35 +316,53 @@ struct TaskBrowser: View {
   }
 
   private func header(_ project: Project) -> some View {
-    HStack(spacing: 8) {
-      Button {
-        send(.project(root: project.root, action: .fold(collapsed: !project.collapsed)))
-      } label: {
-        HStack(spacing: 8) {
-          Image(systemName: project.collapsed ? "chevron.right" : "chevron.down").font(.caption)
-          Text(verbatim: project.name).font(.headline).lineLimit(2).multilineTextAlignment(.leading)
-        }.frame(minHeight: 44)
-      }.accessibilityIdentifier("toggle-project")
-        .disabled(!list.personal || !project.editable)
-      Spacer()
-      if project.editable && list.personal {
-        Menu {
-          Button("Rename project", systemImage: "pencil") { edit = .project(project) }
-          orderMenu(project.tasks)
-          Button("Archive project", systemImage: "archivebox", role: .destructive) {
-            removal = .project(project)
-          }
+    VStack(spacing: 0) {
+      if project.root != state.projects.first?.root { Divider().padding(.vertical, 6) }
+      HStack(spacing: 6) {
+        Button {
+          send(.project(root: project.root, action: .fold(collapsed: !project.collapsed)))
         } label: {
-          Image(systemName: "ellipsis.circle").font(.title3).frame(minWidth: 38, minHeight: 44)
-        }.accessibilityLabel("Project options").accessibilityIdentifier("project-actions")
+          HStack(spacing: 9) {
+            Image(systemName: "folder")
+            Text(verbatim: project.name).font(.chrome(16, emphasis: true)).lineLimit(2)
+              .multilineTextAlignment(.leading)
+            if list.personal && project.editable {
+              Image(systemName: "chevron.right").font(.caption2.bold())
+                .foregroundStyle(Color.quietInk)
+                .rotationEffect(.degrees(project.collapsed ? 0 : 90))
+                .animation(still ? nil : .easeOut(duration: 0.15), value: project.collapsed)
+            }
+            Spacer(minLength: 0)
+          }.frame(minHeight: 46).contentShape(Rectangle())
+        }.buttonStyle(.plain).foregroundStyle(Color.ink)
+          .accessibilityIdentifier("toggle-project")
+          .accessibilityValue(project.collapsed ? "Collapsed" : "Expanded")
+          .disabled(!list.personal || !project.editable)
+        if project.canCreate || (project.editable && list.personal) {
+          Menu {
+            if project.canCreate {
+              Button("New task", systemImage: "square.and.pencil") { start(project) }
+              Button("Choose starting model", systemImage: "cpu") {
+                store.send(.chooseModel(project: project.root), from: state)
+              }.accessibilityIdentifier("choose-starting-model")
+            }
+            if project.editable && list.personal {
+              Divider()
+              Button("Rename project", systemImage: "pencil") { edit = .project(project) }
+              orderMenu(project.tasks)
+              Button("Archive project", systemImage: "archivebox", role: .destructive) {
+                removal = .project(project)
+              }
+            }
+          } label: {
+            Image(systemName: "ellipsis").foregroundStyle(Color.quietInk)
+              .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+          }.buttonStyle(.borderless)
+            .accessibilityLabel("Project options").accessibilityHint(Text(verbatim: project.name))
+            .accessibilityIdentifier("project-actions")
+        }
       }
-      if project.canCreate {
-        Button("New task", systemImage: "plus.circle.fill") {
-          store.send(.chooseModel(project: project.root), from: state)
-        }.font(.title2).labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
-          .accessibilityIdentifier("new-task")
-      }
-    }.textCase(nil)
+    }
   }
 
   @ViewBuilder private func orderMenu(_ tasks: [TaskSummary]) -> some View {

@@ -296,3 +296,37 @@ fn computer_controls_require_projects_and_cannot_write_from_a_stale_screen() {
     m.suspend();
     assert!(m.accept(status()).is_none());
 }
+
+#[test]
+fn new_task_uses_the_project_and_falls_back_to_the_explicit_picker() {
+    let mut m = model(collection());
+    let start = |root: &str| Intent::StartTask {
+        project: root.into(),
+    };
+    assert!(m.accept(start("/gone")).is_none());
+    let job = m.accept(start("/garden"));
+    assert!(
+        matches!(job,Some(Request::Remote(Action::On(_,Operation::NewTask{root,model:None}))) if root == "/garden")
+    );
+    assert!(m.state(true).panel.is_none());
+    let reply = Reply::Remote(Ok(Box::new(Update::Models(vec!["offered".into()], None))));
+    assert!(m.received(reply, false, false, false).is_none());
+    assert!(
+        matches!(m.state(false).panel,Some(Panel::Models{project:Some(root),saved:None,..}) if root == "/garden")
+    );
+    assert!(
+        m.accept(Intent::PickModel {
+            model: "gone".into()
+        })
+        .is_none()
+    );
+    let picked = m.accept(Intent::PickModel {
+        model: "offered".into(),
+    });
+    assert!(
+        matches!(picked,Some(Request::Remote(Action::On(_,Operation::NewTask{root,model:Some(id)}))) if root == "/garden" && id == "offered")
+    );
+    m.snapshot.as_mut().unwrap().unresolved = true;
+    assert!(m.accept(start("/garden")).is_none());
+    assert!(model(chat()).accept(start("/garden")).is_none());
+}

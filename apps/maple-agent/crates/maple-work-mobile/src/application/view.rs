@@ -61,6 +61,10 @@ pub enum Intent {
     OpenTask {
         id: String,
     },
+    /// Open an empty task with the host’s saved model, falling back to the picker.
+    StartTask {
+        project: String,
+    },
     ChooseModel {
         project: Option<String>,
     },
@@ -332,7 +336,7 @@ impl TaskSummary {
     }
 }
 
-fn project_name(name: Option<&str>, root: &str) -> String {
+pub(super) fn project_name(name: Option<&str>, root: &str) -> String {
     name.filter(|s| !s.is_empty())
         .or_else(|| root.rsplit(['/', '\\']).find(|s| !s.is_empty()))
         .unwrap_or(root)
@@ -364,6 +368,7 @@ impl Project {
 #[derive(Clone, uniffi::Record)]
 pub struct Chat {
     pub id: String,
+    pub project: String,
     /// An epoch change replaces the transcript, including scroll anchors.
     pub rows_epoch: i64,
     pub title: String,

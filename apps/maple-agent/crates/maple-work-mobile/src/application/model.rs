@@ -114,8 +114,16 @@ impl Model {
             let detail = state.chat()?;
             let can_edit = state.can_send && !state.unresolved && self.history.is_none();
             let can_send = can_edit && state.question().is_none() && !self.compacting();
+            let root = &detail.session.project_root;
+            let project = state
+                .navigation
+                .recent_projects
+                .iter()
+                .chain(state.navigation.default_project.iter())
+                .find(|p| !p.truncated && p.root == *root);
             Some(Chat {
                 id: detail.session.id.clone(),
+                project: project_name(project.and_then(|p| p.display_name.as_deref()), root),
                 rows_epoch: detail.rows_epoch,
                 title: detail.session.title.clone(),
                 model: detail.session.model.clone(),

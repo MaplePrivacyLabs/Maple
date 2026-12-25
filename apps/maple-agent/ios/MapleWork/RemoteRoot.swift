@@ -7,6 +7,7 @@ struct RemoteRoot: View {
   @State private var forget: Peer?
   @Environment(\.locale) private var locale
   @State private var settings = false
+  @State private var names: [String: String] = [:]
   @State private var nickname: NameChange?
 
   private enum Page: Hashable {
@@ -51,10 +52,21 @@ struct RemoteRoot: View {
     // Refresh the cached navigation title without replacing the settings sheet
     // or the controller. Its destination path comes from WorkState.
     .id(locale.identifier)
-    .overlay(alignment: .top) { ActivityBanner(state: state) }
+    .environment(\.workNames, names)
+    // UniFFI creates a new Swift wrapper for the same account on each
+    // frame. Load once on entering work, independent of frame identities.
+    .task(id: state.selected != nil) {
+      if state.selected != nil, names.isEmpty, let service = state.account?.services,
+        let catalog = await service.workCatalog(),
+        !Task.isCancelled
+      {
+        names = catalog.names
+      }
+    }
+    .overlay(alignment: state.chat == nil ? .bottom : .top) { ActivityBanner(state: state) }
     .sheet(item: $pairing) { host in
       PairComputer(peer: host, state: state)
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .privateWhenInactive()
     }
@@ -91,107 +103,137 @@ struct RemoteRoot: View {
   }
 
   private var computerList: some View {
-    List {
-      Section {
-        VStack(alignment: .leading, spacing: 12) {
-          Image(systemName: "laptopcomputer.and.iphone")
-            .font(.system(size: 36, weight: .regular)).foregroundStyle(.workTint)
-            .accessibilityHidden(true)
-          Text("Connect a computer").font(.title3.weight(.semibold))
-          Text(
-            "Sign in to Maple Work with the same account on your Mac. In Settings, open Remote computers and turn on remote access."
-          )
-          .font(.subheadline).foregroundStyle(.secondary)
-        }
-        .padding(.vertical, 10)
+    let paired = state.computers.contains(where: { $0.pairing == .paired })
+    return List {
+      if !paired {
+        ComputerGuide()
+          .listRowBackground(Color.clear)
+          .listRowInsets(EdgeInsets(top: 16, leading: 0, bottom: 0, trailing: 0))
+      } else {
+        Text("Computers")
+          .font(.display()).foregroundStyle(Color.displayInk)
+          .accessibilityAddTraits(.isHeader)
+          .listRowBackground(Color.clear)
+          .listRowInsets(EdgeInsets(top: 12, leading: 2, bottom: 0, trailing: 0))
+        if !state.connected.isEmpty || state.matches != nil { ComputerSearch(state: state) }
       }
-      if !state.connected.isEmpty || state.matches != nil { ComputerSearch(state: state) }
-      if let issue = state.issue {
-        Section {
-          Label {
-            Text(issue.label)
-          } icon: {
-            Image(systemName: "exclamationmark.circle")
-          }
-          .accessibilityIdentifier("work-issue")
-        }
+      if state.issue != nil {
+        Section { StatusMessage(state: state) }.listRowBackground(Color.surface)
       }
       Section {
         if state.busy && state.computers.isEmpty {
-          ProgressView("Looking for computers…")
+          ProgressView("Looking for computers…").padding(.vertical, 8)
         } else if state.computers.isEmpty && state.issue == nil {
-          Text("No computers found").foregroundStyle(.secondary)
+          Text("No computers found").foregroundStyle(Color.quietInk)
         }
         ForEach(state.computers) { peer in
-          HStack(spacing: 12) {
-            Image(systemName: "desktopcomputer").foregroundStyle(.secondary)
-              .font(.title2).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-              if peer.name.isEmpty { Text("Saved computer") } else { Text(verbatim: peer.name) }
-              Text(verbatim: peer.suffix).font(.caption.monospaced()).foregroundStyle(.secondary)
-              if state.connected.contains(peer.endpoint) {
-                let unread = state.activity.filter { $0.endpoint == peer.endpoint && $0.unread }
-                  .count
-                HStack(spacing: 5) {
-                  Circle().fill(.green).frame(width: 7, height: 7)
-                  Text("Connected")
-                  if unread > 0 { Text("· \(unread) unread").foregroundStyle(.workTint) }
-                }.font(.caption).foregroundStyle(.secondary)
-              }
-            }
-            Spacer(minLength: 0)
-            if peer.listed {
-              Button(peer.action) {
-                if peer.pairing == .new {
-                  pairing = peer
-                } else {
-                  store.send(.connect(endpoint: peer.endpoint), from: state)
-                }
-              }.buttonStyle(.bordered).accessibilityIdentifier("open-computer")
-                .accessibilityHint(Text(verbatim: peer.name + " · " + peer.suffix))
-            } else {
-              Text("Offline").font(.caption).foregroundStyle(.secondary)
-            }
-            if peer.pairing != .new {
-              Menu {
-                if peer.pairing == .paired {
-                  Button("Nickname", systemImage: "character.cursor.ibeam") {
-                    nickname = .computer(peer)
-                  }
-                }
-                Button("Forget computer", role: .destructive) { forget = peer }
-              } label: {
-                Image(systemName: "ellipsis.circle")
-              }
-              .accessibilityLabel("Manage computer")
-              .accessibilityHint(Text(verbatim: peer.name + " · " + peer.suffix))
-            }
-          }.padding(.vertical, 5)
+          computer(peer)
         }
+      }.listRowBackground(Color.surface)
+      Section {
         Button {
           store.send(.discover, from: state)
         } label: {
           Label("Find computers", systemImage: "arrow.clockwise")
-        }.accessibilityIdentifier("discover")
-      }
+            .font(.chrome(16, emphasis: true)).frame(maxWidth: .infinity, minHeight: 44)
+        }.accessibilityIdentifier("discover").buttonStyle(PressSurface())
+          .foregroundStyle(Color.ink)
+        if paired {
+          DisclosureGroup("Connect a computer") {
+            ComputerGuide.instructions.padding(.vertical, 8)
+          }.font(.chrome(15)).tint(Color.quietInk)
+        }
+      }.listRowBackground(Color.clear)
     }
+    .workList().listSectionSpacing(16)
+    .scrollDismissesKeyboard(.interactively)
     .disabled(state.busy)
     .navigationTitle("Computers")
+    .navigationBarTitleDisplayMode(.inline)
     .toolbar {
+      ToolbarItem(placement: .principal) { Wordmark() }
       ToolbarItem(placement: .topBarLeading) {
         Button("Settings", systemImage: "gearshape") { settings = true }
+          .foregroundStyle(Color.ink)
+          .tint(Color.ink)
           .accessibilityIdentifier("settings").disabled(state.account?.services == nil)
       }
       ToolbarItem(placement: .topBarTrailing) {
-        if state.computers.contains(where: { $0.pairing == .paired }) {
-          ActivityButton(state: state)
-        } else {
-          Image("MapleMark").resizable().scaledToFit().frame(width: 26, height: 26)
-            .foregroundStyle(.workTint).accessibilityLabel("Maple Work")
-        }
+        if paired { ActivityButton(state: state) }
       }
     }
   }
+
+  private func computer(_ peer: Peer) -> some View {
+    let connected = state.connected.contains(peer.endpoint)
+    let unread = state.activity.filter { $0.endpoint == peer.endpoint && $0.unread }.count
+    return HStack(spacing: 4) {
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 9) {
+          Image(systemName: "desktopcomputer").font(.title3).foregroundStyle(Color.displayInk)
+            .accessibilityHidden(true)
+          peerName(peer, connected: connected, unread: unread)
+          open(peer).fixedSize()
+        }
+        VStack(alignment: .leading, spacing: 5) {
+          peerName(peer, connected: connected, unread: unread)
+          open(peer)
+        }
+      }
+      if peer.pairing != .new {
+        Menu {
+          if peer.pairing == .paired {
+            Button("Nickname", systemImage: "character.cursor.ibeam") {
+              nickname = .computer(peer)
+            }
+          }
+          Button("Forget computer", role: .destructive) { forget = peer }
+        } label: {
+          Image(systemName: "ellipsis").frame(minWidth: 44, minHeight: 44)
+            .foregroundStyle(Color.quietInk).contentShape(Rectangle())
+        }
+        .accessibilityLabel("Manage computer")
+        .accessibilityHint(Text(verbatim: peer.name + " · " + peer.suffix))
+      }
+    }
+    .padding(.vertical, 6)
+  }
+
+  private func peerName(_ peer: Peer, connected: Bool, unread: Int) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+      Group {
+        if peer.name.isEmpty { Text("Saved computer") } else { Text(verbatim: peer.name) }
+      }.font(.chrome(16, emphasis: true)).foregroundStyle(Color.ink)
+      Text(verbatim: peer.suffix).font(.caption.monospaced()).foregroundStyle(Color.quietInk)
+      if connected {
+        HStack(spacing: 5) {
+          Circle().fill(Color.finishedDot).frame(width: 7, height: 7)
+          Text("Connected")
+          if unread > 0 { Text("· \(unread) unread").foregroundStyle(.workTint) }
+        }.font(.caption).foregroundStyle(Color.quietInk)
+      }
+    }.frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  @ViewBuilder private func open(_ peer: Peer) -> some View {
+    if peer.listed {
+      Button(peer.action) {
+        if peer.pairing == .new {
+          pairing = peer
+        } else {
+          store.send(.connect(endpoint: peer.endpoint), from: state)
+        }
+      }
+      .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+      .tint(Color.heading).foregroundStyle(Color.paper)
+      .font(.chrome(15, emphasis: true)).frame(minHeight: 44)
+      .accessibilityIdentifier("open-computer")
+      .accessibilityHint(Text(verbatim: peer.name + " · " + peer.suffix))
+    } else {
+      Text("Offline").font(.caption).foregroundStyle(Color.quietInk)
+    }
+  }
+
 }
 
 struct CurrentWork<Content: View>: View {
@@ -228,7 +270,7 @@ private struct PairComputer: View {
       ScrollView {
         VStack(alignment: .leading, spacing: 18) {
           Text(verbatim: peer.name + " · " + peer.suffix)
-            .font(.headline)
+            .font(.chrome(18, emphasis: true))
           Text(
             "On this computer, open Remote computers and choose Show pairing code. Each code works once."
           )
@@ -238,12 +280,13 @@ private struct PairComputer: View {
             .textInputAutocapitalization(.characters).autocorrectionDisabled()
             .accessibilityIdentifier("pairing-code")
             .focused($focus).submitLabel(.go).onSubmit(pair)
-            .inputSurface()
+            .inputSurface(focused: focus)
           Button("Pair", action: pair).buttonStyle(PrimaryAction())
             .accessibilityIdentifier("pair")
             .disabled(code.isEmpty || state.busy)
         }.padding(22)
       }
+      .background(Color.paper)
       .navigationTitle("Pair this iPhone").navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }

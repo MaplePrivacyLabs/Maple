@@ -27,7 +27,7 @@ final class WorkVoice {
   }
   private(set) var phase = Phase.idle
   private(set) var seconds = 0
-  private(set) var availability: VoiceAvailability?
+  private(set) var availability: WorkCatalog?
   var problem: LocalizedStringKey?
   @ObservationIgnored private var operation: Task<Void, Never>?
   @ObservationIgnored private var owner: AccountServices?
@@ -48,7 +48,7 @@ final class WorkVoice {
     disconnect()
     owner = client
     guard let client else { return }
-    let capabilities = await client.voiceAvailability()
+    let capabilities = await client.workCatalog()
     guard !Task.isCancelled, owner === client else { return }
     availability = capabilities
   }

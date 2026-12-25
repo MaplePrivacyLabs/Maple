@@ -66,6 +66,7 @@ struct NameForm: View {
           }
         }
       }
+      .workList()
       .navigationTitle(target.title).navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
@@ -157,7 +158,7 @@ struct OrderForm: View {
         } footer: {
           Text("This order applies only on this iPhone.")
         }
-      }.environment(\.editMode, .constant(.active))
+      }.workList().environment(\.editMode, .constant(.active))
         .navigationTitle(order.title)
         .toolbar {
           ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }

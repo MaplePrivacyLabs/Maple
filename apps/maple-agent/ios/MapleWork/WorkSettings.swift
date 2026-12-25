@@ -130,7 +130,7 @@ private struct SpeechSettings: View {
   @AppStorage(VoicePreferences.voiceKey) private var voice = VoicePreferences.options.defaultVoice
   @AppStorage(VoicePreferences.speedKey) private var speed = Double(
     VoicePreferences.options.defaultSpeed)
-  @State private var availability: VoiceAvailability?
+  @State private var availability: WorkCatalog?
   @State private var loading = true
   var body: some View {
     Form {
@@ -179,7 +179,7 @@ private struct SpeechSettings: View {
 
   private func load() async {
     loading = true
-    availability = await service.voiceAvailability()
+    availability = await service.workCatalog()
     loading = false
   }
 }

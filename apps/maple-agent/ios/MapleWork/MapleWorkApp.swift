@@ -113,6 +113,7 @@ struct MapleWorkApp: App {
       .preferredColorScheme(appearance.scheme)
       .environment(\.locale, language.locale)
       .tint(.workTint)
+      .background(Color.paper.ignoresSafeArea())
       .privateWhenInactive()
       #if WORK_TRANSCRIPT_BENCHMARK && targetEnvironment(simulator)
         .task { await TranscriptBenchmark().run(store) }
@@ -131,11 +132,11 @@ struct LaunchView: View {
   var body: some View {
     VStack(spacing: 18) {
       Image("MapleMark").resizable().scaledToFit().frame(width: 54, height: 54)
-        .foregroundStyle(.maple).accessibilityHidden(true)
+        .foregroundStyle(Color.displayInk).accessibilityHidden(true)
       ProgressView("Opening Maple Work")
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background(Color(uiColor: .systemBackground))
+    .background(Color.paper)
   }
 }
 
@@ -146,8 +147,9 @@ private struct PrivacyCover: ViewModifier {
     content.accessibilityHidden(phase != .active)
       .overlay {
         if phase != .active {
-          Color(uiColor: .systemBackground).ignoresSafeArea().overlay {
-            Image("MapleMark").resizable().scaledToFit().frame(width: 50).foregroundStyle(.maple)
+          Color.paper.ignoresSafeArea().overlay {
+            Image("MapleMark").resizable().scaledToFit().frame(width: 50).foregroundStyle(
+              Color.displayInk)
           }
         }
       }
@@ -156,27 +158,4 @@ private struct PrivacyCover: ViewModifier {
 
 extension View {
   func privateWhenInactive() -> some View { modifier(PrivacyCover()) }
-}
-
-extension ShapeStyle where Self == Color {
-  static var maple: Color { Color(red: 1, green: 0.59, blue: 0.44) }
-  static var workTint: Color {
-    Color(
-      uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-          ? UIColor(red: 1, green: 0.64, blue: 0.49, alpha: 1)
-          : UIColor(red: 0.68, green: 0.25, blue: 0.09, alpha: 1)
-      })
-  }
-}
-
-struct PrimaryAction: ButtonStyle {
-  @Environment(\.isEnabled) private var enabled
-  func makeBody(configuration: Configuration) -> some View {
-    configuration.label
-      .font(.headline).foregroundStyle(.black.opacity(0.88))
-      .frame(maxWidth: .infinity, minHeight: 50)
-      .background(.maple, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-      .opacity(!enabled ? 0.5 : configuration.isPressed ? 0.75 : 1)
-  }
 }

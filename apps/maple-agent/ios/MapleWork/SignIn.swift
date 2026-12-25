@@ -12,20 +12,21 @@ struct SignIn: View {
     GeometryReader { scene in
       ScrollView {
         VStack(alignment: .leading, spacing: 24) {
-          VStack(alignment: .leading, spacing: 14) {
+          VStack(alignment: .leading, spacing: 26) {
             HStack {
-              Image("MapleWordmark").resizable().scaledToFit().frame(width: 158)
-                .accessibilityLabel("Maple")
+              Wordmark(width: 138)
               Spacer()
               Menu {
                 WorkLanguagePicker().pickerStyle(.inline)
               } label: {
                 Label("Language", systemImage: "globe").labelStyle(.iconOnly)
-                  .frame(minWidth: 44, minHeight: 44)
+                  .frame(minWidth: 44, minHeight: 44).foregroundStyle(Color.quietInk)
+                  .background(Color.sidebar, in: Circle())
               }.accessibilityIdentifier("sign-in-language")
             }
             Text(state.stage == .blocked ? "Restore your account" : "Sign in to Maple Work")
-              .font(.title2.weight(.semibold))
+              .font(.chrome(25, emphasis: true)).foregroundStyle(Color.heading)
+              .accessibilityAddTraits(.isHeader)
           }
 
           if state.stage == .blocked {
@@ -38,22 +39,22 @@ struct SignIn: View {
           } else {
             VStack(alignment: .leading, spacing: 16) {
               VStack(alignment: .leading, spacing: 7) {
-                Text("Email").font(.subheadline.weight(.medium))
+                Text("Email").font(.chrome(15, emphasis: true)).foregroundStyle(Color.ink)
                 TextField("you@example.com", text: $email)
                   .textContentType(.username).keyboardType(.emailAddress)
                   .textInputAutocapitalization(.never).autocorrectionDisabled()
                   .focused($field, equals: .email).submitLabel(.next)
                   .onSubmit { field = .password }
                   .accessibilityLabel("Email").accessibilityIdentifier("email")
-                  .inputSurface()
+                  .inputSurface(focused: field == .email)
               }
               VStack(alignment: .leading, spacing: 7) {
-                Text("Password").font(.subheadline.weight(.medium))
+                Text("Password").font(.chrome(15, emphasis: true)).foregroundStyle(Color.ink)
                 SecureField("Password", text: $password)
                   .textContentType(.password).focused($field, equals: .password)
                   .submitLabel(.go).onSubmit(signIn)
                   .accessibilityIdentifier("password")
-                  .inputSurface()
+                  .inputSurface(focused: field == .password)
               }
               StatusMessage(state: state)
             }
@@ -66,7 +67,7 @@ struct SignIn: View {
             state.devRelay ? "Dev relay · Test account only" : "Local server · Test account only",
             systemImage: state.devRelay ? "network" : "desktopcomputer"
           )
-          .font(.footnote).foregroundStyle(.secondary)
+          .font(.footnote).foregroundStyle(Color.quietInk)
           .frame(maxWidth: .infinity)
         }
         .frame(maxWidth: 380)
@@ -76,6 +77,7 @@ struct SignIn: View {
       }
       .scrollDismissesKeyboard(.interactively)
       .scrollBounceBehavior(.basedOnSize)
+      .background(Color.paper.ignoresSafeArea())
     }
   }
 
@@ -89,9 +91,22 @@ struct SignIn: View {
 }
 
 extension View {
-  func inputSurface() -> some View {
-    self.padding(.horizontal, 15).frame(minHeight: 50)
-      .background(
-        Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+  func inputSurface(focused: Bool = false) -> some View {
+    modifier(WorkInputSurface(focused: focused))
+  }
+}
+
+private struct WorkInputSurface: ViewModifier {
+  let focused: Bool
+  @Environment(\.accessibilityReduceMotion) private var still
+
+  func body(content: Content) -> some View {
+    content.padding(.horizontal, 16).padding(.vertical, 10).frame(minHeight: 52)
+      .background(focused ? Color.inputWell : Color.sidebar, in: RoundedRectangle(cornerRadius: 16))
+      .overlay {
+        RoundedRectangle(cornerRadius: 16)
+          .strokeBorder(focused ? Color.workFocus : Color.workBorder, lineWidth: 1)
+          .animation(still ? nil : .easeOut(duration: 0.14), value: focused).allowsHitTesting(false)
+      }
   }
 }

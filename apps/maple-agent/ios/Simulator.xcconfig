@@ -5,6 +5,7 @@ WORK_RUST = $(SRCROOT)/../target/ios
 
 PRODUCT_BUNDLE_IDENTIFIER = cloud.opensecret.maple.agent.native-$(WORK_LANE)-simulator
 PRODUCT_NAME = MapleWork
+INFOPLIST_FILE = Info.plist
 INFOPLIST_KEY_CFBundleDisplayName = $(WORK_DISPLAY_NAME)
 INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES
 INFOPLIST_KEY_NSMicrophoneUsageDescription = Record your dictation and send it to Maple for transcription into a draft.

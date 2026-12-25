@@ -11,6 +11,21 @@
         A20000000000000000000003 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MapleWork.app; sourceTree = BUILT_PRODUCTS_DIR; };
         A20000000000000000000004 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MapleWorkUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
         A20000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Simulator.xcconfig; sourceTree = "<group>"; };
+        A10000000000000000000006 /* Array-Regular.otf */ = {isa = PBXBuildFile; fileRef = A20000000000000000000006; };
+        A20000000000000000000006 = {isa = PBXFileReference; lastKnownFileType = file; path = "Array-Regular.otf"; sourceTree = "<group>"; };
+        A10000000000000000000007 /* Manrope-Medium.ttf */ = {isa = PBXBuildFile; fileRef = A20000000000000000000007; };
+        A20000000000000000000007 = {isa = PBXFileReference; lastKnownFileType = file; path = "Manrope-Medium.ttf"; sourceTree = "<group>"; };
+        A10000000000000000000008 /* Manrope-SemiBold.ttf */ = {isa = PBXBuildFile; fileRef = A20000000000000000000008; };
+        A20000000000000000000008 = {isa = PBXFileReference; lastKnownFileType = file; path = "Manrope-SemiBold.ttf"; sourceTree = "<group>"; };
+        A10000000000000000000009 /* GeistMono-Regular.ttf */ = {isa = PBXBuildFile; fileRef = A20000000000000000000009; };
+        A20000000000000000000009 = {isa = PBXFileReference; lastKnownFileType = file; path = "GeistMono-Regular.ttf"; sourceTree = "<group>"; };
+        A30000000000000000000005 = {
+            isa = PBXGroup;
+            children = (A20000000000000000000006, A20000000000000000000007, A20000000000000000000008, A20000000000000000000009);
+            name = "Maple fonts";
+            path = ../app/assets/fonts;
+            sourceTree = SOURCE_ROOT;
+        };
         A30000000000000000000001 = {
             isa = PBXGroup;
             children = (
@@ -18,6 +33,7 @@
                 A30000000000000000000004 /* UI tests */,
                 A20000000000000000000001 /* generated bindings */,
                 A20000000000000000000002 /* Work icon */,
+                A30000000000000000000005 /* Maple fonts */,
                 A20000000000000000000005 /* build settings */,
                 A30000000000000000000002 /* products */,
             );
@@ -28,7 +44,7 @@
         A30000000000000000000004 = {isa = PBXFileSystemSynchronizedRootGroup; path = MapleWorkUITests; sourceTree = "<group>"; };
         A40000000000000000000001 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000001); runOnlyForDeploymentPostprocessing = 0; };
         A40000000000000000000002 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
-        A40000000000000000000003 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000002); runOnlyForDeploymentPostprocessing = 0; };
+        A40000000000000000000003 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000002, A10000000000000000000006, A10000000000000000000007, A10000000000000000000008, A10000000000000000000009); runOnlyForDeploymentPostprocessing = 0; };
         A50000000000000000000001 /* MapleWork */ = {
             isa = PBXNativeTarget;
             buildConfigurationList = A70000000000000000000002;

@@ -82,13 +82,16 @@
 "Choose Files" = "파일 선택";
 "Choose Finish pairing to confirm the connection." = "페어링 완료를 선택하여 연결을 확인하세요.";
 "Choose model for new task" = "새 작업 모델 선택";
+"Choose starting model" = "시작 모델 선택";
 "Choose up to 10 files. Each image can be up to 10 MiB and other files up to 30 MiB. Try again when the task is ready." = "파일을 10개까지 선택하세요. 이미지당 최대 10MiB, 기타 파일당 최대 30MiB까지 첨부할 수 있어요. 작업이 준비되면 다시 시도하세요.";
 "Clear" = "지우기";
 "Clear result" = "결과 지우기";
 "Clear search" = "검색 지우기";
 "Clear the unconfirmed result?" = "확인되지 않은 결과를 지울까요?";
 "Close" = "닫기";
+"Close search" = "검색 닫기";
 "Code" = "코드";
+"Collapsed" = "접힘";
 "Commands" = "명령";
 "Compact context" = "컨텍스트 압축";
 "Compacting…" = "압축하는 중…";
@@ -173,6 +176,7 @@
 "English" = "English";
 "Enter your email and password." = "이메일과 비밀번호를 입력하세요.";
 "Español" = "Español";
+"Expanded" = "펼쳐짐";
 "Expired" = "만료됨";
 "Expires" = "만료일";
 "Extra credits" = "추가 크레딧";

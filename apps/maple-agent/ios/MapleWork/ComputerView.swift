@@ -33,32 +33,18 @@ struct ComputerView: View {
       }
     }
     .navigationTitle("Tasks")
+    .navigationBarTitleDisplayMode(.inline)
+    .tint(Color.ink)
     .toolbar {
+      ToolbarItem(placement: .principal) { Wordmark(width: 80) }
       ToolbarItem(placement: .topBarTrailing) { ActivityButton(state: state) }
-      if state.stage == .projects {
-        ToolbarItem(placement: .topBarTrailing) {
-          Menu {
-            Button("Browse folders", systemImage: "folder") {
-              store.send(.folder(action: .home), from: state)
-            }
-            Button("New project", systemImage: "plus") {
-              store.send(.folder(action: .newProject), from: state)
-            }
-          } label: {
-            Image(systemName: "folder.badge.plus")
-          }
-          .accessibilityLabel("Add project").accessibilityIdentifier("add-project")
-          .disabled(state.busy)
-        }
-        ToolbarItem(placement: .topBarTrailing) {
-          Button("Refresh", systemImage: "arrow.clockwise") { store.send(.refresh, from: state) }
-            .disabled(state.busy)
-        }
-      }
       if peer.pairing != .new {
         ToolbarItem(placement: .topBarTrailing) {
           Menu {
             if state.stage == .projects {
+              Button("Refresh", systemImage: "arrow.clockwise") {
+                store.send(.refresh, from: state)
+              }
               Button("Tools and integrations", systemImage: "switch.2") {
                 store.send(.features(action: .read), from: state)
               }
@@ -71,6 +57,7 @@ struct ComputerView: View {
           } label: {
             Image(systemName: "ellipsis")
           }
+          .tint(Color.ink)
           .accessibilityLabel("Computer options").accessibilityIdentifier("computer-options")
           .disabled(state.busy)
         }
@@ -85,49 +72,68 @@ struct TaskLine: View {
   let task: TaskSummary
   let marker: ActivityKind?
   var showProject = false
+  @Environment(\.accessibilityReduceMotion) private var still
+  @Environment(\.dynamicTypeSize) private var textSize
+
   var body: some View {
-    HStack(spacing: 10) {
-      VStack(alignment: .leading, spacing: 6) {
+    HStack(spacing: 9) {
+      VStack(spacing: 4) {
+        status
+        if task.pinned {
+          Image(systemName: "pin.fill").font(.caption2).accessibilityLabel("Pinned")
+        }
+      }.frame(width: 18).foregroundStyle(Color.quietInk)
+      VStack(alignment: .leading, spacing: 4) {
         if showProject {
-          Text(verbatim: task.project).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+          Text(verbatim: task.project).font(.caption).foregroundStyle(Color.quietInk).lineLimit(1)
         }
-        HStack(spacing: 6) {
-          if task.pinned {
-            Image(systemName: "pin.fill").foregroundStyle(.workTint).accessibilityLabel("Pinned")
+        HStack(spacing: 5) {
+          Group {
+            if task.title.isEmpty { Text("New task") } else { Text(verbatim: task.title) }
           }
-          if task.title.isEmpty {
-            Text("New task")
-          } else {
-            Text(verbatim: task.title).lineLimit(2)
-          }
+          .font(.chrome(16, emphasis: task.waiting || marker != nil))
+          .lineLimit(textSize.isAccessibilitySize ? nil : 2)
+          .foregroundStyle(task.settled || task.archived ? Color.quietInk : Color.ink)
+          .multilineTextAlignment(.leading)
           if task.draft {
-            Image(systemName: "pencil").foregroundStyle(.secondary).accessibilityLabel("Draft")
+            Image(systemName: "pencil").font(.subheadline).foregroundStyle(Color.quietInk)
+              .accessibilityLabel("Draft")
           }
         }
-        HStack {
-          if task.archived {
-            Label("Archived", systemImage: "archivebox")
-          } else if task.waiting {
-            Label("Needs review", systemImage: "hand.raised.fill").foregroundStyle(.workTint)
-          } else if task.working {
-            Label("Working", systemImage: "waveform").foregroundStyle(.green)
-          } else if marker == .completed {
-            Label("Finished", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-          } else if marker == .failed {
-            Label("Failed", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
-          } else if task.settled {
-            Label("Settled", systemImage: "checkmark.circle")
-          } else if let model = task.model {
-            Text(verbatim: model).lineLimit(1).truncationMode(.middle)
-          }
-          Spacer(minLength: 4)
-          Text(Date(timeIntervalSince1970: Double(task.updatedMs) / 1000), style: .relative)
-            .lineLimit(1)
-        }.font(.caption).foregroundStyle(.secondary)
+        if task.waiting { Text("Needs review").foregroundStyle(.workTint).font(.caption) }
+        if textSize.isAccessibilitySize { age }
       }
-      Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
+      Spacer(minLength: 4)
+      if !textSize.isAccessibilitySize { age }
     }
-    .padding(.vertical, 6).contentShape(Rectangle())
-    .accessibilityElement(children: .combine)
+    .padding(.vertical, 7).frame(minHeight: 46)
+    .contentShape(Rectangle()).accessibilityElement(children: .combine)
+  }
+
+  private var age: some View {
+    let updated = Date(timeIntervalSince1970: Double(task.updatedMs) / 1000)
+    return Text(updated, format: .relative(presentation: .named, unitsStyle: .narrow))
+      .font(.caption).foregroundStyle(Color.quietInk).lineLimit(1)
+      .accessibilityLabel(Text(updated, style: .relative))
+  }
+
+  @ViewBuilder private var status: some View {
+    if task.archived {
+      Image(systemName: "archivebox").accessibilityLabel("Archived")
+    } else if task.waiting {
+      Image(systemName: "hand.raised.fill").foregroundStyle(.workTint).accessibilityHidden(true)
+    } else if task.working {
+      Image(systemName: "circle.fill").font(.system(size: 9)).foregroundStyle(Color.runningDot)
+        .symbolEffect(.pulse, options: .repeating, isActive: !still)
+        .accessibilityLabel("Working")
+    } else if marker == .completed {
+      Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.finishedDot)
+        .accessibilityLabel("Finished")
+    } else if marker == .failed {
+      Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red).accessibilityLabel(
+        "Failed")
+    } else if task.settled {
+      Image(systemName: "checkmark.circle").accessibilityLabel("Settled")
+    }
   }
 }
