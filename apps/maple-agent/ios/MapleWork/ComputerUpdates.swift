@@ -120,7 +120,7 @@ struct ComputerUpdates: View {
       try? await Task.sleep(for: .seconds(5))
       guard !Task.isCancelled, let current = store.state, !current.busy,
         current.selected?.endpoint == state.selected?.endpoint,
-        case .maintenance(let latest) = current.panel, latest.watch
+        case .maintenance(let latest) = current.panel, latest.details().watch
       else { return }
       store.send(.maintenance(action: .status), from: current)
     }

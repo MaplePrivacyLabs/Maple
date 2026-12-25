@@ -408,7 +408,7 @@ pub enum Panel {
         info: crate::remote::features::ComputerFeatures,
     },
     Maintenance {
-        info: crate::remote::maintenance::UpdateInfo,
+        snapshot: std::sync::Arc<crate::remote::maintenance::UpdateSnapshot>,
     },
     Agents,
     FullOutput {

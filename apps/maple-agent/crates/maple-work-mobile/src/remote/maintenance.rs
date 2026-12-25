@@ -8,6 +8,7 @@ use maple_work_remote::{
         BlockedReason, InstallAccepted, InstallRequest, OperationState, PeerInfo, UpdateState,
     },
 };
+use std::sync::Arc;
 use uuid::Uuid;
 
 #[derive(uniffi::Enum)]
@@ -129,8 +130,23 @@ pub struct UpdateInfo {
     pub acknowledge: Option<String>,
 }
 
+/// Share the immutable display record across frames. Keeping the full set of
+/// version strings inline in Panel makes optimized arm64 Swift emit an invalid
+/// retain when copying the enum. Installation authority stays on Screen.
+#[derive(Clone, uniffi::Object)]
+pub struct UpdateSnapshot {
+    info: UpdateInfo,
+}
+
+#[uniffi::export]
+impl UpdateSnapshot {
+    pub fn details(&self) -> UpdateInfo {
+        self.info.clone()
+    }
+}
+
 pub struct Screen {
-    pub info: UpdateInfo,
+    pub snapshot: Arc<UpdateSnapshot>,
     candidate: Option<InstallRequest>,
     missing: Option<InstallRequest>,
 }
@@ -181,7 +197,7 @@ impl Screen {
             acknowledge: missing.is_some().then(nonce),
         };
         Self {
-            info,
+            snapshot: Arc::new(UpdateSnapshot { info }),
             candidate,
             missing,
         }
@@ -190,27 +206,29 @@ impl Screen {
     /// Consume the old screen before any await. Even a failed feed refresh
     /// leaves no path from a cached offer to an installation request.
     pub fn take(&mut self, action: UpdateAction) -> Result<Command, Issue> {
+        let info = &self.snapshot.info;
         let command = match action {
             UpdateAction::Status => Command::Status,
-            UpdateAction::Check if self.info.can_check => Command::Check,
+            UpdateAction::Check if info.can_check => Command::Check,
             UpdateAction::Install {
                 token,
                 confirmed: true,
-            } if self.info.confirmation.as_ref() == Some(&token) => {
+            } if info.confirmation.as_ref() == Some(&token) => {
                 Command::Install(self.candidate.take().ok_or(Problem::Changed)?)
             }
             UpdateAction::Acknowledge {
                 token,
                 checked_computer: true,
-            } if self.info.acknowledge.as_ref() == Some(&token) => {
+            } if info.acknowledge.as_ref() == Some(&token) => {
                 Command::Acknowledge(self.missing.take().ok_or(Problem::Changed)?)
             }
             _ => return Err(Problem::Changed.into()),
         };
-        self.info.confirmation = None;
-        self.info.acknowledge = None;
-        self.info.stale = true;
-        self.info.watch = false;
+        let info = &mut Arc::make_mut(&mut self.snapshot).info;
+        info.confirmation = None;
+        info.acknowledge = None;
+        info.stale = true;
+        info.watch = false;
         Ok(command)
     }
 }
@@ -342,7 +360,8 @@ mod tests {
     fn a_confirmation_does_not_survive_a_refresh_or_new_screen() {
         let host = offered();
         let mut screen = Screen::new(&host, None, None);
-        let token = screen.info.confirmation.clone().unwrap();
+        let shown = screen.snapshot.clone();
+        let token = shown.details().confirmation.unwrap();
         let action = || UpdateAction::Install {
             token: token.clone(),
             confirmed: true,
@@ -356,11 +375,17 @@ mod tests {
                 .is_err()
         );
         assert!(screen.take(UpdateAction::Check).is_ok());
-        assert!(screen.info.stale && screen.take(action()).is_err());
+        let stale = screen.snapshot.details();
+        assert!(stale.stale && stale.confirmation.is_none() && !stale.watch);
+        // A retained native view can still show the old offer. Its token
+        // cannot authorize an install after the refresh.
+        assert_eq!(shown.details().confirmation.as_ref(), Some(&token));
+        assert!(!shown.details().stale);
+        assert!(screen.take(action()).is_err());
         let mut fresh = Screen::new(&host, None, None);
         assert!(fresh.take(action()).is_err());
         let exact = || UpdateAction::Install {
-            token: fresh.info.confirmation.clone().unwrap(),
+            token: fresh.snapshot.details().confirmation.unwrap(),
             confirmed: true,
         };
         let (once, twice) = (exact(), exact());
@@ -409,8 +434,9 @@ mod tests {
             InstallOutcome::Refused
         );
         let mut uncertain = Screen::new(&host, Some(InstallOutcome::Unconfirmed), Some(&saved));
-        assert!(uncertain.info.confirmation.is_none());
-        let token = uncertain.info.acknowledge.clone().unwrap();
+        let details = uncertain.snapshot.details();
+        assert!(details.confirmation.is_none());
+        let token = details.acknowledge.unwrap();
         assert!(
             uncertain
                 .take(UpdateAction::Acknowledge {

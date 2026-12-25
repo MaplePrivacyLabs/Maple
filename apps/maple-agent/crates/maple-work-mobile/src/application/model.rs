@@ -188,7 +188,7 @@ impl Model {
             panel: self.panel.as_ref().and_then(|panel| match panel {
                 PanelState::Choosing(_) => None,
                 PanelState::Maintenance(s) => Some(Panel::Maintenance {
-                    info: s.info.clone(),
+                    snapshot: s.snapshot.clone(),
                 }),
                 PanelState::Features(info) => Some(Panel::Features { info: info.clone() }),
                 PanelState::Output(output) => Some(Panel::FullOutput {

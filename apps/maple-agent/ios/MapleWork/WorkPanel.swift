@@ -16,7 +16,8 @@ struct WorkPanel: ViewModifier {
         NavigationStack {
           Group {
             switch current.panel {
-            case .maintenance(let info): ComputerUpdates(state: current, info: info)
+            case .maintenance(let snapshot):
+              ComputerUpdates(state: current, info: snapshot.details())
             case .features(let info): ComputerTools(state: current, info: info)
             case .side(let turns): SideConversation(state: current, turns: turns)
             case .commands(let choices): TaskCommands(state: current, choices: choices)
