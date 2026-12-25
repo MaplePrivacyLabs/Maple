@@ -8,8 +8,10 @@ pub mod controls;
 pub use activity::ActivityKind;
 pub use connections::Directory;
 mod display;
+pub mod features;
 pub mod files;
 mod history;
+pub mod maintenance;
 mod queue;
 pub mod search;
 #[cfg(test)]
@@ -110,6 +112,8 @@ pub enum Action {
 }
 
 pub enum Operation {
+    Features(features::FeatureAction),
+    Maintenance(maintenance::Command),
     Ask {
         task: String,
         request: String,
@@ -236,6 +240,8 @@ pub struct Details {
 }
 
 pub enum Update {
+    Features(features::ComputerFeatures),
+    Maintenance(Box<maintenance::Screen>),
     Matches(search::Results),
     Connected {
         id: LinkId,
@@ -418,7 +424,7 @@ impl Session {
                     .filter(|l| l.id == id)
                     .ok_or(Problem::Changed)?;
                 link.check(&ctrl.saved)?;
-                let update = link.perform(&mut ctrl.saved, op).await?;
+                let update = link.perform(&mut ctrl.saved, storage, self.id, op).await?;
                 link.check(&ctrl.saved)?;
                 Ok(update)
             }

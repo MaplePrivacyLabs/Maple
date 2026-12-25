@@ -194,11 +194,13 @@ impl Client {
             send_id: input.send_id,
             params: input.params,
         };
-        let reply = timeout(
-            Duration::from_secs(30),
-            streams::call::<Frame>(&self.connection, command),
-        )
-        .await;
+        // The execution computer checks its own feed. Match the desktop's
+        // overall budget, including the stream's longer reply deadline.
+        let budget = match command.method {
+            wire::Method::RemoteUpdateRefresh => Duration::from_secs(45),
+            _ => Duration::from_secs(30),
+        };
+        let reply = timeout(budget, streams::call::<Frame>(&self.connection, command)).await;
         match reply {
             Ok(Ok(Frame::Response {
                 result: Ok(value), ..

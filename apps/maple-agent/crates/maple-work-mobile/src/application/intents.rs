@@ -31,174 +31,198 @@ impl Model {
             return result;
         }
         let changed = Issue::Remote(Problem::Changed);
-        let operation =
-            match intent {
-                Intent::SignIn { email, password } if self.stage == Stage::SignedOut => {
-                    return Ok(Some(Request::SignIn(Credentials::new(email, password)?)));
-                }
-                Intent::Restore if self.stage == Stage::Blocked => {
-                    self.stage = Stage::Restoring;
-                    return Ok(Some(Request::Restore));
-                }
-                Intent::SignOut if self.account.is_some() || self.stage == Stage::Blocked => {
-                    self.library.clear_drafts();
-                    self.clear_session(Stage::Restoring, None);
-                    return Ok(Some(Request::SignOut));
-                }
-                Intent::Find { text, more } => return self.find(text, more),
-                Intent::OpenMatch { endpoint, task } => return self.open_found(endpoint, task),
-                Intent::Nickname { endpoint, value } => return self.nickname(endpoint, value),
-                Intent::Organize { action } if self.stage == Stage::Projects => {
-                    return self.organize(action);
-                }
-                Intent::Discover if self.stage == Stage::Computers => {
-                    return Ok(Some(Request::Discover));
-                }
-                Intent::Connect { endpoint } => return self.connect(endpoint, None),
-                Intent::Pair { endpoint, code } => {
-                    return self.connect(endpoint, Some(Zeroizing::new(code)));
-                }
-                Intent::Reconnect
-                    if self.stage == Stage::Disconnected
-                        && self
-                            .selected
-                            .as_ref()
-                            .is_some_and(|p| p.pairing != PairState::New) =>
+        let operation = match intent {
+            Intent::SignIn { email, password } if self.stage == Stage::SignedOut => {
+                return Ok(Some(Request::SignIn(Credentials::new(email, password)?)));
+            }
+            Intent::Restore if self.stage == Stage::Blocked => {
+                self.stage = Stage::Restoring;
+                return Ok(Some(Request::Restore));
+            }
+            Intent::SignOut if self.account.is_some() || self.stage == Stage::Blocked => {
+                self.library.clear_drafts();
+                self.clear_session(Stage::Restoring, None);
+                return Ok(Some(Request::SignOut));
+            }
+            Intent::Find { text, more } => return self.find(text, more),
+            Intent::OpenMatch { endpoint, task } => return self.open_found(endpoint, task),
+            Intent::Nickname { endpoint, value } => return self.nickname(endpoint, value),
+            Intent::Features { action } if self.stage == Stage::Projects => {
+                use crate::remote::features::FeatureAction;
+                if !matches!(action, FeatureAction::Read)
+                    && !matches!(&self.panel,Some(PanelState::Features(choices)) if choices.permits(&action))
                 {
-                    self.attempts = 0;
-                    return Ok(self.join(None));
+                    return Err(changed);
                 }
-                Intent::Forget { endpoint } => {
-                    if !self.selected.as_ref().is_some_and(|host| {
-                        host.endpoint == endpoint && host.pairing != PairState::New
-                    }) && !(self.stage == Stage::Computers
+                Operation::Features(action)
+            }
+            Intent::Maintenance { action } if self.stage == Stage::Projects => {
+                use crate::remote::maintenance::{Command, UpdateAction};
+                if matches!(action, UpdateAction::Install { .. })
+                    && self.snapshot.as_ref().is_none_or(|s| s.unresolved)
+                {
+                    return Err(Problem::PendingSend.into());
+                }
+                let command = match &mut self.panel {
+                    Some(PanelState::Maintenance(s)) => s.take(action)?,
+                    None if matches!(action, UpdateAction::Status) => Command::Status,
+                    _ => return Err(changed),
+                };
+                Operation::Maintenance(command)
+            }
+            Intent::Organize { action } if self.stage == Stage::Projects => {
+                return self.organize(action);
+            }
+            Intent::Discover if self.stage == Stage::Computers => {
+                return Ok(Some(Request::Discover));
+            }
+            Intent::Connect { endpoint } => return self.connect(endpoint, None),
+            Intent::Pair { endpoint, code } => {
+                return self.connect(endpoint, Some(Zeroizing::new(code)));
+            }
+            Intent::Reconnect
+                if self.stage == Stage::Disconnected
+                    && self
+                        .selected
+                        .as_ref()
+                        .is_some_and(|p| p.pairing != PairState::New) =>
+            {
+                self.attempts = 0;
+                return Ok(self.join(None));
+            }
+            Intent::Forget { endpoint } => {
+                if !self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|host| host.endpoint == endpoint && host.pairing != PairState::New)
+                    && !(self.stage == Stage::Computers
                         && self
                             .peers
                             .iter()
                             .any(|h| h.endpoint() == endpoint && h.state != PairState::New))
-                    {
+                {
+                    return Err(changed);
+                }
+                if self.selected.is_none() {
+                    let peer = self
+                        .peers
+                        .iter()
+                        .find(|p| p.endpoint() == endpoint)
+                        .ok_or(changed)?;
+                    self.selected = Some(Peer::new(peer, &self.peers));
+                }
+                self.detach();
+                self.stage = Stage::Connecting;
+                return Ok(Some(Request::Remote(Action::Forget { host: endpoint })));
+            }
+            Intent::Computers if self.selected.is_some() => {
+                let link = self.link;
+                self.detach();
+                self.selected = None;
+                self.reopen = None;
+                self.attempts = 0;
+                self.stage = Stage::Computers;
+                return Ok(Some(link.map_or(Request::Discover, |id| {
+                    Request::Remote(Action::Leave(id))
+                })));
+            }
+            Intent::DismissPanel => {
+                self.panel = None;
+                return Ok(None);
+            }
+            Intent::BackToLive => {
+                self.history = None;
+                self.read_visible();
+                return Ok(None);
+            }
+            Intent::Refresh => Operation::Refresh,
+            Intent::Projects => Operation::Projects,
+            Intent::CheckDelivery if self.snapshot.as_ref().is_some_and(|s| s.unresolved) => {
+                Operation::Resolve
+            }
+            Intent::MoreProjects if self.stage == Stage::Projects => Operation::NextProjects,
+            Intent::MoreTasks { root, active } if self.stage == Stage::Projects => {
+                Operation::MoreTasks(
+                    root,
+                    if active {
+                        Section::Active
+                    } else {
+                        Section::Settled
+                    },
+                )
+            }
+            Intent::OpenActivity { id } => return self.jump(id),
+            Intent::OpenTask { id } => {
+                if self.stage != Stage::Projects
+                    || !self
+                        .snapshot
+                        .as_ref()
+                        .ok_or(changed)?
+                        .visible_tasks()
+                        .any(|task| task.uuid == id)
+                {
+                    return Err(changed);
+                }
+                Operation::Open(id)
+            }
+            Intent::ChooseModel { project } => {
+                let state = self.snapshot.as_ref().ok_or(changed)?;
+                if !state.can_send || state.unresolved || self.history.is_some() {
+                    return Err(changed);
+                }
+                match (&project, &state.page) {
+                    (Some(root), Page::Projects(groups))
+                        if groups
+                            .groups
+                            .iter()
+                            .any(|g| g.project.root == *root && !g.project.truncated) => {}
+                    (None, Page::Chat(_))
+                        if state.run().is_none() && state.question().is_none() => {}
+                    _ => return Err(changed),
+                }
+                self.panel = Some(PanelState::Choosing(project));
+                Operation::Models
+            }
+            Intent::PickModel { model } => {
+                let Some(PanelState::Models(project, choices, _)) = &self.panel else {
+                    return Err(changed);
+                };
+                let state = self.snapshot.as_ref().ok_or(changed)?;
+                if !choices.contains(&model) || !state.can_send || state.unresolved {
+                    return Err(changed);
+                }
+                if let Some(root) = project {
+                    let op = Operation::NewTask {
+                        root: root.clone(),
+                        model,
+                    };
+                    self.panel = None;
+                    op
+                } else {
+                    if state.run().is_some() || state.question().is_some() {
                         return Err(changed);
                     }
-                    if self.selected.is_none() {
-                        let peer = self
-                            .peers
-                            .iter()
-                            .find(|p| p.endpoint() == endpoint)
-                            .ok_or(changed)?;
-                        self.selected = Some(Peer::new(peer, &self.peers));
-                    }
-                    self.detach();
-                    self.stage = Stage::Connecting;
-                    return Ok(Some(Request::Remote(Action::Forget { host: endpoint })));
-                }
-                Intent::Computers if self.selected.is_some() => {
-                    let link = self.link;
-                    self.detach();
-                    self.selected = None;
-                    self.reopen = None;
-                    self.attempts = 0;
-                    self.stage = Stage::Computers;
-                    return Ok(Some(link.map_or(Request::Discover, |id| {
-                        Request::Remote(Action::Leave(id))
-                    })));
-                }
-                Intent::DismissPanel => {
+                    let detail = state.chat().ok_or(changed)?;
+                    self.next_model =
+                        (detail.session.model.as_ref() != Some(&model)).then_some(model);
                     self.panel = None;
                     return Ok(None);
                 }
-                Intent::BackToLive => {
-                    self.history = None;
-                    self.read_visible();
-                    return Ok(None);
-                }
-                Intent::Refresh => Operation::Refresh,
-                Intent::Projects => Operation::Projects,
-                Intent::CheckDelivery if self.snapshot.as_ref().is_some_and(|s| s.unresolved) => {
-                    Operation::Resolve
-                }
-                Intent::MoreProjects if self.stage == Stage::Projects => Operation::NextProjects,
-                Intent::MoreTasks { root, active } if self.stage == Stage::Projects => {
-                    Operation::MoreTasks(
-                        root,
-                        if active {
-                            Section::Active
-                        } else {
-                            Section::Settled
-                        },
-                    )
-                }
-                Intent::OpenActivity { id } => return self.jump(id),
-                Intent::OpenTask { id } => {
-                    if self.stage != Stage::Projects
-                        || !self
-                            .snapshot
-                            .as_ref()
-                            .ok_or(changed)?
-                            .visible_tasks()
-                            .any(|task| task.uuid == id)
-                    {
-                        return Err(changed);
-                    }
-                    Operation::Open(id)
-                }
-                Intent::ChooseModel { project } => {
-                    let state = self.snapshot.as_ref().ok_or(changed)?;
-                    if !state.can_send || state.unresolved || self.history.is_some() {
-                        return Err(changed);
-                    }
-                    match (&project, &state.page) {
-                        (Some(root), Page::Projects(groups))
-                            if groups
-                                .groups
-                                .iter()
-                                .any(|g| g.project.root == *root && !g.project.truncated) => {}
-                        (None, Page::Chat(_))
-                            if state.run().is_none() && state.question().is_none() => {}
-                        _ => return Err(changed),
-                    }
-                    self.panel = Some(PanelState::Choosing(project));
-                    Operation::Models
-                }
-                Intent::PickModel { model } => {
-                    let Some(PanelState::Models(project, choices, _)) = &self.panel else {
-                        return Err(changed);
-                    };
-                    let state = self.snapshot.as_ref().ok_or(changed)?;
-                    if !choices.contains(&model) || !state.can_send || state.unresolved {
-                        return Err(changed);
-                    }
-                    if let Some(root) = project {
-                        let op = Operation::NewTask {
-                            root: root.clone(),
-                            model,
-                        };
-                        self.panel = None;
-                        op
-                    } else {
-                        if state.run().is_some() || state.question().is_some() {
-                            return Err(changed);
-                        }
-                        let detail = state.chat().ok_or(changed)?;
-                        self.next_model =
-                            (detail.session.model.as_ref() != Some(&model)).then_some(model);
-                        self.panel = None;
-                        return Ok(None);
-                    }
-                }
-                Intent::ToolDetail { .. }
-                | Intent::Agents
-                | Intent::StopChild { .. }
-                | Intent::ToggleIntegration { .. }
-                | Intent::Ask { .. }
-                | Intent::ClearAside
-                | Intent::Compact
-                | Intent::Commands
-                | Intent::InsertCommand { .. }
-                | Intent::ProjectTrust
-                | Intent::SetTrust { .. }
-                | Intent::Folder { .. } => return self.tools(intent),
-                other => self.chat_command(other)?,
-            };
+            }
+            Intent::ToolDetail { .. }
+            | Intent::Agents
+            | Intent::StopChild { .. }
+            | Intent::ToggleIntegration { .. }
+            | Intent::Ask { .. }
+            | Intent::ClearAside
+            | Intent::Compact
+            | Intent::Commands
+            | Intent::InsertCommand { .. }
+            | Intent::ProjectTrust
+            | Intent::SetTrust { .. }
+            | Intent::Folder { .. } => return self.tools(intent),
+            other => self.chat_command(other)?,
+        };
         self.on_link(operation).map(Some).ok_or(changed)
     }
 

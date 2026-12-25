@@ -58,11 +58,20 @@ struct ComputerView: View {
       if peer.pairing != .new {
         ToolbarItem(placement: .topBarTrailing) {
           Menu {
+            if state.stage == .projects {
+              Button("Tools and integrations", systemImage: "switch.2") {
+                store.send(.features(action: .read), from: state)
+              }
+              Button("Computer updates", systemImage: "arrow.down.circle") {
+                store.send(.maintenance(action: .status), from: state)
+              }
+              Divider()
+            }
             Button("Forget computer", systemImage: "trash", role: .destructive) { forget = peer }
           } label: {
             Image(systemName: "ellipsis")
           }
-          .accessibilityLabel("Computer options")
+          .accessibilityLabel("Computer options").accessibilityIdentifier("computer-options")
           .disabled(state.busy)
         }
       }

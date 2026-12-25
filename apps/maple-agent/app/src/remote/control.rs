@@ -5,7 +5,7 @@ use super::{
     streams,
     update::{
         BlockedReason, InstallCommand, PeerInfo, ProtocolInfo, RemoteInstallAuthority,
-        RemoteUpdateStatus, RunningApplication,
+        RemoteUpdateStatus, running_application,
     },
     wire,
 };
@@ -339,7 +339,7 @@ fn peer_information(update: Result<RemoteUpdateStatus, String>) -> Result<PeerIn
     // not the independently baked identity. Never expose its private error.
     let info = PeerInfo {
         protocol: ProtocolInfo::current(),
-        running: RunningApplication::current(),
+        running: running_application(),
         update: update.unwrap_or_else(|_| RemoteUpdateStatus {
             blocked: Some(BlockedReason::CoordinatorUnavailable),
             ..Default::default()
@@ -790,7 +790,7 @@ mod tests {
     fn peer_info_journal_failure_keeps_baked_identity_and_blocks_installation() {
         let private_error = "journal-canary-account/private-path";
         let info = peer_information(Err(private_error.into())).unwrap();
-        assert_eq!(info.running, RunningApplication::current());
+        assert_eq!(info.running, running_application());
         assert_eq!(info.protocol, ProtocolInfo::current());
         assert_eq!(
             info.update.state,
@@ -816,7 +816,7 @@ mod tests {
         };
         let info = peer_information(Ok(status.clone())).unwrap();
         assert_eq!(info.update, status);
-        assert_eq!(info.running, RunningApplication::current());
+        assert_eq!(info.running, running_application());
     }
 
     #[tokio::test]

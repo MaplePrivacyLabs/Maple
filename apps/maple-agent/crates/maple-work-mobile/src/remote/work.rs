@@ -362,7 +362,7 @@ impl Link {
     }
 
     // An unavailable optional statistic must not block the conversation.
-    async fn optional<T: serde::de::DeserializeOwned>(
+    pub(super) async fn optional<T: serde::de::DeserializeOwned>(
         &self,
         request: tasks::Request<T>,
     ) -> Result<Option<T>, Issue> {
@@ -407,6 +407,8 @@ impl Link {
     pub(super) async fn perform(
         &mut self,
         store: &mut ControllerStore,
+        storage: &crate::Storage,
+        user: Uuid,
         op: Operation,
     ) -> Result<Update, Issue> {
         if self.hold.is_some()
@@ -423,6 +425,10 @@ impl Link {
             self.release_edit().await?;
         }
         let snapshot = match op {
+            Operation::Features(action) => return self.features(store, action).await,
+            Operation::Maintenance(action) => {
+                return self.update_host(store, storage, user, action).await;
+            }
             Operation::BeginEdit { task, id, revision } => {
                 return self.start_edit(store, &task, &id, revision).await;
             }

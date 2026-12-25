@@ -83,6 +83,22 @@ impl Keychain {
         }
     }
 
+    pub(super) fn updates(profile: Profile, installation: Uuid, user: Uuid, host: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        let host = Sha256::digest(host.as_bytes());
+        Self {
+            service: if profile.is_dev_relay() {
+                "cloud.opensecret.maple.agent.dev-relay-simulator.updates.v1"
+            } else {
+                "cloud.opensecret.maple.agent.local-simulator.updates.v1"
+            },
+            account: format!(
+                "{}/{installation}/{user}/{host:x}",
+                profile.keychain_scope()
+            ),
+        }
+    }
+
     pub(super) fn library(profile: Profile, installation: Uuid, user: Uuid) -> Self {
         Self {
             service: if profile.is_dev_relay() {

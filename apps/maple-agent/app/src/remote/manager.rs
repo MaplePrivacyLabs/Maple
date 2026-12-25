@@ -1428,12 +1428,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_slow_legacy_confirmation_cannot_erase_an_observed_ready_release() {
         use super::super::update::{
-            BlockedReason, PeerInfo, ProtocolInfo, RemoteUpdateStatus, RunningApplication,
-            UpdateState,
+            BlockedReason, PeerInfo, ProtocolInfo, RemoteUpdateStatus, UpdateState,
+            running_application,
         };
         let observed = PeerInfo {
             protocol: ProtocolInfo::current(),
-            running: RunningApplication::current(),
+            running: running_application(),
             update: RemoteUpdateStatus {
                 state: UpdateState::Ready,
                 ..Default::default()

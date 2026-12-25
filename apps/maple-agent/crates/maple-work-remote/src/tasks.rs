@@ -14,6 +14,7 @@ use crate::wire::Method;
 mod actions;
 mod events;
 pub mod files;
+pub mod management;
 mod navigation;
 mod timeline;
 pub mod tools;
@@ -58,47 +59,27 @@ pub fn peer_info() -> Request<PeerInfo> {
 }
 
 /// Keep only the status needed for task operations. Installation and updater
-/// records are outside this controller's scope.
+/// records are decoded separately by the management screen.
 #[derive(Clone, Deserialize)]
 pub struct PeerInfo {
     pub protocol: ProtocolInfo,
     pub running: RunningApplication,
 }
 
-#[derive(Clone, Deserialize)]
-pub struct ProtocolInfo {
-    pub version: String,
-    #[serde(default)]
-    pub capabilities: Vec<String>,
-}
-
-#[derive(Clone, Deserialize)]
-pub struct RunningApplication {
-    pub version: String,
-    pub build: Option<String>,
-    pub source_sha: String,
-    pub platform: String,
-}
+pub use crate::update::{ProtocolInfo, RunningApplication};
 
 impl PeerInfo {
-    /// Match desktop's semantic version and explicit capability checks.
-    /// Failed probes should be retried; they aren't negative capability replies.
+    /// Failed probes should be retried. A failed probe is not a negative
+    /// capability reply.
     pub fn supports_task_settings(&self) -> bool {
-        self.supports("task_settings_v1")
+        self.supports(crate::update::TASK_SETTINGS_CAPABILITY)
+    }
+
+    pub fn supports_tool_switches(&self) -> bool {
+        self.supports(crate::update::TOOL_SWITCHES_CAPABILITY)
     }
 
     fn supports(&self, capability: &str) -> bool {
-        let valid = |s: &str| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control);
-        let protocol = &self.protocol;
-        valid(&protocol.version)
-            && semver::Version::parse(&protocol.version)
-                .is_ok_and(|v| v.major == u64::from(crate::wire::VERSION))
-            && protocol.capabilities.len() <= 32
-            && protocol.capabilities.iter().all(|s| valid(s))
-            && protocol.capabilities.iter().any(|s| s == capability)
-            && valid(&self.running.version)
-            && valid(&self.running.source_sha)
-            && valid(&self.running.platform)
-            && self.running.build.as_deref().is_none_or(valid)
+        self.protocol.valid() && self.running.valid() && self.protocol.supports(capability)
     }
 }

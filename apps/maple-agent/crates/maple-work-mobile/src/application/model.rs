@@ -17,6 +17,8 @@ use crate::{
 };
 
 pub(super) enum PanelState {
+    Features(crate::remote::features::ComputerFeatures),
+    Maintenance(Box<crate::remote::maintenance::Screen>),
     Agents,
     Tool(String),
     Output(crate::remote::Expansion),
@@ -185,6 +187,10 @@ impl Model {
             chat,
             panel: self.panel.as_ref().and_then(|panel| match panel {
                 PanelState::Choosing(_) => None,
+                PanelState::Maintenance(s) => Some(Panel::Maintenance {
+                    info: s.info.clone(),
+                }),
+                PanelState::Features(info) => Some(Panel::Features { info: info.clone() }),
                 PanelState::Output(output) => Some(Panel::FullOutput {
                     reader: output.reader.clone(),
                 }),
@@ -495,6 +501,8 @@ impl Model {
                     }
                     self.install(state, refresh);
                 }
+                Update::Maintenance(s) => self.panel = Some(PanelState::Maintenance(s)),
+                Update::Features(s) => self.panel = Some(PanelState::Features(s)),
                 Update::Matches(results) => self.found(results),
                 Update::Organized { view, change } => {
                     self.finished_change(&view, &change);

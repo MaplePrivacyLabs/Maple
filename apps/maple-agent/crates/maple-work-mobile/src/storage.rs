@@ -11,6 +11,7 @@ use super::{Issue, Profile};
 
 pub(super) mod controller;
 pub(crate) mod library;
+pub(crate) mod updates;
 
 #[cfg(all(target_os = "ios", target_env = "sim"))]
 mod keychain;

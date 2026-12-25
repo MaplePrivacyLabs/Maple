@@ -250,3 +250,49 @@ fn reopening_an_unlisted_project_requires_the_displayed_task_and_exact_root() {
     groups.next_cursor = Some("more".into());
     assert!(m.accept(reopen("/old")).is_none());
 }
+
+#[test]
+fn computer_controls_require_projects_and_cannot_write_from_a_stale_screen() {
+    use crate::remote::{
+        features::{FeatureAction, SwitchKind},
+        maintenance::{Command, UpdateAction},
+    };
+    let toggle = || Intent::Features {
+        action: FeatureAction::Toggle {
+            kind: SwitchKind::Tool,
+            id: "read".into(),
+            enabled: false,
+        },
+    };
+    let status = || Intent::Maintenance {
+        action: UpdateAction::Status,
+    };
+    let mut m = model(chat());
+    assert!(m.accept(status()).is_none());
+    m.install(collection(), false);
+    assert!(m.accept(toggle()).is_none());
+    assert!(
+        m.accept(Intent::Maintenance {
+            action: UpdateAction::Check
+        })
+        .is_none()
+    );
+    assert!(matches!(
+        m.accept(status()),
+        Some(Request::Remote(Action::On(
+            _,
+            Operation::Maintenance(Command::Status)
+        )))
+    ));
+    assert!(
+        m.accept(Intent::Maintenance {
+            action: UpdateAction::Install {
+                token: "stale".into(),
+                confirmed: true
+            }
+        })
+        .is_none()
+    );
+    m.suspend();
+    assert!(m.accept(status()).is_none());
+}

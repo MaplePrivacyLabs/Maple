@@ -14,6 +14,12 @@ pub enum Intent {
     },
     Restore,
     SignOut,
+    Features {
+        action: crate::remote::features::FeatureAction,
+    },
+    Maintenance {
+        action: crate::remote::maintenance::UpdateAction,
+    },
     Discover,
     Find {
         text: String,
@@ -396,6 +402,12 @@ pub struct WaitingMessage {
 
 #[derive(Clone, uniffi::Enum)]
 pub enum Panel {
+    Features {
+        info: crate::remote::features::ComputerFeatures,
+    },
+    Maintenance {
+        info: crate::remote::maintenance::UpdateInfo,
+    },
     Agents,
     FullOutput {
         reader: std::sync::Arc<crate::remote::OutputReader>,
