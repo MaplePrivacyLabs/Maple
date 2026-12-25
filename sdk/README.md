@@ -243,6 +243,51 @@ selecting a non-default callback. An older backend ignores
 the new field and uses its default; the SDK does not silently retry with a
 different callback. Native Apple sign-in and the Rust SDK are unchanged.
 
+### Signup verification (4.5.0)
+
+`signUp`, `signUpGuest`, `handleGitHubCallback`, `handleGoogleCallback`, and
+`handleAppleCallback` on `useOpenSecret()` accept a trailing optional
+`SignupVerificationOptions` object:
+
+```ts
+import {
+  SIGNUP_VERIFICATION_FAILED_CODE,
+  SIGNUP_VERIFICATION_UNAVAILABLE_CODE,
+  useOpenSecret,
+  type SignupVerificationOptions
+} from "@mapleai/sdk";
+
+const os = useOpenSecret();
+const verification: SignupVerificationOptions = {
+  turnstileToken: token,
+  turnstileClientStatus: "ok"
+};
+
+await os.signUp(email, password, inviteCode, name, verification);
+await os.signUpGuest(password, inviteCode, verification);
+await os.handleGitHubCallback(code, state, inviteCode, verification);
+await os.handleGoogleCallback(code, state, inviteCode, verification);
+await os.handleAppleCallback(code, state, inviteCode, verification);
+```
+
+Each field is serialized (`turnstile_token` and `turnstile_client_status`) only
+when it is a non-empty string, so callers that omit `options` or pass empty
+strings send the same wire body as before. The SDK does not hold a Turnstile
+key, load the widget, or contact Cloudflare itself.
+
+When any of the five calls rejects from a backend response, the thrown `Error`
+exposes the HTTP `status` and, when the backend sends `x-opensecret-error-code`,
+that value as `code`:
+
+- `SIGNUP_VERIFICATION_FAILED_CODE` (`"signup_verification_failed"`):
+  `"We couldn't verify this sign-up. Please try again."`
+- `SIGNUP_VERIFICATION_UNAVAILABLE_CODE` (`"signup_verification_unavailable"`):
+  `"Sign-up verification is temporarily unavailable. Please try again in a few minutes."`
+
+Existing callback error mappings (`User exists`, `Email already registered`,
+`Invalid invite code`, `User not found`, and the generic fallback) keep their
+messages and now carry `status` and `code` as well.
+
 ### Durable sessions
 
 Signed-in users can audit and revoke durable sessions across devices and

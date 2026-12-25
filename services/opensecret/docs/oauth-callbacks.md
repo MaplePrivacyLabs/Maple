@@ -153,3 +153,6 @@ invalidate pending sign-ins; the user must start a new attempt.
 
 SDK publication, consumer upgrades, provider registration, and traffic changes
 are separate from implementing this backend contract.
+
+For Turnstile bot checks on account creation, see
+[signup verification](signup-verification.md).

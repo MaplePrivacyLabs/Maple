@@ -218,6 +218,8 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
             email: Some(alice_email.clone()),
             password: password.into(),
             client_id: project.client_id,
+            turnstile_token: None,
+            turnstile_client_status: None,
         })
         .await
         .unwrap();
@@ -1944,6 +1946,8 @@ async fn db_sessions_audit_and_revocation_end_to_end() {
             email: Some(alice_email.clone()),
             password: password.into(),
             client_id: project.client_id,
+            turnstile_token: None,
+            turnstile_client_status: None,
         })
         .await
         .unwrap();
@@ -2635,6 +2639,8 @@ async fn db_cross_account_stolen_host_key_cannot_bypass_relay_revocation() {
             email: Some(alice_email.clone()),
             password: password.into(),
             client_id: project.client_id,
+            turnstile_token: None,
+            turnstile_client_status: None,
         })
         .await
         .unwrap();
@@ -2644,6 +2650,8 @@ async fn db_cross_account_stolen_host_key_cannot_bypass_relay_revocation() {
             email: Some(bob_email.clone()),
             password: password.into(),
             client_id: project.client_id,
+            turnstile_token: None,
+            turnstile_client_status: None,
         })
         .await
         .unwrap();
@@ -3080,6 +3088,8 @@ async fn db_user_refresh_reuse_detection_and_multi_tab_grace() {
             email: Some(email.clone()),
             password: password.clone(),
             client_id: project.client_id,
+            turnstile_token: None,
+            turnstile_client_status: None,
         })
         .await
         .unwrap();
@@ -3345,6 +3355,8 @@ async fn db_user_session_issuance_guards_fail_closed_after_revocation() {
             email: Some(email.clone()),
             password: password.clone(),
             client_id: project.client_id,
+            turnstile_token: None,
+            turnstile_client_status: None,
         })
         .await
         .unwrap();
@@ -3733,6 +3745,8 @@ async fn db_host_key_lookup_survives_over_130_superseded_grants() {
             email: Some(alice_email.clone()),
             password: password.clone(),
             client_id: project.client_id,
+            turnstile_token: None,
+            turnstile_client_status: None,
         })
         .await
         .unwrap();
@@ -3742,6 +3756,8 @@ async fn db_host_key_lookup_survives_over_130_superseded_grants() {
             email: Some(bob_email.clone()),
             password: password.clone(),
             client_id: project.client_id,
+            turnstile_token: None,
+            turnstile_client_status: None,
         })
         .await
         .unwrap();

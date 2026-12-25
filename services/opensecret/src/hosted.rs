@@ -44,6 +44,56 @@ pub(crate) fn check_mode(mode: &AppMode) -> Result<(), Error> {
     }
 }
 
+const PROD_TURNSTILE_HOSTNAMES: &[&str] = &["app.maple.ai", "auth.maple.ai"];
+const DEV_TURNSTILE_HOSTNAMES: &[&str] = &["app-dev.maple.ai", "auth-dev.maple.ai"];
+const LOCAL_DEFAULT_TURNSTILE_HOSTNAMES: &[&str] = &["localhost", "example.com"];
+
+fn parse_local_turnstile_hostnames(raw: Option<&str>) -> Vec<String> {
+    let parsed: Vec<String> = raw
+        .into_iter()
+        .flat_map(|value| value.split(','))
+        .map(|entry| entry.trim().to_ascii_lowercase())
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    if parsed.is_empty() {
+        LOCAL_DEFAULT_TURNSTILE_HOSTNAMES
+            .iter()
+            .map(|host| (*host).to_owned())
+            .collect()
+    } else {
+        parsed
+    }
+}
+
+pub(crate) fn turnstile_policy(mode: &AppMode) -> crate::turnstile::TurnstilePolicy {
+    match mode {
+        AppMode::Prod => crate::turnstile::TurnstilePolicy {
+            allowed_hostnames: PROD_TURNSTILE_HOSTNAMES
+                .iter()
+                .map(|host| (*host).to_owned())
+                .collect(),
+            allow_missing_action: false,
+        },
+        AppMode::Dev => crate::turnstile::TurnstilePolicy {
+            allowed_hostnames: DEV_TURNSTILE_HOSTNAMES
+                .iter()
+                .map(|host| (*host).to_owned())
+                .collect(),
+            allow_missing_action: false,
+        },
+        AppMode::Local => crate::turnstile::TurnstilePolicy {
+            allowed_hostnames: parse_local_turnstile_hostnames(
+                std::env::var("TURNSTILE_HOSTNAMES").ok().as_deref(),
+            ),
+            allow_missing_action: true,
+        },
+        AppMode::Preview | AppMode::Custom(_) => crate::turnstile::TurnstilePolicy {
+            allowed_hostnames: Vec::new(),
+            allow_missing_action: false,
+        },
+    }
+}
+
 impl MapleProject {
     pub(crate) fn resolve(mode: &AppMode, db: &dyn DBConnection) -> Result<Option<Self>, Error> {
         check_mode(mode)?;
@@ -565,5 +615,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn turnstile_policy_pins_hosted_hostnames_and_defaults_local() {
+        let prod = turnstile_policy(&AppMode::Prod);
+        assert_eq!(
+            prod.allowed_hostnames,
+            vec!["app.maple.ai", "auth.maple.ai"]
+        );
+        assert!(!prod.allow_missing_action);
+
+        let dev = turnstile_policy(&AppMode::Dev);
+        assert_eq!(
+            dev.allowed_hostnames,
+            vec!["app-dev.maple.ai", "auth-dev.maple.ai"]
+        );
+        assert!(!dev.allow_missing_action);
+
+        assert_eq!(
+            parse_local_turnstile_hostnames(None),
+            vec!["localhost", "example.com"]
+        );
+        assert_eq!(
+            parse_local_turnstile_hostnames(Some(" ,  ")),
+            vec!["localhost", "example.com"]
+        );
+        assert_eq!(
+            parse_local_turnstile_hostnames(Some(" App.Local , Example.COM , ")),
+            vec!["app.local", "example.com"]
+        );
     }
 }

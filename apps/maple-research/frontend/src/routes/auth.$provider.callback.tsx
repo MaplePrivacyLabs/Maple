@@ -1,6 +1,6 @@
 import { createFileRoute, useNavigate, useRouter, Link } from "@tanstack/react-router";
 import { useCallback, useEffect, useState, useRef } from "react";
-import { useOpenSecret } from "@mapleai/sdk";
+import { useOpenSecret, type SignupVerificationOptions } from "@mapleai/sdk";
 import { HostedNativeSignInConfirmation } from "@/components/HostedNativeSignInConfirmation";
 import { AlertDestructive } from "@/components/AlertDestructive";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -9,6 +9,12 @@ import { Button } from "@/components/ui/button";
 import { getBillingService } from "@/billing/billingService";
 import { getReferralsService } from "@/services/referralsService";
 import { getSafeInternalRedirect, navigateToSafeInternalRedirect } from "@/utils/internalRedirect";
+import { isTauri } from "@/utils/platform";
+import {
+  createTurnstileLoader,
+  runTurnstileVerification,
+  type TurnstileHandle
+} from "@/services/turnstile";
 import {
   clearDesktopOAuthTarget,
   isCurrentDesktopOAuthTarget,
@@ -21,6 +27,12 @@ import {
 export const Route = createFileRoute("/auth/$provider/callback")({
   component: OAuthCallback
 });
+
+type CapturedCallbackParams = {
+  code: string | null;
+  state: string | null;
+  appleData: unknown;
+};
 
 // Define the utility function within the file
 function formatProviderName(provider: string): string {
@@ -40,6 +52,45 @@ function asDesktopOAuthProvider(provider: string): DesktopOAuthProvider | null {
   return provider === "github" || provider === "google" || provider === "apple" ? provider : null;
 }
 
+function isTurnstileSiteKeyConfigured(): boolean {
+  return Boolean(import.meta.env.VITE_TURNSTILE_SITE_KEY?.trim());
+}
+
+/** The same destination the in-page navigation uses, as a full-load URL. */
+function callbackSuccessPath(
+  selectedPlan: string | null,
+  safePostAuthRedirect: string | undefined
+): string {
+  if (selectedPlan) {
+    return `/pricing?selected_plan=${encodeURIComponent(selectedPlan)}`;
+  }
+  return safePostAuthRedirect ?? "/";
+}
+
+function readCallbackParams(provider: string): CapturedCallbackParams {
+  const urlParams = new URLSearchParams(window.location.search);
+  const code = urlParams.get("code");
+  const state = urlParams.get("state");
+
+  // For Apple, we might get form data instead of URL parameters
+  // Apple uses form_post with POST request in some scenarios
+  let appleData: unknown = null;
+  if (provider === "apple" && !code) {
+    // Check if we have Apple data in sessionStorage from form_post
+    const appleFormData = sessionStorage.getItem("apple_form_data");
+    if (appleFormData) {
+      try {
+        appleData = JSON.parse(appleFormData);
+        sessionStorage.removeItem("apple_form_data");
+      } catch (e) {
+        console.error("Failed to parse Apple form data:", e);
+      }
+    }
+  }
+
+  return { code, state, appleData };
+}
+
 function OAuthCallback() {
   const [isProcessing, setIsProcessing] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -51,7 +102,10 @@ function OAuthCallback() {
   const navigate = useNavigate();
   const router = useRouter();
   const { handleGitHubCallback, handleGoogleCallback, handleAppleCallback } = useOpenSecret();
-  const processedRef = useRef(false);
+  const callbackParamsRef = useRef<CapturedCallbackParams | null>(null);
+  const urlStrippedRef = useRef(false);
+  const callbackStartedRef = useRef(false);
+  const turnstileContainerRef = useRef<HTMLDivElement | null>(null);
 
   const { provider } = Route.useParams();
   const formattedProvider = formatProviderName(provider);
@@ -75,38 +129,47 @@ function OAuthCallback() {
   }, [nativeFlow]);
 
   // Helper functions for the callback process
-  const handleSuccessfulAuth = useCallback(async () => {
-    if (!active.current) return;
-    if (nativeFlow.requested) {
-      if (!nativeFlow.target || !isCurrentDesktopOAuthTarget(nativeFlow.target)) {
-        throw new Error("Native sign-in changed or expired; please restart login in Maple.");
-      }
-      setNativeConfirmation(nativeFlow.target);
-      return;
-    }
-
-    // Handle web redirect
-    const selectedPlan = sessionStorage.getItem("selected_plan");
-    sessionStorage.removeItem("selected_plan");
-
-    const postAuthRedirect = sessionStorage.getItem("post_auth_redirect");
-    sessionStorage.removeItem("post_auth_redirect");
-    const safePostAuthRedirect = getSafeInternalRedirect(postAuthRedirect);
-
-    redirectTimer.current = setTimeout(() => {
+  const handleSuccessfulAuth = useCallback(
+    async (scriptAdded: boolean) => {
       if (!active.current) return;
-      if (selectedPlan) {
-        navigate({
-          to: "/pricing",
-          search: { selected_plan: selectedPlan }
-        });
-      } else if (safePostAuthRedirect) {
-        navigateToSafeInternalRedirect(router.history, safePostAuthRedirect);
-      } else {
-        navigate({ to: "/" });
+      if (nativeFlow.requested) {
+        if (!nativeFlow.target || !isCurrentDesktopOAuthTarget(nativeFlow.target)) {
+          throw new Error("Native sign-in changed or expired; please restart login in Maple.");
+        }
+        setNativeConfirmation(nativeFlow.target);
+        return;
       }
-    }, 2000);
-  }, [nativeFlow, navigate, router]);
+
+      // Handle web redirect
+      const selectedPlan = sessionStorage.getItem("selected_plan");
+      sessionStorage.removeItem("selected_plan");
+
+      const postAuthRedirect = sessionStorage.getItem("post_auth_redirect");
+      sessionStorage.removeItem("post_auth_redirect");
+      const safePostAuthRedirect = getSafeInternalRedirect(postAuthRedirect);
+
+      redirectTimer.current = setTimeout(() => {
+        if (!active.current) return;
+        if (scriptAdded) {
+          // Cloudflare's script must not stay loaded in the signed-in tab, so
+          // leave the page completely instead of navigating within it.
+          window.location.assign(callbackSuccessPath(selectedPlan, safePostAuthRedirect));
+          return;
+        }
+        if (selectedPlan) {
+          navigate({
+            to: "/pricing",
+            search: { selected_plan: selectedPlan }
+          });
+        } else if (safePostAuthRedirect) {
+          navigateToSafeInternalRedirect(router.history, safePostAuthRedirect);
+        } else {
+          navigate({ to: "/" });
+        }
+      }, 2000);
+    },
+    [nativeFlow, navigate, router]
+  );
 
   const handleAuthError = useCallback(
     (error: unknown) => {
@@ -123,87 +186,139 @@ function OAuthCallback() {
     [nativeFlow]
   );
 
+  // Keep the latest SDK/router callbacks in a ref so auth context updates do
+  // not tear down an in-progress Turnstile widget.
+  const callbacksRef = useRef({
+    handleGitHubCallback,
+    handleGoogleCallback,
+    handleAppleCallback,
+    handleSuccessfulAuth,
+    handleAuthError
+  });
+  callbacksRef.current = {
+    handleGitHubCallback,
+    handleGoogleCallback,
+    handleAppleCallback,
+    handleSuccessfulAuth,
+    handleAuthError
+  };
+
   useEffect(() => {
+    // Captured once: after the query string is stripped below, StrictMode's
+    // second effect run would read an empty search and lose code and state.
+    if (!callbackParamsRef.current) {
+      callbackParamsRef.current = readCallbackParams(provider);
+    }
+    const { code, state, appleData } = callbackParamsRef.current;
+
+    const shouldStripQuery =
+      !urlStrippedRef.current &&
+      isTurnstileSiteKeyConfigured() &&
+      !isTauri() &&
+      Boolean(window.location.search);
+    if (shouldStripQuery) {
+      // Remove code and state from the address bar before Cloudflare's
+      // script loads. The navigation-timing entry still holds the original
+      // URL; Cloudflare's script is trusted here.
+      urlStrippedRef.current = true;
+      const cleanUrl = `${window.location.pathname}${window.location.hash}`;
+      window.history.replaceState(window.history.state, "", cleanUrl);
+    }
+
+    const hasValidParams = Boolean((code && state) || (provider === "apple" && appleData));
+    if (!hasValidParams) {
+      if (!active.current) return;
+      if (nativeFlow.target) clearDesktopOAuthTarget(nativeFlow.target);
+      setError("Invalid callback parameters");
+      setIsProcessing(false);
+      return;
+    }
+
+    const supportedProvider = asDesktopOAuthProvider(provider);
+    if (!supportedProvider) {
+      callbacksRef.current.handleAuthError(new Error(`Unsupported provider: ${provider}`));
+      return;
+    }
+
+    if (callbackStartedRef.current) {
+      return;
+    }
+
+    let cancelled = false;
+    const container = turnstileContainerRef.current;
+    let loader: TurnstileHandle | null = container
+      ? createTurnstileLoader(container, { action: "oauth_callback", execution: "render" })
+      : null;
+
     const processCallback = async () => {
-      if (processedRef.current) return;
-      processedRef.current = true;
-
-      // Get URL parameters for all OAuth providers
-      const urlParams = new URLSearchParams(window.location.search);
-      const code = urlParams.get("code");
-      const state = urlParams.get("state");
-
-      // For Apple, we might get form data instead of URL parameters
-      // Apple uses form_post with POST request in some scenarios
-      let appleData = null;
-      if (provider === "apple" && !code) {
-        // Check if we have Apple data in sessionStorage from form_post
-        const appleFormData = sessionStorage.getItem("apple_form_data");
-        if (appleFormData) {
-          try {
-            appleData = JSON.parse(appleFormData);
-            sessionStorage.removeItem("apple_form_data");
-          } catch (e) {
-            console.error("Failed to parse Apple form data:", e);
-          }
-        }
+      let verification: SignupVerificationOptions | undefined;
+      let scriptAdded = false;
+      try {
+        verification = await runTurnstileVerification(loader);
+        scriptAdded = loader?.addedScript ?? false;
+      } finally {
+        loader?.dispose();
+        loader = null;
       }
 
-      if ((code && state) || (provider === "apple" && appleData)) {
-        try {
-          // Handle the callback based on the provider
-          if (provider === "github") {
-            await handleGitHubCallback(code || "", state || "", "");
-          } else if (provider === "google") {
-            await handleGoogleCallback(code || "", state || "", "");
-          } else if (provider === "apple") {
-            // This handles the redirect flow (backup for non-popup scenarios)
-            // Most Apple auth will now be handled client-side in the AppleAuthProvider component
-            await handleAppleCallback(code || "", state || "", "");
-          } else {
-            throw new Error(`Unsupported provider: ${provider}`);
-          }
+      // Under StrictMode the first mount is cancelled before this resolves;
+      // the remount runs its own loader and claims callbackStartedRef.
+      if (cancelled || callbackStartedRef.current) {
+        return;
+      }
+      callbackStartedRef.current = true;
 
-          if (!active.current) return;
+      try {
+        const callbacks = callbacksRef.current;
+        const onSuccess = callbacks.handleSuccessfulAuth;
 
-          // Clear any existing billing token to prevent session mixing
-          try {
-            getBillingService().clearToken();
-          } catch (billingError) {
-            console.warn("Failed to clear billing token:", billingError);
-          }
-          try {
-            getReferralsService().clearToken();
-          } catch (referralsError) {
-            console.warn("Failed to clear referrals token:", referralsError);
-          }
-
-          // Handle the successful authentication (redirect)
-          await handleSuccessfulAuth();
-        } catch (error) {
-          // Handle authentication error
-          handleAuthError(error);
-        } finally {
-          if (active.current) setIsProcessing(false);
+        const providerCallbacks = {
+          github: callbacks.handleGitHubCallback,
+          google: callbacks.handleGoogleCallback,
+          // Backup redirect flow for non-popup scenarios; popup Apple auth
+          // runs in AppleAuthProvider.
+          apple: callbacks.handleAppleCallback
+        };
+        const runProviderCallback = providerCallbacks[supportedProvider];
+        const callbackCode = code || "";
+        const callbackState = state || "";
+        if (verification) {
+          await runProviderCallback(callbackCode, callbackState, "", verification);
+        } else {
+          await runProviderCallback(callbackCode, callbackState, "");
         }
-      } else {
+
         if (!active.current) return;
-        if (nativeFlow.target) clearDesktopOAuthTarget(nativeFlow.target);
-        setError("Invalid callback parameters");
-        setIsProcessing(false);
+
+        // Clear any existing billing token to prevent session mixing
+        try {
+          getBillingService().clearToken();
+        } catch (billingError) {
+          console.warn("Failed to clear billing token:", billingError);
+        }
+        try {
+          getReferralsService().clearToken();
+        } catch (referralsError) {
+          console.warn("Failed to clear referrals token:", referralsError);
+        }
+
+        await onSuccess(scriptAdded);
+      } catch (callbackError) {
+        // Handle authentication error
+        callbacksRef.current.handleAuthError(callbackError);
+      } finally {
+        if (active.current) setIsProcessing(false);
       }
     };
 
-    processCallback();
-  }, [
-    handleAppleCallback,
-    handleAuthError,
-    handleGitHubCallback,
-    handleGoogleCallback,
-    handleSuccessfulAuth,
-    nativeFlow,
-    provider
-  ]);
+    void processCallback();
+
+    return () => {
+      cancelled = true;
+      loader?.dispose();
+      loader = null;
+    };
+  }, [nativeFlow, provider]);
 
   if (nativeConfirmation) {
     return (
@@ -243,11 +358,13 @@ function OAuthCallback() {
         <CardHeader>
           <CardTitle>Processing {formattedProvider} Login</CardTitle>
         </CardHeader>
-        <CardContent>
+        <CardContent className="flex flex-col items-center">
           <p className="mb-4">Completing authentication...</p>
           <div className="flex justify-center">
             <Loader2 className="h-8 w-8 animate-spin" />
           </div>
+          {/* Cloudflare draws its checkbox here when it wants one. */}
+          <div ref={turnstileContainerRef} className="mt-4" />
         </CardContent>
       </Card>
     );
@@ -260,8 +377,10 @@ function OAuthCallback() {
         <CardHeader>
           <CardTitle>Processing {formattedProvider} Login</CardTitle>
         </CardHeader>
-        <CardContent className="flex justify-center">
+        <CardContent className="flex flex-col items-center">
           <Loader2 className="h-8 w-8 animate-spin" />
+          {/* Cloudflare draws its checkbox here when it wants one. */}
+          <div ref={turnstileContainerRef} className="mt-4" />
         </CardContent>
       </Card>
     );

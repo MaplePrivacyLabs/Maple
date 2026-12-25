@@ -1177,6 +1177,62 @@ sudo systemctl start vsock-exa-proxy.service
 sudo systemctl status vsock-exa-proxy.service
 ```
 
+## Vsock Cloudflare Turnstile proxy
+
+Create a vsock proxy service so the enclave can verify Turnstile tokens with
+Cloudflare's `siteverify` endpoint:
+
+First configure the endpoint in the allowlist:
+
+```sh
+sudo vim /etc/nitro_enclaves/vsock-proxy.yaml
+```
+
+Add this line:
+```
+- {address: challenges.cloudflare.com, port: 443}
+```
+
+Now create the service unit:
+
+```sh
+sudo vim /etc/systemd/system/vsock-turnstile-proxy.service
+```
+
+```
+[Unit]
+Description=Vsock Cloudflare Turnstile Proxy Service
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+User=root
+ExecStart=/usr/bin/vsock-proxy --num_workers 32 8055 challenges.cloudflare.com 443
+Restart=always
+RestartSec=15s
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Activate the service:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable vsock-turnstile-proxy.service
+sudo systemctl start vsock-turnstile-proxy.service
+sudo systemctl status vsock-turnstile-proxy.service
+```
+
+If you need to restart it:
+```sh
+sudo systemctl restart vsock-turnstile-proxy.service
+```
+
+The enclave bounds concurrent `siteverify` calls to 16, staying below the 32
+proxy workers configured here. See [signup verification](signup-verification.md)
+for the widget settings and rollout steps.
+
 ## Vsock Tinfoil proxies
 Create vsock proxy services so that the in-process Tinfoil Rust SDK can talk to Tinfoil services:
 
@@ -2001,6 +2057,14 @@ Take that encrypted base64 and insert it into the `enclave_secrets` table with k
 INSERT INTO enclave_secrets (key, value)
 VALUES ('os_flags_base_url', decode('your_base64_string', 'base64'));
 ```
+
+### Turnstile signup verification (optional)
+
+Store `turnstile_secret_key` (the environment widget's secret key) and
+`turnstile_mode` (`off`, `watch`, or `block`) encrypted to the enclave KMS key
+in `enclave_secrets`, then restart the enclave and confirm the startup
+effective-mode log line. See [signup verification](signup-verification.md) for
+the full contract and rollout order.
 
 ## Secrets Manager
 

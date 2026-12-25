@@ -133,6 +133,8 @@ async fn authenticated_password_fixture(label: &str) -> AuthenticatedFixture {
             email: Some(email.clone()),
             password: password.to_string(),
             client_id: project.client_id,
+            turnstile_token: None,
+            turnstile_client_status: None,
         })
         .await
         .expect("test password user should register");
@@ -627,6 +629,8 @@ async fn recovery_management_rejects_guest_and_oauth_only_users() {
             name: None,
             password: "registered-guest-password".into(),
             client_id: project.client_id,
+            turnstile_token: None,
+            turnstile_client_status: None,
         })
         .await
         .unwrap();
@@ -918,6 +922,8 @@ async fn register_password_user(
             email: Some(email),
             password: test_credential(label).to_string(),
             client_id: project.client_id,
+            turnstile_token: None,
+            turnstile_client_status: None,
         })
         .await
         .expect("test password user should register")
