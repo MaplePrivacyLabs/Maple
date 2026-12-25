@@ -50,7 +50,7 @@ struct SessionsSettings: View {
       if let rows {
         let active = rows.filter(\.active)
         let ended = rows.filter { !$0.active }
-        Section("Active") {
+        Section("Active sessions") {
           if active.isEmpty { Text("No active devices reported.") }
           ForEach(active, id: \.key) { item in
             DeviceRow(item: item)

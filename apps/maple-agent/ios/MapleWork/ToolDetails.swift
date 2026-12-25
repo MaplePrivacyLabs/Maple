@@ -1,5 +1,23 @@
 import SwiftUI
 
+// Preserve unknown values from newer hosts, and leave tool names,
+// arguments, output and the contents of agent reports untouched.
+struct ActionStatus: View {
+  let value: String
+  var body: some View {
+    switch value {
+    case "running", "in_progress": Text("Running")
+    case "waiting": Text("Waiting")
+    case "pending": Text("Pending")
+    case "completed": Text("Completed")
+    case "failed": Text("Failed")
+    case "cancelled", "canceled": Text("Stopped")
+    case "denied": Text("Denied")
+    default: Text(verbatim: value)
+    }
+  }
+}
+
 struct ToolDetails: View {
   let report: ToolReport?
 
@@ -8,7 +26,7 @@ struct ToolDetails: View {
       if let report {
         Section {
           if !report.title.isEmpty { Text(verbatim: report.title).font(.headline) }
-          if let status = report.status { Text(verbatim: status).foregroundStyle(.secondary) }
+          if let status = report.status { ActionStatus(value: status).foregroundStyle(.secondary) }
           if report.shortened {
             Label("Shortened by the host", systemImage: "info.circle").font(.footnote)
           }
@@ -30,7 +48,7 @@ struct ToolDetails: View {
             HStack {
               Text(verbatim: child.provider.capitalized).font(.headline)
               Spacer()
-              Text(verbatim: child.status)
+              ActionStatus(value: child.status)
             }
             if let model = child.model { Text(verbatim: model) }
             if child.turns == 1 {

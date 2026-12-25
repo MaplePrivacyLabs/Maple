@@ -127,12 +127,21 @@ struct IntegrationRows: View {
             ) {
               VStack(alignment: .leading, spacing: 5) {
                 Label {
-                  Text(verbatim: item.displayName)
+                  if !item.agent && item.name == "cua-driver" {
+                    Text("Computer use")
+                  } else if item.agent && item.name == "maple" {
+                    Text("Maple subagents")
+                  } else {
+                    Text(verbatim: item.displayName)
+                  }
                 } icon: {
                   Image(systemName: agent ? "person.crop.circle" : "puzzlepiece.extension")
                 }
                 if !item.available {
                   Text("Set up on the computer").font(.caption).foregroundStyle(.secondary)
+                } else if !item.agent && item.name == "cua-driver" {
+                  Text("Let Maple see the screen and use apps on this computer.")
+                    .font(.caption).foregroundStyle(.secondary)
                 } else if !item.description.isEmpty {
                   Text(verbatim: item.description).font(.caption).foregroundStyle(.secondary)
                 }

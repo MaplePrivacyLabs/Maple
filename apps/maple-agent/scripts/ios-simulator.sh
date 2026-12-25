@@ -78,6 +78,8 @@ build=(xcrun xcodebuild -project ios/MapleWork.xcodeproj -scheme MapleWork
     "WORK_LANE=$lane" "WORK_DISPLAY_NAME=$name")
 if [[ "$mode" == --local-test ]]; then
     "${build[@]}" test -parallel-testing-enabled NO
+    objects="$derived/Build/Intermediates.noindex/MapleWork.build/Debug-iphonesimulator/MapleWork.build/Objects-normal/arm64"
+    python3 scripts/check-ios-localization.py "$objects"
     exit
 fi
 if [[ "$mode" == --benchmark ]]; then

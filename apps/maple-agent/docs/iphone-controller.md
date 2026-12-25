@@ -40,11 +40,33 @@ doesn't start an agent or confirm a pending pairing.
   from the hosts. A turn that ended while disconnected won't produce a
   completion alert. Use **Find computers** to retry an unavailable host.
 
+## Find and organize work
+
+Search from **Computers** to see results grouped by connected computer.
+A computer that could not answer is listed separately. Pick a result to
+open that task on its original host. Within **Tasks**, search one computer,
+filter by status or show pinned tasks. Use the sort menu to switch between
+recent activity and a manual order. Expand a project for more tasks.
+
+- Long press a task for actions. Pins, manual order, collapsed projects
+  and computer nicknames apply to this iPhone. They do not rearrange
+  the desktop sidebar.
+- Renaming, marking a task settled or active, archiving and restoring
+  change the computer’s records. Deleting a task removes its history
+  from the computer for every controller. Check the name and computer
+  in the confirmation first.
+- Renaming a project leaves its directory in place. Archiving a project
+  archives its tasks without deleting the directory. Restoring a task
+  and reopening its project are separate. **Reopen project** changes
+  the default folder on the computer and preserves its trust setting.
+
 ## Work with a task
 
 - Open a project task to follow the conversation. Return to **Tasks** to
   see new tasks from the Mac. Tap **+** on a known project and choose a
-  model to start a task. The Mac starts its runtime when required.
+  model to start a task. This explicit choice becomes the default for new
+  tasks on that computer. Work lists it first while it remains available.
+  The Mac starts its runtime when required.
 - Tap the info button for **Task details**. Inspect the model, context usage, thinking
   effort and active subagents. Refresh for current figures. Effort is a Mac
   task setting. **Change model** previews a choice for the next ordinary
@@ -56,7 +78,9 @@ doesn't start an agent or confirm a pending pairing.
   draft. The phone keeps the live subscription separate from the history
   page and drops that page if the host replaces the history or store.
 - During a long answer, scroll up to read without following new text.
-  Tap the down arrow to jump to the latest message. **Copy reply** joins
+  Tap the down arrow to jump to the latest message. Tables scroll horizontally.
+  Code wraps to fit. **Copy code** includes the whole block.
+  Review a web link before allowing the phone to open it. **Copy reply** joins
   all the displayed pieces with their original line endings and keeps
   the copy on this iPhone. For large inputs and tool results in the action
   details, **View text** opens a scrollable reader.
@@ -71,7 +95,8 @@ doesn't start an agent or confirm a pending pairing.
   large write can leave only the summary. A path alone does not describe
   the contents. Inspect the full action on the Mac when needed. An answer
   from another controller closes the request here. Ordinary questions use
-  their own options and answer field.
+  their own options and answer field. **Skip question** lets the run
+  continue without an answer. It cannot grant permission to a tool.
 - While the Mac is working, **Queue** schedules a follow-up and **Steer**
   asks the current run to use the message at its next opportunity. Under
   **Queued messages**, edit or remove a waiting message, or steer it into
@@ -89,11 +114,13 @@ doesn't start an agent or confirm a pending pairing.
   The controller never retries a mutation on reconnect. Check the task on
   the Mac before submitting another message after an interruption.
 
-Unsent messages stay in memory when switching between tasks or computers.
-They belong to the current sign-in, computer, host store session and task.
-Forgetting the computer or signing out clears its drafts. After a restart
-the phone can confirm delivery from a matching receipt. Without that
-receipt, check the conversation before sending again.
+Draft text, pins and list order share a separate device-only Keychain
+record, scoped to the account, computer and host store. Text drafts can
+survive relaunch. Attachments do not persist with the text. Check for a
+save warning before leaving the app. Forgetting the computer clears its
+drafts. Signing out clears drafts for the account. After a restart the
+phone can confirm delivery from a matching receipt. Without that receipt,
+check the conversation before sending again.
 
 ## Project folders and commands
 
@@ -103,6 +130,12 @@ folders on the selected Mac. **Create folder** creates a directory there.
 a model. Trust is a separate decision that affects that project on the Mac.
 Check the computer and path and review the project's contents before
 enabling instructions or skills. Opening a folder doesn't grant trust.
+
+From **Tasks**, use **Computer options → Tools and integrations** to
+change the computer’s tool switches, enable an available agent such as
+Maple subagents, or choose the Computer use default for new tasks.
+Finish setup on the computer for anything that needs a provider sign-in
+or operating system permission.
 
 In a conversation, open **Task details** to review project trust or
 change the task's integrations. Enable a configured MCP server or agent
@@ -128,10 +161,64 @@ permissions on the host. The phone never needs the host's provider keys.
   images omitted by the Mac are labeled as such. Stored attachments and
   project files open through the file viewer.
 
+## Update a paired computer
+
+In **Tasks**, open **Computer options → Computer updates**. Check the
+computer and version first. **Check again** reads the status already on
+the Mac. **Check for updates** asks the Mac to contact its release feed
+and respects the computer’s own download preferences.
+
+Only an eligible host can offer **Update and restart**. Inspect the target
+version and build before confirming. Restarting can stop work and break
+remote access, including from this phone. Do this only when you have
+another way to reach that computer. It leaves this iPhone on its current
+version. After reconnecting, return to the screen to check the result.
+If it is unconfirmed, inspect the computer before clearing the result.
+Clearing a result never cancels or repeats an installation.
+
+## Dictate and listen
+
+Tap the microphone beside the draft and grant microphone access on the
+iPhone. Tap **Transcribe** to finish and send the audio to Maple using
+this phone’s account. At ten minutes, recording stops and waits for your
+choice. **Cancel** discards the recording. Check the draft before sending.
+Transcription never starts a turn by itself.
+
+Use **Read aloud** below a complete reply. The phone requests speech from
+Maple and plays it with the native player. Pause, resume or stop in the
+conversation. The [shared voice code](../crates/maple-work-voice) prepares
+the text, skips code blocks and splits longer answers for playback. The
+phone handles microphone permission, recording and audio interruptions.
+These actions do not use the microphone or speakers on the paired computer.
+
+## Settings on the iPhone
+
+Open the gear on **Computers**. Appearance, language, reading voice and
+speed belong to this installation. Choose **System** to follow the phone
+again. The globe on the sign-in screen also changes the app language.
+Changing languages preserves task content and host-provided names.
+The system manages its own permission dialogs.
+
+- **Account** shows the current Maple profile, sign-in method and email
+  verification status. Request or enter an email verification code when
+  needed. Password accounts can change their password here.
+- **Signed-in devices** shows current, active and ended sessions. Confirm
+  before signing out another device or all others. Managed hosts are
+  excluded from bulk sign-out unless selected. Pairing grants are separate.
+  To revoke remote access, revoke the controller on the computer.
+- **Usage and billing** shows the plan, account-wide usage, daily chart and
+  breakdowns by model and app. Pick the last 30 days or a calendar month
+  in the phone’s time zone. A missing cache count is distinct from zero.
+  Local builds need the Local billing URL. Only the hosted Dev build can
+  open the Stripe portal for an eligible existing customer, after confirmation.
+- To end this phone’s Maple session use **Sign out**. To remove a computer’s
+  saved pairing on the phone, forget the computer first.
+
 ## Send and open files
 
-- Use the paperclip for **Photo Library** or **Choose Files**. The phone
-  starts transferring the selection to the current task when you pick it.
+- Choose **+** for **Photo Library**, **Choose Files** or **Paste image**.
+  Use the system Paste button to share an image from the clipboard. The
+  phone starts transferring the selection to the current task when you pick it.
   Each message can include ten files of up to 30 MiB each, or 10 MiB per
   image. Wait for **Ready** before sending, queuing or steering. An
   attachment can be the whole message. Use the × to discard one.
@@ -266,6 +353,23 @@ check **Activity** on both phones and review a write on one host. Verify
 that the other host still awaits review. Queue a follow-up on one phone
 and steer it from the other while that same turn is running.
 
+## Account operations and translations
+
+The [account services](../crates/maple-work-mobile/src/services.rs) share
+the current SDK session. Their worker is separate from task commands, so
+playback and billing requests can’t block the Stop button. Billing uses a
+scoped token and shares the [usage calculations](../crates/maple-billing/src/rollup.rs)
+with desktop. Provider access on the Mac stays independent of phone login.
+
+Use SwiftUI keys for interface text. Keep user content, paths and host
+identifiers verbatim. Update the English, Spanish, German and Korean
+`Localizable.strings` files together. Each line holds one quoted key and
+value. Keep interpolation arguments in the same order. Translate microphone
+permission text in each `InfoPlist.strings`. The Local UI test recipe
+[compares](../scripts/check-ios-localization.py) the catalogs with Xcode’s
+extracted keys and the shared voice list, and exercises language changes
+before sign-in.
+
 ## Identity and recovery
 
 The [shared controller](../crates/maple-work-remote/src) handles the
@@ -289,5 +393,5 @@ open a new window on the computer. An older host without guarded task
 settings cannot accept a send through this client.
 
 This is a development simulator target. It does not run a local agent or
-deliver background push notifications. MCP administration, system permissions,
-local voice features and some desktop-only commands still require the Mac.
+deliver background push notifications. MCP setup, system permissions and
+some desktop-only commands still require the Mac.

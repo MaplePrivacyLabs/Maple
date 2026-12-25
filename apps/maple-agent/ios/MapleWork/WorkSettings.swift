@@ -18,8 +18,39 @@ enum PhoneAppearance: String, CaseIterable {
   }
 }
 
+enum WorkLanguage: String, CaseIterable {
+  case system, en, es, de, ko
+  var label: LocalizedStringKey {
+    switch self {
+    case .system: "System"
+    case .en: "English"
+    case .es: "Español"
+    case .de: "Deutsch"
+    case .ko: "한국어"
+    }
+  }
+  var locale: Locale {
+    self == .system ? .autoupdatingCurrent : Locale(identifier: rawValue)
+  }
+}
+
 enum PhonePreferences {
+  static let languageKey = "work.ui.language"
   static let appearanceKey = "work.ui.appearance"
+}
+
+struct WorkLanguagePicker: View {
+  @AppStorage(PhonePreferences.languageKey) private var language = WorkLanguage.system
+
+  var body: some View {
+    Picker(selection: $language) {
+      ForEach(WorkLanguage.allCases, id: \.self) { item in
+        Text(item.label).tag(item)
+      }
+    } label: {
+      Label("Language", systemImage: "globe")
+    }.accessibilityIdentifier("language")
+  }
 }
 
 struct WorkSettings: View {
@@ -27,6 +58,7 @@ struct WorkSettings: View {
   let account: AccountServices
   @Environment(WorkStore.self) private var store
   @Environment(\.dismiss) private var dismiss
+  @AppStorage(PhonePreferences.languageKey) private var language = WorkLanguage.system
   @AppStorage(PhonePreferences.appearanceKey) private var appearance = PhoneAppearance.system
   @State private var signOut = false
 
@@ -58,6 +90,7 @@ struct WorkSettings: View {
           } label: {
             Label("Appearance", systemImage: "circle.lefthalf.filled")
           }.accessibilityIdentifier("appearance")
+          WorkLanguagePicker()
           NavigationLink {
             SpeechSettings(service: account)
           } label: {
@@ -86,7 +119,9 @@ struct WorkSettings: View {
         Text("Unsent drafts will be cleared. Your paired computers stay saved for this account.")
       }
     }
+    .id(language)
     .preferredColorScheme(appearance.scheme)
+    .environment(\.locale, language.locale)
   }
 }
 

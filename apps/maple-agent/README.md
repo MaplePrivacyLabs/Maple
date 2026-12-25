@@ -41,6 +41,8 @@ crates/rquickjs-compat/
 crates/store-bench/   Local store benchmarks.
 crates/maple-work-remote/
                       The remote protocol and controller shared with desktop.
+crates/maple-work-voice/
+                      Shared audio formats, spoken text and playback options.
 crates/maple-work-mobile/
                       Mobile account, foreground session, state and actions.
 ios/                  SwiftUI views and the iPhone Simulator project.
@@ -519,6 +521,7 @@ xcrun simctl list devices available
 udid="<iPhone simulator UDID>"
 # MAPLE_API_URL must be http://127.0.0.1:<port>.
 # MAPLE_CLIENT_ID must be the same Local project UUID used by the Mac.
+# For usage, set MAPLE_BILLING_API_URL to the Local http://127.0.0.1:<port>.
 just ios-local "$udid"
 # On a signed-out simulator with the local API running
 just ios-local-test "$udid"
@@ -527,12 +530,13 @@ just ios-local-test "$udid"
 The recipe builds the [Rust core](crates/maple-work-mobile), generates its
 Swift interface, then builds and launches the [SwiftUI app](ios/MapleWork)
 with Xcode. The Local build (`cloud.opensecret.maple.agent.native-local-simulator`)
-uses loopback. Rebuild after changing the origin, project UUID or Rust code.
+uses loopback. Rebuild after changing either URL, the project UUID or Rust code.
 For Swift-only edits you can open `ios/MapleWork.xcodeproj` after the first
 build. The generated Swift, C header and module map stay under `target/ios`.
 
-Use test accounts with email and password. The UI test checks invalid input
-and cold launch. Keep real credentials out of XCTest, screenshots, build
+Use test accounts with email and password. The UI tests check invalid input,
+language changes and cold launch. Choose **System** for language before running
+them. Keep real credentials out of XCTest, screenshots, build
 settings and launch arguments. Stop a dedicated simulator with
 `xcrun simctl shutdown "$udid"`.
 
@@ -566,8 +570,8 @@ app, open it on the phone and send a follow-up. See
 [iPhone remote control](docs/iphone-controller.md) for authority, pairing
 lifetime and recovery.
 
-For cleanup, choose **Computer options → Forget computer** and confirm, then sign out
-on the phone. Revoke that device on the Mac under **Remote computers**.
+For cleanup, choose **Computer options → Forget computer** and confirm, then
+use **Settings → Sign out** on the phone. Revoke that device on the Mac under **Remote computers**.
 Disable access and stop only the disposable desktop profile that you started.
 
 ```sh

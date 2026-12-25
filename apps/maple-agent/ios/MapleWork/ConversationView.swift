@@ -27,7 +27,7 @@ struct ConversationView: View {
         .padding(.horizontal, 14).padding(.vertical, 8).frame(maxWidth: .infinity)
         .background(.bar)
       }
-      .navigationTitle(chat.title.isEmpty ? String(localized: "New task") : chat.title)
+      .navigationTitle(chat.title.isEmpty ? Text("New task") : Text(verbatim: chat.title))
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .principal) {

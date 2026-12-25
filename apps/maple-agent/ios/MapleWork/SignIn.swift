@@ -13,8 +13,17 @@ struct SignIn: View {
       ScrollView {
         VStack(alignment: .leading, spacing: 24) {
           VStack(alignment: .leading, spacing: 14) {
-            Image("MapleWordmark").resizable().scaledToFit().frame(width: 158)
-              .accessibilityLabel("Maple")
+            HStack {
+              Image("MapleWordmark").resizable().scaledToFit().frame(width: 158)
+                .accessibilityLabel("Maple")
+              Spacer()
+              Menu {
+                WorkLanguagePicker().pickerStyle(.inline)
+              } label: {
+                Label("Language", systemImage: "globe").labelStyle(.iconOnly)
+                  .frame(minWidth: 44, minHeight: 44)
+              }.accessibilityIdentifier("sign-in-language")
+            }
             Text(state.stage == .blocked ? "Restore your account" : "Sign in to Maple Work")
               .font(.title2.weight(.semibold))
           }

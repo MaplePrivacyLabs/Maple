@@ -5,6 +5,7 @@ struct RemoteRoot: View {
   @Environment(WorkStore.self) private var store
   @State private var pairing: Peer?
   @State private var forget: Peer?
+  @Environment(\.locale) private var locale
   @State private var settings = false
   @State private var nickname: NameChange?
 
@@ -47,6 +48,9 @@ struct RemoteRoot: View {
           }
         }
     }
+    // Refresh the cached navigation title without replacing the settings sheet
+    // or the controller. Its destination path comes from WorkState.
+    .id(locale.identifier)
     .overlay(alignment: .top) { ActivityBanner(state: state) }
     .sheet(item: $pairing) { host in
       PairComputer(peer: host, state: state)

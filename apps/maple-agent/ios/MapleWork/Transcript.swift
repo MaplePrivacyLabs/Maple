@@ -1,5 +1,14 @@
 import SwiftUI
 
+extension ScrollGeometry {
+  // The visible rectangle extends behind the bars. containerSize is
+  // the unobscured viewport. The offset starts at -contentInsets.top,
+  // which also changes as the navigation transition finishes.
+  fileprivate var transcriptEnd: CGFloat {
+    contentSize.height - containerSize.height - contentInsets.top
+  }
+}
+
 struct Transcript: View {
   let earlier: Bool
   let history: Bool
@@ -42,7 +51,7 @@ struct Transcript: View {
       // transition and after measuring rich blocks. Keep following that
       // change, even when no new model event arrives.
       .onScrollGeometryChange(for: CGFloat.self) { geometry in
-        geometry.contentSize.height + geometry.contentInsets.bottom - geometry.containerSize.height
+        geometry.transcriptEnd
       } action: { _, _ in
         if following && !history { proxy.scrollTo(Anchor.end, anchor: .bottom) }
       }
@@ -52,7 +61,7 @@ struct Transcript: View {
         if phase == .interacting {
           following = false
         } else if phase == .idle {
-          following = context.geometry.contentSize.height - context.geometry.visibleRect.maxY < 42
+          following = context.geometry.transcriptEnd - context.geometry.contentOffset.y < 42
         }
       }
       .onChange(of: store.rowVersion, initial: true) { _, _ in
@@ -208,7 +217,7 @@ private struct TranscriptLine: View {
           if let title = row.title { Text(verbatim: title) } else { Text("Tool") }
           Spacer()
           if let status = row.status {
-            Text(verbatim: status).font(.caption).foregroundStyle(.secondary)
+            ActionStatus(value: status).font(.caption).foregroundStyle(.secondary)
           }
           Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
         }.font(.subheadline.weight(.medium))

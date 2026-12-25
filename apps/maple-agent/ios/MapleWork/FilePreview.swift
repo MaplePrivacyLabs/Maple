@@ -160,7 +160,7 @@ struct FilePreview: View {
         ProgressView("Reading from computer…", value: progress, total: 1).padding(30)
       }
     }
-    .navigationTitle(file?.url.lastPathComponent ?? String(localized: "Preview"))
+    .navigationTitle(file.map { Text(verbatim: $0.url.lastPathComponent) } ?? Text("Preview"))
     .toolbar {
       if let file {
         ToolbarItem(placement: .cancellationAction) {

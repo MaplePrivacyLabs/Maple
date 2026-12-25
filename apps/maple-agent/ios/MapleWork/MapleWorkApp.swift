@@ -85,6 +85,7 @@ final class WorkStore {
 @main
 struct MapleWorkApp: App {
   @State private var store = WorkStore()
+  @AppStorage(PhonePreferences.languageKey) private var language = WorkLanguage.system
   @AppStorage(PhonePreferences.appearanceKey) private var appearance = PhoneAppearance.system
   @Environment(\.scenePhase) private var phase
 
@@ -110,6 +111,7 @@ struct MapleWorkApp: App {
       }
       .environment(store)
       .preferredColorScheme(appearance.scheme)
+      .environment(\.locale, language.locale)
       .tint(.workTint)
       .privateWhenInactive()
       #if WORK_TRANSCRIPT_BENCHMARK && targetEnvironment(simulator)

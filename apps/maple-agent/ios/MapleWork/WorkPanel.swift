@@ -98,6 +98,19 @@ private struct InspectionView: View {
   let info: Inspection
   @Environment(WorkStore.self) private var store
 
+  private func effort(_ level: String) -> Text {
+    switch level {
+    case "off": Text("Off")
+    case "minimal": Text("Minimal")
+    case "low": Text("Low")
+    case "medium": Text("Medium")
+    case "high": Text("High")
+    case "xhigh": Text("Extra high")
+    case "max": Text("Maximum")
+    default: Text(verbatim: level)
+    }
+  }
+
   var body: some View {
     List {
       StatusMessage(state: state)
@@ -115,7 +128,7 @@ private struct InspectionView: View {
               get: { level }, set: { store.send(.setEffort(level: $0), from: state) }
             )
           ) {
-            ForEach(info.levels, id: \.self) { Text(verbatim: $0).tag($0) }
+            ForEach(info.levels, id: \.self) { effort($0).tag($0) }
           }
           .accessibilityIdentifier("thinking-effort")
         }

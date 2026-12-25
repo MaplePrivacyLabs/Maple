@@ -43,7 +43,7 @@ struct TaskBrowser: View {
           Menu {
             Button("Projects", systemImage: "folder") { show(.projects) }
             Button("Pinned (\(list.pinCount))", systemImage: "pin") { show(.pinned) }
-            Button("Active", systemImage: "circle") { show(.active) }
+            Button("Active tasks", systemImage: "circle") { show(.active) }
             Button("Settled", systemImage: "checkmark.circle") { show(.settled) }
             Button("Archived (\(list.archived))", systemImage: "archivebox") { show(.archived) }
           } label: {
@@ -188,7 +188,7 @@ struct TaskBrowser: View {
   private var title: Text {
     switch list.scope {
     case .projects: Text("Projects")
-    case .active: Text("Active")
+    case .active: Text("Active tasks")
     case .settled: Text("Settled")
     case .archived: Text("Archived")
     case .pinned: Text("Pinned")
