@@ -62,6 +62,7 @@ internal data class Screen(
     val sequence: ULong = 0u,
     val state: WorkState? = null,
     val rows: List<TranscriptRow> = emptyList(),
+    val preview: ULong = 0u,
     val outgoing: Outgoing? = null,
     val stopped: Boolean = false,
 ) {
@@ -82,7 +83,14 @@ internal data class Screen(
                 }
             }
         }
-        return Screen(frame.sequence, next, updated, outgoing?.takeIf { it.pending(next) })
+        val sameTarget = state?.sessionScope == next.sessionScope &&
+            state.selected?.endpoint == next.selected?.endpoint && state.chat?.id == next.chat?.id
+        val reader = when (next.panel) {
+            is Panel.Preview -> if (sameTarget && state?.panel is Panel.Preview) preview else frame.sequence
+            is Panel.FullOutput -> if (sameTarget && state?.panel is Panel.FullOutput) preview else frame.sequence
+            else -> 0uL
+        }
+        return Screen(frame.sequence, next, updated, reader, outgoing?.takeIf { it.pending(next) })
     }
 }
 
@@ -102,6 +110,7 @@ internal class WorkClient(private val app: WorkApplication) {
     private var active = false
     private var core: WorkCore? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    val previews = Previews(app, scope, frames)
 
     init {
         scope.launch {

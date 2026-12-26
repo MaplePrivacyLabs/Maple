@@ -72,6 +72,8 @@ internal fun Context.workText(key: String, vararg args: Any): String {
 @Composable
 internal fun s(key: String, vararg args: Any): String = LocalContext.current.workText(key, *args)
 
+internal val workLocale: Locale @Composable get() = LocalConfiguration.current.locales[0]
+
 @Composable
 internal fun WorkTheme(preferences: Preferences, content: @Composable (Boolean) -> Unit) {
     val dark = when (preferences.appearance) {
@@ -82,10 +84,12 @@ internal fun WorkTheme(preferences: Preferences, content: @Composable (Boolean) 
     val colors = remember(dark) { Ink(dark) }
     val context = LocalContext.current
     val config = LocalConfiguration.current
-    val localized = remember(context, config, preferences.language) {
-        if (preferences.language == "system") context else context.createConfigurationContext(
-            Configuration(config).apply { setLocale(Locale.forLanguageTag(preferences.language)) }
-        )
+    val selected = remember(config, preferences.language) {
+        if (preferences.language == "system") config
+        else Configuration(config).apply { setLocale(Locale.forLanguageTag(preferences.language)) }
+    }
+    val localized = remember(context, selected) {
+        if (selected == config) context else context.createConfigurationContext(selected)
     }
     val base = if (dark) darkColorScheme() else lightColorScheme()
     val scheme = base.copy(
@@ -106,7 +110,8 @@ internal fun WorkTheme(preferences: Preferences, content: @Composable (Boolean) 
             titleLarge = TextStyle(fontFamily = Chrome, fontSize = 23.sp, fontWeight = FontWeight.SemiBold),
         )
     }
-    CompositionLocalProvider(LocalInk provides colors, LocalContext provides localized) {
+    CompositionLocalProvider(LocalInk provides colors, LocalContext provides localized,
+        LocalConfiguration provides selected) {
         MaterialTheme(colorScheme = scheme, typography = type) { content(dark) }
     }
 }

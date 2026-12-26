@@ -65,6 +65,24 @@ the same [single-use desktop grant](../../maple-auth/README.md#agent-return-cont
 Only the pending sign-in can continue while the browser is open.
 Local offers email only.
 
+## Use a computer
+
+Select a paired computer, then open a task or choose **New task**. Use the
+project menus to search, reorder, pin, archive and reopen work. Choosing
+a folder shows the computer, the full path and the resources affected
+by trust. Task permission modes are independent of project trust.
+
+The computer menu shows its tools, integrations and update status. Provider
+setup and operating system permissions stay on the computer. **Check again**
+reads existing status. **Check for updates** asks for a new release check.
+Installing an update requires a separate confirmation of that computer and
+offer. Reconnect and check the result after a restart.
+
+From **Settings**, review account and email status, signed-in devices,
+plan, usage, voice and display preferences. A supported billing portal
+opens in the browser only after confirmation. Signing out another device
+and forgetting a computer are separate actions.
+
 ## Lifetime and data
 
 * The application owns one Rust actor. Activity restarts resubscribe. A stop
@@ -78,6 +96,11 @@ Local offers email only.
 * Dev protects screen captures. Local permits emulator screenshots for design
   review on recent Android versions. Keep customer content, login fields,
   browser returns and pairing codes out of recordings, logs and test output.
+* A verified preview lives in app-private cache until the page closes.
+  The image and PDF decoder runs in an isolated process with a read-only
+  descriptor and a bounded pixel buffer. **Share** gives Android's chooser
+  a read grant for that file only. Its separate cache link is removed after
+  ten minutes or at next startup. A recipient can keep its own copy.
 
 ## Verification
 
@@ -91,6 +114,12 @@ adb -s "$ANDROID_SERIAL" shell am instrument -w \
 
 Use `-e workLocal register` before the runner name on an empty Local install
 to create a throwaway MDE account, sign out, sign in and sign out again.
+
+The `panels` option exercises the account, session, billing and voice screens,
+folder browser, update status, integrations and task commands. It expects
+an already paired Local installation with two test hosts. One must be
+named “Maple Work Studio” with the completed “Add two numbers” task.
+It reads the computer's reported status without installing an update.
 
 The opt-in `LocalControllerTest` live path requires `workLocal=live`, a private
 MDE account, and an isolated test computer with a completed “Add two numbers”

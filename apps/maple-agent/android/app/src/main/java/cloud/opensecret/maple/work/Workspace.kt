@@ -89,7 +89,11 @@ internal fun Workspace(frame: Screen, state: WorkState) {
     }
     if (settings) Settings(state) { settings = false }
     if (activity) ActivitySheet(state) { activity = false }
-    state.panel?.let { WorkPanel(state, it) }
+    state.panel?.let {
+        CompositionLocalProvider(LocalModelNames provides names.value) {
+            WorkPanel(state, it, frame.rows.isNotEmpty(), frame.preview)
+        }
+    }
     forget?.let { peer ->
         Confirm(s("Forget this computer?"),
             s("Remove the pairing and unresolved receipt for %@ from this phone. Tasks keep running. Revoke this phone on the computer to remove its access.", peer.suffix),

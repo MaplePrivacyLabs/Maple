@@ -14,6 +14,24 @@ APPLE = runpy.run_path(str(HERE / "check-ios-localization.py"))
 ANDROID = "{http://schemas.android.com/apk/res/android}"
 ET.register_namespace("android", ANDROID)
 
+# Android navigation and accessibility labels without an iOS equivalent.
+# English key followed by Spanish, German and Korean.
+EXTRA = {
+    "Back": ("Atrás", "Zurück", "뒤로"),
+    "More": ("Más", "Mehr", "더 보기"),
+    "Move up": ("Subir", "Nach oben", "위로 이동"),
+    "Move down": ("Bajar", "Nach unten", "아래로 이동"),
+    "Share": ("Compartir", "Teilen", "공유"),
+    "Couldn’t share this file.": (
+        "No se pudo compartir este archivo.", "Datei konnte nicht geteilt werden.", "파일을 공유하지 못했어요."
+    ),
+    "Next page": ("Página siguiente", "Nächste Seite", "다음 페이지"),
+    "Previous page": ("Página anterior", "Vorherige Seite", "이전 페이지"),
+    "Next day": ("Día siguiente", "Nächster Tag", "다음 날"),
+    "Previous day": ("Día anterior", "Vorheriger Tag", "이전 날"),
+    "Choose model": ("Elegir modelo", "Modell wählen", "모델 선택"),
+}
+
 
 def store(root, path):
     path.parent.mkdir(exist_ok=True, parents=True)
@@ -48,6 +66,8 @@ def vector(res, source, name):
 
 
 def mobile(text, language):
+    if language == "ko":
+        text = text.replace("iPhone은", "휴대전화는").replace("iPhone과", "휴대전화와")
     if text.startswith(("Couldn’t access the Keychain", "Zugriff auf den Schlüsselbund",
                         "No se pudo acceder al llavero", "이 iPhone의 키체인")):
         return {
@@ -71,11 +91,17 @@ def resources(folder):
     vector(res, "MapleMark", "maple_mark")
     vector(res, "MapleWordmark", "maple_wordmark")
 
-    keys = sorted(APPLE["table"]("en", "Localizable"))
+    source = APPLE["table"]("en", "Localizable")
+    if EXTRA.keys() & source.keys():
+        raise SystemExit("Remove duplicate Android entries already in the shared catalog")
+    keys = sorted(source) + sorted(EXTRA)
     for lang in APPLE["LANGUAGES"]:
         catalog = APPLE["table"](lang, "Localizable")
-        if sorted(catalog) != keys:
+        if catalog.keys() != source.keys():
             raise SystemExit(f"Incomplete translations for {lang}")
+        for key, translations in EXTRA.items():
+            es, de, ko = translations
+            catalog[key] = {"en": key, "es": es, "de": de, "ko": ko}[lang]
         values = ET.Element("resources")
         for i, key in enumerate(keys):
             # Keep the shared placeholder sequence intact. The renderer

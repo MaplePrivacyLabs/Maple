@@ -10,7 +10,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
@@ -78,7 +77,7 @@ internal class LoginBrowser : ViewModel() {
 @Composable
 internal fun BrowserOptions(state: WorkState, browser: LoginBrowser, clear: () -> Unit) {
     val activity = LocalActivity.current
-    val language = LocalContext.current.resources.configuration.locales[0].language
+    val language = workLocale.language
     val work = LocalWork.current
     val page = browser.page
     LaunchedEffect(page) {
