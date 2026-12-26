@@ -641,7 +641,6 @@ fn latest_plan_is_returned_even_when_it_precedes_the_tail_page() {
                     .unwrap()
                     .clone(),
                 arguments_error: None,
-                partial_json: None,
             })],
             api: "test".into(),
             provider: "test".into(),

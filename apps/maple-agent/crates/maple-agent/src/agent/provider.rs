@@ -17,16 +17,16 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
-use futures_util::{FutureExt, StreamExt};
 use maple_sdk::{InferenceRequest, InferenceResponse, OpenSecretClient, OpenSecretResponseBody};
 use pi_ai::openai::{HttpRequest, HttpResponse, HttpTransport, OpenAiCompletions};
 use pi_ai::system_one::{self, SystemOne};
 use pi_ai::{
     AssistantContent, AssistantMessageEvent, AssistantMessageStream, ClassifierContext,
     ClassifierModel, ClassifierOptions, ClassifierResult, ClassifierStopReason, ClassifyFn,
-    Content, Context, InputModality, MaxTokensField, Message, Model, ModelCompat, StreamFn,
-    StreamOptions, ThinkingLevel,
+    Content, Context, InputModality, MaxTokensField, Message, Model, ModelCompat,
+    PromptCacheKeyMode, StreamFn, StreamOptions, ThinkingLevel,
 };
 use pi_coding_agent::{ApiKeySource, DEFAULT_THINKING_LEVEL, ModelRegistry};
 use serde_json::{Value, json};
@@ -115,9 +115,6 @@ pub(crate) const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
 /// every later turn.
 const MAX_RETAINED_TOOL_RESULT_IMAGES: usize = 3;
 const SUPERSEDED_IMAGE_MARKER: &str = "[Earlier screenshot omitted from this request. Take a new observation if the current screen matters.]";
-
-/// Maximum length sent in OpenAI-compatible `prompt_cache_key` fields.
-const PROMPT_CACHE_KEY_CHARS: usize = 64;
 
 const KIMI_K3_MODEL_ID: &str = "kimi-k3";
 
@@ -371,6 +368,13 @@ pub(crate) fn maple_model(
             supports_mid_conversation_system_messages: false,
             // Maple's backends do not advertise strict tool schemas.
             supports_strict_mode: false,
+            requires_non_null_assistant_content: false,
+            requires_tools_with_tool_history: false,
+            // Forward a task's stable `session_id` as `prompt_cache_key` so
+            // OpenSecret pins all turns of a task (including compaction and
+            // `/btw` side questions) to the same DP rank on dedicated Maple
+            // DEP deployments.
+            prompt_cache_key_mode: PromptCacheKeyMode::Enabled,
             send_session_affinity_headers: false,
             session_affinity_format: Default::default(),
         },
@@ -545,7 +549,7 @@ impl StreamFn for MapleStreamFn {
         mut options: StreamOptions,
     ) -> AssistantMessageStream {
         bound_tool_result_images(&mut context.messages);
-        attach_prompt_cache_key(&mut options);
+        normalize_session_id(&mut options);
         let stream = self.completions.stream(model, context, options);
         if model.id == KIMI_K3_MODEL_ID {
             return replace_legacy_kimi_k3_tool_ids(stream);
@@ -554,41 +558,15 @@ impl StreamFn for MapleStreamFn {
     }
 }
 
-/// Forward a task's stable `session_id` as `prompt_cache_key` in the request
-/// body so OpenSecret pins all turns of a task (including compaction and `/btw`
-/// side questions) to the same DP rank on dedicated Maple DEP deployments.
-///
-/// Pi's OpenAI adapter only emits `prompt_cache_key` when `base_url` contains
-/// `api.openai.com`; Maple routes by `/v1`, so the Maple adapter attaches it
-/// through `on_payload` without modifying `crates/pi-ai`.
-fn attach_prompt_cache_key(options: &mut StreamOptions) {
-    let Some(session_id) = options
+/// Trim surrounding whitespace and drop blank session IDs before Pi emits
+/// `prompt_cache_key` via `ModelCompat::prompt_cache_key_mode`.
+fn normalize_session_id(options: &mut StreamOptions) {
+    options.session_id = options
         .session_id
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty())
-    else {
-        return;
-    };
-    let key: String = session_id.chars().take(PROMPT_CACHE_KEY_CHARS).collect();
-    let existing = options.on_payload.take();
-    options.on_payload = Some(Arc::new(move |payload| {
-        let key = key.clone();
-        let existing = existing.clone();
-        async move {
-            let mut payload = if let Some(hook) = existing {
-                hook(payload).await
-            } else {
-                payload
-            };
-            if let Some(body) = payload.as_object_mut() {
-                body.entry("prompt_cache_key".to_string())
-                    .or_insert_with(|| json!(key));
-            }
-            payload
-        }
-        .boxed()
-    }));
+        .map(str::to_string);
 }
 
 #[cfg(test)]
@@ -597,7 +575,7 @@ pub(crate) async fn serialized_request_body(
     context: &Context,
     mut options: StreamOptions,
 ) -> Result<Value, String> {
-    attach_prompt_cache_key(&mut options);
+    normalize_session_id(&mut options);
     let body = pi_ai::openai::build_request_body(model, context, &options)?;
     if let Some(hook) = options.on_payload {
         Ok(hook(body).await)

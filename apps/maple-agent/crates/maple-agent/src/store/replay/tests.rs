@@ -82,7 +82,6 @@ fn call(input: &str) -> SessionMessage {
                 .unwrap()
                 .clone(),
             arguments_error: None,
-            partial_json: None,
         })],
         api: "fixture".into(),
         provider: "fixture".into(),

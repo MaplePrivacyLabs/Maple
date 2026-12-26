@@ -1,4 +1,5 @@
 use super::*;
+use futures_util::FutureExt;
 use pi_ai::{
     AssistantMessage, StopReason, SystemMessage, ThinkingContent, Tool, ToolResultMessage,
     UserMessage, is_context_overflow, is_retryable_error,

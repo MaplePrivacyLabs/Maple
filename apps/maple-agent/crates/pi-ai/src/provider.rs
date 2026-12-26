@@ -20,7 +20,9 @@ pub type HeadersHook = Arc<
         + Sync,
 >;
 
-/// Sees a response once it starts, before its body is read.
+/// Sees each HTTP response once headers arrive, including 4xx/5xx error responses and
+/// retried attempts, before its body is consumed. Not called for transport failures or
+/// aborted requests without a response.
 pub type ResponseHook = Arc<dyn Fn(ProviderResponse) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// Sees each event a provider streams, as the provider parsed it, before it is read.
@@ -65,6 +67,8 @@ pub struct StreamOptions {
     pub cancel: CancellationToken,
     pub transform_headers: Option<HeadersHook>,
     pub on_payload: Option<PayloadHook>,
+    /// Called for each HTTP response with a status code (including 4xx/5xx errors and
+    /// retried attempts) before retrying or consuming a successful response stream.
     pub on_response: Option<ResponseHook>,
     pub on_provider_stream_event: Option<ProviderEventHook>,
 }

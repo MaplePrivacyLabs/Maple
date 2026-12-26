@@ -1,14 +1,15 @@
+use regex::Regex;
 use serde_json::{Map, Number, Value};
 
 use crate::types::{Tool, ToolCall};
 
 /// Validate a tool call's arguments against the tool's JSON Schema.
 ///
-/// Models often send `"5"` for a number or `null` for an omitted optional field, so
-/// before validating, optional `null`s the schema rejects are dropped and primitives are
-/// coerced to the schema's types where the conversion is lossless, through `allOf`,
-/// `anyOf` and `oneOf` too. Returns the arguments to execute with, or an error message
-/// written for the model.
+/// Models often send `"5"` for a number, a single value for an array, or `null` for an
+/// omitted optional field, so before validating, optional `null`s the schema rejects are
+/// dropped and values are coerced to the schema's types (following Pi's `pi-schema`
+/// three-pass coercion), through `allOf`, `anyOf` and `oneOf` too. Returns the arguments
+/// to execute with, or an error message written for the model.
 pub fn validate_tool_arguments(tool: &Tool, call: &ToolCall) -> Result<Value, String> {
     if let Some(error) = &call.arguments_error {
         return Err(format!(
@@ -18,6 +19,7 @@ pub fn validate_tool_arguments(tool: &Tool, call: &ToolCall) -> Result<Value, St
     }
     let mut args = Value::Object(call.arguments.clone());
     normalize_optional_nulls(&mut args, &tool.parameters);
+    convert_typebox(&mut args, &tool.parameters, 0);
     coerce(&mut args, &tool.parameters);
 
     let validator = jsonschema::validator_for(&tool.parameters).map_err(|error| {
@@ -29,16 +31,7 @@ pub fn validate_tool_arguments(tool: &Tool, call: &ToolCall) -> Result<Value, St
     let errors: Vec<String> = validator
         .iter_errors(&args)
         .map(|error| {
-            let path = error
-                .instance_path()
-                .as_str()
-                .trim_start_matches('/')
-                .replace('/', ".");
-            let path = if path.is_empty() {
-                "root".to_string()
-            } else {
-                path
-            };
+            let path = format_validation_path(error.instance_path().as_str());
             format!("  - {path}: {error}")
         })
         .collect();
@@ -53,6 +46,20 @@ pub fn validate_tool_arguments(tool: &Tool, call: &ToolCall) -> Result<Value, St
     ))
 }
 
+/// Format an RFC 6901 JSON Pointer as a dotted path (`~1` -> `/`, `~0` -> `~`).
+fn format_validation_path(pointer: &str) -> String {
+    if pointer.is_empty() {
+        return "root".to_string();
+    }
+    pointer
+        .strip_prefix('/')
+        .unwrap_or(pointer)
+        .split('/')
+        .map(|segment| segment.replace("~1", "/").replace("~0", "~"))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 fn schema_types(schema: &Value) -> Vec<&str> {
     match schema.get("type") {
         Some(Value::String(kind)) => vec![kind.as_str()],
@@ -65,7 +72,13 @@ fn matches_type(value: &Value, kind: &str) -> bool {
     match kind {
         "string" => value.is_string(),
         "number" => value.is_number(),
-        "integer" => value.is_i64() || value.is_u64(),
+        "integer" => {
+            value.is_i64()
+                || value.is_u64()
+                || value
+                    .as_f64()
+                    .is_some_and(|number| number.is_finite() && number.fract() == 0.0)
+        }
         "boolean" => value.is_boolean(),
         "null" => value.is_null(),
         "array" => value.is_array(),
@@ -88,40 +101,87 @@ fn accepts_null(schema: &Value) -> bool {
             .map_or(true, |validator| validator.is_valid(&Value::Null))
 }
 
-/// Drop `null` values of optional properties whose schema does not accept `null`, in
-/// nested objects and in arrays too.
+fn pattern_schemas(schema: &Value) -> Vec<(Regex, &Value)> {
+    let Some(Value::Object(patterns)) = schema.get("patternProperties") else {
+        return Vec::new();
+    };
+    patterns
+        .iter()
+        .filter_map(|(pattern, subschema)| {
+            subschema
+                .is_object()
+                .then(|| Regex::new(pattern).ok().map(|re| (re, subschema)))
+                .flatten()
+        })
+        .collect()
+}
+
+/// The item schema at `index` for an array schema: `prefixItems` (draft 2020-12) or a
+/// draft-07 `items` array for the prefix, then `items` schema for the remaining elements.
+fn item_schema_at(schema: &Value, index: usize) -> Option<&Value> {
+    if let Some(Value::Array(schemas)) = schema.get("items") {
+        return schemas.get(index);
+    }
+    if let Some(Value::Array(prefix)) = schema.get("prefixItems")
+        && let Some(item_schema) = prefix.get(index)
+    {
+        return Some(item_schema);
+    }
+    schema.get("items").filter(|item| item.is_object())
+}
+
+/// Pass 1: drop `null` values of optional properties whose schema does not accept `null`,
+/// walking nested objects (including `patternProperties` and `additionalProperties`) and
+/// arrays (including `prefixItems` and `items`).
 fn normalize_optional_nulls(value: &mut Value, schema: &Value) {
     match value {
-        Value::Array(items) => match schema.get("items") {
-            Some(Value::Array(schemas)) => {
-                for (item, schema) in items.iter_mut().zip(schemas) {
-                    normalize_optional_nulls(item, schema);
+        Value::Array(items) => {
+            for (index, item) in items.iter_mut().enumerate() {
+                if let Some(item_schema) = item_schema_at(schema, index) {
+                    normalize_optional_nulls(item, item_schema);
                 }
             }
-            Some(schema) => {
-                for item in items {
-                    normalize_optional_nulls(item, schema);
-                }
-            }
-            None => {}
-        },
+        }
         Value::Object(map) => {
-            let Some(Value::Object(properties)) = schema.get("properties") else {
+            let properties = schema.get("properties").and_then(Value::as_object);
+            let patterns = pattern_schemas(schema);
+            let additional = schema
+                .get("additionalProperties")
+                .filter(|additional| additional.is_object());
+            if properties.is_none() && patterns.is_empty() && additional.is_none() {
                 return;
-            };
+            }
             let required: Vec<&str> = schema
                 .get("required")
                 .and_then(Value::as_array)
                 .map(|names| names.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
-            for (key, property) in properties {
-                let optional_null = map.get(key).is_some_and(|value| {
-                    value.is_null() && !required.contains(&key.as_str()) && !accepts_null(property)
-                });
-                if optional_null {
-                    map.remove(key);
-                } else if let Some(value) = map.get_mut(key) {
-                    normalize_optional_nulls(value, property);
+            if let Some(properties) = properties {
+                for (key, property) in properties {
+                    let optional_null = map.get(key).is_some_and(|value| {
+                        value.is_null()
+                            && !required.contains(&key.as_str())
+                            && !accepts_null(property)
+                    });
+                    if optional_null {
+                        map.remove(key);
+                    } else if let Some(value) = map.get_mut(key) {
+                        normalize_optional_nulls(value, property);
+                    }
+                }
+            }
+            if !patterns.is_empty() || additional.is_some() {
+                for (key, value) in map.iter_mut() {
+                    let mut matched = properties.is_some_and(|props| props.contains_key(key));
+                    for (pattern, subschema) in &patterns {
+                        if pattern.is_match(key) {
+                            matched = true;
+                            normalize_optional_nulls(value, subschema);
+                        }
+                    }
+                    if !matched && let Some(additional_schema) = additional {
+                        normalize_optional_nulls(value, additional_schema);
+                    }
                 }
             }
         }
@@ -129,9 +189,293 @@ fn normalize_optional_nulls(value: &mut Value, schema: &Value) {
     }
 }
 
-/// Coerce `value` to `schema`: through every `allOf` schema, to an `anyOf` or `oneOf`
-/// branch, to the schema's own types, and into the properties and items of a schema
-/// typed as an object or array.
+const MAX_CONVERT_DEPTH: usize = 32;
+
+/// Pass 2: TypeBox-aligned conversion rules keyed on JSON Schema structure (single `type`,
+/// `const`, `enum`, `anyOf`/`oneOf`, `allOf`, objects and arrays including single-value
+/// array wrapping). Type arrays like `["boolean", "number"]` are left to Pass 3.
+fn convert_typebox(value: &mut Value, schema: &Value, depth: usize) {
+    if !schema.is_object() || depth > MAX_CONVERT_DEPTH {
+        return;
+    }
+    if schema.get("$ref").is_some_and(Value::is_string) {
+        return;
+    }
+    if let Some(literal) = schema.get("const") {
+        if let Some(converted) = convert_literal(literal, value) {
+            *value = converted;
+        }
+        return;
+    }
+    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+        if !values.contains(value) {
+            for member in values {
+                if let Some(converted) = convert_literal(member, value)
+                    && is_valid_for(schema, &converted)
+                {
+                    *value = converted;
+                    break;
+                }
+            }
+        }
+        return;
+    }
+    if let Some(branches) = schema.get("anyOf").and_then(Value::as_array) {
+        convert_union_typebox(value, schema, branches, depth);
+        return;
+    }
+    if let Some(branches) = schema.get("oneOf").and_then(Value::as_array) {
+        convert_union_typebox(value, schema, branches, depth);
+        return;
+    }
+    if let Some(members) = schema.get("allOf").and_then(Value::as_array) {
+        for member in members {
+            convert_typebox(value, member, depth + 1);
+        }
+        convert_members_typebox(value, schema, depth);
+        return;
+    }
+    match schema.get("type").and_then(Value::as_str) {
+        Some("string") => {
+            if let Some(converted) = try_string(value) {
+                *value = converted;
+            }
+        }
+        Some("number") => {
+            if let Some(converted) = try_number(value) {
+                *value = converted;
+            }
+        }
+        Some("integer") => {
+            if let Some(converted) = try_integer(value) {
+                *value = converted;
+            }
+        }
+        Some("boolean") => {
+            if let Some(converted) = try_boolean(value) {
+                *value = converted;
+            }
+        }
+        Some("null") => {
+            if let Some(converted) = try_null(value) {
+                *value = converted;
+            }
+        }
+        Some("array") => convert_array_typebox(value, schema, depth),
+        Some("object") => convert_object_typebox(value, schema, depth),
+        None if schema.get("type").is_none() => {
+            if schema.get("properties").is_some() || schema.get("patternProperties").is_some() {
+                convert_object_typebox(value, schema, depth);
+            } else if schema.get("items").is_some() || schema.get("prefixItems").is_some() {
+                convert_array_typebox(value, schema, depth);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn convert_union_typebox(value: &mut Value, schema: &Value, branches: &[Value], depth: usize) {
+    if branches.iter().any(|branch| is_valid_for(branch, value)) {
+        convert_members_typebox(value, schema, depth);
+        return;
+    }
+    for branch in branches {
+        let mut candidate = value.clone();
+        convert_typebox(&mut candidate, branch, depth + 1);
+        convert_members_typebox(&mut candidate, schema, depth);
+        if is_valid_for(schema, &candidate) {
+            *value = candidate;
+            return;
+        }
+    }
+    convert_members_typebox(value, schema, depth);
+}
+
+fn convert_members_typebox(value: &mut Value, schema: &Value, depth: usize) {
+    if schema.get("properties").is_some()
+        || schema.get("patternProperties").is_some()
+        || schema.get("additionalProperties").is_some()
+    {
+        convert_object_typebox(value, schema, depth);
+    }
+}
+
+fn convert_array_typebox(value: &mut Value, schema: &Value, depth: usize) {
+    let is_tuple = schema.get("items").is_some_and(Value::is_array)
+        || schema.get("prefixItems").is_some_and(Value::is_array);
+    if is_tuple {
+        let Value::Array(items) = value else {
+            return;
+        };
+        for (index, item) in items.iter_mut().enumerate() {
+            if let Some(item_schema) = item_schema_at(schema, index) {
+                convert_typebox(item, item_schema, depth + 1);
+            }
+        }
+        return;
+    }
+    let item_schema = schema.get("items").filter(|item| item.is_object());
+    match value {
+        Value::Array(items) => {
+            if let Some(item_schema) = item_schema {
+                for item in items {
+                    convert_typebox(item, item_schema, depth + 1);
+                }
+            }
+        }
+        other => {
+            let mut single = other.take();
+            if let Some(item_schema) = item_schema {
+                convert_typebox(&mut single, item_schema, depth + 1);
+            }
+            *other = Value::Array(vec![single]);
+        }
+    }
+}
+
+fn convert_object_typebox(value: &mut Value, schema: &Value, depth: usize) {
+    let Value::Object(map) = value else {
+        return;
+    };
+    let properties = schema.get("properties").and_then(Value::as_object);
+    let patterns = pattern_schemas(schema);
+    let additional = schema
+        .get("additionalProperties")
+        .filter(|additional| additional.is_object());
+    for (key, prop_value) in map.iter_mut() {
+        let mut matched = false;
+        if let Some(property) = properties.and_then(|props| props.get(key)) {
+            matched = true;
+            convert_typebox(prop_value, property, depth + 1);
+        }
+        for (pattern, subschema) in &patterns {
+            if pattern.is_match(key) {
+                matched = true;
+                convert_typebox(prop_value, subschema, depth + 1);
+            }
+        }
+        if !matched && let Some(additional_schema) = additional {
+            convert_typebox(prop_value, additional_schema, depth + 1);
+        }
+    }
+}
+
+fn convert_literal(literal: &Value, value: &Value) -> Option<Value> {
+    if literal == value {
+        return None;
+    }
+    let candidate = match literal {
+        Value::String(_) => try_string(value),
+        Value::Number(_) => try_number(value),
+        Value::Bool(_) => try_boolean(value),
+        _ => None,
+    }?;
+    (candidate == *literal).then_some(candidate)
+}
+
+fn try_string(value: &Value) -> Option<Value> {
+    match value {
+        Value::String(_) => None,
+        Value::Null => Some(Value::String("null".into())),
+        Value::Bool(flag) => Some(Value::String(flag.to_string())),
+        Value::Number(number) => Some(Value::String(number.to_string())),
+        _ => None,
+    }
+}
+
+fn try_number(value: &Value) -> Option<Value> {
+    match value {
+        Value::Number(_) => None,
+        Value::Bool(flag) => Some(Value::from(u8::from(*flag))),
+        Value::Null => Some(Value::from(0)),
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            exact_integer(trimmed).or_else(|| {
+                if let Ok(parsed) = trimmed.parse::<f64>()
+                    && parsed.is_finite()
+                {
+                    return Some(number_value(parsed));
+                }
+                match trimmed.to_ascii_lowercase().as_str() {
+                    "false" => Some(Value::from(0)),
+                    "true" => Some(Value::from(1)),
+                    _ => None,
+                }
+            })
+        }
+        _ => None,
+    }
+}
+
+fn try_integer(value: &Value) -> Option<Value> {
+    match value {
+        Value::Number(number) if number.is_i64() || number.is_u64() => None,
+        Value::Number(number) => {
+            let parsed = number.as_f64()?;
+            (parsed.is_finite() && parsed.abs() < MAX_EXACT_FLOAT_INTEGER)
+                .then(|| Value::from(parsed.trunc() as i64))
+        }
+        Value::Bool(flag) => Some(Value::from(u8::from(*flag))),
+        Value::Null => Some(Value::from(0)),
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            exact_integer(trimmed).or_else(|| {
+                if let Ok(parsed) = trimmed.parse::<f64>()
+                    && parsed.is_finite()
+                    && parsed.abs() < MAX_EXACT_FLOAT_INTEGER
+                {
+                    return Some(Value::from(parsed.trunc() as i64));
+                }
+                match trimmed.to_ascii_lowercase().as_str() {
+                    "false" => Some(Value::from(0)),
+                    "true" => Some(Value::from(1)),
+                    _ => None,
+                }
+            })
+        }
+        _ => None,
+    }
+}
+
+fn try_boolean(value: &Value) -> Option<Value> {
+    match value {
+        Value::Bool(_) => None,
+        Value::Null => Some(Value::Bool(false)),
+        Value::Number(number) => match number.as_f64() {
+            Some(1.0) => Some(Value::Bool(true)),
+            Some(0.0) => Some(Value::Bool(false)),
+            _ => None,
+        },
+        Value::String(text) => match text.to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(Value::Bool(true)),
+            "false" | "0" => Some(Value::Bool(false)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn try_null(value: &Value) -> Option<Value> {
+    match value {
+        Value::Null => None,
+        Value::Bool(false) => Some(Value::Null),
+        Value::Number(number) if number.as_f64() == Some(0.0) => Some(Value::Null),
+        Value::String(text) => match text.to_ascii_lowercase().as_str() {
+            "" | "0" | "null" | "undefined" => Some(Value::Null),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Pass 3: primitive coercion by `type` (including type arrays such as
+/// `["boolean", "number"]`), through `allOf`, `anyOf`/`oneOf`, objects and arrays.
 fn coerce(value: &mut Value, schema: &Value) {
     for nested in schema
         .get("allOf")
@@ -155,20 +499,13 @@ fn coerce(value: &mut Value, schema: &Value) {
     }
     match value {
         Value::Object(map) if types.contains(&"object") => coerce_object(map, schema),
-        Value::Array(items) if types.contains(&"array") => match schema.get("items") {
-            // A tuple: each item has a schema of its own.
-            Some(Value::Array(schemas)) => {
-                for (item, schema) in items.iter_mut().zip(schemas) {
-                    coerce(item, schema);
+        Value::Array(items) if types.contains(&"array") => {
+            for (index, item) in items.iter_mut().enumerate() {
+                if let Some(item_schema) = item_schema_at(schema, index) {
+                    coerce(item, item_schema);
                 }
             }
-            Some(schema @ Value::Object(_)) => {
-                for item in items {
-                    coerce(item, schema);
-                }
-            }
-            _ => {}
-        },
+        }
         _ => {}
     }
 }
@@ -191,17 +528,24 @@ fn coerce_to_union(value: &mut Value, branches: &[Value]) {
 
 fn coerce_object(map: &mut Map<String, Value>, schema: &Value) {
     let properties = schema.get("properties").and_then(Value::as_object);
+    let patterns = pattern_schemas(schema);
     let additional = schema
         .get("additionalProperties")
         .filter(|additional| additional.is_object());
     for (key, value) in map.iter_mut() {
-        match properties.and_then(|properties| properties.get(key)) {
-            Some(property) => coerce(value, property),
-            None => {
-                if let Some(additional) = additional {
-                    coerce(value, additional);
-                }
+        let mut matched = false;
+        if let Some(property) = properties.and_then(|properties| properties.get(key)) {
+            matched = true;
+            coerce(value, property);
+        }
+        for (pattern, subschema) in &patterns {
+            if pattern.is_match(key) {
+                matched = true;
+                coerce(value, subschema);
             }
+        }
+        if !matched && let Some(additional) = additional {
+            coerce(value, additional);
         }
     }
 }
@@ -297,7 +641,6 @@ mod tests {
             name: "read".into(),
             arguments: arguments.as_object().cloned().unwrap(),
             arguments_error: None,
-            partial_json: None,
         }
     }
 
@@ -336,7 +679,7 @@ mod tests {
             .unwrap();
         assert_eq!(args, json!({ "path": "a" }));
         let args = validate_tool_arguments(&tool(), &call(json!({ "path": null }))).unwrap();
-        assert_eq!(args, json!({ "path": "" }));
+        assert_eq!(args, json!({ "path": "null" }));
     }
 
     /// A tool whose one required argument, `value`, has `schema`.
@@ -363,13 +706,28 @@ mod tests {
             (json!({ "type": "integer" }), json!("42"), json!(42)),
             (json!({ "type": "boolean" }), json!("true"), json!(true)),
             (json!({ "type": "boolean" }), json!("false"), json!(false)),
+            (json!({ "type": "boolean" }), json!("TRUE"), json!(true)),
+            (json!({ "type": "boolean" }), json!("FALSE"), json!(false)),
+            (json!({ "type": "boolean" }), json!("1"), json!(true)),
+            (json!({ "type": "boolean" }), json!("0"), json!(false)),
             (json!({ "type": "boolean" }), json!(1), json!(true)),
             (json!({ "type": "boolean" }), json!(0), json!(false)),
-            (json!({ "type": "string" }), json!(null), json!("")),
+            (json!({ "type": "string" }), json!(null), json!("null")),
             (json!({ "type": "string" }), json!(true), json!("true")),
             (json!({ "type": "null" }), json!(""), json!(null)),
             (json!({ "type": "null" }), json!(0), json!(null)),
             (json!({ "type": "null" }), json!(false), json!(null)),
+            (json!({ "type": "null" }), json!("null"), json!(null)),
+            (json!({ "type": "null" }), json!("NULL"), json!(null)),
+            (json!({ "type": "null" }), json!("undefined"), json!(null)),
+            (json!({ "type": "null" }), json!("0"), json!(null)),
+            (json!({ "type": "integer" }), json!("42.1"), json!(42)),
+            (json!({ "type": "integer" }), json!(42.9), json!(42)),
+            (
+                json!({ "type": "array", "items": { "type": "number" } }),
+                json!("7"),
+                json!([7]),
+            ),
             (
                 json!({ "type": ["number", "string"] }),
                 json!("1"),
@@ -388,10 +746,10 @@ mod tests {
             );
         }
         for (schema, input) in [
-            (json!({ "type": "boolean" }), json!("1")),
-            (json!({ "type": "boolean" }), json!("0")),
-            (json!({ "type": "null" }), json!("null")),
-            (json!({ "type": "integer" }), json!("42.1")),
+            (json!({ "type": "boolean" }), json!("yes")),
+            (json!({ "type": "number" }), json!("abc")),
+            (json!({ "type": "null" }), json!("nil")),
+            (json!({ "type": "integer" }), json!("4x")),
         ] {
             assert!(
                 validate_value(schema.clone(), input.clone()).is_err(),
@@ -545,5 +903,76 @@ mod tests {
         assert!(error.contains("  - offset:"), "{error}");
         assert!(error.contains("  - root:"), "{error}");
         assert!(error.contains("Received arguments:"), "{error}");
+    }
+
+    #[test]
+    fn json_pointer_segments_unescape_rfc6901_and_handle_prefix_items_and_pattern_properties() {
+        let escaped = Tool::new(
+            "cfg",
+            "Config",
+            json!({
+                "type": "object",
+                "properties": {
+                    "a/b~c": { "type": "integer" }
+                },
+                "required": ["a/b~c"]
+            }),
+        );
+        let error =
+            validate_tool_arguments(&escaped, &call(json!({ "a/b~c": "bad" }))).unwrap_err();
+        assert!(error.contains("  - a/b~c:"), "{error}");
+
+        let tuple_and_patterns = Tool::new(
+            "mix",
+            "Mix",
+            json!({
+                "type": "object",
+                "properties": {
+                    "pair": {
+                        "type": "array",
+                        "prefixItems": [
+                            { "type": "integer" },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "flag": { "type": "boolean" },
+                                    "note": { "type": "string" }
+                                },
+                                "required": ["flag"]
+                            }
+                        ],
+                        "items": { "type": "number" }
+                    },
+                    "counts": {
+                        "type": "object",
+                        "patternProperties": {
+                            "^n_": {
+                                "type": "object",
+                                "properties": {
+                                    "v": { "type": "integer" },
+                                    "opt": { "type": "string" }
+                                },
+                                "required": ["v"]
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+        let args = validate_tool_arguments(
+            &tuple_and_patterns,
+            &call(json!({
+                "pair": ["7.9", { "flag": "1", "note": null }, "3.5"],
+                "counts": { "n_one": { "v": "12", "opt": null } }
+            })),
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            json!({
+                "pair": [7, { "flag": true }, 3.5],
+                "counts": { "n_one": { "v": 12 } }
+            })
+        );
     }
 }

@@ -260,6 +260,8 @@ pub struct ClassifierOptions {
     /// 1 evens the distribution out, below 1 sharpens it. It must be positive. APIs
     /// that cannot apply it leave it out.
     pub temperature: Option<f64>,
+    /// Identifies the conversation to classifiers or gateways that route or cache by session.
+    pub session_id: Option<String>,
     /// Extra request headers, over the API's and the model's. `None` removes one.
     pub headers: BTreeMap<String, Option<String>>,
     /// How long each attempt may take, in milliseconds; unset has no limit.
@@ -272,6 +274,8 @@ pub struct ClassifierOptions {
     /// Cancels the classification, which then ends `Aborted`.
     pub cancel: CancellationToken,
     pub on_payload: Option<PayloadHook>,
+    /// Called for each HTTP response once headers arrive (including 4xx/5xx errors and
+    /// retried attempts), before the response body is read.
     pub on_response: Option<ResponseHook>,
 }
 
@@ -281,6 +285,7 @@ impl fmt::Debug for ClassifierOptions {
             .debug_struct("ClassifierOptions")
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("temperature", &self.temperature)
+            .field("session_id", &self.session_id)
             .field("headers", &self.headers.keys().collect::<Vec<_>>())
             .field("timeout_ms", &self.timeout_ms)
             .field("max_retries", &self.max_retries)
@@ -467,5 +472,11 @@ mod tests {
             serde_json::from_value::<ClassifierAnswer>(value).unwrap(),
             answer
         );
+    }
+
+    #[test]
+    fn classifier_options_default_has_no_session_id() {
+        let options = ClassifierOptions::default();
+        assert_eq!(options.session_id, None);
     }
 }

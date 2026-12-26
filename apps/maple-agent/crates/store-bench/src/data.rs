@@ -206,7 +206,6 @@ pub fn entry(task: &TaskSpec, seq: usize) -> SessionEntry {
                             name: (if seq % 61 == 1 { "todo_write" } else { "read" }).into(),
                             arguments: arguments.as_object().cloned().unwrap_or_else(Map::new),
                             arguments_error: None,
-                            partial_json: None,
                         }));
                     }
                     Message::Assistant(AssistantMessage {
@@ -243,7 +242,6 @@ pub fn oversized_entry(task: &TaskSpec, seq: usize, len: usize) -> SessionEntry 
                 name: "write".into(),
                 arguments: arguments.as_object().unwrap().clone(),
                 arguments_error: None,
-                partial_json: None,
             })],
             api: "openai-completions".into(),
             provider: "synthetic".into(),

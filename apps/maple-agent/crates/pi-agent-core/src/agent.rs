@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use futures_util::FutureExt;
 use pi_ai::transcript::{current_system_message, current_system_prompt, initial_system_message};
 use pi_ai::{
-    AssistantContent, AssistantMessage, Content, ImageContent, Message, Model, StopReason,
-    StreamFn, StreamOptions, ThinkingLevel, UserMessage, apply_event, now_ms,
+    AssistantContent, AssistantMessage, AssistantMessageAccumulator, Content, ImageContent,
+    Message, Model, StopReason, StreamFn, StreamOptions, ThinkingLevel, UserMessage, now_ms,
 };
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -115,7 +115,7 @@ struct State<M: AgentMessage> {
     thinking_level: ThinkingLevel,
     messages: Vec<M>,
     tools: Vec<Arc<dyn AgentTool>>,
-    streaming_message: Option<AssistantMessage>,
+    streaming_message: Option<AssistantMessageAccumulator>,
     pending_tool_calls: BTreeSet<String>,
     error_message: Option<String>,
     stream_fn: Arc<dyn StreamFn>,
@@ -287,7 +287,10 @@ impl<M: AgentMessage> Agent<M> {
 
     /// The response being streamed, if any.
     pub fn streaming_message(&self) -> Option<AssistantMessage> {
-        lock(&self.inner.state).streaming_message.clone()
+        lock(&self.inner.state)
+            .streaming_message
+            .as_ref()
+            .map(|accumulator| accumulator.message().clone())
     }
 
     pub fn pending_tool_calls(&self) -> BTreeSet<String> {
@@ -636,11 +639,13 @@ impl<M: AgentMessage> AgentEventSink<M> for AgentSink<M> {
             let mut state = lock(&self.inner.state);
             match &event {
                 AgentEvent::MessageStart { message } => {
-                    state.streaming_message = as_assistant(message).cloned();
+                    state.streaming_message = as_assistant(message)
+                        .cloned()
+                        .map(AssistantMessageAccumulator::new);
                 }
                 AgentEvent::MessageUpdate { event } => {
-                    if let Some(partial) = state.streaming_message.as_mut() {
-                        apply_event(partial, event);
+                    if let Some(accumulator) = state.streaming_message.as_mut() {
+                        accumulator.apply(event);
                     }
                 }
                 AgentEvent::MessageEnd { message } => {

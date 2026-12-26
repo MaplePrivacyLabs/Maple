@@ -37,7 +37,9 @@ pub use classifier::{
     ClassifierStopReason, ClassifyFn,
 };
 pub use estimate::{estimate_message_tokens, estimate_text_tokens, estimate_tool_tokens};
-pub use json::{parse_streaming_json, parse_tool_call_arguments};
+pub use json::{
+    StreamingJsonParser, ToolCallArgumentsStream, parse_streaming_json, parse_tool_call_arguments,
+};
 pub use overflow::{
     is_context_overflow, is_recoverable_length, is_retryable_error, retry_delay_ms,
 };
@@ -46,8 +48,8 @@ pub use provider::{
     StreamFn, StreamOptions, error_stream,
 };
 pub use stream::{
-    AssistantMessageBuilder, AssistantMessageEvent, AssistantMessageStream, AssistantStreamSender,
-    apply_event,
+    AssistantMessageAccumulator, AssistantMessageBuilder, AssistantMessageEvent,
+    AssistantMessageStream, AssistantStreamSender, apply_event,
 };
 pub use types::*;
 pub use validation::validate_tool_arguments;
