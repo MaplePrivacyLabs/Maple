@@ -50,6 +50,10 @@ ios-dev-relay $udid:
 ios-local-test $udid:
     ./scripts/ios-simulator.sh "$udid" --local-test
 
+# Read-only test on a paired Local simulator with a saved conversation and draft.
+ios-local-resume-test $udid:
+    ./scripts/ios-simulator.sh "$udid" --local-resume-test
+
 # Time Rust publication and native rendering with synthetic data. No sign-in.
 ios-bench $udid:
     ./scripts/ios-simulator.sh "$udid" --benchmark

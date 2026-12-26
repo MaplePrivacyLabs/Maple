@@ -13,7 +13,7 @@ udid="$1"
 mode="$2"
 unset WORK_SIMULATOR_BILLING WORK_SIMULATOR_API WORK_SIMULATOR_PROJECT WORK_MOBILE_PROFILE
 case "$mode" in
-    --local|--local-test)
+    --local|--local-test|--local-resume-test)
         if [[ ! "${MAPLE_API_URL:-}" =~ ^http://127\.0\.0\.1:[1-9][0-9]{0,4}$ ||
               ! "${MAPLE_CLIENT_ID:-}" =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]]; then
             echo "Set MAPLE_API_URL to http://127.0.0.1:<port> and MAPLE_CLIENT_ID to the Local project UUID." >&2
@@ -47,7 +47,7 @@ case "$mode" in
         lane=benchmark
         name="Work Benchmark"
         ;;
-    *) echo "Use --local, --local-test, --benchmark, --dev or --dev-relay." >&2; exit 1 ;;
+    *) echo "Use --local, --local-test, --local-resume-test, --benchmark, --dev or --dev-relay." >&2; exit 1 ;;
 esac
 : "${MAPLE_IOS_DNS:?Use the ios-simulator shell}"
 out="$PWD/target/ios"
@@ -80,8 +80,12 @@ build=(xcrun xcodebuild -project ios/MapleWork.xcodeproj -scheme "$scheme" -conf
 if [[ "$mode" != --dev ]]; then
     build+=("WORK_LANE=$lane" "WORK_DISPLAY_NAME=$name")
 fi
+if [[ "$mode" == --local-resume-test ]]; then
+    "${build[@]}" test -parallel-testing-enabled NO -only-testing:MapleWorkUITests/ResumeTests
+    exit
+fi
 if [[ "$mode" == --local-test ]]; then
-    "${build[@]}" test -parallel-testing-enabled NO
+    "${build[@]}" test -parallel-testing-enabled NO -skip-testing:MapleWorkUITests/ResumeTests
     objects="$derived/Build/Intermediates.noindex/MapleWork.build/Debug-iphonesimulator/MapleWork.build/Objects-normal/arm64"
     python3 scripts/check-ios-localization.py "$objects"
     exit

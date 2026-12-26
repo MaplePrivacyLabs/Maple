@@ -61,7 +61,7 @@ pub(super) struct Model {
     pub retry_at: Option<Instant>,
     pub attempts: u8,
     pub reopen: Option<String>,
-    restore_focus: bool,
+    pub(super) restore_focus: bool,
     pub editor: u64,
     pub resumed_draft: Option<(u64, u64)>,
     pub text: Zeroizing<String>,
@@ -344,8 +344,16 @@ impl Model {
     }
 
     pub fn join(&mut self, code: Option<Zeroizing<String>>) -> Option<Request> {
+        self.join_with_stage(code, Stage::Connecting)
+    }
+
+    fn join_with_stage(
+        &mut self,
+        code: Option<Zeroizing<String>>,
+        stage: Stage,
+    ) -> Option<Request> {
         let host = self.selected.as_ref()?.endpoint.clone();
-        self.stage = Stage::Connecting;
+        self.stage = stage;
         self.issue = None;
         self.retry_at = None;
         Some(Request::Remote(Action::Join {
@@ -491,7 +499,13 @@ impl Model {
                 }
                 self.signed_in_as = Some(info.id);
                 self.account = Some(info);
-                self.stage = Stage::Computers;
+                // Keep the launch screen until we can open the saved destination
+                // or know that the user actually needs the computer picker.
+                self.stage = if self.restore_focus && self.library.focus().is_some() {
+                    Stage::Restoring
+                } else {
+                    Stage::Computers
+                };
                 return Some(Request::Discover);
             }
             Reply::Computers(result) => {
@@ -511,7 +525,7 @@ impl Model {
                         {
                             self.selected = Some(Peer::new(host, &self.peers));
                             self.reopen.clone_from(&focus.task);
-                            return self.join(None);
+                            return self.join_with_stage(None, Stage::Restoring);
                         }
                         if let Some(previous) = self.selected.take()
                             && previous.pairing == PairState::Paired

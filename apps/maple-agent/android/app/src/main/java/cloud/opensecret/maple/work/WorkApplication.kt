@@ -47,6 +47,9 @@ class MainActivity : ComponentActivity() {
         }
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        // Compose draws the same mark underneath. A second exit animation
+        // would fade it out and then blink it back in during restoration.
+        if (Build.VERSION.SDK_INT >= 31) splashScreen.setOnExitAnimationListener { it.remove() }
         setContent {
             val view by work.frames.collectAsStateWithLifecycle()
             val preferences by work.preferences.collectAsStateWithLifecycle()

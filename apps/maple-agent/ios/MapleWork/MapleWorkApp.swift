@@ -177,15 +177,33 @@ struct MapleWorkApp: App {
   }
 }
 
-struct LaunchView: View {
+// Match LaunchScreen.storyboard. The system snapshot, app switcher and
+// restoration screen share one center even as the keyboard changes height.
+private struct WorkCover: View {
   var body: some View {
-    VStack(spacing: 18) {
-      Image("MapleMark").resizable().scaledToFit().frame(width: 54, height: 54)
+    Color.paper.overlay {
+      Image("MapleMark").resizable().scaledToFit().frame(width: 50, height: 50)
         .foregroundStyle(Color.displayInk).accessibilityHidden(true)
-      ProgressView("Opening Maple Work")
     }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background(Color.paper)
+    .ignoresSafeArea()
+  }
+}
+
+struct LaunchView: View {
+  @State private var waiting = false
+
+  var body: some View {
+    WorkCover()
+      .overlay {
+        if waiting {
+          ProgressView("Opening Maple Work").offset(y: 84)
+        }
+      }
+      .task {
+        // Keep a quick restore from flashing a spinner.
+        try? await Task.sleep(for: .milliseconds(350))
+        if !Task.isCancelled { waiting = true }
+      }
   }
 }
 
@@ -196,13 +214,7 @@ private struct PrivacyCover: ViewModifier {
     content.accessibilityHidden(phase != .active)
       .overlay {
         if phase != .active {
-          // Keep the mark at the same screen position in the app-switcher
-          // snapshot and the live scene as the keyboard leaves and returns.
-          Color.paper.overlay {
-            Image("MapleMark").resizable().scaledToFit().frame(width: 50).foregroundStyle(
-              Color.displayInk)
-          }
-          .ignoresSafeArea()
+          WorkCover()
         }
       }
   }

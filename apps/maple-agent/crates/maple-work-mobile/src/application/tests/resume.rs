@@ -8,6 +8,55 @@ fn paired(endpoint: String, inbox: crate::remote::activity::Inbox) -> Reply {
     }))
 }
 
+#[test]
+fn cold_launch_skips_the_picker_only_while_restoring_a_saved_destination() {
+    let endpoint = "a".repeat(64);
+    for paired_now in [true, false] {
+        let mut m = Model::new(false);
+        m.signed_in_as = Some(user(1).id);
+        m.restore_focus = true;
+        m.library.remember(Some(crate::storage::library::Focus {
+            host: endpoint.clone(),
+            store: "store".into(),
+            task: Some("task".into()),
+        }));
+        assert!(matches!(
+            m.received(Reply::SignedIn(user(1)), false, false, false),
+            Some(Request::Discover)
+        ));
+        assert_eq!(m.state(true).stage, Stage::Restoring);
+        let (_tx, inbox) = watch::channel(Default::default());
+        let host = if paired_now {
+            endpoint.clone()
+        } else {
+            "b".repeat(64)
+        };
+        let join = m.received(paired(host, inbox), false, false, false);
+        if !paired_now {
+            assert!(join.is_none() && m.library.focus().is_none());
+            assert_eq!(m.state(false).stage, Stage::Computers);
+            continue;
+        }
+        assert!(matches!(
+            join,
+            Some(Request::Remote(Action::Join {
+                host, code: None, reopen: Some(task), expected_store: Some(store)
+            })) if host == endpoint && task == "task" && store == "store"
+        ));
+        assert_eq!(m.state(true).stage, Stage::Restoring);
+        m.received(
+            Reply::Remote(Err(Issue::Remote(Problem::Revoked))),
+            false,
+            false,
+            false,
+        );
+        assert_eq!(m.state(false).stage, Stage::Disconnected);
+    }
+    let mut fresh = Model::new(false);
+    fresh.received(Reply::SignedIn(user(1)), false, false, false);
+    assert_eq!(fresh.state(true).stage, Stage::Computers);
+}
+
 #[tokio::test]
 async fn foreground_round_trip_never_publishes_a_pop_or_replays_a_write() {
     tokio::time::timeout(Duration::from_secs(4), async {

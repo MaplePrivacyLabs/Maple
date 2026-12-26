@@ -22,7 +22,7 @@ extension ShapeStyle where Self == Color {
 }
 
 extension Color {
-  static let paper = workColor(0xffffff, 0x18181c)
+  static let paper = Color("WorkPaper")
   static let sidebar = workColor(0xf7f7f9, 0x1e1e24)
   static let surface = workColor(0xffffff, 0x27272e)
   static let inputWell = workColor(0xffffff, 0x1c1c22)
@@ -32,7 +32,7 @@ extension Color {
   static let workBorder = workColor(0xe8e8ed, 0x3a3a44, strong: .opaqueSeparator)
   static let ink = workColor(0x171717, 0xd1d2dc, strong: .label)
   static let heading = workColor(0x171717, 0xe8e8ed, strong: .label)
-  static let displayInk = workColor(0x474854, 0xbabccb, strong: .label)
+  static let displayInk = Color("WorkDisplayInk")
   static let quietInk = workColor(0x62636e, 0xbabccb, strong: .label)
   static let runningDot = workColor(0x8c8d96, 0xbabccb, strong: .label)
   static let finishedDot = workColor(0x189448, 0x4fc298, strong: .label)

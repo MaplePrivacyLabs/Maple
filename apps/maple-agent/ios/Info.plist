@@ -6,6 +6,8 @@
     <string>$(WORK_LANE)</string>
     <key>MapleWorkSource</key>
     <string>$(WORK_SOURCE_SHA)</string>
+    <key>UILaunchStoryboardName</key>
+    <string>LaunchScreen</string>
     <key>UIAppFonts</key>
     <array>
         <string>Array-Regular.otf</string>

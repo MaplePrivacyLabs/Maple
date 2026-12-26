@@ -294,6 +294,21 @@ The system manages its own permission dialogs.
   The phone removes its temporary copy when the preview closes and clears
   leftovers at the next launch.
 
+## Test a return to a conversation
+
+Use a dedicated Work Local simulator paired with an MDE host. Open a
+synthetic task, leave the text `Keep this draft` in the composer without
+sending it and wait for the draft to save. Leave the host running.
+In the same Local environment, run this from `apps/maple-agent`.
+
+```sh
+nix develop --no-update-lock-file .#ios-simulator -c just ios-local-resume-test "$udid"
+```
+
+The test checks the same task and unsent draft across three Home and
+return cycles and a process restart. It leaves the draft in place.
+Use a separate, signed-out simulator for `ios-local-test`.
+
 ## Measure a heavy transcript
 
 On an Apple Silicon Mac choose a dedicated iPhone simulator. From

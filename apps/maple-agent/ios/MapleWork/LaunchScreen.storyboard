@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" version="3.0" toolsVersion="25098" targetRuntime="iOS.CocoaTouch" useAutolayout="YES" launchScreen="YES" useTraitCollections="YES" useSafeAreas="YES" colorMatched="YES" initialViewController="evA-Yx-2WY">
+    <device id="retina6_12" orientation="portrait" appearance="light"/>
+    <dependencies>
+        <deployment identifier="iOS"/>
+        <plugIn identifier="com.apple.InterfaceBuilder.IBCocoaTouchPlugin" version="25098"/>
+        <capability name="Named colors" minToolsVersion="9.0"/>
+    </dependencies>
+    <scenes>
+        <scene sceneID="4gj-7n-bqP">
+            <objects>
+                <viewController id="evA-Yx-2WY" sceneMemberID="viewController">
+                    <view key="view" contentMode="scaleToFill" id="Mpx-YB-Y4R">
+                        <rect key="frame" x="0.0" y="0.0" width="393" height="852"/>
+                        <subviews>
+                            <imageView userInteractionEnabled="NO" contentMode="scaleAspectFit" image="MapleMark" translatesAutoresizingMaskIntoConstraints="NO" id="fsX-eg-Pfw">
+                                <rect key="frame" x="171.5" y="401" width="50" height="50"/>
+                                <color key="tintColor" name="WorkDisplayInk"/>
+                                <constraints>
+                                    <constraint firstAttribute="width" constant="50" id="wRd-VX-REg"/>
+                                    <constraint firstAttribute="height" constant="50" id="oKb-Cp-5uG"/>
+                                </constraints>
+                            </imageView>
+                        </subviews>
+                        <color key="backgroundColor" name="WorkPaper"/>
+                        <constraints>
+                            <constraint firstItem="fsX-eg-Pfw" firstAttribute="centerX" secondItem="Mpx-YB-Y4R" secondAttribute="centerX" id="yPw-54-sxY"/>
+                            <constraint firstItem="fsX-eg-Pfw" firstAttribute="centerY" secondItem="Mpx-YB-Y4R" secondAttribute="centerY" id="ssj-Up-T9c"/>
+                        </constraints>
+                    </view>
+                </viewController>
+                <placeholder placeholderIdentifier="IBFirstResponder" id="fJ6-yn-0b6" sceneMemberID="firstResponder"/>
+            </objects>
+        </scene>
+    </scenes>
+    <resources>
+        <image name="MapleMark" width="58" height="58"/>
+        <namedColor name="WorkDisplayInk">
+            <color red="0.278" green="0.282" blue="0.329" alpha="1" colorSpace="custom" customColorSpace="sRGB"/>
+        </namedColor>
+        <namedColor name="WorkPaper">
+            <color red="1" green="1" blue="1" alpha="1" colorSpace="custom" customColorSpace="sRGB"/>
+        </namedColor>
+    </resources>
+</document>
