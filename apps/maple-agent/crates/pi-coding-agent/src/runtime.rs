@@ -23,6 +23,7 @@ use crate::extensions::{
 };
 use crate::sdk::CreateAgentSessionResult;
 use crate::session::SessionManager;
+use crate::tools::path_utils::paths_equal;
 use crate::tools::resolve_to_cwd;
 
 /// What a runtime builds a session for, as Pi hands its runtime factory a target: the
@@ -498,7 +499,7 @@ impl RuntimeInner {
         fs::create_dir_all(&dir).map_err(io_error)?;
         let name = source.file_name().unwrap_or_default();
         let mut destination = dir.join(name);
-        let already_stored = destination == source;
+        let already_stored = paths_equal(&destination, &source);
         if !already_stored {
             let stem = Path::new(name)
                 .file_stem()
@@ -528,10 +529,28 @@ impl RuntimeInner {
                 .create_new(true)
                 .open(&destination)
                 .map_err(io_error)?;
-            io::copy(&mut from, &mut to).map_err(io_error)?;
+            if let Err(error) = io::copy(&mut from, &mut to) {
+                drop(to);
+                let _ = fs::remove_file(&destination);
+                return Err(io_error(error));
+            }
         }
-        let manager = SessionManager::open_file(&destination, cwd_override).map_err(io_error)?;
-        check_session_cwd(&manager, &cwd)?;
+        let manager = match SessionManager::open_file(&destination, cwd_override)
+            .map_err(io_error)
+            .and_then(|manager| {
+                check_session_cwd(&manager, &cwd)?;
+                Ok(manager)
+            }) {
+            Ok(manager) => manager,
+            Err(error) => {
+                // The import did not happen; drop the copy so a retry with a cwd override
+                // or a fork leaves no stray file.
+                if !already_stored {
+                    let _ = fs::remove_file(&destination);
+                }
+                return Err(error);
+            }
+        };
         self.teardown(&session, SessionShutdownReason::Resume, file_of(&manager))
             .await;
         let next = self

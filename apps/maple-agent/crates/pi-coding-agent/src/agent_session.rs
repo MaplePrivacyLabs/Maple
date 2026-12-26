@@ -24,9 +24,9 @@ use pi_agent_core::{
 use pi_ai::transcript::current_system_message;
 use pi_ai::{
     AssistantMessage, AssistantMessageStream, Content, Context, ImageContent, Message, Model,
-    ProviderResponse, StreamFn, StreamOptions, SystemMessage, ThinkingLevel, UserMessage,
-    content_text, is_context_overflow, is_recoverable_length, is_retryable_error, now_ms,
-    retry_delay_ms,
+    ProviderResponse, StreamFn, StreamOptions, SystemMessage, ThinkingLevel, Timestamp,
+    UserMessage, content_text, is_context_overflow, is_recoverable_length, is_retryable_error,
+    now_ms, retry_delay_ms,
 };
 use serde_json::Value;
 use tokio::sync::watch;
@@ -59,7 +59,8 @@ use crate::session::{EntryKind, SessionEntry, SessionError, SessionManager, file
 use crate::settings::Settings;
 use crate::store::SessionStore;
 use crate::system_prompt::{
-    SystemPromptOptions, ToolPromptInfo, build_prompt_state, diff_sections, render,
+    SystemPromptModel, SystemPromptOptions, ToolPromptInfo, build_prompt_state, diff_sections,
+    render,
 };
 use crate::tools::{
     BashOperations, DEFAULT_TOOL_NAMES, LocalShellOperations, ToolContext, ToolsOptions,
@@ -468,13 +469,48 @@ impl Drop for CompactionGuard<'_> {
     }
 }
 
+/// Reserves the session during prompt preflight (input handlers and expansion) so tree
+/// navigation cannot start meanwhile.
+struct PreflightGuard<'a> {
+    core: &'a SessionCore,
+}
+
+impl Drop for PreflightGuard<'_> {
+    fn drop(&mut self) {
+        let mut run = lock(&self.core.run);
+        run.prompt_preflight_count = run.prompt_preflight_count.saturating_sub(1);
+    }
+}
+
+/// Clears a branch-summary cancellation token when navigation finishes or is dropped,
+/// only if a nested navigation started from `session_tree` has not replaced it.
+struct BranchCancelGuard<'a> {
+    core: &'a SessionCore,
+    token: Arc<CancellationToken>,
+}
+
+impl Drop for BranchCancelGuard<'_> {
+    fn drop(&mut self) {
+        let mut run = lock(&self.core.run);
+        if run
+            .branch_summary_cancel
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &self.token))
+        {
+            run.branch_summary_cancel = None;
+        }
+    }
+}
+
 #[derive(Default)]
 struct RunState {
     abort_requested: bool,
     retry_attempt: u32,
     retry_cancel: Option<CancellationToken>,
     compaction_cancel: Option<CancellationToken>,
-    branch_summary_cancel: Option<CancellationToken>,
+    branch_summary_cancel: Option<Arc<CancellationToken>>,
+    /// Number of prompts currently in async input-handler preflight.
+    prompt_preflight_count: usize,
     overflow_recovery_attempted: bool,
     /// A complete system prompt that replaces the transcript's for the current run.
     forced_prompt: Option<String>,
@@ -487,6 +523,8 @@ struct RunState {
     pending_bash: Vec<SessionMessage>,
     steering_texts: Vec<String>,
     follow_up_texts: Vec<String>,
+    /// Queued user messages whose images are normalized on delivery: `(timestamp, text, image_count)`.
+    queued_image_messages: Vec<(Timestamp, String, usize)>,
     /// How the latest turn went, which `agent_before_settle` reports.
     outcome: ActivityOutcome,
     /// The turns of the agent's current run so far, which `turn_end` counts.
@@ -713,6 +751,21 @@ fn apply_drafts(
         appended.extend(session.entry(&id).cloned());
     }
     Ok(appended)
+}
+
+/// Where the leaf moves when navigating the tree to an entry, as Pi's
+/// `resolveTreeNavigationTarget`: a user or custom message moves the leaf to its parent
+/// and returns its text for the editor; any other entry becomes the leaf.
+fn resolve_tree_navigation_target(entry: &SessionEntry) -> (Option<String>, Option<String>) {
+    match &entry.kind {
+        EntryKind::Message {
+            message: SessionMessage::Llm(Message::User(user)),
+        } => (entry.parent_id.clone(), Some(content_text(&user.content))),
+        EntryKind::CustomMessage { content, .. } => {
+            (entry.parent_id.clone(), Some(content_text(content)))
+        }
+        _ => (Some(entry.id.clone()), None),
+    }
 }
 
 /// Where a fork at `entry_id` ends and the text it gives back to edit, as Pi's `fork`
@@ -1103,6 +1156,7 @@ impl AgentSession {
     pub fn clear_queue(&self) -> (Vec<String>, Vec<String>) {
         self.core.agent.clear_queues();
         let mut run = lock(&self.core.run);
+        run.queued_image_messages.clear();
         let texts = (
             std::mem::take(&mut run.steering_texts),
             std::mem::take(&mut run.follow_up_texts),
@@ -1153,11 +1207,11 @@ impl AgentSession {
         target_id: &str,
         options: TreeNavigation,
     ) -> Result<TreeMove, AgentSessionError> {
-        let _maintenance = self
-            .core
-            .begin(Activity::Maintenance)
-            .ok_or(AgentSessionError::Busy)?;
-        self.core.clone().navigate_tree(target_id, options).await
+        let maintenance = self.core.try_begin_tree_navigation()?;
+        self.core
+            .clone()
+            .navigate_tree(maintenance, target_id, options)
+            .await
     }
 
     /// Continue in a new session holding only the path to `entry_id`, as Pi's `fork` does.
@@ -1602,6 +1656,7 @@ impl AgentSession {
                 .full_output_path
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned()),
+            full_output_error: result.full_output_error.clone(),
             timestamp: now_ms(),
             exclude_from_context,
         });
@@ -1868,6 +1923,29 @@ impl SessionCore {
         }
     }
 
+    /// Reserve the session for prompt preflight, failing with `Busy` if maintenance is
+    /// already active. Synchronized with [`Self::try_begin_tree_navigation`] via `run`.
+    fn try_begin_preflight(&self) -> Result<PreflightGuard<'_>, AgentSessionError> {
+        let mut run = lock(&self.run);
+        if self.activity() == Activity::Maintenance {
+            return Err(AgentSessionError::Busy);
+        }
+        run.prompt_preflight_count += 1;
+        drop(run);
+        Ok(PreflightGuard { core: self })
+    }
+
+    /// Reserve the session for tree navigation, failing with `Busy` if a prompt is in
+    /// preflight or any other activity is active.
+    fn try_begin_tree_navigation(&self) -> Result<ActivityGuard<'_>, AgentSessionError> {
+        let run = lock(&self.run);
+        if run.prompt_preflight_count > 0 {
+            return Err(AgentSessionError::Busy);
+        }
+        self.begin(Activity::Maintenance)
+            .ok_or(AgentSessionError::Busy)
+    }
+
     fn emit(&self, event: AgentSessionEvent) {
         let listeners: Vec<Listener> = lock(&self.listeners)
             .iter()
@@ -2014,19 +2092,41 @@ impl SessionCore {
     }
 
     fn set_active_tools(&self, names: &[String]) {
+        // The active tools are a set: tools that stay active keep their current order
+        // and newly active ones are appended, so reordering the same names does not
+        // change the system prompt.
+        let current = lock(&self.active_tools).clone();
         let known: Vec<String> = {
             let tools = lock(&self.tools);
-            names
-                .iter()
-                .filter(|name| tools.iter().any(|tool| tool.tool.name() == name.as_str()))
-                .cloned()
-                .collect()
+            let is_registered = |name: &str| tools.iter().any(|tool| tool.tool.name() == name);
+            let mut ordered: Vec<String> = current
+                .into_iter()
+                .filter(|name| {
+                    names.iter().any(|requested| requested == name) && is_registered(name)
+                })
+                .collect();
+            for name in names {
+                if is_registered(name) && !ordered.iter().any(|existing| existing == name) {
+                    ordered.push(name.clone());
+                }
+            }
+            ordered
         };
         *lock(&self.active_tools) = known;
         self.sync_tools();
     }
 
-    /// The prompt options with the active tools filled in.
+    /// The model section's identity: the model the next request goes to, or `None` when
+    /// no model is selected.
+    fn prompt_model(&self) -> Option<SystemPromptModel> {
+        self.model().map(|model| SystemPromptModel {
+            id: model.id,
+            name: model.name,
+            provider: model.provider,
+        })
+    }
+
+    /// The prompt options with the active tools and current model filled in.
     fn prompt_options(&self) -> SystemPromptOptions {
         let mut options = lock(&self.prompt_base).clone();
         let active = lock(&self.active_tools).clone();
@@ -2040,12 +2140,13 @@ impl SessionCore {
                 guidelines: tool.prompt.guidelines.clone(),
             })
             .collect();
+        options.model = self.prompt_model();
         options
     }
 
     /// The prompt options for the current run: those a `before_agent_start` handler chose,
-    /// with the active tools, whose texts from the handler win, as in Pi; without one, the
-    /// session's own.
+    /// with the active tools (whose texts from the handler win) and live model, as in Pi;
+    /// without one, the session's own.
     fn run_prompt_options(&self) -> SystemPromptOptions {
         let live = self.prompt_options();
         let Some(mut options) = lock(&self.run).prompt_options.clone() else {
@@ -2063,6 +2164,8 @@ impl SessionCore {
                     .unwrap_or(tool)
             })
             .collect();
+        // The model may have changed since the options were built (set_model, extensions).
+        options.model = live.model;
         options
     }
 
@@ -2104,15 +2207,27 @@ impl SessionCore {
     fn queue(&self, behavior: StreamingBehavior, message: SessionMessage) {
         // The queue lists typed prompts. Extension messages are delivered unlisted, since
         // only a user message's start takes its text off the list.
-        let listed = matches!(message, SessionMessage::Llm(Message::User(_)));
-        if listed {
-            let text = message.text();
-            let mut run = lock(&self.run);
-            match behavior {
-                StreamingBehavior::Steer => run.steering_texts.push(text),
-                StreamingBehavior::FollowUp => run.follow_up_texts.push(text),
+        let listed = match &message {
+            SessionMessage::Llm(Message::User(user)) => {
+                let text = content_text(&user.content);
+                let image_count = user
+                    .content
+                    .iter()
+                    .filter(|block| matches!(block, Content::Image(_)))
+                    .count();
+                let mut run = lock(&self.run);
+                match behavior {
+                    StreamingBehavior::Steer => run.steering_texts.push(text.clone()),
+                    StreamingBehavior::FollowUp => run.follow_up_texts.push(text.clone()),
+                }
+                if image_count > 0 {
+                    run.queued_image_messages
+                        .push((user.timestamp, text, image_count));
+                }
+                true
             }
-        }
+            _ => false,
+        };
         match behavior {
             StreamingBehavior::Steer => self.agent.steer(message),
             StreamingBehavior::FollowUp => self.agent.follow_up(message),
@@ -2122,13 +2237,52 @@ impl SessionCore {
         }
     }
 
+    /// Normalize a queued user message's images on delivery, appending any resize/error
+    /// hints to its first text block (matching idle prompts in `prepare_run`).
+    async fn normalize_queued_user_images(&self, mut user: UserMessage) -> UserMessage {
+        let mut iter = user.content.into_iter();
+        let Some(first) = iter.next() else {
+            return UserMessage {
+                content: Vec::new(),
+                timestamp: user.timestamp,
+            };
+        };
+        let Content::Text(mut first_text) = first else {
+            let mut content = vec![first];
+            content.extend(iter);
+            return UserMessage {
+                content,
+                timestamp: user.timestamp,
+            };
+        };
+        let mut other_non_images = Vec::new();
+        let mut images = Vec::new();
+        for block in iter {
+            match block {
+                Content::Image(image) => images.push(image),
+                other => other_non_images.push(other),
+            }
+        }
+        let auto_resize = lock(&self.settings).images.auto_resize;
+        let (normalized, hints) = normalize_prompt_images(images, auto_resize).await;
+        if !hints.is_empty() {
+            first_text.text = format!("{}\n\n{}", first_text.text, hints.join("\n"));
+        }
+        let mut content = Vec::with_capacity(1 + other_non_images.len() + normalized.len());
+        content.push(Content::Text(first_text));
+        content.extend(other_non_images);
+        content.extend(normalized.into_iter().map(Content::Image));
+        user.content = content;
+        user
+    }
+
     fn abort(&self) {
         let mut run = lock(&self.run);
         run.abort_requested = true;
         for token in [
             run.retry_cancel.take(),
             run.compaction_cancel.clone(),
-            run.branch_summary_cancel.clone(),
+            run.branch_summary_cancel.as_deref().cloned(),
         ]
         .into_iter()
         .flatten()
@@ -2263,6 +2417,10 @@ impl SessionCore {
                 return Ok(PromptOutcome::Handled);
             }
         }
+        // Reserve the context through async input handlers and expansion so tree
+        // navigation cannot start meanwhile, and reject immediately during maintenance
+        // without running input handlers.
+        let preflight = self.try_begin_preflight()?;
         let input = Input {
             text: text.to_string(),
             images: options.images.clone(),
@@ -2294,6 +2452,7 @@ impl SessionCore {
                 _ => return Err(AgentSessionError::Busy),
             }
         };
+        drop(preflight);
         self.start_run(
             activity,
             RunTrigger::User {
@@ -2303,6 +2462,41 @@ impl SessionCore {
         )
         .await?;
         Ok(PromptOutcome::Completed)
+    }
+
+    /// Record the live thinking level on the current branch when the branch implies
+    /// another one, so a resume restores it. Tree navigation can leave the latest
+    /// `thinking_level_change` on another branch. The recorded level is compared after
+    /// clamping to the current model, so a level clamped on resume (e.g. `xhigh` running
+    /// as `high`) is not recorded over the requested one.
+    fn record_thinking_level(&self) {
+        let Some(model) = self.model() else {
+            return;
+        };
+        let live = self.agent.thinking_level();
+        let changed = {
+            let mut session = lock(&self.session);
+            let has_thinking_entry = session.has_context_base()
+                || session
+                    .branch()
+                    .iter()
+                    .any(|entry| matches!(entry.kind, EntryKind::ThinkingLevelChange { .. }));
+            if !has_thinking_entry {
+                false
+            } else {
+                let recorded = session.projection().thinking_level;
+                let effective = model.clamp_thinking_level(recorded);
+                if effective != live {
+                    session.append_thinking_level_change(live);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if changed {
+            self.report_persistence();
+        }
     }
 
     /// Start a run from a prompt or a custom message, as Pi's `_startRun`. The session is
@@ -2319,7 +2513,9 @@ impl SessionCore {
         // run's messages, as when idle; no run exists yet to split a call from its result.
         self.flush_pending_bash();
         self.flush_pending_custom();
-        self.run_prompt(activity, prepared?).await
+        let messages = prepared?;
+        self.record_thinking_level();
+        self.run_prompt(activity, messages).await
     }
 
     /// The messages that start a run, as Pi's `_prepareRun`: compact first when needed,
@@ -3180,64 +3376,85 @@ impl SessionCore {
 
     async fn navigate_tree(
         self: Arc<Self>,
+        maintenance: ActivityGuard<'_>,
         target_id: &str,
         options: TreeNavigation,
     ) -> Result<TreeMove, AgentSessionError> {
-        let (old_leaf, common_ancestor, abandoned) = {
+        let (old_leaf, new_leaf, editor_text, common_ancestor, abandoned) = {
             let session = lock(&self.session);
-            if session.entry(target_id).is_none() {
-                return Err(SessionError::NotFound(target_id.into()).into());
-            }
+            let target_entry = session
+                .entry(target_id)
+                .ok_or_else(|| SessionError::NotFound(target_id.into()))?;
             let old_leaf = session.leaf_id().map(str::to_string);
-            if old_leaf.as_deref() == Some(target_id) {
+            let (new_leaf, editor_text) = resolve_tree_navigation_target(target_entry);
+            // No-op only when the selected entry is the leaf and stays the leaf. A user
+            // or custom message at the leaf moves it to the parent; one whose parent is
+            // the leaf still returns its text for the editor.
+            if old_leaf.as_deref() == Some(target_id) && new_leaf.as_deref() == Some(target_id) {
                 return Ok(TreeMove::default());
             }
-            // As Pi collects them: the branch left, back to the deepest entry both
-            // positions share.
-            let target_path: Vec<String> = session
-                .branch_to(target_id)
-                .iter()
-                .map(|entry| entry.id.clone())
-                .collect();
+            // Collect entries to summarize (from old leaf to the common ancestor with
+            // the new leaf). A selected user or custom message leaves the context too,
+            // so it is summarized with the rest of the branch.
+            let new_leaf_path: Vec<String> = new_leaf
+                .as_deref()
+                .map(|id| {
+                    session
+                        .branch_to(id)
+                        .iter()
+                        .map(|entry| entry.id.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
             let branch = session.branch();
             let common_ancestor = branch
                 .iter()
                 .rev()
-                .find(|entry| target_path.contains(&entry.id))
+                .find(|entry| new_leaf_path.contains(&entry.id))
                 .map(|entry| entry.id.clone());
             let abandoned: Vec<SessionEntry> = branch
                 .into_iter()
-                .filter(|entry| !target_path.contains(&entry.id))
+                .filter(|entry| !new_leaf_path.contains(&entry.id))
                 .cloned()
                 .collect();
-            (old_leaf, common_ancestor, abandoned)
+            (old_leaf, new_leaf, editor_text, common_ancestor, abandoned)
         };
         if options.summarize && self.model().is_none() {
             return Err(AgentSessionError::NoModel);
         }
         // Registered so that stopping the session stops a summary too, the extensions'
         // included.
-        let cancel = CancellationToken::new();
+        let cancel = Arc::new(CancellationToken::new());
         lock(&self.run).branch_summary_cancel = Some(cancel.clone());
-        let result = self
-            .move_in_tree(
-                target_id,
-                options,
-                old_leaf,
-                common_ancestor,
-                abandoned,
-                &cancel,
-            )
-            .await;
-        lock(&self.run).branch_summary_cancel = None;
-        result
+        let branch_cancel = BranchCancelGuard {
+            core: &self,
+            token: cancel.clone(),
+        };
+        self.move_in_tree(
+            maintenance,
+            branch_cancel,
+            target_id,
+            options,
+            old_leaf,
+            new_leaf,
+            editor_text,
+            common_ancestor,
+            abandoned,
+            &cancel,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn move_in_tree(
         &self,
+        maintenance: ActivityGuard<'_>,
+        branch_cancel: BranchCancelGuard<'_>,
         target_id: &str,
         options: TreeNavigation,
         old_leaf: Option<String>,
+        new_leaf: Option<String>,
+        editor_text: Option<String>,
         common_ancestor: Option<String>,
         abandoned: Vec<SessionEntry>,
         cancel: &CancellationToken,
@@ -3282,6 +3499,7 @@ impl SessionCore {
                     stream_fn: &*stream_fn,
                     options: StreamOptions {
                         api_key: self.models.api_key(&model.provider).await,
+                        reasoning: Some(self.agent.thinking_level()),
                         session_id: Some(self.session_id()),
                         cancel: cancel.clone(),
                         ..StreamOptions::default()
@@ -3332,22 +3550,8 @@ impl SessionCore {
             return Err(AgentSessionError::Cancelled);
         }
 
-        let (summary_entry, from_extension, editor_text) = {
+        let (summary_entry, from_extension) = {
             let mut session = lock(&self.session);
-            let target = session
-                .entry(target_id)
-                .ok_or_else(|| SessionError::NotFound(target_id.into()))?;
-            // As in Pi: moving to a user or custom message stands before it, with its text
-            // for the editor; anything else becomes the leaf.
-            let (new_leaf, editor_text) = match &target.kind {
-                EntryKind::Message {
-                    message: SessionMessage::Llm(Message::User(user)),
-                } => (target.parent_id.clone(), Some(content_text(&user.content))),
-                EntryKind::CustomMessage { content, .. } => {
-                    (target.parent_id.clone(), Some(content_text(content)))
-                }
-                _ => (Some(target.id.clone()), None),
-            };
             let (summary_entry, from_extension) = match summary {
                 Some((summary, from_extension)) => {
                     let id = session.branch_with_summary(
@@ -3373,12 +3577,16 @@ impl SessionCore {
                     (None, None)
                 }
             };
-            (summary_entry, from_extension, editor_text)
+            (summary_entry, from_extension)
         };
         self.report_persistence();
         self.rebuild_messages();
         self.restore_tools_from_transcript();
         let new_leaf = lock(&self.session).leaf_id().map(str::to_string);
+        // The selected context is installed; release maintenance and the cancel token so
+        // `session_tree` handlers may safely prompt or navigate again.
+        drop(branch_cancel);
+        drop(maintenance);
         self.runner
             .emit(
                 &SessionTree {
@@ -3587,12 +3795,44 @@ impl AgentHooks<SessionMessage> for SessionHooks {
             .then_some(TurnDecision::Continue)
     }
 
-    async fn finalize_message(&self, message: SessionMessage) -> SessionMessage {
-        match self.core.upgrade() {
-            Some(core) if core.runner.has::<MessageEnd>() => {
-                core.runner.message_end(message, &self.core).await
-            }
-            _ => message,
+    async fn finalize_message(&self, mut message: SessionMessage) -> SessionMessage {
+        let Some(core) = self.core.upgrade() else {
+            return message;
+        };
+        // Normalize images in queued steering/follow-up user messages at delivery time,
+        // before MessageEnd handlers, persistence, and provider requests see them.
+        if let SessionMessage::Llm(Message::User(user)) = message {
+            let text = content_text(&user.content);
+            let image_count = user
+                .content
+                .iter()
+                .filter(|block| matches!(block, Content::Image(_)))
+                .count();
+            let needs_normalize =
+                if image_count > 0 {
+                    let mut run = lock(&core.run);
+                    if let Some(pos) = run.queued_image_messages.iter().position(|(ts, t, n)| {
+                        *ts == user.timestamp && *t == text && *n == image_count
+                    }) {
+                        run.queued_image_messages.remove(pos);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+            let user = if needs_normalize {
+                core.normalize_queued_user_images(user).await
+            } else {
+                user
+            };
+            message = SessionMessage::Llm(Message::User(user));
+        }
+        if core.runner.has::<MessageEnd>() {
+            core.runner.message_end(message, &self.core).await
+        } else {
+            message
         }
     }
 

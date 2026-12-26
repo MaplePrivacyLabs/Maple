@@ -358,6 +358,7 @@ fn all_entry_kinds_and_message_variants_round_trip_exactly() {
                 cancelled: false,
                 truncated: false,
                 full_output_path: None,
+                full_output_error: None,
                 timestamp: 9,
                 exclude_from_context: false,
             }),

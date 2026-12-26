@@ -27,13 +27,15 @@ pub struct BashResult {
     pub truncated: bool,
     /// The whole output, kept when it was long.
     pub full_output_path: Option<PathBuf>,
+    /// Why the full output could not be saved, when truncated and saving failed.
+    pub full_output_error: Option<String>,
 }
 
 /// Terminal escape sequences: OSC strings, and CSI and related sequences.
 static ANSI: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"\x1B\][\s\S]*?(?:\x07|\x1B\\|\x{9C})",
-        r"|[\x1B\x{9B}][\[\]()#;?]*(?:[0-9]{1,4}(?:[;:][0-9]{0,4})*)?[0-9A-PR-TZcf-nq-uy=><~]",
+        r"|(?:(?:\x1B\[|\x{9B})[<=>]|[\x1B\x{9B}][\[\]()#;?]*)(?:[0-9]{1,4}(?:[;:][0-9]{0,4})*)?[0-9A-PR-TZcf-nq-uy=><~]",
     ))
     .expect("pattern compiles")
 });
@@ -43,7 +45,7 @@ static ANSI: LazyLock<Regex> = LazyLock::new(|| {
 static UNFINISHED_ANSI: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?:\x1B\](?:[^\x07\x{9C}\x1B]|\x1B+[^\\\x07\x{9C}\x1B])*\x1B*",
-        r"|[\x1B\x{9B}][\[\]()#;?]*(?:[0-9]{1,4}(?:[;:][0-9]{0,4})*)?)$",
+        r"|(?:(?:\x1B\[|\x{9B})[<=>]|[\x1B\x{9B}][\[\]()#;?]*)(?:[0-9]{1,4}(?:[;:][0-9]{0,4})*)?)$",
     ))
     .expect("pattern compiles")
 });
@@ -87,6 +89,8 @@ pub fn sanitize_output(text: &str) -> String {
 }
 
 struct Collected {
+    /// Output arriving after the command settles is ignored.
+    accepting_output: bool,
     /// Bytes of a character split between chunks.
     pending: Vec<u8>,
     /// An escape sequence split between chunks.
@@ -152,6 +156,7 @@ pub async fn execute_bash_with_operations_in(
     cancel: CancellationToken,
 ) -> Result<BashResult, String> {
     let collected = Arc::new(Mutex::new(Collected {
+        accepting_output: true,
         pending: Vec::new(),
         pending_ansi: String::new(),
         output: OutputAccumulator::new_with_output_dir(
@@ -163,7 +168,13 @@ pub async fn execute_bash_with_operations_in(
         let collected = collected.clone();
         let on_chunk = on_chunk.clone();
         Arc::new(move |data: &[u8]| {
-            let text = lock(&collected).take_text(data, false);
+            let text = {
+                let mut guard = lock(&collected);
+                if !guard.accepting_output {
+                    return;
+                }
+                guard.take_text(data, false)
+            };
             if let Some(on_chunk) = &on_chunk
                 && !text.is_empty()
             {
@@ -183,14 +194,33 @@ pub async fn execute_bash_with_operations_in(
             },
         )
         .await;
+    // The result is decided when the command settles: closing the file below takes time,
+    // and an abort or late output during it must not change the result.
+    lock(&collected).accepting_output = false;
+    let cancelled = cancel.is_cancelled() || matches!(result, Err(ExecError::Aborted));
+
     let exit_code = match result {
         Ok(code) => code,
-        Err(_) if cancel.is_cancelled() => None,
         Err(ExecError::Aborted) => None,
+        Err(_) if cancelled => None,
         Err(ExecError::TimedOut(seconds)) => {
+            let _ = lock(&collected).output.close_file();
             return Err(format!("Command timed out after {seconds} seconds"));
         }
-        Err(ExecError::Failed(message)) => return Err(message),
+        Err(ExecError::TimedOutAfterExit {
+            timeout,
+            exit_code,
+            after_seconds,
+        }) => {
+            let _ = lock(&collected).output.close_file();
+            return Err(format!(
+                "Command timed out after {timeout} seconds. The shell exited with code {exit_code} after {after_seconds} seconds, but background processes it started kept writing output until the timeout."
+            ));
+        }
+        Err(ExecError::Failed(message)) => {
+            let _ = lock(&collected).output.close_file();
+            return Err(message);
+        }
     };
 
     // What was held back for a next chunk goes out now.
@@ -202,16 +232,21 @@ pub async fn execute_bash_with_operations_in(
     }
     let mut collected = lock(&collected);
     collected.output.finish();
-    let snapshot = collected.output.snapshot(true);
-    // A full-output file that could not be written leaves the tail, which is kept.
+    // A failed file is dropped: the result keeps the in-memory tail without a path.
     let _ = collected.output.close_file();
-    let cancelled = cancel.is_cancelled();
+    let snapshot = collected.output.snapshot(false);
+    let truncated = snapshot.truncation.truncated;
     Ok(BashResult {
         output: snapshot.content,
         exit_code: if cancelled { None } else { exit_code },
         cancelled,
-        truncated: snapshot.truncation.truncated,
+        truncated,
         full_output_path: snapshot.full_output_path,
+        full_output_error: if truncated {
+            snapshot.full_output_error
+        } else {
+            None
+        },
     })
 }
 
@@ -248,5 +283,13 @@ mod tests {
         // A longer one is not held back.
         let long = format!("\x1B]{}", "x".repeat(MAX_PENDING_ANSI));
         assert_eq!(split_unfinished_ansi(&long), (long.as_str(), ""));
+    }
+
+    #[test]
+    fn private_parameter_csi_sequences_are_stripped_while_keypad_modes_stay_bounded() {
+        assert_eq!(sanitize_output("\x1B[<35;59;1Mhello"), "hello");
+        assert_eq!(sanitize_output("\x1B=123\x1B>456"), "123456");
+        assert_eq!(sanitize_output("\u{9B}<0;10;20mhi"), "hi");
+        assert_eq!(split_unfinished_ansi("x\x1B[<35;59"), ("x", "\x1B[<35;59"));
     }
 }

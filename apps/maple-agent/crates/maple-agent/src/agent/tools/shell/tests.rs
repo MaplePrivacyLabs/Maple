@@ -173,6 +173,61 @@ async fn uncooperative_command_delivery_is_cancelled_and_dropped() {
     assert!(dropped.load(Ordering::SeqCst));
 }
 
+struct TimedOutAfterExitOnCancel;
+#[async_trait]
+impl BashOperations for TimedOutAfterExitOnCancel {
+    async fn exec(
+        &self,
+        _: &str,
+        _: &Path,
+        options: ExecOptions,
+    ) -> Result<Option<i32>, ExecError> {
+        options.cancel.cancelled().await;
+        Err(ExecError::TimedOutAfterExit {
+            timeout: options.timeout.unwrap_or_default(),
+            exit_code: 3,
+            after_seconds: 0.01,
+        })
+    }
+}
+
+#[tokio::test]
+async fn cleanup_grace_preserves_timed_out_after_exit_on_timeout_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let shell = BoundedShell {
+        inner: Arc::new(TimedOutAfterExitOnCancel),
+        default_timeout: 0.02,
+    };
+    let timed_out = shell.exec("fixture", dir.path(), options()).await;
+    assert_eq!(
+        timed_out,
+        Err(ExecError::TimedOutAfterExit {
+            timeout: 0.02,
+            exit_code: 3,
+            after_seconds: 0.01,
+        })
+    );
+
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        trigger.cancel();
+    });
+    let aborted = shell
+        .exec(
+            "fixture",
+            dir.path(),
+            ExecOptions {
+                timeout: Some(5.0),
+                cancel,
+                ..options()
+            },
+        )
+        .await;
+    assert_eq!(aborted, Err(ExecError::Aborted));
+}
+
 /// A finite, disposable substitute for a kernel file that waits indefinitely for
 /// new data. The held writer prevents EOF; neither side of the pipeline produces
 /// output, so head cannot bound its runtime.

@@ -18,6 +18,14 @@ pub struct ToolPromptInfo {
     pub guidelines: Vec<String>,
 }
 
+/// Identity of the model a system prompt is sent to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SystemPromptModel {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+}
+
 /// What the system prompt is built from. Extensions can change it before each prompt.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SystemPromptOptions {
@@ -35,6 +43,9 @@ pub struct SystemPromptOptions {
     pub append: String,
     /// Extra sections by tag name, after the built-in ones.
     pub sections: IndexMap<String, String>,
+    /// Model the prompt is sent to, rendered as the `model` section. Agent sessions set
+    /// it from the request's model, so it follows model switches.
+    pub model: Option<SystemPromptModel>,
     pub cwd: String,
     pub context_files: Vec<ContextFile>,
     pub skills: Vec<Skill>,
@@ -117,6 +128,15 @@ fn rules(options: &SystemPromptOptions) -> String {
         .join("\n")
 }
 
+fn render_model(model: &SystemPromptModel) -> String {
+    let details = if model.name == model.id {
+        format!("provider: {}", model.provider)
+    } else {
+        format!("id: {}, provider: {}", model.id, model.provider)
+    };
+    format!("You are powered by the model {} ({details}).", model.name)
+}
+
 /// The ordered sections of the prompt.
 pub fn build_sections(options: &SystemPromptOptions) -> Result<IndexMap<String, String>, String> {
     if let Some(name) = options
@@ -135,7 +155,7 @@ pub fn build_sections(options: &SystemPromptOptions) -> Result<IndexMap<String, 
             raw.insert(
                 "preamble".into(),
                 format!(
-                    "You are an expert assistant operating inside {}. You help users by reading files, running commands, editing code, and using the tools available to you.",
+                    "You are an assistant running inside {}. Help users inspect files, run commands, edit code, and use the tools available to you.",
                     options.app_name
                 ),
             );
@@ -155,7 +175,7 @@ pub fn build_sections(options: &SystemPromptOptions) -> Result<IndexMap<String, 
             };
             raw.insert(
                 "tools".into(),
-                format!("{tools}\n\nIn addition to the tools above, you may have access to other custom tools depending on the project."),
+                format!("{tools}\n\nAdditional tools may be available."),
             );
             raw.insert("rules".into(), rules(options));
         }
@@ -188,6 +208,9 @@ pub fn build_sections(options: &SystemPromptOptions) -> Result<IndexMap<String, 
         if !skills.is_empty() {
             raw.insert("skills".into(), skills);
         }
+    }
+    if let Some(model) = &options.model {
+        raw.insert("model".into(), render_model(model));
     }
     raw.insert("cwd".into(), options.cwd.replace('\\', "/"));
     for (name, content) in &options.sections {
@@ -290,7 +313,10 @@ mod tests {
             ["preamble", "tools", "rules", "project_context", "cwd"]
         );
         assert!(sections["preamble"].contains("inside Maple"));
-        assert!(sections["tools"].starts_with("<tools>\n- read: Read files\n\nIn addition"));
+        assert_eq!(
+            sections["tools"],
+            "<tools>\n- read: Read files\n\nAdditional tools may be available.\n</tools>"
+        );
         assert_eq!(
             sections["rules"],
             "<rules>\n- Read before editing\n- Be concise in your responses\n- Show file paths clearly when working with files\n</rules>"
@@ -338,5 +364,51 @@ mod tests {
         current.shift_remove("cwd");
         current.insert("cwd".into(), "<cwd>\n/one\n</cwd>".into());
         assert_eq!(diff_sections(&previous, &current), None);
+    }
+
+    #[test]
+    fn model_section_names_the_model_before_cwd_and_in_custom_prompts() {
+        let mut with_model = options();
+        with_model.model = Some(SystemPromptModel {
+            id: "qwen/qwen4-35b-a3b".into(),
+            name: "Qwen: Qwen4 35B A3B".into(),
+            provider: "openrouter".into(),
+        });
+        let sections = build_sections(&with_model).unwrap();
+        let names: Vec<&str> = sections.keys().map(String::as_str).collect();
+        assert_eq!(
+            names,
+            [
+                "preamble",
+                "tools",
+                "rules",
+                "project_context",
+                "model",
+                "cwd"
+            ]
+        );
+        assert_eq!(
+            sections["model"],
+            "<model>\nYou are powered by the model Qwen: Qwen4 35B A3B (id: qwen/qwen4-35b-a3b, provider: openrouter).\n</model>"
+        );
+
+        // When name equals id, omit the redundant id detail.
+        with_model.model = Some(SystemPromptModel {
+            id: "gpt-5".into(),
+            name: "gpt-5".into(),
+            provider: "openai".into(),
+        });
+        let sections = build_sections(&with_model).unwrap();
+        assert_eq!(
+            sections["model"],
+            "<model>\nYou are powered by the model gpt-5 (provider: openai).\n</model>"
+        );
+
+        // Included for custom prompts too; omitted only when forced.
+        with_model.custom_prompt = Some("Custom preamble.".into());
+        let sections = build_sections(&with_model).unwrap();
+        let names: Vec<&str> = sections.keys().map(String::as_str).collect();
+        assert_eq!(names, ["preamble", "project_context", "model", "cwd"]);
+        assert!(sections["model"].contains("gpt-5 (provider: openai)"));
     }
 }

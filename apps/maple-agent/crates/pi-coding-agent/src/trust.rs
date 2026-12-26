@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::extensions::{DialogOptions, ExtensionUi};
 use crate::resources::ResourcePaths;
+use crate::tools::path_utils::{path_comparison_key_for_platform, paths_equal};
 
 /// What to do with a folder that has project resources and no decision yet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,7 +77,10 @@ pub fn has_trust_requiring_project_resources(cwd: &Path, paths: &ResourcePaths) 
         .map(|home| normalize(home).join(".agents").join("skills"));
     cwd.ancestors().any(|dir| {
         let skills = dir.join(".agents").join("skills");
-        Some(&skills) != user_skills.as_ref() && skills.exists()
+        user_skills
+            .as_deref()
+            .is_none_or(|user| !paths_equal(&skills, user))
+            && skills.exists()
     })
 }
 
@@ -174,6 +178,49 @@ pub fn project_trust_prompt(app_name: &str, paths: &ResourcePaths, cwd: &Path) -
 
 type TrustFile = BTreeMap<String, Option<bool>>;
 
+/// Trust file keys naming `path`. Usually one; several on Windows when saved with
+/// different casing.
+fn find_trust_file_keys(data: &TrustFile, path: &Path, is_windows: bool) -> Vec<String> {
+    let target = path_comparison_key_for_platform(path, is_windows);
+    data.keys()
+        .filter(|key| path_comparison_key_for_platform(Path::new(key), is_windows) == target)
+        .cloned()
+        .collect()
+}
+
+fn find_nearest_trust_entry(
+    data: &TrustFile,
+    cwd: &Path,
+    is_windows: bool,
+) -> Option<ProjectTrustEntry> {
+    cwd.ancestors().find_map(|dir| {
+        for key in find_trust_file_keys(data, dir, is_windows) {
+            if let Some(decision) = data.get(&key).copied().flatten() {
+                return Some(ProjectTrustEntry {
+                    path: PathBuf::from(key),
+                    decision,
+                });
+            }
+        }
+        None
+    })
+}
+
+fn apply_trust_update(
+    data: &mut TrustFile,
+    normalized: &Path,
+    key: &str,
+    decision: Option<bool>,
+    is_windows: bool,
+) {
+    for existing_key in find_trust_file_keys(data, normalized, is_windows) {
+        data.remove(&existing_key);
+    }
+    if let Some(decision) = decision {
+        data.insert(key.to_string(), Some(decision));
+    }
+}
+
 /// Decisions remembered in `trust.json` in the user's agent folder. Reads and writes
 /// hold a lock on `trust.json.lock`, so processes sharing the folder take turns.
 #[derive(Clone, Debug)]
@@ -200,16 +247,11 @@ impl ProjectTrustStore {
     pub fn get_entry(&self, cwd: &Path) -> io::Result<Option<ProjectTrustEntry>> {
         self.locked(|| {
             let data = self.read()?;
-            Ok(normalize(cwd).ancestors().find_map(|dir| {
-                let decision = data
-                    .get(dir.to_string_lossy().as_ref())
-                    .copied()
-                    .flatten()?;
-                Some(ProjectTrustEntry {
-                    path: dir.to_path_buf(),
-                    decision,
-                })
-            }))
+            Ok(find_nearest_trust_entry(
+                &data,
+                &normalize(cwd),
+                cfg!(windows),
+            ))
         })
     }
 
@@ -224,15 +266,9 @@ impl ProjectTrustStore {
         self.locked(|| {
             let mut data = self.read()?;
             for update in updates {
-                let key = normalize(&update.path).to_string_lossy().into_owned();
-                match update.decision {
-                    Some(decision) => {
-                        data.insert(key, Some(decision));
-                    }
-                    None => {
-                        data.remove(&key);
-                    }
-                }
+                let normalized = normalize(&update.path);
+                let key = normalized.to_string_lossy().into_owned();
+                apply_trust_update(&mut data, &normalized, &key, update.decision, cfg!(windows));
             }
             data.retain(|_, decision| decision.is_some());
             let mut text = serde_json::to_string_pretty(&data).map_err(io::Error::other)?;
@@ -292,9 +328,10 @@ pub struct ProjectTrustRequest<'a> {
 }
 
 /// Whether to load `cwd`'s project resources, as Pi decides it: an override wins; a
-/// folder without project resources is trusted; then the remembered decision for it or
-/// a folder above it; then the default, where `Ask` asks through `ui` and remembers the
-/// answer. Without an interface to ask, or without an answer, the folder is not trusted.
+/// folder without project resources honors any remembered decision for it or a folder
+/// above it and is otherwise trusted; otherwise the remembered decision applies; then
+/// the default, where `Ask` asks through `ui` and remembers the answer. Without an
+/// interface to ask, or without an answer, the folder is not trusted.
 pub async fn resolve_project_trusted(
     request: ProjectTrustRequest<'_>,
     ui: &dyn ExtensionUi,
@@ -303,7 +340,7 @@ pub async fn resolve_project_trusted(
         return Ok(trusted);
     }
     if !has_trust_requiring_project_resources(request.cwd, request.paths) {
-        return Ok(true);
+        return Ok(request.store.get(request.cwd)?.unwrap_or(true));
     }
     if let Some(decision) = request.store.get(request.cwd)? {
         return Ok(decision);

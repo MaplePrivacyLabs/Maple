@@ -3,10 +3,10 @@
 //! The search follows ripgrep's rules as Pi runs it: patterns are Rust regular
 //! expressions (ripgrep's syntax), hidden files are searched, ignore files are
 //! respected, a file's search stops at a NUL byte, as it does for binary files, and
-//! `glob` picks files the way ripgrep's `--glob` does. Matches come in path order.
+//! `glob` picks files the way ripgrep's `--glob` does. Matches come in path order, and
+//! context lines are streamed in the same pass without rereading matched files.
 
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -20,9 +20,12 @@ use pi_ai::{Content, Tool};
 use regex::bytes::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
 
 use super::ToolContext;
-use super::path_utils::resolve_to_cwd;
+use super::path_utils::{
+    PathLookup, find_existing, is_absence, local_entry, lookup_failure, read_candidates,
+};
 use super::truncate::{
     DEFAULT_MAX_BYTES, GREP_MAX_LINE_LENGTH, format_size, truncate_head, truncate_line,
 };
@@ -30,17 +33,21 @@ use super::walk::{relative_slash_path, run_blocking, walker};
 
 pub const GREP_SNIPPET: &str = "Search file contents for patterns (respects .gitignore)";
 const DEFAULT_LIMIT: usize = 100;
-/// The most of a matching line kept, far more than is shown.
+/// The most of a matching or context line kept, far more than is shown.
 const MAX_KEPT_LINE_BYTES: usize = 64 * 1024;
 
-/// How `grep` checks its path and reads the lines around a match. Replace it to read
-/// them somewhere else; as in Pi, the search itself runs on this machine.
+/// How `grep` checks its path. Replace it to check paths somewhere else; as in Pi, the
+/// search itself runs on this machine.
 #[async_trait]
 pub trait GrepOperations: Send + Sync {
-    /// Whether `path` is a folder. Fails when it does not exist.
+    /// Whether `path` is a folder. Fails with `ErrorKind::NotFound` when it does not
+    /// exist so the tool tries fallback spellings.
     async fn is_directory(&self, path: &Path) -> std::io::Result<bool>;
-    /// A file's text, for the lines around a match.
-    async fn read_file(&self, path: &Path) -> std::io::Result<String>;
+    /// Ignored. Context lines come directly from the search pass.
+    #[deprecated(note = "Ignored. Context lines come directly from the search pass.")]
+    async fn read_file(&self, _path: &Path) -> std::io::Result<String> {
+        Ok(String::new())
+    }
 }
 
 /// Files on this machine.
@@ -51,16 +58,11 @@ impl GrepOperations for LocalGrepOperations {
     async fn is_directory(&self, path: &Path) -> std::io::Result<bool> {
         Ok(tokio::fs::metadata(path).await?.is_dir())
     }
-
-    async fn read_file(&self, path: &Path) -> std::io::Result<String> {
-        let bytes = tokio::fs::read(path).await?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
-    }
 }
 
 #[derive(Clone, Default)]
 pub struct GrepToolOptions {
-    /// How the path is checked and context lines are read; this machine when `None`.
+    /// How the path is checked; this machine when `None`.
     pub operations: Option<Arc<dyn GrepOperations>>,
 }
 
@@ -68,6 +70,7 @@ pub struct GrepTool {
     declaration: Tool,
     cwd: PathBuf,
     operations: Arc<dyn GrepOperations>,
+    is_custom_ops: bool,
     context: ToolContext,
 }
 
@@ -89,59 +92,140 @@ struct GrepParams {
     limit: Option<f64>,
 }
 
-/// A matching line.
-struct Match {
-    path: PathBuf,
-    line_number: usize,
-    line: String,
+/// Accumulated output of one streaming search, bounded in memory past `DEFAULT_MAX_BYTES`.
+struct SearchOutput {
+    output_lines: Vec<String>,
+    /// Total formatted bytes including one newline per emitted line.
+    output_bytes: usize,
+    output_line_count: usize,
+    match_count: usize,
+    match_limit_reached: bool,
+    lines_truncated: bool,
 }
 
-/// One search: a file, or a folder's files, up to `limit` matches.
+impl SearchOutput {
+    fn new() -> Self {
+        Self {
+            output_lines: Vec::new(),
+            output_bytes: 0,
+            output_line_count: 0,
+            match_count: 0,
+            match_limit_reached: false,
+            lines_truncated: false,
+        }
+    }
+
+    fn push_line(&mut self, name: &str, line_number: usize, line_text: &str, is_match: bool) {
+        // Strip only the line terminator's CR (from CRLF); a lone CR inside a line is content.
+        let sanitized = line_text.strip_suffix('\r').unwrap_or(line_text);
+        let (truncated_text, was_truncated) = truncate_line(sanitized, GREP_MAX_LINE_LENGTH);
+        if was_truncated {
+            self.lines_truncated = true;
+        }
+        let formatted = if is_match {
+            format!("{name}:{line_number}: {truncated_text}")
+        } else {
+            format!("{name}-{line_number}- {truncated_text}")
+        };
+        if self.output_bytes.saturating_sub(1) <= DEFAULT_MAX_BYTES {
+            self.output_lines.push(formatted.clone());
+        }
+        self.output_bytes += formatted.len() + 1;
+        self.output_line_count += 1;
+    }
+}
+
+struct SearchState {
+    output: SearchOutput,
+    limit_hit: bool,
+    done: bool,
+}
+
+/// One search: a file, or a folder's files, up to `limit` matches with streaming context.
 struct Search {
     root: PathBuf,
     is_directory: bool,
     regex: Regex,
     glob: Option<String>,
+    context: usize,
     limit: usize,
 }
 
+fn decode_kept_line(line: &[u8]) -> String {
+    let kept = &line[..line.len().min(MAX_KEPT_LINE_BYTES)];
+    String::from_utf8_lossy(kept).into_owned()
+}
+
+/// Strip leading `./` (or `!./`) segments so relative globs match like ripgrep.
+fn normalize_glob(glob: &str) -> String {
+    let (negated, mut rest) = match glob.strip_prefix('!') {
+        Some(rest) => (true, rest),
+        None => (false, glob),
+    };
+    while let Some(stripped) = rest.strip_prefix("./") {
+        rest = stripped;
+    }
+    if negated {
+        format!("!{rest}")
+    } else {
+        rest.to_string()
+    }
+}
+
 impl Search {
-    fn run(&self, stop: &AtomicBool) -> Result<Vec<Match>, String> {
-        let mut matches = Vec::new();
+    fn run(&self, stop: &AtomicBool) -> Result<SearchOutput, String> {
+        let mut state = SearchState {
+            output: SearchOutput::new(),
+            limit_hit: false,
+            done: false,
+        };
         if !self.is_directory {
             // A pipe or device is not read, so the search cannot hang on one.
             if std::fs::metadata(&self.root).is_ok_and(|metadata| metadata.is_file()) {
-                self.search_file(&self.root, &mut matches, stop);
+                self.search_file(&self.root, &mut state, stop);
             }
-            return Ok(matches);
+            return Ok(state.output);
         }
         let mut builder = walker(&self.root, ".rgignore", None);
         if let Some(glob) = &self.glob {
-            let mut overrides = OverrideBuilder::new(&self.root);
-            overrides.add(glob).map_err(|error| error.to_string())?;
-            builder.overrides(overrides.build().map_err(|error| error.to_string())?);
+            let normalized = normalize_glob(glob);
+            if !normalized.is_empty() && normalized != "!" {
+                let mut overrides = OverrideBuilder::new(&self.root);
+                overrides
+                    .add(&normalized)
+                    .map_err(|error| error.to_string())?;
+                builder.overrides(overrides.build().map_err(|error| error.to_string())?);
+            }
         }
         for entry in builder.build() {
-            if matches.len() >= self.limit || stop.load(Ordering::Relaxed) {
+            if state.done || stop.load(Ordering::Relaxed) {
                 break;
             }
             // Entries that cannot be read are passed over.
             let Ok(entry) = entry else { continue };
             if entry.file_type().is_some_and(|kind| kind.is_file()) {
-                self.search_file(entry.path(), &mut matches, stop);
+                self.search_file(entry.path(), &mut state, stop);
             }
         }
-        Ok(matches)
+        Ok(state.output)
     }
 
-    /// Adds `path`'s matching lines. As in ripgrep, a NUL byte marks a binary file and
-    /// ends its search.
-    fn search_file(&self, path: &Path, matches: &mut Vec<Match>, stop: &AtomicBool) {
+    /// Streams matches and surrounding context lines from `path`. As in ripgrep, a NUL
+    /// byte marks a binary file and ends its search.
+    fn search_file(&self, path: &Path, state: &mut SearchState, stop: &AtomicBool) {
         let Ok(file) = File::open(path) else { return };
         let mut reader = BufReader::with_capacity(64 * 1024, file);
         let mut line = Vec::new();
-        let mut line_number = 0;
-        while matches.len() < self.limit {
+        let mut line_number = 0usize;
+        let name = format_path(path, &self.root, self.is_directory);
+
+        let mut before: VecDeque<(usize, String)> = VecDeque::new();
+        let mut last_emitted_line = 0usize;
+        let mut trailing_end: Option<usize> = None;
+        // Trailing context window for the match that hit `self.limit`, only in this file.
+        let mut limit_trailing_end: Option<usize> = None;
+
+        while !state.done {
             line.clear();
             match reader.read_until(b'\n', &mut line) {
                 Ok(0) | Err(_) => return,
@@ -154,15 +238,58 @@ impl Search {
             if line.contains(&0) {
                 return;
             }
-            if self.regex.is_match(&line) {
-                let kept = &line[..line.len().min(MAX_KEPT_LINE_BYTES)];
-                matches.push(Match {
-                    path: path.to_path_buf(),
-                    line_number,
-                    line: String::from_utf8_lossy(kept).into_owned(),
-                });
+            let is_match = self.regex.is_match(&line);
+
+            if !state.limit_hit {
+                if is_match {
+                    for (ctx_line, ctx_text) in before.drain(..) {
+                        if ctx_line > last_emitted_line {
+                            state.output.push_line(&name, ctx_line, &ctx_text, false);
+                            last_emitted_line = ctx_line;
+                        }
+                    }
+                    let text = decode_kept_line(&line);
+                    state.output.push_line(&name, line_number, &text, true);
+                    last_emitted_line = line_number;
+                    state.output.match_count += 1;
+                    if self.context > 0 {
+                        trailing_end = Some(line_number.saturating_add(self.context));
+                    }
+                    if state.output.match_count >= self.limit {
+                        state.limit_hit = true;
+                        limit_trailing_end = Some(line_number.saturating_add(self.context));
+                        before.clear();
+                    }
+                } else if trailing_end.is_some_and(|end| line_number <= end) {
+                    let text = decode_kept_line(&line);
+                    state.output.push_line(&name, line_number, &text, false);
+                    last_emitted_line = line_number;
+                } else if self.context > 0 {
+                    if before.len() == self.context {
+                        before.pop_front();
+                    }
+                    before.push_back((line_number, decode_kept_line(&line)));
+                }
+            } else {
+                let in_window = limit_trailing_end.is_some_and(|end| line_number <= end);
+                if in_window && line_number > last_emitted_line {
+                    // A match inside the last match's trailing context is shown as context.
+                    let text = decode_kept_line(&line);
+                    state.output.push_line(&name, line_number, &text, false);
+                    last_emitted_line = line_number;
+                }
+                if is_match {
+                    state.output.match_limit_reached = true;
+                }
+                if state.output.match_limit_reached
+                    && !(in_window && limit_trailing_end.is_some_and(|end| line_number < end))
+                {
+                    state.done = true;
+                    return;
+                }
             }
-            if line_number % 4096 == 0 && stop.load(Ordering::Relaxed) {
+
+            if line_number.is_multiple_of(4096) && stop.load(Ordering::Relaxed) {
                 return;
             }
         }
@@ -183,15 +310,14 @@ fn format_path(path: &Path, root: &Path, is_directory: bool) -> String {
     )
 }
 
-/// A line as shown: without carriage returns, and cut when long.
-fn shown(line: &str, truncated: &mut bool) -> String {
-    let (text, cut) = truncate_line(&line.replace('\r', ""), GREP_MAX_LINE_LENGTH);
-    *truncated |= cut;
-    text
+enum GrepProbe {
+    Entry,
+    IsDir(bool),
 }
 
 impl GrepTool {
     pub fn new(cwd: impl Into<PathBuf>, options: GrepToolOptions, context: ToolContext) -> Self {
+        let is_custom_ops = options.operations.is_some();
         Self {
             declaration: Tool::new(
                 "grep",
@@ -212,7 +338,7 @@ impl GrepTool {
                         },
                         "glob": {
                             "type": "string",
-                            "description": "Filter files by glob pattern, e.g. '*.ts' or '**/*.spec.ts'"
+                            "description": "Filter files by glob pattern relative to path, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth"
                         },
                         "ignoreCase": {
                             "type": "boolean",
@@ -238,26 +364,90 @@ impl GrepTool {
             operations: options
                 .operations
                 .unwrap_or_else(|| Arc::new(LocalGrepOperations)),
+            is_custom_ops,
             context,
         }
     }
 
-    async fn grep(&self, params: GrepParams) -> Result<AgentToolResult, ToolError> {
+    async fn grep(
+        &self,
+        params: GrepParams,
+        cancel: &CancellationToken,
+    ) -> Result<AgentToolResult, ToolError> {
         let cwd = self.context.cwd().unwrap_or_else(|| self.cwd.clone());
         let path = params.path.as_deref().filter(|path| !path.is_empty());
-        let root = resolve_to_cwd(path.unwrap_or("."), &cwd);
-        let is_directory = self
-            .operations
-            .is_directory(&root)
-            .await
-            .map_err(|_| format!("Path not found: {}", root.display()))?;
+        let candidates = read_candidates(path.unwrap_or("."), &cwd);
+        let lookup = if self.is_custom_ops {
+            find_existing(
+                candidates,
+                |candidate| {
+                    let ops = self.operations.clone();
+                    async move {
+                        ops.is_directory(&candidate)
+                            .await
+                            .map(|is_dir| Some(GrepProbe::IsDir(is_dir)))
+                    }
+                },
+                cancel,
+            )
+            .await?
+        } else {
+            find_existing(
+                candidates,
+                |candidate| async move {
+                    local_entry(candidate)
+                        .await
+                        .map(|opt| opt.map(|()| GrepProbe::Entry))
+                },
+                cancel,
+            )
+            .await?
+        };
+        if cancel.is_cancelled() {
+            return Err("Operation aborted".into());
+        }
+        let (candidate, probed_is_dir) = match lookup {
+            PathLookup::Missing { candidate, .. } => {
+                return Err(
+                    format!("Path not found: {}", candidate.absolute_path.display()).into(),
+                );
+            }
+            PathLookup::Failed { candidate, error } => {
+                return Err(lookup_failure(&candidate, &error).into());
+            }
+            PathLookup::Found {
+                candidate,
+                answer: GrepProbe::IsDir(is_dir),
+            } => (candidate, Some(is_dir)),
+            PathLookup::Unchecked { candidate }
+            | PathLookup::Found {
+                candidate,
+                answer: GrepProbe::Entry,
+            } => (candidate, None),
+        };
+        let root = candidate.absolute_path.clone();
+        let is_directory = match probed_is_dir {
+            Some(is_dir) => is_dir,
+            None => match self.operations.is_directory(&root).await {
+                Ok(is_dir) => is_dir,
+                Err(error) if is_absence(&error) => {
+                    return Err(format!("Path not found: {}", root.display()).into());
+                }
+                Err(error) => return Err(lookup_failure(&candidate, &error).into()),
+            },
+        };
+        if cancel.is_cancelled() {
+            return Err("Operation aborted".into());
+        }
+
         let context = params
             .context
-            .filter(|lines| *lines > 0.0)
-            .map_or(0, |lines| lines as usize);
+            .filter(|lines| lines.is_finite() && *lines > 0.0)
+            .map_or(0, |lines| lines.floor().min(usize::MAX as f64) as usize);
         let limit = params
             .limit
-            .map_or(DEFAULT_LIMIT, |limit| limit.max(1.0) as usize);
+            .filter(|limit| limit.is_finite())
+            .map_or(DEFAULT_LIMIT, |limit| limit.floor().max(1.0) as usize);
         let pattern = if params.literal == Some(true) {
             regex::escape(&params.pattern)
         } else {
@@ -268,63 +458,31 @@ impl GrepTool {
             .build()
             .map_err(|error| error.to_string())?;
         let search = Search {
-            root: root.clone(),
+            root,
             is_directory,
             regex,
             glob: params.glob.filter(|glob| !glob.is_empty()),
+            context,
             limit,
         };
-        let matches = run_blocking(move |stop| search.run(stop)).await??;
-        if matches.is_empty() {
+        let search_out = run_blocking(move |stop| search.run(stop)).await??;
+        if search_out.match_count == 0 {
             return Ok(AgentToolResult::text("No matches found"));
         }
 
-        let mut lines_truncated = false;
-        let mut output_lines = Vec::new();
-        let mut files: HashMap<PathBuf, Vec<String>> = HashMap::new();
-        for found in &matches {
-            let name = format_path(&found.path, &root, is_directory);
-            if context == 0 {
-                let text = shown(&found.line, &mut lines_truncated);
-                output_lines.push(format!("{name}:{}: {text}", found.line_number));
-                continue;
-            }
-            if let Entry::Vacant(slot) = files.entry(found.path.clone()) {
-                let lines = match self.operations.read_file(&found.path).await {
-                    Ok(content) => content.split('\n').map(str::to_string).collect(),
-                    Err(_) => Vec::new(),
-                };
-                slot.insert(lines);
-            }
-            let lines = &files[&found.path];
-            if lines.is_empty() {
-                output_lines.push(format!(
-                    "{name}:{}: (unable to read file)",
-                    found.line_number
-                ));
-                continue;
-            }
-            let start = found.line_number.saturating_sub(context).max(1);
-            let end = (found.line_number + context).min(lines.len());
-            for number in start..=end {
-                let text = shown(
-                    lines.get(number - 1).map_or("", String::as_str),
-                    &mut lines_truncated,
-                );
-                if number == found.line_number {
-                    output_lines.push(format!("{name}:{number}: {text}"));
-                } else {
-                    output_lines.push(format!("{name}-{number}- {text}"));
-                }
-            }
-        }
+        // The match limit already caps the rows, so only bytes are limited here.
+        let mut truncation = truncate_head(
+            &search_out.output_lines.join("\n"),
+            usize::MAX,
+            DEFAULT_MAX_BYTES,
+        );
+        truncation.total_lines = search_out.output_line_count;
+        truncation.total_bytes = search_out.output_bytes.saturating_sub(1);
 
-        // The match limit already caps the lines, so only bytes are limited here.
-        let truncation = truncate_head(&output_lines.join("\n"), usize::MAX, DEFAULT_MAX_BYTES);
         let mut output = truncation.content.clone();
         let mut details = Map::new();
         let mut notices = Vec::new();
-        if matches.len() >= limit {
+        if search_out.match_limit_reached {
             notices.push(format!(
                 "{limit} matches limit reached. Use limit={} for more, or refine pattern",
                 limit.saturating_mul(2)
@@ -335,7 +493,7 @@ impl GrepTool {
             notices.push(format!("{} limit reached", format_size(DEFAULT_MAX_BYTES)));
             details.insert("truncation".to_string(), json!(truncation));
         }
-        if lines_truncated {
+        if search_out.lines_truncated {
             notices.push(format!(
                 "Some lines truncated to {GREP_MAX_LINE_LENGTH} chars. Use read tool to see full lines"
             ));
@@ -368,9 +526,10 @@ impl AgentTool for GrepTool {
         if invocation.cancel.is_cancelled() {
             return Err("Operation aborted".into());
         }
+        let cancel = invocation.cancel.clone();
         tokio::select! {
             _ = invocation.cancel.cancelled() => Err("Operation aborted".into()),
-            result = self.grep(params) => result,
+            result = self.grep(params, &cancel) => result,
         }
     }
 }

@@ -13,12 +13,21 @@ use super::truncate::{
 };
 
 /// A view of the output so far: its kept tail, how it was cut, and where the full
-/// output is when there is a file.
+/// output is when there is a file (or why it could not be saved).
 #[derive(Clone, Debug)]
 pub struct OutputSnapshot {
     pub content: String,
     pub truncation: TruncationResult,
     pub full_output_path: Option<PathBuf>,
+    pub full_output_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OutputFileState {
+    None,
+    Open(PathBuf),
+    Saved(PathBuf),
+    Failed(String),
 }
 
 pub struct OutputAccumulator {
@@ -39,9 +48,9 @@ pub struct OutputAccumulator {
     current_line_bytes: usize,
     has_open_line: bool,
     finished: bool,
-    file_path: Option<PathBuf>,
+    closed: bool,
+    file_state: OutputFileState,
     file: Option<BufWriter<File>>,
-    file_error: Option<String>,
 }
 
 impl OutputAccumulator {
@@ -88,9 +97,9 @@ impl OutputAccumulator {
             current_line_bytes: 0,
             has_open_line: false,
             finished: false,
-            file_path: None,
+            closed: false,
+            file_state: OutputFileState::None,
             file: None,
-            file_error: None,
         }
     }
 
@@ -102,7 +111,7 @@ impl OutputAccumulator {
         self.pending.extend_from_slice(data);
         let text = decode_available(&mut self.pending, false);
         self.append_decoded(&text);
-        if self.file.is_some() || self.should_use_file() {
+        if !matches!(self.file_state, OutputFileState::None) || self.should_use_file() {
             self.ensure_file();
             self.write_to_file(data);
         } else if !data.is_empty() {
@@ -124,7 +133,7 @@ impl OutputAccumulator {
     }
 
     pub fn snapshot(&mut self, persist_if_truncated: bool) -> OutputSnapshot {
-        let tail = truncate_tail(self.snapshot_text(), self.max_lines, self.max_bytes);
+        let tail = truncate_tail(self.retained_text(), self.max_lines, self.max_bytes);
         let truncated =
             self.total_lines > self.max_lines || self.total_decoded_bytes > self.max_bytes;
         let truncated_by = if truncated {
@@ -149,22 +158,39 @@ impl OutputAccumulator {
         if persist_if_truncated && truncation.truncated {
             self.ensure_file();
         }
+        let (full_output_path, full_output_error) = match &self.file_state {
+            OutputFileState::Open(path) | OutputFileState::Saved(path) => {
+                (Some(path.clone()), None)
+            }
+            OutputFileState::Failed(error) => (None, Some(error.clone())),
+            OutputFileState::None => (None, None),
+        };
         OutputSnapshot {
             content: truncation.content.clone(),
             truncation,
-            full_output_path: self.file_path.clone(),
+            full_output_path,
+            full_output_error,
         }
     }
 
-    /// Flush and close the output file. A file that could not be written is reported
-    /// here.
+    /// Flush and close the output file. A file that could not be written or flushed is
+    /// removed, recorded as failed for later snapshots, and reported here.
     pub fn close_file(&mut self) -> io::Result<()> {
+        self.closed = true;
         if let Some(mut file) = self.file.take() {
-            file.flush()?;
+            let flush_result = file.flush();
+            drop(file);
+            if let Err(error) = flush_result {
+                self.fail_open_file(error);
+            } else if let OutputFileState::Open(path) =
+                std::mem::replace(&mut self.file_state, OutputFileState::None)
+            {
+                self.file_state = OutputFileState::Saved(path);
+            }
         }
-        match self.file_error.take() {
-            Some(error) => Err(io::Error::other(error)),
-            None => Ok(()),
+        match &self.file_state {
+            OutputFileState::Failed(error) => Err(io::Error::other(error.clone())),
+            _ => Ok(()),
         }
     }
 
@@ -209,6 +235,18 @@ impl OutputAccumulator {
         self.tail_text.drain(..start);
     }
 
+    /// The retained tail for display. Clipping drops the partial first line of the tail;
+    /// when the tail is only the end of one over-long line (plus blank lines), nothing
+    /// non-blank is left, so it keeps the end of that line instead.
+    fn retained_text(&self) -> &str {
+        let clipped = self.snapshot_text();
+        if clipped.trim().is_empty() {
+            &self.tail_text
+        } else {
+            clipped
+        }
+    }
+
     fn snapshot_text(&self) -> &str {
         if self.tail_starts_at_line_boundary {
             return &self.tail_text;
@@ -226,7 +264,7 @@ impl OutputAccumulator {
     }
 
     fn ensure_file(&mut self) {
-        if self.file_path.is_some() {
+        if !matches!(self.file_state, OutputFileState::None) || self.closed {
             return;
         }
         let created = match self.output_dir.as_deref() {
@@ -236,24 +274,37 @@ impl OutputAccumulator {
         };
         match created {
             Ok((path, file)) => {
-                self.file_path = Some(path);
+                self.file_state = OutputFileState::Open(path);
                 self.file = Some(BufWriter::new(file));
                 for chunk in std::mem::take(&mut self.raw_chunks) {
                     self.write_to_file(&chunk);
                 }
             }
             Err(error) => {
-                self.file_error = Some(format!("Could not save the full output: {error}"));
+                self.raw_chunks.clear();
+                self.file_state = OutputFileState::Failed(error.to_string());
             }
         }
     }
 
+    fn fail_open_file(&mut self, error: io::Error) {
+        self.file = None;
+        if let OutputFileState::Open(path) = std::mem::replace(
+            &mut self.file_state,
+            OutputFileState::Failed(error.to_string()),
+        ) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
     fn write_to_file(&mut self, data: &[u8]) {
+        if self.closed {
+            return;
+        }
         if let Some(file) = &mut self.file
             && let Err(error) = file.write_all(data)
         {
-            self.file_error = Some(format!("Could not save the full output: {error}"));
-            self.file = None;
+            self.fail_open_file(error);
         }
     }
 }
@@ -307,8 +358,8 @@ pub(crate) fn create_output_file(prefix: &str, extension: &str) -> io::Result<(P
 /// text of a cut result or a binary resource, and return its path. `extension` includes
 /// the dot.
 pub fn write_output_file(prefix: &str, extension: &str, data: &[u8]) -> io::Result<PathBuf> {
-    let (path, mut file) = create_output_file(prefix, extension)?;
-    write_created_output(path, &mut file, data)
+    let (path, file) = create_output_file(prefix, extension)?;
+    write_created_output(path, file, data)
 }
 
 /// Save overflow in a host-owned private directory. It must already exist; a
@@ -320,12 +371,13 @@ pub fn write_output_file_in(
     data: &[u8],
 ) -> io::Result<PathBuf> {
     validate_output_directory(dir)?;
-    let (path, mut file) = create_output_file_in(dir, prefix, extension)?;
-    write_created_output(path, &mut file, data)
+    let (path, file) = create_output_file_in(dir, prefix, extension)?;
+    write_created_output(path, file, data)
 }
 
-fn write_created_output(path: PathBuf, file: &mut File, data: &[u8]) -> io::Result<PathBuf> {
+fn write_created_output(path: PathBuf, mut file: File, data: &[u8]) -> io::Result<PathBuf> {
     if let Err(error) = file.write_all(data).and_then(|()| file.flush()) {
+        drop(file);
         let _ = std::fs::remove_file(&path);
         return Err(error);
     }
@@ -515,11 +567,67 @@ mod tests {
         let snapshot = output.snapshot(true);
         assert!(snapshot.truncation.truncated);
         assert!(snapshot.full_output_path.is_none());
+        assert!(snapshot.full_output_error.is_some());
         assert!(output.close_file().is_err());
+        let after_close = output.snapshot(false);
+        assert!(after_close.full_output_path.is_none());
+        assert!(after_close.full_output_error.is_some());
         assert!(!missing.exists());
         assert!(write_output_file_in(&missing, "resource", ".bin", b"binary").is_err());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         assert!(write_output_file_in(dir.path(), "../escape", ".log", b"no").is_err());
+    }
+
+    #[test]
+    fn over_long_single_line_tail_keeps_its_end_with_or_without_blank_lines() {
+        for suffix in ["", "\n", "\n\n"] {
+            let mut output = OutputAccumulator::with_limits("long-line", 2000, 1024);
+            let body = "x".repeat(5000) + "MARKER" + suffix;
+            output.append(body.as_bytes());
+            output.finish();
+            let _ = output.close_file();
+            let snapshot = output.snapshot(false);
+            assert!(snapshot.truncation.truncated);
+            assert!(snapshot.truncation.last_line_partial);
+            assert!(
+                snapshot.content.contains("MARKER"),
+                "suffix={suffix:?}, content={:?}",
+                snapshot.content
+            );
+            if let Some(path) = snapshot.full_output_path {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    #[test]
+    fn writes_after_close_are_ignored_and_failed_file_removes_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut output =
+            OutputAccumulator::with_limits_in("stream", 2, 8, Some(dir.path().to_path_buf()));
+        output.append(b"first\nsecond\nthird\n");
+        let path = match &output.file_state {
+            OutputFileState::Open(path) => path.clone(),
+            other => panic!("expected open file, got {other:?}"),
+        };
+        assert!(path.exists());
+        output.fail_open_file(io::Error::other("disk full"));
+        assert!(!path.exists(), "partial file should be removed");
+        assert!(output.close_file().is_err());
+        let snapshot = output.snapshot(false);
+        assert!(snapshot.full_output_path.is_none());
+        assert_eq!(snapshot.full_output_error.as_deref(), Some("disk full"));
+        // Writes after close are ignored.
+        output.write_to_file(b"late");
+        assert_eq!(
+            output.snapshot(false).full_output_error.as_deref(),
+            Some("disk full")
+        );
     }
 
     #[cfg(unix)]

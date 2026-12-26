@@ -81,7 +81,12 @@ impl BashOperations for BoundedShell {
         // If setup/stdin cannot respond, dropping the future invokes Pi's own
         // process-tree guard. Never wait indefinitely for that cooperation.
         execution_cancel.cancel();
-        let _ = tokio::time::timeout(CLEANUP_GRACE, &mut execution).await;
+        if let Ok(Err(error @ ExecError::TimedOutAfterExit { .. })) =
+            tokio::time::timeout(CLEANUP_GRACE, &mut execution).await
+            && matches!(reason, ExecError::TimedOut(_))
+        {
+            return Err(error);
+        }
         Err(reason)
     }
 }

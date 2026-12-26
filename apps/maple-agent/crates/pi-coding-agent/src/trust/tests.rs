@@ -185,7 +185,8 @@ async fn trust_is_resolved_in_pis_order() {
     assert!(resolve_project_trusted(ask, &ui).await.unwrap());
     assert_eq!(store.get(&other).unwrap(), None);
 
-    // A folder without resources of its own needs no decision.
+    // A folder without resources of its own needs no decision when none is saved,
+    // but still honors a saved decision for itself or an ancestor.
     let plain = root.join("plain");
     fs::create_dir_all(&plain).unwrap();
     let never = ProjectTrustRequest {
@@ -193,4 +194,58 @@ async fn trust_is_resolved_in_pis_order() {
         ..request(None, DefaultProjectTrust::Never)
     };
     assert!(resolve_project_trusted(never, &NoUi).await.unwrap());
+
+    store.set(&plain, Some(false)).unwrap();
+    let saved_false = ProjectTrustRequest {
+        cwd: &plain,
+        ..request(None, DefaultProjectTrust::Always)
+    };
+    assert!(!resolve_project_trusted(saved_false, &NoUi).await.unwrap());
+
+    let child = plain.join("nested");
+    fs::create_dir_all(&child).unwrap();
+    let inherited_false = ProjectTrustRequest {
+        cwd: &child,
+        ..request(None, DefaultProjectTrust::Always)
+    };
+    assert!(
+        !resolve_project_trusted(inherited_false, &NoUi)
+            .await
+            .unwrap()
+    );
+
+    // An explicit override still wins over a saved decision.
+    let overridden = ProjectTrustRequest {
+        cwd: &child,
+        ..request(Some(true), DefaultProjectTrust::Never)
+    };
+    assert!(resolve_project_trusted(overridden, &NoUi).await.unwrap());
+}
+
+#[test]
+fn windows_trust_keys_match_and_replace_case_insensitively() {
+    let mut data = TrustFile::new();
+    data.insert(r"C:\Users\Me\Project".into(), Some(false));
+
+    // Windows lookup matches different casing and preserves the stored key path.
+    let found = find_nearest_trust_entry(&data, Path::new(r"c:\users\me\project"), true).unwrap();
+    assert_eq!(found.path, PathBuf::from(r"C:\Users\Me\Project"));
+    assert!(!found.decision);
+
+    // POSIX lookup stays case-sensitive.
+    assert_eq!(
+        find_nearest_trust_entry(&data, Path::new(r"c:\users\me\project"), false),
+        None
+    );
+
+    // Updating under a differently-cased path replaces the old key cleanly on Windows.
+    apply_trust_update(
+        &mut data,
+        Path::new(r"c:\users\me\project"),
+        r"c:\users\me\project",
+        Some(true),
+        true,
+    );
+    assert_eq!(data.len(), 1);
+    assert_eq!(data.get(r"c:\users\me\project"), Some(&Some(true)));
 }

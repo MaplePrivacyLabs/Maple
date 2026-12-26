@@ -465,6 +465,11 @@ pub fn default_session_dir(cwd: &Path, agent_dir: &Path) -> PathBuf {
     agent_dir.join("sessions").join(format!("--{name}--"))
 }
 
+fn normalize_session_name(name: Option<&str>) -> Option<String> {
+    name.filter(|name| !name.trim().is_empty())
+        .map(str::to_string)
+}
+
 /// The session tree of one conversation and where it is stored.
 pub struct SessionManager {
     header: SessionHeader,
@@ -474,6 +479,9 @@ pub struct SessionManager {
     /// When each label in `labels` was set, which a fork keeps, as Pi's
     /// `labelTimestampsById`.
     label_times: HashMap<String, Timestamp>,
+    /// Cached latest session name (from `SessionInfo` entries, falling back to
+    /// `base.session_name`) for O(1) lookups.
+    session_name: Option<String>,
     leaf: Option<String>,
     base: SessionBase,
     /// The first loaded entry. A new root created with `reset_leaf` does not inherit
@@ -585,6 +593,7 @@ impl SessionManager {
         let mut manager = Self::from_parts(header, entries_from_boundary, store, true);
         manager.base_root = manager.entries.first().map(|entry| entry.id.clone());
         manager.base = base;
+        manager.rebuild_index();
         manager
     }
 
@@ -601,6 +610,7 @@ impl SessionManager {
             index: HashMap::new(),
             labels: HashMap::new(),
             label_times: HashMap::new(),
+            session_name: None,
             leaf: None,
             base: SessionBase::default(),
             base_root: None,
@@ -618,15 +628,22 @@ impl SessionManager {
         self.index.clear();
         self.labels.clear();
         self.label_times.clear();
+        self.session_name = normalize_session_name(self.base.session_name.as_deref());
         self.leaf = None;
         for position in 0..self.entries.len() {
             let entry = &self.entries[position];
             self.index.insert(entry.id.clone(), position);
             self.leaf = Some(entry.id.clone());
-            if let EntryKind::Label { target_id, label } = &entry.kind {
-                let (target_id, label, timestamp) =
-                    (target_id.clone(), label.clone(), entry.timestamp);
-                self.set_label(target_id, label, timestamp);
+            match &entry.kind {
+                EntryKind::Label { target_id, label } => {
+                    let (target_id, label, timestamp) =
+                        (target_id.clone(), label.clone(), entry.timestamp);
+                    self.set_label(target_id, label, timestamp);
+                }
+                EntryKind::SessionInfo { name } => {
+                    self.session_name = normalize_session_name(name.as_deref());
+                }
+                _ => {}
             }
         }
     }
@@ -710,16 +727,7 @@ impl SessionManager {
 
     /// The latest session name, if one was set.
     pub fn session_name(&self) -> Option<&str> {
-        self.entries
-            .iter()
-            .rev()
-            .find_map(|entry| match &entry.kind {
-                EntryKind::SessionInfo { name } => {
-                    Some(name.as_deref().filter(|name| !name.trim().is_empty()))
-                }
-                _ => None,
-            })
-            .unwrap_or(self.base.session_name.as_deref())
+        self.session_name.as_deref()
     }
 
     /// A storage failure since the last call. The tree in memory stays correct either way.
@@ -804,8 +812,14 @@ impl SessionManager {
 
     fn append_with_id(&mut self, id: String, kind: EntryKind) -> String {
         let timestamp = now_ms();
-        if let EntryKind::Label { target_id, label } = &kind {
-            self.set_label(target_id.clone(), label.clone(), timestamp);
+        match &kind {
+            EntryKind::Label { target_id, label } => {
+                self.set_label(target_id.clone(), label.clone(), timestamp);
+            }
+            EntryKind::SessionInfo { name } => {
+                self.session_name = normalize_session_name(name.as_deref());
+            }
+            _ => {}
         }
         self.entries.push(SessionEntry {
             id: id.clone(),
@@ -1120,6 +1134,7 @@ impl SessionManager {
         if let Some(base) = self.base_for_branch(&branch) {
             copy.base = base.clone();
             copy.base_root = copy.entries.first().map(|entry| entry.id.clone());
+            copy.rebuild_index();
         }
         copy
     }
@@ -2429,5 +2444,61 @@ mod tests {
         assert_eq!(projection.thinking_level, ThinkingLevel::Off);
         assert_eq!(texts(&partial), ["a fresh root"]);
         assert!(partial_fixture_system(&partial).is_none());
+    }
+
+    #[test]
+    fn cached_session_name_tracks_appends_clears_forks_and_partial_loads() {
+        let mut session = SessionManager::in_memory("/work");
+        assert_eq!(session.session_name(), None);
+        let q1 = session.append_message(user("one"));
+        assert_eq!(session.session_name(), None);
+
+        session.append_session_info(Some("First".into()));
+        assert_eq!(session.session_name(), Some("First"));
+        // Explicit clears (empty, whitespace-only, None) clear the cached name.
+        session.append_session_info(Some("   ".into()));
+        assert_eq!(session.session_name(), None);
+        session.append_session_info(Some("Second".into()));
+        assert_eq!(session.session_name(), Some("Second"));
+        session.append_session_info(Some(String::new()));
+        assert_eq!(session.session_name(), None);
+        session.append_session_info(Some("Third".into()));
+        assert_eq!(session.session_name(), Some("Third"));
+        session.append_session_info(None);
+        assert_eq!(session.session_name(), None);
+        let named = session.append_session_info(Some("Kept".into()));
+        assert_eq!(session.session_name(), Some("Kept"));
+
+        // Forking to a leaf before the rename drops the later name; forking at the
+        // rename keeps it.
+        let before_rename = session.branched(Some(&q1), None).unwrap();
+        assert_eq!(before_rename.session_name(), None);
+        let at_rename = session.branched(Some(&named), None).unwrap();
+        assert_eq!(at_rename.session_name(), Some("Kept"));
+
+        // Partial load inherits base.session_name when the tail has no SessionInfo, and
+        // overrides/clears it when the tail appends one.
+        let tail_entry = SessionEntry {
+            id: "tail0001".into(),
+            parent_id: Some("prev0001".into()),
+            timestamp: 100,
+            kind: EntryKind::Message {
+                message: user("resumed"),
+            },
+        };
+        let mut partial = SessionManager::open_partial(
+            partial_fixture_header(),
+            SessionBase {
+                session_name: Some("Inherited".into()),
+                ..SessionBase::default()
+            },
+            vec![tail_entry],
+            Box::new(MemoryStore),
+        );
+        assert_eq!(partial.session_name(), Some("Inherited"));
+        partial.append_session_info(Some("Updated".into()));
+        assert_eq!(partial.session_name(), Some("Updated"));
+        partial.append_session_info(Some("  ".into()));
+        assert_eq!(partial.session_name(), None);
     }
 }

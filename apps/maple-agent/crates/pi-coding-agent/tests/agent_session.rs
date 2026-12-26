@@ -454,7 +454,7 @@ async fn manual_compaction_stops_a_run_first() {
 }
 
 #[tokio::test]
-async fn compaction_thinks_at_the_sessions_level_and_a_branch_summary_does_not() {
+async fn compaction_and_branch_summary_both_think_at_the_sessions_level() {
     let harness = Harness::new();
     let session = harness
         .session_with(|options| options.settings.compaction.keep_recent_tokens = 50)
@@ -472,7 +472,7 @@ async fn compaction_thinks_at_the_sessions_level_and_a_branch_summary_does_not()
             .all(|request| request.options.reasoning == Some(ThinkingLevel::High))
     );
 
-    // As in Pi, a branch summary is written without thinking.
+    // Branch summarization also receives the session's live thinking level (Pi 269afc66).
     let target = session.with_session(|tree| {
         tree.branch()
             .iter()
@@ -489,7 +489,7 @@ async fn compaction_thinks_at_the_sessions_level_and_a_branch_summary_does_not()
     session.navigate_tree(&target, summarized()).await.unwrap();
     let requests = harness.faux.requests();
     assert_eq!(requests.len(), 5);
-    assert_eq!(requests[4].options.reasoning, None);
+    assert_eq!(requests[4].options.reasoning, Some(ThinkingLevel::High));
 }
 
 #[tokio::test]
@@ -815,21 +815,30 @@ async fn the_host_can_steer_and_queue_follow_ups_during_a_run() {
             }];
         })
         .await;
+    let tiny_png_b64 = {
+        use base64::Engine;
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(2, 2))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        base64::engine::general_purpose::STANDARD.encode(png)
+    };
     let events = record(&session);
     let host = session.clone();
     let queued = AtomicBool::new(false);
+    let steer_png = tiny_png_b64.clone();
     session.subscribe(move |event| {
         if matches!(
             event,
             AgentSessionEvent::Agent(AgentEvent::ToolExecutionStart { .. })
         ) && !queued.swap(true, Ordering::SeqCst)
         {
-            let (host, release) = (host.clone(), release.clone());
+            let (host, release, steer_png) = (host.clone(), release.clone(), steer_png.clone());
             tokio::spawn(async move {
                 // As in Pi, an extension command cannot wait in the queue.
                 assert!(host.steer("/note later", Vec::new()).await.is_err());
                 let image = ImageContent {
-                    data: "aW1n".into(),
+                    data: steer_png,
                     mime_type: "image/png".into(),
                 };
                 assert_eq!(
@@ -874,7 +883,7 @@ async fn the_host_can_steer_and_queue_follow_ups_during_a_run() {
             _ => None,
         })
         .unwrap();
-    assert!(matches!(&steered[1], Content::Image(image) if image.data == "aW1n"));
+    assert!(matches!(&steered[1], Content::Image(image) if image.data == tiny_png_b64));
     let events = events.lock().unwrap();
     assert!(events.contains(&"queue:1:1".to_string()));
     assert!(events.contains(&"queue:0:0".to_string()));
@@ -2140,4 +2149,680 @@ async fn settings_changed_in_a_session_are_saved_where_the_host_says() {
     session.set_auto_retry_enabled(false);
     assert!(!session.auto_retry_enabled());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn navigating_to_a_user_prompt_summarizes_it_including_root_and_leaf_prompts() {
+    let harness = Harness::new();
+    harness.faux.push_text("hi");
+    harness.faux.push_text("Done.");
+    harness.faux.push_text("## Goal\nmigrate parser");
+    let session = harness.session().await;
+    session
+        .prompt("hello", PromptOptions::default())
+        .await
+        .unwrap();
+    session
+        .prompt("migrate parser", PromptOptions::default())
+        .await
+        .unwrap();
+
+    let find = |text: &str| {
+        session.with_session(|tree| {
+            tree.branch()
+                .iter()
+                .find(|entry| matches!(&entry.kind, EntryKind::Message { message } if message.text() == text))
+                .unwrap()
+                .id
+                .clone()
+        })
+    };
+    let first_reply = find("hi");
+    let second_user = find("migrate parser");
+
+    // Selecting the second user prompt summarizes it along with its reply.
+    let moved = session
+        .navigate_tree(&second_user, summarized())
+        .await
+        .unwrap();
+    assert_eq!(moved.editor_text.as_deref(), Some("migrate parser"));
+    let summary_prompt = harness.sent_text(2);
+    assert!(
+        summary_prompt.contains("[User]: migrate parser"),
+        "{summary_prompt}"
+    );
+    assert!(
+        summary_prompt.contains("[Assistant]: Done."),
+        "{summary_prompt}"
+    );
+    let summary = moved.summary_entry.unwrap();
+    assert_eq!(summary.parent_id.as_deref(), Some(first_reply.as_str()));
+
+    // Navigating to a true root user message (parent_id == None) with summarize: true
+    // summarizes the whole branch and attaches the branch summary at root (parent_id == None).
+    let (root_tree, root_user_id) = {
+        let mut tree = SessionManager::in_memory("/work");
+        let root_id = tree.append_message(SessionMessage::Llm(Message::User(
+            pi_ai::UserMessage::text("root prompt"),
+        )));
+        tree.append_message(SessionMessage::Llm(Message::Assistant(
+            pi_ai::AssistantMessage {
+                content: vec![AssistantContent::text("root reply")],
+                stop_reason: StopReason::Stop,
+                ..pi_ai::AssistantMessage::empty(&harness.faux.model())
+            },
+        )));
+        (tree, root_id)
+    };
+    let mut root_opts = harness.options();
+    root_opts.session = root_tree;
+    let root_session = AgentSession::new(root_opts).await.unwrap();
+    harness.faux.push_text("## Goal\nroot exploration");
+    let root_move = root_session
+        .navigate_tree(&root_user_id, summarized())
+        .await
+        .unwrap();
+    assert_eq!(root_move.editor_text.as_deref(), Some("root prompt"));
+    let root_summary_prompt = harness.sent_text(3);
+    assert!(
+        root_summary_prompt.contains("[User]: root prompt"),
+        "{root_summary_prompt}"
+    );
+    assert!(
+        root_summary_prompt.contains("[Assistant]: root reply"),
+        "{root_summary_prompt}"
+    );
+    let root_summary = root_move.summary_entry.unwrap();
+    assert_eq!(root_summary.parent_id, None);
+
+    // Navigating to a user message that IS the current leaf moves to its parent and
+    // returns editor_text (not a no-op).
+    let (leaf_tree, tlc_id, leaf_user_id) = {
+        let mut tree = SessionManager::in_memory("/work");
+        let tlc = tree.append_thinking_level_change(ThinkingLevel::Low);
+        let user_id = tree.append_message(SessionMessage::Llm(Message::User(
+            pi_ai::UserMessage::text("solo prompt"),
+        )));
+        (tree, tlc, user_id)
+    };
+    let mut opts = harness.options();
+    opts.session = leaf_tree;
+    let solo_session = AgentSession::new(opts).await.unwrap();
+    assert_eq!(
+        solo_session.with_session(|t| t.leaf_id().map(str::to_string)),
+        Some(leaf_user_id.clone())
+    );
+    let moved = solo_session
+        .navigate_tree(&leaf_user_id, TreeNavigation::default())
+        .await
+        .unwrap();
+    assert_eq!(moved.editor_text.as_deref(), Some("solo prompt"));
+    assert_eq!(
+        solo_session.with_session(|t| t.leaf_id().map(str::to_string)),
+        Some(tlc_id)
+    );
+}
+
+#[tokio::test]
+async fn model_switch_patches_only_the_model_section_including_mid_run() {
+    let harness = Harness::new();
+    let mut second = FauxProvider::default_model();
+    second.id = "second-model".into();
+    second.name = "Second Model".into();
+    harness.models.register_models([second.clone()]);
+
+    harness.faux.push_text("one");
+    harness.faux.push_text("two");
+    let session = harness.session().await;
+    session
+        .prompt("first", PromptOptions::default())
+        .await
+        .unwrap();
+    session.set_model(second.clone()).await;
+    session
+        .prompt("second", PromptOptions::default())
+        .await
+        .unwrap();
+
+    let system_messages: Vec<pi_ai::SystemMessage> = session.with_session(|tree| {
+        tree.entries()
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                EntryKind::Message {
+                    message: SessionMessage::Llm(Message::System(system)),
+                } => Some(system.clone()),
+                _ => None,
+            })
+            .collect()
+    });
+    assert_eq!(system_messages.len(), 2);
+    assert!(system_messages[0].sections.contains_key("model"));
+    // The second system message patches ONLY the `model` section, preserving cache head.
+    let patched_keys: Vec<&str> = system_messages[1]
+        .sections
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(patched_keys, ["model"]);
+    assert!(
+        system_messages[1].sections["model"]
+            .as_deref()
+            .unwrap()
+            .contains("Second Model (id: second-model, provider: faux)")
+    );
+
+    // Mid-run set_model during a tool call patches `<model>` on the next turn's request.
+    let mut third = FauxProvider::default_model();
+    third.id = "third-model".into();
+    third.name = "Third Model".into();
+    harness.models.register_models([third.clone()]);
+    let session_slot: Arc<Mutex<Option<AgentSession>>> = Arc::default();
+    let slot_for_tool = session_slot.clone();
+    let switch_to = third.clone();
+    let mut switcher = echo_tool(true);
+    switcher.tool = FnTool::new(switcher.tool.declaration().clone(), move |_inv| {
+        let slot = slot_for_tool.clone();
+        let target = switch_to.clone();
+        async move {
+            let s = slot.lock().unwrap().clone().unwrap();
+            s.set_model(target).await;
+            Ok(AgentToolResult::text("switched"))
+        }
+    })
+    .shared();
+
+    let harness2 = Harness::new();
+    harness2.models.register_models([third.clone()]);
+    harness2
+        .faux
+        .push_tool_call("echo", json!({ "text": "go" }));
+    harness2.faux.push_text("after switch");
+    let session2 = harness2
+        .session_with(|options| options.tools = vec![switcher])
+        .await;
+    *session_slot.lock().unwrap() = Some(session2.clone());
+    session2
+        .prompt("run tool", PromptOptions::default())
+        .await
+        .unwrap();
+    let requests = harness2.faux.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        pi_ai::transcript::current_system_prompt(&requests[1].context.messages)
+            .contains("Third Model (id: third-model, provider: faux)")
+    );
+}
+
+#[tokio::test]
+async fn set_active_tools_preserves_existing_order_and_avoids_spurious_prompt_patch() {
+    let harness = Harness::new();
+    let mut alpha = echo_tool(true);
+    alpha.tool = FnTool::new(
+        pi_ai::Tool::new(
+            "alpha",
+            "Alpha",
+            json!({"type": "object", "properties": {}}),
+        ),
+        |_| async { Ok(AgentToolResult::text("a")) },
+    )
+    .shared();
+    let mut beta = echo_tool(true);
+    beta.tool = FnTool::new(
+        pi_ai::Tool::new("beta", "Beta", json!({"type": "object", "properties": {}})),
+        |_| async { Ok(AgentToolResult::text("b")) },
+    )
+    .shared();
+    let mut gamma = echo_tool(false);
+    gamma.tool = FnTool::new(
+        pi_ai::Tool::new(
+            "gamma",
+            "Gamma",
+            json!({"type": "object", "properties": {}}),
+        ),
+        |_| async { Ok(AgentToolResult::text("g")) },
+    )
+    .shared();
+
+    harness.faux.push_text("one");
+    harness.faux.push_text("two");
+    let session = harness
+        .session_with(|options| options.tools = vec![alpha, beta, gamma])
+        .await;
+    assert_eq!(session.active_tools(), ["alpha", "beta"]);
+
+    session
+        .prompt("first", PromptOptions::default())
+        .await
+        .unwrap();
+    // Reversing the same active tools keeps existing order and avoids patching the prompt.
+    session.set_active_tools(&["beta".into(), "alpha".into(), "beta".into()]);
+    assert_eq!(session.active_tools(), ["alpha", "beta"]);
+    session
+        .prompt("second", PromptOptions::default())
+        .await
+        .unwrap();
+
+    let system_count = session.with_session(|tree| {
+        tree.entries()
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    &entry.kind,
+                    EntryKind::Message {
+                        message: SessionMessage::Llm(Message::System(_))
+                    }
+                )
+            })
+            .count()
+    });
+    assert_eq!(system_count, 1);
+
+    // Adding a newly activated tool appends it after the kept tools without reordering.
+    session.set_active_tools(&["gamma".into(), "beta".into(), "alpha".into()]);
+    assert_eq!(session.active_tools(), ["alpha", "beta", "gamma"]);
+}
+
+#[tokio::test]
+async fn queued_steering_and_follow_up_images_are_resized_on_delivery_including_image_only() {
+    use base64::Engine;
+
+    // Build an oversized 1200x3000 PNG (> 2000px max dimension, so auto_resize scales it down).
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(1200, 3000))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let raw_b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let oversized = ImageContent {
+        data: raw_b64.clone(),
+        mime_type: "image/png".into(),
+    };
+
+    let harness = Harness::new();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let tool_started = Arc::new(tokio::sync::Notify::new());
+    let mut waiting = echo_tool(true);
+    let wait_release = release.clone();
+    let wait_started = tool_started.clone();
+    waiting.tool = FnTool::new(waiting.tool.declaration().clone(), move |_inv| {
+        let release = wait_release.clone();
+        let started = wait_started.clone();
+        async move {
+            started.notify_one();
+            release.notified().await;
+            Ok(AgentToolResult::text("done"))
+        }
+    })
+    .shared();
+
+    harness
+        .faux
+        .push_tool_call("echo", json!({ "text": "wait" }));
+    harness.faux.push_text("after steer");
+    harness.faux.push_text("after follow-up");
+    harness.faux.push_text("after prompt follow-up");
+    let session = harness
+        .session_with(|options| options.tools = vec![waiting])
+        .await;
+    let queue_updates = Arc::new(Mutex::new(Vec::<(Vec<String>, Vec<String>)>::new()));
+    let q_sink = queue_updates.clone();
+    session.subscribe(move |event| {
+        if let AgentSessionEvent::QueueUpdate {
+            steering,
+            follow_up,
+        } = event
+        {
+            q_sink
+                .lock()
+                .unwrap()
+                .push((steering.clone(), follow_up.clone()));
+        }
+    });
+
+    let runner = session.clone();
+    let run = tokio::spawn(async move { runner.prompt("start", PromptOptions::default()).await });
+    tool_started.notified().await;
+
+    // 1) Image-only steer (verifies both 4cf69332 resize AND a63c4ec5 empty-text queue clearing).
+    assert_eq!(
+        session.steer("", vec![oversized.clone()]).await.unwrap(),
+        PromptOutcome::Queued
+    );
+    // 2) Follow-up with text + oversized image.
+    assert_eq!(
+        session
+            .follow_up("check this", vec![oversized.clone()])
+            .await
+            .unwrap(),
+        PromptOutcome::Queued
+    );
+    // 3) Prompt with FollowUp streaming behavior + oversized image.
+    assert_eq!(
+        session
+            .prompt(
+                "and this",
+                PromptOptions {
+                    images: vec![oversized.clone()],
+                    streaming_behavior: Some(StreamingBehavior::FollowUp),
+                    ..PromptOptions::default()
+                }
+            )
+            .await
+            .unwrap(),
+        PromptOutcome::Queued
+    );
+
+    release.notify_one();
+    run.await.unwrap().unwrap();
+
+    // Queue must be completely cleared (including the image-only steer entry).
+    assert_eq!(
+        queue_updates.lock().unwrap().last(),
+        Some(&(Vec::new(), Vec::new()))
+    );
+
+    // Every persisted user message with an image must have the resized image + dimension hint.
+    let saved_image_users: Vec<pi_ai::UserMessage> = session.with_session(|tree| {
+        tree.entries()
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                EntryKind::Message {
+                    message: SessionMessage::Llm(Message::User(user)),
+                } if user.content.iter().any(|b| matches!(b, Content::Image(_))) => {
+                    Some(user.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    });
+    assert_eq!(saved_image_users.len(), 3);
+    for user in &saved_image_users {
+        let text = pi_ai::content_text(&user.content);
+        assert!(
+            text.contains("original 1200x3000"),
+            "missing resize hint in saved user message: {text}"
+        );
+        for block in &user.content {
+            if let Content::Image(img) = block {
+                assert_ne!(img.data, raw_b64, "saved raw oversized image");
+            }
+        }
+    }
+
+    // No provider request may contain the raw oversized image.
+    for request in harness.faux.requests() {
+        for msg in &request.context.messages {
+            if let Message::User(user) = msg {
+                for block in &user.content {
+                    if let Content::Image(img) = block {
+                        assert_ne!(img.data, raw_b64, "sent raw oversized image to provider");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn prompt_preflight_and_tree_navigation_cannot_overlap() {
+    let harness = Harness::new();
+    let input_entered = Arc::new(tokio::sync::Notify::new());
+    let input_release = Arc::new(tokio::sync::Notify::new());
+    let input_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let before_tree_entered = Arc::new(tokio::sync::Notify::new());
+    let before_tree_release = Arc::new(tokio::sync::Notify::new());
+    let pause_input = Arc::new(AtomicBool::new(false));
+    let pause_tree = Arc::new(AtomicBool::new(false));
+
+    let blocker = {
+        let input_entered = input_entered.clone();
+        let input_release = input_release.clone();
+        let input_calls = input_calls.clone();
+        let before_tree_entered = before_tree_entered.clone();
+        let before_tree_release = before_tree_release.clone();
+        let pause_input = pause_input.clone();
+        let pause_tree = pause_tree.clone();
+        extension("blocker", move |api| {
+            let input_entered = input_entered.clone();
+            let input_release = input_release.clone();
+            let input_calls = input_calls.clone();
+            let pause_input = pause_input.clone();
+            api.on(move |_event: Input, _ctx| {
+                let input_entered = input_entered.clone();
+                let input_release = input_release.clone();
+                let input_calls = input_calls.clone();
+                let pause_input = pause_input.clone();
+                async move {
+                    input_calls.fetch_add(1, Ordering::SeqCst);
+                    if pause_input.load(Ordering::SeqCst) {
+                        input_entered.notify_one();
+                        input_release.notified().await;
+                    }
+                    Ok(InputAction::Continue)
+                }
+            });
+            let before_tree_entered = before_tree_entered.clone();
+            let before_tree_release = before_tree_release.clone();
+            let pause_tree = pause_tree.clone();
+            api.on(move |_event: SessionBeforeTree, _ctx| {
+                let before_tree_entered = before_tree_entered.clone();
+                let before_tree_release = before_tree_release.clone();
+                let pause_tree = pause_tree.clone();
+                async move {
+                    if pause_tree.load(Ordering::SeqCst) {
+                        before_tree_entered.notify_one();
+                        before_tree_release.notified().await;
+                    }
+                    Ok(BeforeTreeResult::default())
+                }
+            });
+        })
+    };
+
+    harness.faux.push_text("first reply");
+    harness.faux.push_text("second reply");
+    let session = harness.session_with_extensions(vec![blocker]).await;
+    session
+        .prompt("first", PromptOptions::default())
+        .await
+        .unwrap();
+    let first_reply = session.with_session(|tree| tree.leaf_id().unwrap().to_string());
+
+    // 1) While prompt() is paused inside input preflight, navigate_tree() fails with Busy.
+    pause_input.store(true, Ordering::SeqCst);
+    let s1 = session.clone();
+    let prompt_task =
+        tokio::spawn(async move { s1.prompt("second", PromptOptions::default()).await });
+    input_entered.notified().await;
+    assert!(matches!(
+        session
+            .navigate_tree(&first_reply, TreeNavigation::default())
+            .await,
+        Err(AgentSessionError::Busy)
+    ));
+    pause_input.store(false, Ordering::SeqCst);
+    input_release.notify_one();
+    prompt_task.await.unwrap().unwrap();
+
+    // 2) While navigate_tree() is paused inside session_before_tree, prompt() fails with
+    // Busy WITHOUT invoking input handlers.
+    let calls_before = input_calls.load(Ordering::SeqCst);
+    pause_tree.store(true, Ordering::SeqCst);
+    let s2 = session.clone();
+    let target = first_reply.clone();
+    let nav_task =
+        tokio::spawn(async move { s2.navigate_tree(&target, TreeNavigation::default()).await });
+    before_tree_entered.notified().await;
+    assert!(matches!(
+        session.prompt("during nav", PromptOptions::default()).await,
+        Err(AgentSessionError::Busy)
+    ));
+    assert_eq!(input_calls.load(Ordering::SeqCst), calls_before);
+    pause_tree.store(false, Ordering::SeqCst);
+    before_tree_release.notify_one();
+    nav_task.await.unwrap().unwrap();
+
+    // 3) Concurrent prompts released from preflight: one runs and the other queues when
+    // streaming_behavior is set (verifying c0b022eb with the preflight guard).
+    harness.faux.push_text("winner reply");
+    harness.faux.push_text("queued reply");
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let sync_ext = {
+        let barrier = barrier.clone();
+        extension("sync", move |api| {
+            let barrier = barrier.clone();
+            api.on(move |_event: Input, _ctx| {
+                let barrier = barrier.clone();
+                async move {
+                    barrier.wait().await;
+                    Ok(InputAction::Continue)
+                }
+            });
+        })
+    };
+    let h2 = Harness::new();
+    h2.faux.push_text("reply a");
+    h2.faux.push_text("reply b");
+    let s_concurrent = h2.session_with_extensions(vec![sync_ext]).await;
+    let (a, b) = tokio::join!(
+        s_concurrent.prompt(
+            "one",
+            PromptOptions {
+                streaming_behavior: Some(StreamingBehavior::FollowUp),
+                ..PromptOptions::default()
+            }
+        ),
+        s_concurrent.prompt(
+            "two",
+            PromptOptions {
+                streaming_behavior: Some(StreamingBehavior::FollowUp),
+                ..PromptOptions::default()
+            }
+        )
+    );
+    let mut outcomes = [a.unwrap(), b.unwrap()];
+    outcomes.sort_by_key(|o| match o {
+        PromptOutcome::Completed => 0,
+        PromptOutcome::Queued => 1,
+        PromptOutcome::Handled => 2,
+    });
+    assert_eq!(outcomes, [PromptOutcome::Completed, PromptOutcome::Queued]);
+}
+
+#[tokio::test]
+async fn live_thinking_level_is_recorded_on_the_branch_before_each_prompt() {
+    // 1) Branching back leaves a newer thinking_level_change on the abandoned branch;
+    // sending a prompt records the live thinking level on the new branch.
+    let harness = Harness::new();
+    harness.faux.push_text("reply 1");
+    harness.faux.push_text("reply 2");
+    harness.faux.push_text("reply 3");
+    let session = harness
+        .session_with(|options| options.settings.default_thinking_level = Some(ThinkingLevel::Low))
+        .await;
+    session
+        .prompt("first", PromptOptions::default())
+        .await
+        .unwrap();
+    let first_reply = session.with_session(|tree| tree.leaf_id().unwrap().to_string());
+    session.set_thinking_level(ThinkingLevel::High).await;
+    session
+        .prompt("second", PromptOptions::default())
+        .await
+        .unwrap();
+    session
+        .navigate_tree(&first_reply, TreeNavigation::default())
+        .await
+        .unwrap();
+    // Live level is still High while the branch's recorded level is Low.
+    assert_eq!(session.thinking_level(), ThinkingLevel::High);
+    assert_eq!(
+        session.with_session(|tree| tree.projection().thinking_level),
+        ThinkingLevel::Low
+    );
+    session
+        .prompt("third", PromptOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        session.with_session(|tree| tree.projection().thinking_level),
+        ThinkingLevel::High
+    );
+
+    // 2) Resuming a branch that recorded Xhigh on a model clamping to High must NOT
+    // append a redundant ThinkingLevelChange overwriting Xhigh.
+    // Default faux model supports up to High (not Xhigh/Max), so Xhigh clamps to High.
+    let clamped_model = FauxProvider::default_model();
+    let harness2 = Harness::with_model(clamped_model.clone());
+    harness2.faux.push_text("after resume");
+    let mut tree = SessionManager::in_memory("/work");
+    tree.append_model_change(&clamped_model.provider, &clamped_model.id);
+    tree.append_thinking_level_change(ThinkingLevel::Xhigh);
+    tree.append_message(SessionMessage::Llm(Message::User(
+        pi_ai::UserMessage::text("earlier"),
+    )));
+    let mut opts = harness2.options();
+    opts.session = tree;
+    let resumed = AgentSession::new(opts).await.unwrap();
+    assert_eq!(resumed.thinking_level(), ThinkingLevel::High);
+    resumed
+        .prompt("continue", PromptOptions::default())
+        .await
+        .unwrap();
+    let thinking_changes: Vec<ThinkingLevel> = resumed.with_session(|t| {
+        t.branch()
+            .iter()
+            .filter_map(|e| match e.kind {
+                EntryKind::ThinkingLevelChange { thinking_level } => Some(thinking_level),
+                _ => None,
+            })
+            .collect()
+    });
+    assert_eq!(thinking_changes, [ThinkingLevel::Xhigh]);
+
+    // 3) Partial-loaded session: inherits base.thinking_level (Low); switching to High,
+    // branching back to the kept boundary, and prompting records High on the branch.
+    let harness3 = Harness::new();
+    harness3.faux.push_text("branch reply");
+    let model = harness3.faux.model();
+    let mut full = SessionManager::in_memory("/work");
+    full.append_model_change(&model.provider, &model.id);
+    full.append_thinking_level_change(ThinkingLevel::Low);
+    full.append_message(SessionMessage::Llm(Message::User(
+        pi_ai::UserMessage::text("old"),
+    )));
+    let boundary = full.append_message(SessionMessage::Llm(Message::User(
+        pi_ai::UserMessage::text("kept"),
+    )));
+    let compaction = full.append_compaction(
+        "summary".into(),
+        Some(boundary.clone()),
+        100,
+        None,
+        None,
+        false,
+    );
+    let base = full.base_before(&boundary).unwrap();
+    let tail = full.entries()[3..].to_vec();
+    let mut opts3 = harness3.options();
+    opts3.session =
+        SessionManager::open_partial(full.header().clone(), base, tail, Box::new(MemoryStore));
+    let partial = AgentSession::new(opts3).await.unwrap();
+    assert_eq!(partial.thinking_level(), ThinkingLevel::Low);
+    partial.set_thinking_level(ThinkingLevel::High).await;
+    partial
+        .navigate_tree(&compaction, TreeNavigation::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        partial.with_session(|t| t.projection().thinking_level),
+        ThinkingLevel::Low
+    );
+    partial
+        .prompt("on partial branch", PromptOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        partial.with_session(|t| t.projection().thinking_level),
+        ThinkingLevel::High
+    );
 }

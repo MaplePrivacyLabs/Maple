@@ -459,7 +459,11 @@ async fn a_timeout_ends_a_background_job_that_keeps_printing() {
         .expect("the timeout ends the call");
         if let Err(error) = result {
             assert!(
-                error.ends_with("Command timed out after 0.5 seconds"),
+                error.contains(
+                    "Command timed out after 0.5 seconds. The shell exited with code 0 after "
+                ) && error.ends_with(
+                    "seconds, but background processes it started kept writing output until the timeout."
+                ),
                 "{error}"
             );
             assert_stopped(&ticks).await;
@@ -467,6 +471,107 @@ async fn a_timeout_ends_a_background_job_that_keeps_printing() {
         }
     }
     panic!("the job never kept the call reading until the timeout");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_background_writer_after_nonzero_shell_exit_reports_its_exit_code() {
+    for _ in 0..5 {
+        let dir = tempfile::tempdir().unwrap();
+        let (shell_pid, ticks) = (dir.path().join("shell-pid"), dir.path().join("ticks"));
+        let tool = bash(dir.path(), BashToolOptions::default());
+        let command = format!("{}; exit 3", printing_job(&shell_pid, &ticks));
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            run(&tool, json!({"command": command, "timeout": 0.5})),
+        )
+        .await
+        .expect("the timeout ends the call");
+        if let Err(error) = result {
+            assert!(
+                error.contains(
+                    "Command timed out after 0.5 seconds. The shell exited with code 3 after "
+                ) && error.ends_with(
+                    "seconds, but background processes it started kept writing output until the timeout."
+                ),
+                "{error}"
+            );
+            assert_stopped(&ticks).await;
+            return;
+        }
+    }
+    panic!("the job never kept the call reading until the timeout");
+}
+
+#[test]
+fn powershell_helpers_handle_exit_suffix_and_telemetry_optout() {
+    let ps5 = Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+    let ps7 = Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe");
+    assert!(powershell_command(ps5, "git status").ends_with(WINDOWS_POWERSHELL_EXIT_SUFFIX));
+    assert!(!powershell_command(ps5, "echo `").ends_with(WINDOWS_POWERSHELL_EXIT_SUFFIX));
+    assert!(!powershell_command(ps7, "git status").ends_with(WINDOWS_POWERSHELL_EXIT_SUFFIX));
+
+    let defaulted = with_powershell_telemetry_optout(Some(BTreeMap::new()));
+    assert_eq!(
+        env_var(&defaulted, "POWERSHELL_TELEMETRY_OPTOUT"),
+        Some("1")
+    );
+
+    let mut custom = BTreeMap::new();
+    custom.insert("POWERSHELL_TELEMETRY_OPTOUT".to_string(), "0".to_string());
+    let preserved = with_powershell_telemetry_optout(Some(custom));
+    assert_eq!(
+        env_var(&preserved, "POWERSHELL_TELEMETRY_OPTOUT"),
+        Some("0")
+    );
+}
+
+#[tokio::test]
+async fn over_long_line_followed_by_blank_line_reports_its_line_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = format!("{}ENDMARKER\n\n", "x".repeat(DEFAULT_MAX_BYTES + 1024));
+    let tool = bash(
+        dir.path(),
+        scripted(vec![payload.into_bytes()], Ok(Some(0))),
+    );
+    let result = run(&tool, json!({"command": "long-line"})).await.unwrap();
+    let text = content_text(&result.content);
+    assert!(text.contains("ENDMARKER"), "{text}");
+    assert!(
+        text.contains("of line 1 (line is "),
+        "should report line 1 (start), not blank trailing line: {text}"
+    );
+    let details = result.details.unwrap();
+    if let Some(path) = details["fullOutputPath"].as_str() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[tokio::test]
+async fn failed_explicit_output_directory_reports_full_output_error_without_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("does-not-exist");
+    let mut options = scripted(lines(3000, |i| format!("line-{i}\n")), Ok(Some(0)));
+    options.output_dir = Some(missing);
+    let tool = bash(dir.path(), options);
+    let result = run(&tool, json!({"command": "overflow"})).await.unwrap();
+    let text = content_text(&result.content);
+    assert!(
+        text.contains("Could not save the full output: "),
+        "missing error note: {text}"
+    );
+    let details = result.details.unwrap();
+    assert!(
+        details.get("fullOutputPath").is_none(),
+        "fullOutputPath must be omitted when save failed: {details}"
+    );
+    assert!(
+        details
+            .get("fullOutputError")
+            .and_then(Value::as_str)
+            .is_some_and(|msg| !msg.is_empty()),
+        "expected fullOutputError: {details}"
+    );
 }
 
 /// A command whose shell writes its pid to `shell_pid` and exits at once, leaving a job

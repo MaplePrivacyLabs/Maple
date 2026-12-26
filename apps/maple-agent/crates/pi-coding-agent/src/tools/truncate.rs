@@ -50,6 +50,10 @@ fn split_lines_for_counting(content: &str) -> Vec<&str> {
     lines
 }
 
+fn is_blank_line(line: &str) -> bool {
+    line.trim().is_empty()
+}
+
 /// Bytes as a short human-readable size.
 pub fn format_size(bytes: usize) -> String {
     if bytes < 1024 {
@@ -156,13 +160,19 @@ pub fn truncate_tail(content: &str, max_lines: usize, max_bytes: usize) -> Trunc
         if kept.len() >= max_lines {
             break;
         }
-        let line_bytes = line.len() + usize::from(!kept.is_empty());
+        let sep = usize::from(!kept.is_empty());
+        let line_bytes = line.len() + sep;
         if kept_bytes + line_bytes > max_bytes {
             truncated_by = TruncatedBy::Bytes;
-            if kept.is_empty() {
-                let end = tail_at_char_boundary(line, max_bytes);
+            let remaining_bytes = max_bytes.saturating_sub(kept_bytes + sep);
+            if kept.is_empty()
+                || (!is_blank_line(line)
+                    && kept.iter().all(|kept_line| is_blank_line(kept_line))
+                    && remaining_bytes > 0)
+            {
+                let end = tail_at_char_boundary(line, remaining_bytes);
                 kept.push(end);
-                kept_bytes = end.len();
+                kept_bytes += sep + end.len();
                 last_line_partial = true;
             }
             break;
@@ -303,6 +313,24 @@ mod tests {
         assert!(long_last.last_line_partial);
         assert_eq!(long_last.content, "€xyz");
         assert_eq!(long_last.truncated_by, Some(TruncatedBy::Bytes));
+    }
+
+    #[test]
+    fn tail_truncation_keeps_end_of_long_line_followed_by_blank_lines() {
+        let long_line = "a".repeat(20) + "TAIL";
+        let text = format!("{long_line}\n\n");
+        let result = truncate_tail(&text, 100, 10);
+        assert!(result.truncated);
+        assert!(result.last_line_partial);
+        assert_eq!(result.truncated_by, Some(TruncatedBy::Bytes));
+        assert_eq!(result.output_lines, 2);
+        assert_eq!(result.content, "aaaaaTAIL\n");
+
+        let spaces = format!("{long_line}\n  \n\r\n");
+        let result = truncate_tail(&spaces, 100, 12);
+        assert!(result.last_line_partial);
+        assert!(result.content.contains("TAIL"), "{:?}", result.content);
+        assert!(result.output_bytes <= 12);
     }
 
     #[test]

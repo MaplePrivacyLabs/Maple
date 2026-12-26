@@ -38,10 +38,33 @@ pub struct BashExecutionMessage {
     /// Where the whole output is, when it was cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_output_path: Option<String>,
+    /// Why the full output could not be saved, when it was truncated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_output_error: Option<String>,
     pub timestamp: Timestamp,
     /// Kept out of the model's context (`!!command`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exclude_from_context: bool,
+}
+
+/// What a truncated bash execution says about its full output: where it is, or why it
+/// could not be saved.
+pub fn bash_truncation_note(message: &BashExecutionMessage) -> String {
+    if let Some(path) = message
+        .full_output_path
+        .as_deref()
+        .filter(|path| !path.is_empty())
+    {
+        format!("Output truncated. Full output: {path}")
+    } else if let Some(error) = message
+        .full_output_error
+        .as_deref()
+        .filter(|error| !error.is_empty())
+    {
+        format!("Output truncated. Could not save the full output: {error}")
+    } else {
+        "Output truncated".to_string()
+    }
 }
 
 /// A user shell command as the model reads it.
@@ -57,10 +80,8 @@ pub fn bash_execution_to_text(message: &BashExecutionMessage) -> String {
     } else if let Some(code) = message.exit_code.filter(|code| *code != 0) {
         text.push_str(&format!("\n\nCommand exited with code {code}"));
     }
-    if message.truncated
-        && let Some(path) = &message.full_output_path
-    {
-        text.push_str(&format!("\n\n[Output truncated. Full output: {path}]"));
+    if message.truncated {
+        text.push_str(&format!("\n\n[{}]", bash_truncation_note(message)));
     }
     text
 }
@@ -243,12 +264,31 @@ mod tests {
             cancelled: false,
             truncated: true,
             full_output_path: Some("/tmp/out.log".into()),
+            full_output_error: None,
             timestamp: 5,
             exclude_from_context: false,
         };
         assert_eq!(
             bash_execution_to_text(&ran),
             "Ran `make`\n```\nerror: x\n```\n\nCommand exited with code 2\n\n[Output truncated. Full output: /tmp/out.log]"
+        );
+        let save_failed = BashExecutionMessage {
+            full_output_path: None,
+            full_output_error: Some("ENOSPC: no space left on device".into()),
+            ..ran.clone()
+        };
+        assert_eq!(
+            bash_execution_to_text(&save_failed),
+            "Ran `make`\n```\nerror: x\n```\n\nCommand exited with code 2\n\n[Output truncated. Could not save the full output: ENOSPC: no space left on device]"
+        );
+        let no_path_or_error = BashExecutionMessage {
+            full_output_path: None,
+            full_output_error: None,
+            ..ran.clone()
+        };
+        assert_eq!(
+            bash_execution_to_text(&no_path_or_error),
+            "Ran `make`\n```\nerror: x\n```\n\nCommand exited with code 2\n\n[Output truncated]"
         );
         let quiet = BashExecutionMessage {
             output: String::new(),
@@ -267,10 +307,40 @@ mod tests {
         assert_eq!(value["role"], "bashExecution");
         assert_eq!(value["exitCode"], 2);
         assert!(value.get("excludeFromContext").is_none());
+        assert!(value.get("fullOutputError").is_none());
         assert_eq!(
             serde_json::from_value::<SessionMessage>(value).unwrap(),
             message
         );
+
+        let failed_message = SessionMessage::BashExecution(save_failed);
+        let failed_value = serde_json::to_value(&failed_message).unwrap();
+        assert_eq!(
+            failed_value["fullOutputError"],
+            "ENOSPC: no space left on device"
+        );
+        assert_eq!(
+            serde_json::from_value::<SessionMessage>(failed_value).unwrap(),
+            failed_message
+        );
+
+        // Legacy JSON without fullOutputError still deserializes cleanly.
+        let legacy: SessionMessage = serde_json::from_value(json!({
+            "role": "bashExecution",
+            "command": "ls",
+            "output": "a",
+            "cancelled": false,
+            "truncated": false,
+            "timestamp": 1
+        }))
+        .unwrap();
+        assert!(matches!(
+            legacy,
+            SessionMessage::BashExecution(BashExecutionMessage {
+                full_output_error: None,
+                ..
+            })
+        ));
 
         let hidden = SessionMessage::BashExecution(BashExecutionMessage {
             exclude_from_context: true,

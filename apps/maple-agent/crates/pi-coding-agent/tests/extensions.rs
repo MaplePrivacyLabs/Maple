@@ -1642,6 +1642,7 @@ async fn extensions_can_take_over_a_users_shell_command() {
                 cancelled: false,
                 truncated: false,
                 full_output_path: None,
+                full_output_error: None,
             })))
         });
     });
@@ -1816,5 +1817,171 @@ async fn extensions_reach_the_hosts_interface() {
             "widget asker BelowEditor: Some([\"one\"])",
             "title Asking",
         ]
+    );
+}
+
+#[tokio::test]
+async fn extensions_see_the_current_model_in_system_prompt_after_a_model_switch() {
+    use pi_coding_agent::extensions::BeforeAgentStart;
+    use pi_coding_agent::system_prompt::SystemPromptModel;
+
+    let mut second = FauxProvider::default_model();
+    second.id = "second-model".into();
+    second.name = "Second Model".into();
+
+    let seen_before = Arc::new(Mutex::new(Vec::<(String, Option<SystemPromptModel>)>::new()));
+    let seen_cmd = Arc::new(Mutex::new(Option::<SystemPromptModel>::None));
+    let before_sink = seen_before.clone();
+    let cmd_sink = seen_cmd.clone();
+
+    let inspector = extension("inspector", move |api| {
+        let before_sink = before_sink.clone();
+        api.on(move |event: BeforeAgentStart, ctx| {
+            let before_sink = before_sink.clone();
+            async move {
+                assert_eq!(event.system_prompt, ctx.next_system_prompt());
+                before_sink
+                    .lock()
+                    .unwrap()
+                    .push((event.system_prompt, event.options.model));
+                Ok(Default::default())
+            }
+        });
+        let cmd_sink = cmd_sink.clone();
+        api.register_command(
+            "check-model",
+            "Inspect prompt options",
+            move |_args, ctx| {
+                let cmd_sink = cmd_sink.clone();
+                async move {
+                    *cmd_sink.lock().unwrap() = ctx.system_prompt_options().model;
+                    Ok(())
+                }
+            },
+        );
+    });
+
+    let harness = Harness::new();
+    harness.models.register_models([second.clone()]);
+    harness.faux.push_text("first reply");
+    harness.faux.push_text("second reply");
+    let session = harness.session_with_extensions(vec![inspector]).await;
+
+    session
+        .prompt("hello", PromptOptions::default())
+        .await
+        .unwrap();
+    session.set_model(second.clone()).await;
+
+    assert!(
+        session.extension_context().next_system_prompt().contains(
+            "You are powered by the model Second Model (id: second-model, provider: faux)."
+        )
+    );
+    session
+        .prompt("/check-model", PromptOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        *seen_cmd.lock().unwrap(),
+        Some(SystemPromptModel {
+            id: "second-model".into(),
+            name: "Second Model".into(),
+            provider: "faux".into(),
+        })
+    );
+
+    session
+        .prompt("after switch", PromptOptions::default())
+        .await
+        .unwrap();
+    let seen = seen_before.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].0.contains("id: faux-1, provider: faux"));
+    assert_eq!(seen[0].1.as_ref().map(|m| m.id.as_str()), Some("faux-1"));
+    assert!(
+        seen[1]
+            .0
+            .contains("Second Model (id: second-model, provider: faux)")
+    );
+    assert_eq!(
+        seen[1].1.as_ref().map(|m| m.id.as_str()),
+        Some("second-model")
+    );
+}
+
+#[tokio::test]
+async fn session_tree_handler_can_navigate_and_prompt_without_hitting_busy() {
+    use pi_coding_agent::TreeNavigation;
+    use pi_coding_agent::extensions::SessionTree;
+
+    let harness = Harness::new();
+    let session_slot: Arc<Mutex<Option<pi_coding_agent::AgentSession>>> = Arc::default();
+    let hops = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let next_target = Arc::new(Mutex::new(Option::<String>::None));
+
+    let session_for_ext = session_slot.clone();
+    let hops_sink = hops.clone();
+    let hop_target = next_target.clone();
+    let navigator = extension("navigator", move |api| {
+        let session_for_ext = session_for_ext.clone();
+        let hops_sink = hops_sink.clone();
+        let hop_target = hop_target.clone();
+        api.on(move |event: SessionTree, _ctx| {
+            let session_for_ext = session_for_ext.clone();
+            let hops_sink = hops_sink.clone();
+            let hop_target = hop_target.clone();
+            async move {
+                hops_sink.lock().unwrap().push(event.new_leaf_id.clone());
+                let next = hop_target.lock().unwrap().take();
+                if let Some(next) = next {
+                    let session = session_for_ext.lock().unwrap().clone().unwrap();
+                    // Maintenance lock and cancel token are released before SessionTree
+                    // fires, so navigating again and prompting both succeed without Busy.
+                    session
+                        .navigate_tree(&next, TreeNavigation::default())
+                        .await
+                        .unwrap();
+                    session
+                        .prompt("from session_tree", PromptOptions::default())
+                        .await
+                        .unwrap();
+                }
+                Ok(())
+            }
+        });
+    });
+
+    harness.faux.push_text("first reply");
+    harness.faux.push_text("second reply");
+    harness.faux.push_text("third reply");
+    let session = harness.session_with_extensions(vec![navigator]).await;
+    *session_slot.lock().unwrap() = Some(session.clone());
+
+    session
+        .prompt("first", PromptOptions::default())
+        .await
+        .unwrap();
+    let first_reply = session.with_session(|tree| tree.leaf_id().unwrap().to_string());
+    session
+        .prompt("second", PromptOptions::default())
+        .await
+        .unwrap();
+    let second_reply = session.with_session(|tree| tree.leaf_id().unwrap().to_string());
+
+    *next_target.lock().unwrap() = Some(second_reply.clone());
+    session
+        .navigate_tree(&first_reply, TreeNavigation::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        *hops.lock().unwrap(),
+        [Some(first_reply), Some(second_reply)]
+    );
+    assert!(
+        session
+            .messages()
+            .iter()
+            .any(|message| message.text() == "third reply")
     );
 }
