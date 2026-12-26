@@ -679,9 +679,10 @@
             && [ -z "''${CARGO_BUILD_BUILD_DIR:-}" ]; then
             export CARGO_BUILD_BUILD_DIR="$HOME/.cache/cargo-build/maple/${system}/rust-${versions.rust}"
           fi
-          echo "Maple Nix toolchain: bun $(bun --version), $(rustc --version)"
+          # To stderr: rust-cache parses the stdout of `nix develop -c cargo metadata`.
+          echo "Maple Nix toolchain: bun $(bun --version), $(rustc --version)" >&2
           if [ -n "''${CARGO_BUILD_BUILD_DIR:-}" ]; then
-            echo "Maple Cargo build cache: $CARGO_BUILD_BUILD_DIR"
+            echo "Maple Cargo build cache: $CARGO_BUILD_BUILD_DIR" >&2
           fi
         '';
 
