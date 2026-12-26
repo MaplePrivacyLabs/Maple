@@ -761,18 +761,21 @@ class PlannerTests(unittest.TestCase):
                 workspace = lane.workspaces.split("->")[0].strip()
                 pins = {f"{workspace}/{name}" for name in ("flake.lock", "rust-toolchain.toml")
                         if (plan.ROOT / workspace / name).is_file()}
+                if lane.flake == ".#ci":  # Research's toolchain comes from the root flake
+                    pins.add("flake.lock")
                 if lane.runner == lanes.MACOS:  # and the Xcode that builds against the SDK
                     pins.add("scripts/ci/apple-toolchain.json")
                 with self.subTest(lane=lane.id):
-                    self.assertIn(f"{workspace}/flake.lock", pins)
+                    self.assertIn("flake.lock" if lane.flake == ".#ci" else f"{workspace}/flake.lock", pins)
                     self.assertEqual(set(lane.cache_files), pins)
 
     def test_the_dependency_lanes_share_a_cargo_home_cache_without_targets(self):
-        # They only resolve the Agent's graph; master's cache spares their git dependency clones.
+        # They only resolve a dependency graph; master's cache spares their git dependency clones.
         result = plan.outputs(dict.fromkeys(ACTIVE, ["x"]))
         entries = [entry for job in lanes.MATRIX_JOBS for entry in json.loads(result[job])]
         homes = {entry["id"]: entry["cache"] for entry in entries if entry["cache"] and not entry["cache_targets"]}
-        self.assertEqual(homes, dict.fromkeys(("agent-supply-chain", "agent-provider"), "agent-cargo-home"))
+        self.assertEqual(homes, {"agent-supply-chain": "agent-cargo-home", "agent-provider": "agent-cargo-home",
+                                 "deps-research": "research-cargo-home"})
         self.assertTrue(all(entry["cache_targets"] for entry in entries if entry["id"] not in homes))
 
     def test_a_cache_is_saved_only_into_the_home_runners_store(self):

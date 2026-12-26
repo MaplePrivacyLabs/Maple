@@ -360,6 +360,10 @@ LANES: Tuple[Lane, ...] = (
     # not a CI change, so CI edits skip these; ci.yml's nightly run re-checks them.
     Lane("deps-research", ("apps/maple-research/deny.toml", TAURI + "Cargo.toml", TAURI + "Cargo.lock",
                            "proxy/Cargo.toml", "sdk/rust/Cargo.toml"),
+         # Cargo clones PDFOxide's whole history (315 MiB) for one pinned commit, so a slow
+         # connection could outlast the timeout: keep the Cargo home, like the Agent's lanes.
+         cache="research-cargo-home", cache_targets=False, cache_files=("flake.lock",),
+         workspaces=TAURI.rstrip("/") + " -> target",
          run=deny(TAURI + "Cargo.toml", "apps/maple-research"), flake=".#ci", **DEPS),
     Lane("deps-sdk", ("sdk/deny.toml", "sdk/rust/Cargo.toml", "sdk/rust/Cargo.lock"),
          run=deny("sdk/rust/Cargo.toml", "sdk"), flake="./sdk", **DEPS),
