@@ -1131,42 +1131,7 @@ fn map_operation_join_error(error: tokio::task::JoinError) -> maple_sdk::Error {
 }
 
 #[async_trait::async_trait]
-pub(crate) trait MapleWebTransport: Send + Sync {
-    async fn web_search(
-        self: Arc<Self>,
-        request: WebSearchRequest,
-        cancel_token: CancellationToken,
-    ) -> maple_sdk::Result<WebSearchResponse>;
-
-    async fn web_extract(
-        self: Arc<Self>,
-        request: WebExtractRequest,
-        cancel_token: CancellationToken,
-    ) -> maple_sdk::Result<WebExtractResponse>;
-
-    async fn web_search_v2(
-        self: Arc<Self>,
-        _request: WebSearchV2Request,
-        _cancel_token: CancellationToken,
-    ) -> maple_sdk::Result<WebSearchV2Response> {
-        Err(maple_sdk::Error::Other(
-            "Web search V2 is not supported by this transport".to_string(),
-        ))
-    }
-
-    async fn web_contents_v2(
-        self: Arc<Self>,
-        _request: WebContentsV2Request,
-        _cancel_token: CancellationToken,
-    ) -> maple_sdk::Result<WebContentsV2Response> {
-        Err(maple_sdk::Error::Other(
-            "Web contents V2 is not supported by this transport".to_string(),
-        ))
-    }
-}
-
-#[async_trait::async_trait]
-impl MapleWebTransport for MapleApiSession {
+impl maple_work_session::web::MapleWebTransport for MapleApiSession {
     async fn web_search(
         self: Arc<Self>,
         request: WebSearchRequest,

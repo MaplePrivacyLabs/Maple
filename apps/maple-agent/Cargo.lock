@@ -5781,6 +5781,7 @@ dependencies = [
  "maple-code-mode",
  "maple-sdk",
  "maple-work-auth",
+ "maple-work-session",
  "maple-work-voice",
  "pi-agent-core",
  "pi-ai",
@@ -6064,6 +6065,29 @@ dependencies = [
  "tokio",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "maple-work-session"
+version = "0.0.35"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "http",
+ "log",
+ "maple-sdk",
+ "pi-agent-core",
+ "pi-ai",
+ "pi-coding-agent",
+ "pulldown-cmark",
+ "rand 0.8.7",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

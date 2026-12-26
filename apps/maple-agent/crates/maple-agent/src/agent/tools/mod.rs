@@ -19,7 +19,7 @@ pub(crate) mod output_spill;
 mod python;
 mod read_image;
 pub(super) mod shell;
-pub(crate) mod web;
+pub(crate) use maple_work_session::web;
 
 pub(super) use desktop::parse_user_questions;
 pub(crate) use output_spill::output_spill_extension;
@@ -42,7 +42,7 @@ use pi_coding_agent::tools::{
 use super::questions::QuestionBroker;
 use super::store::TaskKind;
 use super::tool_settings::{ToolSwitch, ToolSwitches};
-use crate::maple_api::MapleWebTransport;
+use maple_work_session::web::MapleWebTransport;
 
 /// The developer's choice of bash.
 pub(crate) const SHELL_ENV: &str = "MAPLE_SHELL";
@@ -108,11 +108,7 @@ pub(crate) fn task_tools(task: TaskToolsFor) -> TaskTools {
                 TaskKind::Desktop => desktop::desktop_tools(&task.session_id, task.questions),
                 TaskKind::Acp => Vec::new(),
             })
-            .chain(if task.web_search_v2 {
-                web::web_tools_v2(task.web)
-            } else {
-                web::web_tools(task.web)
-            })
+            .chain(web::for_task(task.web, task.web_search_v2))
             .collect();
     for tool in &mut maple {
         if let Some(switch) = ToolSwitch::for_tool(tool.tool.name(), shell) {

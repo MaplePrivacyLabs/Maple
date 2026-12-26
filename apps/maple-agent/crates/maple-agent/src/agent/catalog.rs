@@ -1,7 +1,7 @@
 //! The account's model catalog: the models a task may pick, their context
 //! windows and vision, and the voice endpoints.
 
-use std::collections::HashSet;
+pub(super) use maple_work_session::provider::selectable_catalog_models;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::config::{account_store, load_agent_config_inner, save_agent_config_inner, unix_ms};
 use super::provider::{CatalogEntry, catalog_entry};
-use super::types::{audio_error_message, selectable_agent_model_id};
+use super::types::audio_error_message;
 use super::{
     AgentPathLayout, AgentRuntimeHandle, AudioCapabilities, DEFAULT_AGENT_MODEL,
     PREVIOUS_BUILT_IN_AGENT_MODELS, ThinkingLevel,
@@ -156,32 +156,6 @@ async fn write_model_catalog(
     }
 }
 
-/// The catalog's chat models a task may pick, in catalog order. Aliases are
-/// left out: the server may retarget one, which would change a task's
-/// context window or vision without a switch the task records. A model
-/// without `available_in_agent` is offered, since older servers do not
-/// send it.
-pub(super) fn selectable_catalog_models(catalog: &maple_sdk::ModelCatalogResponse) -> Vec<String> {
-    let mut seen = HashSet::new();
-    catalog
-        .data
-        .iter()
-        .filter(|model| {
-            model.enabled != Some(false)
-                && model.deprecated != Some(true)
-                && model.available_in_agent != Some(false)
-                && model
-                    .capabilities
-                    .as_ref()
-                    .is_none_or(|capabilities| capabilities.chat)
-                && !model.id.trim().is_empty()
-                && selectable_agent_model_id(&model.id)
-        })
-        .filter(|model| seen.insert(model.id.clone()))
-        .map(|model| model.id.clone())
-        .collect()
-}
-
 /// The names surfaces show for the catalog's models and aliases, with
 /// Research's precedence: the short name, then the full one, then the id.
 /// IDs remain the keys used for selection and persisted tasks.
@@ -221,27 +195,7 @@ pub fn catalog_model_labels(
         .collect()
 }
 
-/// The model a new task starts on: the user's last pick, then the server's
-/// suggestion, then the built-in default, then the catalog's first model;
-/// each only while the catalog offers it. With no catalog to check against,
-/// the pick or `unchecked`, the model the runtime started on.
-pub(super) fn resolve_default_model(
-    models: &[String],
-    choice: Option<&str>,
-    suggested: Option<&str>,
-    unchecked: &str,
-) -> String {
-    let offered = |model: &&str| models.iter().any(|candidate| candidate == model);
-    if models.is_empty() {
-        return choice.unwrap_or(unchecked).to_string();
-    }
-    choice
-        .filter(offered)
-        .or(suggested.filter(offered))
-        .or(Some(DEFAULT_AGENT_MODEL).filter(offered))
-        .unwrap_or(&models[0])
-        .to_string()
-}
+pub(super) use maple_work_session::provider::resolve_default_model;
 
 fn model_choice_inner(paths: &AgentPathLayout, user_id: &str) -> Result<Option<String>, String> {
     let (store, account) = account_store(paths, user_id).map_err(|error| error.to_string())?;

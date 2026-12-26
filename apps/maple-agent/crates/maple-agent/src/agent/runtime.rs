@@ -9,11 +9,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use pi_agent_core::QueueMode;
+use maple_work_session::driver;
+pub(super) use maple_work_session::driver::flush_session;
 use pi_ai::{Model, ThinkingLevel};
 use pi_coding_agent::resources::Resources;
 use pi_coding_agent::session::EntryKind;
-use pi_coding_agent::settings::{RetrySettings, Settings};
 use pi_coding_agent::{AgentSession, AgentSessionOptions, ModelRegistry};
 use tokio_util::sync::CancellationToken;
 
@@ -35,7 +35,6 @@ use super::questions::QuestionBroker;
 use super::runs::{Failures, Runs};
 use super::store::{TaskKind, TaskRow, TaskStore};
 use super::surface::{AgentSurfaceAccess, SurfaceTask, with_surface_servers};
-use super::switch_compaction::{OfferedModel, switch_compaction_extension};
 use super::timeline::{MAPLE_NOTICE_ENTRY, notice_item};
 use super::tool_settings::{ToolSwitch, ToolSwitches, tool_switches};
 use super::{
@@ -43,29 +42,13 @@ use super::{
     MapleAgentHostResources, emit_agent_event, login_path, tools,
 };
 use crate::maple_api::MapleApiSession;
-
-/// The product name Pi's default system prompt names.
-const APP_NAME: &str = "Maple";
+use maple_work_session::switch_compaction::OfferedModel;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
-
-/// Retries of a failed request: today's budget of about five minutes.
-const RETRY: RetrySettings = RetrySettings {
-    enabled: true,
-    max_retries: 10,
-    base_delay_ms: 1_000,
-    max_agent_delay_ms: 30_000,
-    // The provider sends nothing again itself; the session's retries do.
-    provider: pi_coding_agent::settings::ProviderRetrySettings {
-        timeout_ms: None,
-        max_retries: None,
-        max_retry_delay_ms: 60_000,
-    },
-};
 
 /// The developer's override of every model's context window.
 const CONTEXT_LIMIT_OVERRIDE_ENV: &str = "MAPLE_CONTEXT_LIMIT";
@@ -983,14 +966,10 @@ impl AgentRuntime {
             .map_err(|error| format!("Failed to read the Agent task: {error}"))??;
         // A started task opens on the model it last used and then switches,
         // as a loaded one does, so the switch is recorded and announced.
-        let stored = manager
-            .projection()
-            .model
-            .map(|(_, id)| id)
-            .filter(|id| row.message_count > 0 && *id != model.id);
-        let initial = match &stored {
-            Some(id) => self.pi_model(id, None, None).await,
-            None => model.clone(),
+        let start = driver::start(&manager, Some(row.message_count > 0), &model);
+        let initial = match &start {
+            driver::Start::SwitchFrom(id) => self.pi_model(id, None, None).await,
+            _ => model.clone(),
         };
         let agents = TaskProviders::default();
         // One gate judges the task's own calls and what its agents ask to do.
@@ -1003,13 +982,12 @@ impl AgentRuntime {
         // Register before building the task's model registry, so Pi can
         // resolve the saved model of a resumed task.
         self.models.register_models([initial.clone()]);
-        let mut options = AgentSessionOptions::new(
+        let mut options = driver::options(
             &row.project_root,
-            APP_NAME,
             manager,
             self.attachment_models(&row.id),
+            initial,
         );
-        options.model = Some(initial);
         options.resources = resources.unwrap_or_default();
         // Read under the sessions' lock, under which a changed switch reaches
         // the loaded sessions, so a session built during a change has it.
@@ -1068,33 +1046,27 @@ impl AgentRuntime {
         options.extensions.push(mcp.extension());
         let task_cua = TaskCua::new(&self.account_scope, &row.id, self.models.clone());
         options.extensions.push(task_cua.extension());
-        // After a switch to a smaller window, the previous model summarizes.
-        options
-            .extensions
-            .push(switch_compaction_extension(self.offered_model()));
-        // Last, so every tool result (including extension rewrites) passes
-        // through the unconditional text bound and disk spiller.
-        options
-            .extensions
-            .push(tools::output_spill_extension(output_dir));
-        let session = AgentSession::new(options)
-            .await
-            .map_err(|error| format!("Failed to start the Agent task: {error}"))?;
-        let switched = match stored {
-            Some(_) => self.switch_model(&session, row, model).await,
-            None => {
+        let session = driver::open(
+            options,
+            Some(self.offered_model()),
+            tools::output_spill_extension(output_dir),
+        )
+        .await
+        .map_err(|error| format!("Failed to start the Agent task: {error}"))?;
+        let switched = match start {
+            driver::Start::SwitchFrom(_) => self.switch_model(&session, row, model).await,
+            driver::Start::Restore => None,
+            driver::Start::New => {
                 // A task without messages starts as a new task on its model.
                 // ACP tasks start at the model's recommended default level
                 // instead of the desktop composer's saved New Task pick.
-                if row.message_count == 0 {
-                    let recommended = self.recommended_level(&model).await;
-                    let level = if row.kind == TaskKind::Acp {
-                        recommended
-                    } else {
-                        self.new_task_level(&model, recommended)
-                    };
-                    session.set_thinking_level(level).await;
-                }
+                let recommended = self.recommended_level(&model).await;
+                let level = if row.kind == TaskKind::Acp {
+                    recommended
+                } else {
+                    self.new_task_level(&model, recommended)
+                };
+                session.set_thinking_level(level).await;
                 None
             }
         };
@@ -1141,7 +1113,7 @@ impl AgentRuntime {
         web_search_v2: bool,
     ) -> Result<&'static str, String> {
         let model = options.model.as_ref().expect("the runtime selects a model");
-        options.settings = self.settings();
+        options.settings.append_system_prompt = Some(self.desktop_guidance());
         let mut tools = tools::task_tools(tools::TaskToolsFor {
             session_id: ids.task.to_owned(),
             kind: TaskKind::Desktop,
@@ -1315,10 +1287,12 @@ impl AgentRuntime {
             manager.append_model_change(&model.provider, &model.id);
             manager.append_thinking_level_change(model.clamp_thinking_level(*level));
         }
-        let mut options =
-            AgentSessionOptions::new(cwd, APP_NAME, manager, self.attachment_models(child_id));
-        options.models.register_models([model.clone()]);
-        options.model = Some(model.clone());
+        let mut options = driver::options(
+            cwd,
+            manager,
+            self.attachment_models(child_id),
+            model.clone(),
+        );
         options.resources = self
             .resources(&path_string(&call.working_dir))
             .await
@@ -1371,13 +1345,10 @@ impl AgentRuntime {
             .output_dir
             .clone()
             .expect("core session configures output_dir");
-        options
-            .extensions
-            .push(tools::output_spill_extension(output_dir));
         options.settings.append_system_prompt.get_or_insert_with(String::new).push_str(
             "\n\nYou are a subagent working for another agent. Work from its briefing and finish with a concise report, including any questions or blockers for the calling agent.",
         );
-        let session = AgentSession::new(options)
+        let session = driver::open(options, None, tools::output_spill_extension(output_dir))
             .await
             .map_err(|error| format!("Failed to open the Maple subagent: {error}"))?;
         if let Some(providers) = &child_providers {
@@ -1468,10 +1439,8 @@ impl AgentRuntime {
         } else {
             None
         };
-        self.models.register_models([model.clone()]);
-        session.set_model(model).await;
-        let level = level?;
-        session.set_thinking_level(level).await;
+        driver::select_model(session, &self.models, model, level).await;
+        level?;
         if row.message_count == 0 {
             return None;
         }
@@ -1518,15 +1487,11 @@ impl AgentRuntime {
             let api = Arc::clone(&api);
             Box::pin(async move {
                 let catalog = api.model_catalog().await.ok()?;
-                if !super::catalog::selectable_catalog_models(&catalog).contains(&model_id) {
-                    return None;
-                }
-                let entry = catalog_entry(&catalog, &model_id);
-                Some(maple_model(
+                super::provider::offered_catalog_model(
+                    &catalog,
                     &model_id,
-                    entry.as_ref(),
                     context_limit_override(),
-                ))
+                )
             })
         })
     }
@@ -1572,28 +1537,14 @@ impl AgentRuntime {
         }
     }
 
-    /// The settings of every session: Maple's retry budget, queued messages
-    /// delivered together, and the host's opening instructions after Pi's
-    /// own. A session's thinking level is set where it starts or switches
-    /// models, from the catalog and the New Task pick.
-    fn settings(&self) -> Settings {
-        let appended = format!(
+    fn desktop_guidance(&self) -> String {
+        format!(
             "{}\n\n{} {}\n\n{}",
             tools::shell::GUIDANCE,
             crate::store::REPLY_PICTURES_GUIDANCE,
             crate::store::REPLY_FILE_LINKS_GUIDANCE,
             self.host.harness_instructions().trim()
-        );
-        Settings {
-            retry: RETRY,
-            // The transport times out a response that does not start or
-            // stalls, with Maple's messages, so Pi's own timeout is off.
-            http_idle_timeout_ms: Some(0),
-            steering_mode: QueueMode::All,
-            follow_up_mode: QueueMode::All,
-            append_system_prompt: Some(appended).filter(|text| !text.is_empty()),
-            ..Settings::default()
-        }
+        )
     }
 
     /// Serve Maple's models with `stream` instead of the account's
@@ -1778,21 +1729,4 @@ fn context_limit_override() -> Option<u64> {
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|limit| *limit > 0)
-}
-
-/// SQLite runs off the async executor; the session mutex serializes the retry
-/// against any final external append.
-pub(super) async fn flush_session(session: &AgentSession) -> Result<(), String> {
-    let session = session.clone();
-    tokio::task::spawn_blocking(move || {
-        session
-            .flush()
-            .map_err(|error| format!("Failed to save Agent history: {error}"))?;
-        if session.has_unpersisted() {
-            return Err("Agent history is still waiting to be saved".into());
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|error| format!("Failed to flush Agent history: {error}"))?
 }

@@ -29,13 +29,12 @@ use pi_coding_agent::{ModelRegistry, SessionMessage};
 
 /// A model as the account's catalog offers it to tasks, by id, or `None`
 /// when the catalog does not offer it.
-pub(crate) type OfferedModel =
-    Arc<dyn Fn(String) -> BoxFuture<'static, Option<Model>> + Send + Sync>;
+pub type OfferedModel = Arc<dyn Fn(String) -> BoxFuture<'static, Option<Model>> + Send + Sync>;
 
 /// Room for a summary request's system prompt, instructions and framing.
 const PROMPT_TOKENS: u64 = 2_000;
 
-pub(crate) fn switch_compaction_extension(offered: OfferedModel) -> Arc<dyn Extension> {
+pub fn switch_compaction_extension(offered: OfferedModel) -> Arc<dyn Extension> {
     extension("maple-switch-compaction", move |api| {
         let offered = Arc::clone(&offered);
         api.on(

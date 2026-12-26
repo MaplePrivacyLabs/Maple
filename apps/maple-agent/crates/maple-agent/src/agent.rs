@@ -36,7 +36,6 @@ mod runtime;
 mod side_models;
 mod store;
 mod surface;
-mod switch_compaction;
 mod tasks;
 mod thinking;
 pub(crate) mod timeline;
@@ -82,9 +81,7 @@ pub async fn check_bundled_python(paths: &crate::store::StorePaths) -> Result<St
 }
 pub use types::*;
 
-/// The model a new task starts on when the user has not picked one and the
-/// catalog suggests none it offers.
-const DEFAULT_AGENT_MODEL: &str = "deepseek-v4-1-flash-1214";
+use maple_work_session::provider::DEFAULT_AGENT_MODEL;
 /// Earlier built-in defaults; a saved legacy `defaultModel` equal to one of
 /// these was not an explicit pick.
 const PREVIOUS_BUILT_IN_AGENT_MODELS: &[&str] = &["glm-5-3", "ergo", "deepseek-v4-1-flash"];

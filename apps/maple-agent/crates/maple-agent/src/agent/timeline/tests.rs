@@ -54,7 +54,7 @@ fn record_live(session: &AgentSession) -> Arc<Mutex<Vec<AgentTimelineItem>>> {
     let sink = Arc::clone(&rows);
     session.subscribe(move |event| {
         if let AgentSessionEvent::Agent(event) = event {
-            for row in live.lock().unwrap().rows(event) {
+            for row in live.lock().unwrap().rows_with_user(event, user_item) {
                 merge_into(&mut sink.lock().unwrap(), row);
             }
         }

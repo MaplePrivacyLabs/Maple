@@ -4739,6 +4739,30 @@ async fn model_catalog_refreshes_immediately_and_falls_back_to_cache_offline() {
     assert_eq!(cached.data.len(), 2);
 }
 
+// "Before and after" experiment on a real desktop Work runtime. Off-network.
+#[tokio::test]
+async fn shared_session_observations() {
+    let harness = Harness::new().await;
+    let task = harness.create_task().await;
+    harness.faux.push_text("fixture");
+    let mut run = harness.send(&task, "Report the configured web tool").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    let session = harness.runtime().await.loaded_session(&task).await.unwrap();
+    let requests = harness.faux.requests();
+    let tools = pi_ai::transcript::current_tools(&requests[0].context.messages);
+    let web = tools.iter().find(|tool| tool.name == "web_search").unwrap();
+    let limit = web.parameters["properties"]["query"]["maxLength"]
+        .as_u64()
+        .unwrap();
+    let retries = session.settings().retry.max_retries;
+    println!(
+        "DESKTOP_OBSERVATION {}",
+        serde_json::json!({"query_limit":limit,"retries":retries,"active":session.active_tools().len()})
+    );
+    assert!(session.active_tools().iter().any(|t| t == "web_search"));
+    assert!(session.active_tools().len() > 2);
+}
+
 #[tokio::test]
 async fn shared_session_overflow_observation() {
     let harness = Harness::new().await;
@@ -4759,4 +4783,169 @@ async fn shared_session_overflow_observation() {
     println!("OVERFLOW_OBSERVATION terminal={terminal:?} request_count={requests}");
     assert_eq!(requests, 2);
     assert_eq!(terminal, AgentRunTerminal::Failed);
+}
+
+/// Repeated transient errors exercise the effective budget, not just the setting.
+#[tokio::test]
+async fn shared_session_recovers_within_budget() {
+    let harness = Harness::new().await;
+    let task = harness.create_task().await;
+    for _ in 0..2 {
+        harness
+            .faux
+            .push_error("Network error: the Maple request failed");
+    }
+    harness.faux.push_text("recovered");
+    let mut run = harness.send(&task, "once").await;
+    let terminal = finished(&mut run).await;
+    let session = harness.runtime().await.loaded_session(&task).await.unwrap();
+    let budget = session.settings().retry.max_retries;
+    let calls = harness.faux.requests().len();
+    println!(
+        "RETRY_OBSERVATION {}",
+        serde_json::json!({"retry_budget":budget,"calls":calls,"retry_starts":calls-1,"terminal":terminal})
+    );
+    assert_eq!(calls, 1 + budget.min(2) as usize);
+    assert_eq!(
+        terminal,
+        if budget >= 2 {
+            AgentRunTerminal::Completed
+        } else {
+            AgentRunTerminal::Failed
+        }
+    );
+}
+
+#[path = "session_fixture.rs"]
+#[allow(dead_code)]
+mod session_fixture;
+
+struct TranscriptFixture {
+    account: pi_coding_agent::ModelRegistry,
+    side: FauxProvider,
+}
+impl pi_ai::StreamFn for TranscriptFixture {
+    fn stream(
+        &self,
+        m: &pi_ai::Model,
+        c: pi_ai::Context,
+        o: pi_ai::StreamOptions,
+    ) -> pi_ai::AssistantMessageStream {
+        if side_models::SIDE_MODELS.contains(&m.id.as_str()) {
+            self.side.stream(m, c, o)
+        } else {
+            self.account.stream_fn().stream(m, c, o)
+        }
+    }
+}
+#[async_trait::async_trait]
+impl pi_ai::ClassifyFn for TranscriptFixture {
+    async fn classify(
+        &self,
+        m: &pi_ai::ClassifierModel,
+        c: pi_ai::ClassifierContext,
+        o: pi_ai::ClassifierOptions,
+    ) -> pi_ai::ClassifierResult {
+        self.account.classify(m, c, o).await
+    }
+}
+
+#[tokio::test]
+async fn shared_session_wire_contract() {
+    use session_fixture::{
+        Response::{Answer, Status},
+        Script, contract, search,
+    };
+    let harness = Harness::new().await;
+    let script = Script::new(vec![Status(503), search(420), Answer]);
+    let fixture = Arc::new(TranscriptFixture {
+        account: maple_work_session::provider::maple_model_registry(script.clone(), []),
+        side: harness.side.clone(),
+    });
+    let runtime = harness.runtime().await;
+    runtime.use_stream_fn(fixture.clone());
+    runtime.use_classifier(fixture);
+    let task = harness.create_task().await;
+    let row = runtime.store.get(&task).unwrap().unwrap();
+    let session = runtime
+        .task_session(
+            &row,
+            runtime.pi_model(&runtime.model, None, Some(false)).await,
+        )
+        .await
+        .unwrap();
+    // Keep the desktop registrations and permission gate. Point only the
+    // transports for the real Work web definitions at our synthetic endpoint.
+    for t in maple_work_session::web::for_task(script.clone(), false) {
+        session.register_tool(t);
+    }
+    let mut run = harness.send(&task, "Synthetic device turn 74").await;
+    let terminal = finished(&mut run).await;
+    let ledger = script.ledger.lock().unwrap();
+    assert_eq!(terminal, AgentRunTerminal::Completed);
+    assert_eq!(ledger.posts.len(), 3);
+    assert!(!ledger.wrong_route);
+    let data = contract(&ledger);
+    let query_limit = data["web_schemas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["function"]["name"] == "web_search")
+        .unwrap()["function"]["parameters"]["properties"]["query"]["maxLength"]
+        .as_u64()
+        .unwrap();
+    println!("WIRE_OBSERVATION {data}");
+    assert_eq!(ledger.searches.len(), usize::from(query_limit >= 420));
+    assert_eq!(
+        data["result"].to_string().contains("SHARED-WEB-EVIDENCE"),
+        query_limit >= 420
+    );
+}
+
+#[tokio::test]
+async fn projected_live_row_contract() {
+    use session_fixture::{Response::Thinking, Script, search, visible};
+    let harness = Harness::new().await;
+    let script = Script::new(vec![search(7), Thinking]);
+    let fixture = Arc::new(TranscriptFixture {
+        account: maple_work_session::provider::maple_model_registry(script.clone(), []),
+        side: harness.side.clone(),
+    });
+    let runtime = harness.runtime().await;
+    runtime.use_stream_fn(fixture.clone());
+    runtime.use_classifier(fixture);
+    let task = harness.create_task().await;
+    let row = runtime.store.get(&task).unwrap().unwrap();
+    let session = runtime
+        .task_session(
+            &row,
+            runtime.pi_model(&runtime.model, None, Some(false)).await,
+        )
+        .await
+        .unwrap();
+    for t in maple_work_session::web::for_task(script.clone(), false) {
+        session.register_tool(t);
+    }
+    let mut run = harness.send(&task, "Synthetic device turn 74").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    let mut events = vec![];
+    let mut deltas = vec![];
+    let mut steps = vec![];
+    while let Ok(event) = run.events.try_recv() {
+        if let AgentRunEvent::TimelineItem(item) = event {
+            if item.merge == "append" {
+                deltas.push(json!([item.item_type, item.text]));
+            }
+            steps.push(json!([item.item_type, item.merge, item.status]));
+            maple_work_session::timeline::merge_into(&mut events, item);
+        }
+    }
+    let detail = harness.handle.load_session(task.clone()).await.unwrap();
+    let data = json!({"deltas":deltas,"live":visible(&events),"stored":visible(&detail.timeline),"steps":steps});
+    println!("PROJECTION_OBSERVATION {data}");
+    assert!(!events.is_empty());
+    assert_eq!(
+        detail.timeline.last().unwrap().text.as_deref(),
+        Some("synthetic answer")
+    );
 }

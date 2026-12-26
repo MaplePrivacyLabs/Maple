@@ -79,12 +79,10 @@ use catalog::{CatalogEntry, Transport};
 use driver::{FileChangeEntry, TodoEntry};
 use owner::{Admission, ExternalAgent};
 
-pub(crate) const AGENT_START_TOOL: &str = "agent_start";
-pub(crate) const AGENT_SEND_TOOL: &str = "agent_send";
-pub(crate) const AGENT_STATUS_TOOL: &str = "agent_status";
-pub(crate) const AGENT_CANCEL_TOOL: &str = "agent_cancel";
-pub(crate) const LIST_AGENT_PROVIDERS_TOOL: &str = "list_agent_providers";
-pub(crate) const LIST_AGENT_MODELS_TOOL: &str = "list_agent_models";
+pub(crate) use maple_work_session::timeline::external_tools::{
+    AGENT_CANCEL_TOOL, AGENT_SEND_TOOL, AGENT_START_TOOL, AGENT_STATUS_TOOL,
+    LIST_AGENT_MODELS_TOOL, LIST_AGENT_PROVIDERS_TOOL,
+};
 /// Every tool this module adds, in catalog order.
 pub(crate) const EXTERNAL_AGENT_TOOLS: [&str; 6] = [
     AGENT_START_TOOL,
@@ -283,19 +281,6 @@ fn background_guidance() -> String {
     format!(
         "The agent works in the background. Maple will deliver its result in a follow-up turn after you finish this turn; continue with other work or end your turn now — do not sleep or wait, and do not poll {AGENT_STATUS_TOOL}. Use {AGENT_STATUS_TOOL} only when the user asks how it is going."
     )
-}
-
-/// What the transcript calls a call of one of these tools.
-pub(crate) fn tool_title(name: &str) -> Option<&'static str> {
-    Some(match name {
-        AGENT_START_TOOL => "External agent: start",
-        AGENT_SEND_TOOL => "External agent: continue",
-        AGENT_STATUS_TOOL => "External agent: status",
-        AGENT_CANCEL_TOOL => "External agent: stop",
-        LIST_AGENT_PROVIDERS_TOOL => "External agent: providers",
-        LIST_AGENT_MODELS_TOOL => "External agent: models",
-        _ => return None,
-    })
 }
 
 fn external_run_id(agent_id: &str) -> String {

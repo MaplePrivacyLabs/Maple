@@ -20,19 +20,97 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::maple_api::MapleWebTransport;
+#[async_trait::async_trait]
+pub trait MapleWebTransport: Send + Sync {
+    async fn web_search(
+        self: Arc<Self>,
+        request: WebSearchRequest,
+        cancel_token: CancellationToken,
+    ) -> maple_sdk::Result<maple_sdk::WebSearchResponse>;
 
-pub(crate) const WEB_SEARCH_TOOL_NAME: &str = "web_search";
-pub(crate) const OPEN_URL_TOOL_NAME: &str = "open_url";
-pub(crate) const OPEN_URLS_TOOL_NAME: &str = "open_urls";
+    async fn web_extract(
+        self: Arc<Self>,
+        request: WebExtractRequest,
+        cancel_token: CancellationToken,
+    ) -> maple_sdk::Result<maple_sdk::WebExtractResponse>;
+
+    async fn web_search_v2(
+        self: Arc<Self>,
+        _request: WebSearchV2Request,
+        _cancel_token: CancellationToken,
+    ) -> maple_sdk::Result<maple_sdk::WebSearchV2Response> {
+        Err(maple_sdk::Error::Other(
+            "Web search V2 is not supported by this transport".to_string(),
+        ))
+    }
+
+    async fn web_contents_v2(
+        self: Arc<Self>,
+        _request: WebContentsV2Request,
+        _cancel_token: CancellationToken,
+    ) -> maple_sdk::Result<maple_sdk::WebContentsV2Response> {
+        Err(maple_sdk::Error::Other(
+            "Web contents V2 is not supported by this transport".to_string(),
+        ))
+    }
+}
+
+/// A single live SDK client can serve inference, permission review and web
+/// for hosts whose account already handles credential rotation. Desktop
+/// keeps its own transport to reconcile a per-request credential snapshot.
+#[async_trait::async_trait]
+impl MapleWebTransport for maple_sdk::OpenSecretClient {
+    async fn web_search(
+        self: Arc<Self>,
+        request: WebSearchRequest,
+        cancel: CancellationToken,
+    ) -> maple_sdk::Result<maple_sdk::WebSearchResponse> {
+        cancellable(cancel, Self::web_search(&self, request)).await
+    }
+    async fn web_extract(
+        self: Arc<Self>,
+        request: WebExtractRequest,
+        cancel: CancellationToken,
+    ) -> maple_sdk::Result<maple_sdk::WebExtractResponse> {
+        cancellable(cancel, Self::web_extract(&self, request)).await
+    }
+    async fn web_search_v2(
+        self: Arc<Self>,
+        request: WebSearchV2Request,
+        cancel: CancellationToken,
+    ) -> maple_sdk::Result<maple_sdk::WebSearchV2Response> {
+        cancellable(cancel, Self::web_search_v2(&self, request)).await
+    }
+    async fn web_contents_v2(
+        self: Arc<Self>,
+        request: WebContentsV2Request,
+        cancel: CancellationToken,
+    ) -> maple_sdk::Result<maple_sdk::WebContentsV2Response> {
+        cancellable(cancel, Self::web_contents_v2(&self, request)).await
+    }
+}
+
+async fn cancellable<T>(
+    cancel: CancellationToken,
+    send: impl Future<Output = maple_sdk::Result<T>>,
+) -> maple_sdk::Result<T> {
+    tokio::select! {
+        biased;
+        _=cancel.cancelled()=>Err(maple_sdk::Error::Other("Web request was cancelled".to_owned())),
+        result=send=>result,
+    }
+}
+pub const WEB_SEARCH_TOOL_NAME: &str = "web_search";
+pub const OPEN_URL_TOOL_NAME: &str = "open_url";
+pub const OPEN_URLS_TOOL_NAME: &str = "open_urls";
 /// The V1 web tools (`web_search` and `open_url`).
-#[cfg(test)]
-pub(crate) const WEB_TOOL_NAMES: [&str; 2] = [WEB_SEARCH_TOOL_NAME, OPEN_URL_TOOL_NAME];
+#[cfg(any(test, feature = "test-support"))]
+pub const WEB_TOOL_NAMES: [&str; 2] = [WEB_SEARCH_TOOL_NAME, OPEN_URL_TOOL_NAME];
 /// The V2 web tools (`web_search` and `open_urls`).
-#[cfg(test)]
-pub(crate) const WEB_V2_TOOL_NAMES: [&str; 2] = [WEB_SEARCH_TOOL_NAME, OPEN_URLS_TOOL_NAME];
+#[cfg(any(test, feature = "test-support"))]
+pub const WEB_V2_TOOL_NAMES: [&str; 2] = [WEB_SEARCH_TOOL_NAME, OPEN_URLS_TOOL_NAME];
 /// All web tool names controlled by the web switch of Settings → Tools across V1 and V2.
-pub(crate) const ALL_WEB_TOOL_NAMES: [&str; 3] = [
+pub const ALL_WEB_TOOL_NAMES: [&str; 3] = [
     WEB_SEARCH_TOOL_NAME,
     OPEN_URL_TOOL_NAME,
     OPEN_URLS_TOOL_NAME,
@@ -107,9 +185,18 @@ struct OpenUrlsV2Params {
     freshness_hours: Option<i32>,
 }
 
+/// Bind the tool pair selected by the account feature flag.
+pub fn for_task(transport: Arc<dyn MapleWebTransport>, v2: bool) -> Vec<RegisteredTool> {
+    if v2 {
+        web_tools_v2(transport)
+    } else {
+        web_tools(transport)
+    }
+}
+
 /// The web tools. The account's web switch decides whether a task declares
 /// them to the model.
-pub(super) fn web_tools(transport: Arc<dyn MapleWebTransport>) -> Vec<RegisteredTool> {
+pub fn web_tools(transport: Arc<dyn MapleWebTransport>) -> Vec<RegisteredTool> {
     let search = {
         let transport = transport.clone();
         FnTool::new(web_search_declaration(), move |invocation| {
@@ -143,7 +230,7 @@ pub(super) fn web_tools(transport: Arc<dyn MapleWebTransport>) -> Vec<Registered
 }
 
 /// Web Search V2 tools (Exa-backed `/v2/web/search` and `/v2/web/contents`).
-pub(super) fn web_tools_v2(transport: Arc<dyn MapleWebTransport>) -> Vec<RegisteredTool> {
+pub fn web_tools_v2(transport: Arc<dyn MapleWebTransport>) -> Vec<RegisteredTool> {
     let search = {
         let transport = transport.clone();
         FnTool::new(web_search_v2_declaration(), move |invocation| {
@@ -849,7 +936,7 @@ fn validate_purpose(purpose: &str) -> Result<(), String> {
 
 /// `raw_url` as the backend accepts it: HTTPS, no credentials, a public
 /// host, no fragment and no default port.
-pub(crate) fn normalize_public_https_url(raw_url: &str) -> Result<String, String> {
+pub fn normalize_public_https_url(raw_url: &str) -> Result<String, String> {
     if raw_url.chars().count() > MAX_PUBLIC_URL_CHARS {
         return Err(format!(
             "URL must be {MAX_PUBLIC_URL_CHARS} characters or fewer"
@@ -881,7 +968,7 @@ pub(crate) fn normalize_public_https_url(raw_url: &str) -> Result<String, String
 
 /// Reject loopback, private, link-local and internal hosts, for every tool
 /// that fetches a URL the model gives.
-pub(crate) fn validate_public_host(host: &str) -> Result<(), String> {
+pub fn validate_public_host(host: &str) -> Result<(), String> {
     if let Ok(address) = host.parse::<IpAddr>() {
         let non_public = match address {
             IpAddr::V4(address) => is_non_public_ipv4(address),
