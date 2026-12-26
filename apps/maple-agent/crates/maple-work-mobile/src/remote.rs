@@ -327,6 +327,19 @@ struct Link {
 }
 
 impl Session {
+    /// End the entire controller, including inactive computers. Switching
+    /// tasks or computers only releases the focused subscription.
+    pub(super) async fn disconnect(&mut self) {
+        if let Some(mut controller) = self.remote.take() {
+            controller.detach().await;
+            let endpoint = controller.endpoint.take();
+            drop(controller);
+            if let Some(endpoint) = endpoint {
+                drain_endpoint(endpoint);
+            }
+        }
+    }
+
     pub(super) fn controller(&mut self, storage: &Storage) -> Result<&mut Controller, Issue> {
         if self.remote.is_none() {
             self.remote = Some(Controller::new(
@@ -717,6 +730,16 @@ impl Controller {
             state,
         })
     }
+}
+
+/// Dropping the last endpoint can discard QUIC close frames. Each rapid
+/// resume would then consume another controller slot until the host times
+/// out. Only retain the transport while it drains, without making a new
+/// login or foreground read wait for a round trip on the old network.
+fn drain_endpoint(endpoint: Endpoint) {
+    tokio::spawn(async move {
+        let _ = timeout(Duration::from_secs(5), endpoint.close()).await;
+    });
 }
 
 fn now() -> Result<i64, Issue> {

@@ -47,4 +47,5 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 uniffi = { version = "=0.32.2", default-features = false, features = ["bindgen"] }

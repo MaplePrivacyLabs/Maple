@@ -105,14 +105,20 @@ impl Driver {
         mut request: Request,
         stream: &mut stream::Stream,
     ) -> Option<Reply> {
-        // Radios can take a moment to return after wake. Only retry
-        // transient verification and directory reads. Joining already has
-        // bounded backoff, and writes must never be replayed here.
-        for delay in [1, 2] {
-            if self.resume.is_none() || !matches!(request, Request::Restore | Request::Discover) {
-                break;
-            }
+        // On wake the socket can fail immediately for several seconds
+        // before a route exists. Retry only these two reads. Bound the
+        // start of the last attempt even if the reads themselves are slow.
+        // Each in-flight read still has its own normal network timeout.
+        if self.resume.is_none() || !matches!(request, Request::Restore | Request::Discover) {
+            return self.request(request, stream).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
+        for delay in [1, 2, 4, 8] {
             let result = self.request(request, stream).await?;
+            let next = tokio::time::Instant::now() + Duration::from_secs(delay);
+            if next > deadline {
+                return Some(result);
+            }
             request = match result {
                 Reply::Blocked(Issue::Unavailable) => Request::Restore,
                 Reply::Computers(Err(Issue::Unavailable)) => Request::Discover,
@@ -121,7 +127,7 @@ impl Driver {
             tokio::select! {
                 biased;
                 _ = self.lifecycle.changed() => return None,
-                _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                _ = tokio::time::sleep_until(next) => {}
             }
         }
         self.request(request, stream).await

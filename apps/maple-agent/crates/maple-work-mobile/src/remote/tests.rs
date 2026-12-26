@@ -9,6 +9,35 @@ fn fixture() -> Value {
     serde_json::from_str(include_str!("../../../../app/src/remote/wire_v7.json")).unwrap()
 }
 
+#[tokio::test]
+async fn retiring_a_controller_notifies_the_host_before_the_idle_timeout() {
+    use iroh::endpoint::ConnectionError;
+    use maple_work_remote::wire::ALPN;
+
+    let host = network::bind(SecretKey::generate(), RelayMode::Disabled, false, true)
+        .await
+        .unwrap();
+    let phone = network::bind_controller(SecretKey::generate(), RelayMode::Disabled, false, true)
+        .await
+        .unwrap();
+    // A stale reader holding a transport handle must not keep a slot on
+    // the Mac once the account has retired this controller.
+    let (_reader, accepted) = timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            async { phone.connect(host.addr(), ALPN).await.unwrap() },
+            async { host.accept().await.unwrap().await.unwrap() }
+        )
+    })
+    .await
+    .unwrap();
+    drain_endpoint(phone);
+    assert!(matches!(
+        timeout(Duration::from_secs(3), accepted.closed()).await,
+        Ok(ConnectionError::ApplicationClosed(_))
+    ));
+    host.close().await;
+}
+
 pub(crate) fn detail() -> Snapshot {
     let mut fixture = fixture();
     let session = fixture["events"][0]["Event"]["SessionUpdated"]["session"].take();

@@ -196,10 +196,13 @@ private struct PrivacyCover: ViewModifier {
     content.accessibilityHidden(phase != .active)
       .overlay {
         if phase != .active {
-          Color.paper.ignoresSafeArea().overlay {
+          // Keep the mark at the same screen position in the app-switcher
+          // snapshot and the live scene as the keyboard leaves and returns.
+          Color.paper.overlay {
             Image("MapleMark").resizable().scaledToFit().frame(width: 50).foregroundStyle(
               Color.displayInk)
           }
+          .ignoresSafeArea()
         }
       }
   }

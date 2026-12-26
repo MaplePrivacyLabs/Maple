@@ -142,6 +142,82 @@ fn only_the_verified_draft_can_receive_a_picker_result_on_return() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_radio_outage_keeps_the_preview_while_only_transient_reads_retry() {
+    let (client, mut driver, mut jobs) = WorkCore::channels(false);
+    driver.model = model(chat());
+    driver.freeze_presentation();
+    driver.model.suspend();
+    let seq = client.next_frame(0).await.unwrap().sequence;
+    let start = Instant::now();
+    let check = async {
+        let mut stream = stream::Stream::default();
+        let reply = driver
+            .request_with_resume(Request::Restore, &mut stream)
+            .await
+            .unwrap();
+        let discover = driver.received(reply, false, false).unwrap();
+        driver.publish(true);
+        let reply = driver
+            .request_with_resume(discover, &mut stream)
+            .await
+            .unwrap();
+        assert!(matches!(reply, Reply::Computers(Err(Issue::RateLimited))));
+    };
+    let radio = async {
+        for seconds in [0, 1, 3, 7] {
+            let (Request::Restore, tx) = jobs.recv().await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(start.elapsed().as_secs(), seconds);
+            let result = if seconds < 7 {
+                Reply::Blocked(Issue::Unavailable)
+            } else {
+                Reply::SignedIn(user(1))
+            };
+            assert!(tx.send(result).is_ok());
+        }
+        for error in [Issue::Unavailable, Issue::RateLimited] {
+            let (Request::Discover, tx) = jobs.recv().await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(client.next_frame(0).await.unwrap().sequence, seq);
+            assert!(tx.send(Reply::Computers(Err(error))).is_ok());
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(check, radio)
+    })
+    .await
+    .unwrap();
+    assert_eq!(start.elapsed().as_secs(), 8);
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_verification_does_not_create_a_chain_of_long_network_timeouts() {
+    let (_client, mut driver, mut jobs) = WorkCore::channels(false);
+    driver.model = model(chat());
+    driver.freeze_presentation();
+    let check = async {
+        let result = driver
+            .request_with_resume(Request::Restore, &mut stream::Stream::default())
+            .await;
+        assert!(matches!(result, Some(Reply::Blocked(Issue::Unavailable))));
+    };
+    let slow = async {
+        for _ in 0..2 {
+            let (Request::Restore, tx) = jobs.recv().await.unwrap() else {
+                panic!()
+            };
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            assert!(tx.send(Reply::Blocked(Issue::Unavailable)).is_ok());
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(35), async { tokio::join!(check, slow) })
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn revocation_failed_verification_and_another_user_replace_the_cached_screen() {
     for reply in [

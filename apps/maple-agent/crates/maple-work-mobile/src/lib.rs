@@ -276,7 +276,7 @@ impl Account {
                 // must recheck the Keychain and the verified account.
                 if let Some(mut session) = worker.session.take() {
                     session.worker.stop().await;
-                    session.close_focus().await;
+                    session.disconnect().await;
                     session.rotation.close();
                     let _ = session.client.clear_on_tokens_updated();
                 }
@@ -351,8 +351,7 @@ impl Worker {
                         result = current.directory(&storage) => result,
                     };
                     if listing.is_err() {
-                        current.close_focus().await;
-                        current.remote = None;
+                        current.disconnect().await;
                     }
                     Reply::Computers(listing)
                 }
@@ -362,8 +361,7 @@ impl Worker {
                     let update = tokio::select! {
                         biased;
                         _ = reply.closed() => {
-                            current.close_focus().await;
-                            current.remote = None;
+                            current.disconnect().await;
                             return Reply::Blocked(Issue::Unavailable)
                         }
                         response = current.perform(&storage, action) => response,
@@ -434,8 +432,7 @@ impl Worker {
         };
         let client = if let Some(mut current) = self.session.take() {
             current.worker.stop().await;
-            current.close_focus().await;
-            drop(current.remote);
+            current.disconnect().await;
             current.rotation.close();
             let _ = current.client.clear_on_tokens_updated();
             Ok(Some(current.client))

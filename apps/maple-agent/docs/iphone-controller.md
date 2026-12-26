@@ -457,8 +457,11 @@ its authority there, including when the phone is lost or uninstalled.
 When you switch apps, the app switcher hides your work. On return, the
 phone keeps the last conversation or project list in place while it
 checks your account and reconnects. A **Reconnecting…** indicator appears
-if that takes a moment. Controls become available again when the host
-supplies fresh state. The phone never resends a message or a decision
+if that takes a moment. If the phone is still finding a network, Work
+retries the account and computer list reads for a short time. A locked
+device, expired session or different account clears the previous screen.
+Controls become available again when the host supplies fresh state.
+The phone never resends a message or a decision
 as part of reconnecting.
 
 This screen cache stays in memory. If iOS closes the app, the phone
