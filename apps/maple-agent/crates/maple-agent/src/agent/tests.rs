@@ -4738,3 +4738,25 @@ async fn model_catalog_refreshes_immediately_and_falls_back_to_cache_offline() {
     let cached = harness.handle.model_catalog().await.unwrap();
     assert_eq!(cached.data.len(), 2);
 }
+
+#[tokio::test]
+async fn shared_session_overflow_observation() {
+    let harness = Harness::new().await;
+    let task = harness.create_task().await;
+    harness.faux.push_text("earlier success");
+    let mut run = harness.send(&task, "prior turn").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    let session = harness.runtime().await.loaded_session(&task).await.unwrap();
+    let failure = pi_ai::AssistantMessage::failed(
+        &session.model().unwrap(),
+        pi_ai::StopReason::Error,
+        super::provider::CONTEXT_OVERFLOW_MESSAGE,
+    );
+    harness.faux.push_reply(failure);
+    let mut run = harness.send(&task, "new turn").await;
+    let terminal = finished(&mut run).await;
+    let requests = harness.faux.requests().len();
+    println!("OVERFLOW_OBSERVATION terminal={terminal:?} request_count={requests}");
+    assert_eq!(requests, 2);
+    assert_eq!(terminal, AgentRunTerminal::Failed);
+}

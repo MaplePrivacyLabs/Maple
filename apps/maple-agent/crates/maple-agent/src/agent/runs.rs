@@ -2472,7 +2472,7 @@ impl AgentRuntime {
         }
         let terminal_state = if cancelled {
             AgentRunTerminal::Cancelled
-        } else if failed || last_reply_failed(&session) {
+        } else if failed || watch.last_reply_failed() {
             AgentRunTerminal::Failed
         } else {
             AgentRunTerminal::Completed
@@ -2658,19 +2658,6 @@ fn update_chip_text(
     Ok((updated, snapshot))
 }
 
-/// Whether the session's last reply failed.
-fn last_reply_failed(session: &AgentSession) -> bool {
-    session
-        .messages()
-        .iter()
-        .rev()
-        .find_map(|message| match message {
-            SessionMessage::Llm(Message::Assistant(reply)) => Some(reply.stop_reason),
-            _ => None,
-        })
-        .is_some_and(|reason| reason == StopReason::Error)
-}
-
 struct DrivenRun {
     run_id: String,
     session_id: String,
@@ -2693,6 +2680,7 @@ struct RunWatch {
 
 #[derive(Default)]
 struct RunWatchState {
+    last_reply: Option<StopReason>,
     usage: AgentRunUsage,
     retried: bool,
 }
@@ -2721,6 +2709,7 @@ impl RunWatch {
                 } = event
                 {
                     let mut state = lock(&self.state);
+                    state.last_reply = Some(reply.stop_reason);
                     state.usage.input_tokens += reply.usage.input;
                     state.usage.output_tokens += reply.usage.output;
                     state.usage.total_tokens += reply.usage.total_tokens;
@@ -2784,6 +2773,14 @@ impl RunWatch {
 
     fn usage(&self) -> AgentRunUsage {
         lock(&self.state).usage
+    }
+
+    /// Pi removes the overflow reply before it attempts compaction. If there
+    /// is nothing to compact, the final reply in the projected history could
+    /// be a success from an earlier turn. Use the latest reply of this run,
+    /// allowing a successful retry to supersede a transient failure.
+    fn last_reply_failed(&self) -> bool {
+        lock(&self.state).last_reply == Some(StopReason::Error)
     }
 
     fn retried(&self) -> bool {
