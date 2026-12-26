@@ -4,12 +4,19 @@ struct WorkNavigation {
   enum Page: Hashable {
     case computer(String)
     case task(String, String)
+    case phoneChat(String)
   }
 
   private struct Return {
     let source: [Page]
     let target: [Page]
     var sent: UInt64?
+
+    var action: Intent {
+      // The phone's root is history. The remote root is the computer picker.
+      if case .phoneChat = source.last { return .projects }
+      return target.isEmpty ? .computers : .projects
+    }
 
     func isPending(on path: [Page]) -> Bool {
       // A second Back can pass through Projects on the way to Computers.
@@ -44,8 +51,19 @@ struct WorkNavigation {
       // The request finished without changing screens. Show the host's
       // error on the live destination rather than leaving a disabled list.
       if sent != ticket { pending = nil }
-    } else if dispatch(back.target.isEmpty ? .computers : .projects) {
+    } else if dispatch(back.action) {
       pending?.sent = ticket
     }
+  }
+}
+
+extension WorkState {
+  // Use the same identity for the navigation destination and optimistic
+  // message, even when a phone chat and a remote task have the same ID.
+  var conversationPage: WorkNavigation.Page? {
+    guard let chat else { return nil }
+    if phone != nil { return .phoneChat(chat.id) }
+    guard let selected else { return nil }
+    return .task(selected.endpoint, chat.id)
   }
 }

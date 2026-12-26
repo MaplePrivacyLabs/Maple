@@ -73,6 +73,7 @@ struct TaskLine: View {
   let marker: ActivityKind?
   var showProject = false
   var opening = false
+  var untitled: LocalizedStringKey = "New task"
   @Environment(\.accessibilityReduceMotion) private var still
   @Environment(\.dynamicTypeSize) private var textSize
 
@@ -94,7 +95,7 @@ struct TaskLine: View {
         }
         HStack(spacing: 5) {
           Group {
-            if task.title.isEmpty { Text("New task") } else { Text(verbatim: task.title) }
+            if task.title.isEmpty { Text(untitled) } else { Text(verbatim: task.title) }
           }
           .font(.chrome(16, emphasis: task.waiting || marker != nil))
           .lineLimit(textSize.isAccessibilitySize ? nil : 2)

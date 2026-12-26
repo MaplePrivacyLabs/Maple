@@ -4,6 +4,8 @@ pub mod driver;
 pub mod output;
 pub mod permissions;
 pub mod provider;
+#[cfg(feature = "test-support")]
+pub mod session_fixture;
 pub mod switch_compaction;
 pub mod timeline;
 mod types;

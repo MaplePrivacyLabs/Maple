@@ -1,12 +1,12 @@
 //! Replace only the encrypted network boundary. All requests have synthetic
 //! inputs and use the ordinary SDK types and the production Work converters.
+use crate::{provider::MapleInferenceTransport, web::MapleWebTransport};
 use bytes::Bytes;
 use maple_sdk::{
     InferenceRequest, InferenceResponse, OpenSecretResponseBody, WebExtractRequest,
     WebExtractResponse, WebSearchRequest, WebSearchResponse, WebSearchResult, WebSearchV2Request,
     WebSearchV2Response, WebSearchV2Result,
 };
-use maple_work_session::{provider::MapleInferenceTransport, web::MapleWebTransport};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -294,7 +294,7 @@ pub fn contract(ledger: &Ledger) -> Value {
         "requests":ledger.posts.len(),"wrong_route":ledger.wrong_route})
 }
 
-pub fn visible(rows: &[maple_work_session::AgentTimelineItem]) -> Value {
+pub fn visible(rows: &[crate::AgentTimelineItem]) -> Value {
     Value::Array(
         rows.iter()
             .map(|r| {

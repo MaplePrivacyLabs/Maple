@@ -98,15 +98,19 @@ struct WorkSettings: View {
           } label: {
             PreferenceLabel(title: "Voice", icon: "waveform")
           }.accessibilityIdentifier("voice-settings")
-          Toggle(isOn: $summaries) {
-            PreferenceLabel(title: "Summarize steps", icon: "text.justify.leading")
-          }.accessibilityIdentifier("step-summaries")
+          if state.phone == nil {
+            Toggle(isOn: $summaries) {
+              PreferenceLabel(title: "Summarize steps", icon: "text.justify.leading")
+            }.accessibilityIdentifier("step-summaries")
+          }
         } header: {
           Text("This iPhone")
         } footer: {
-          Text(
-            "Summarizing the latest turn can use extra tokens on the computer. Saved summaries stay visible."
-          )
+          if state.phone == nil {
+            Text(
+              "Summarizing the latest turn can use extra tokens on the computer. Saved summaries stay visible."
+            )
+          }
         }
         Section {
           Button("Sign out", role: .destructive) { signOut = true }
@@ -130,6 +134,7 @@ struct WorkSettings: View {
           .accessibilityIdentifier("confirm-sign-out")
       } message: {
         Text("Unsent drafts will be cleared. Your paired computers stay saved for this account.")
+        Text("Chat history stays on this iPhone.")
       }
     }
     .id(language)
@@ -182,7 +187,7 @@ private struct SpeechSettings: View {
         Text("Your account")
       } footer: {
         Text(
-          "Record a message and tap Transcribe to send the audio to Maple. You can edit the draft before sending it to your computer."
+          "Record a message and tap Transcribe to send the audio to Maple. You can edit the draft before sending it."
         )
       }
     }

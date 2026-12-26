@@ -333,7 +333,7 @@ struct DictationControls: View {
 struct VoiceLifetime: ViewModifier {
   let voice: WorkVoice
   let client: AccountServices?
-  let target: [String]
+  let target: WorkNavigation.Page?
   let editor: UInt64
   @Environment(\.scenePhase) private var phase
 

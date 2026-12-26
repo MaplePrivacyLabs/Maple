@@ -6021,6 +6021,8 @@ dependencies = [
 name = "maple-work-mobile"
 version = "0.0.35"
 dependencies = [
+ "async-trait",
+ "chacha20poly1305",
  "futures-util",
  "http",
  "iroh",
@@ -6030,10 +6032,14 @@ dependencies = [
  "maple-sdk",
  "maple-work-auth",
  "maple-work-remote",
+ "maple-work-session",
  "maple-work-voice",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "objc2-security",
+ "pi-agent-core",
+ "pi-ai",
+ "pi-coding-agent",
  "pulldown-cmark",
  "rand 0.8.7",
  "rustls-platform-verifier",
@@ -6041,6 +6047,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tokio-util",
  "unicode-segmentation",
  "uniffi 0.32.2",
  "url",

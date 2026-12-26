@@ -10,16 +10,20 @@ OpenAI-compatible proxy. See "Command line" below.
 The [iPhone app](docs/iphone-controller.md) uses SwiftUI and the
 [Android app](docs/android-controller.md) uses Jetpack Compose. Both control
 paired Work hosts through the same Rust remote controller as desktop.
+On iPhone you can also [chat without pairing a computer](docs/iphone-controller.md#chat-on-this-iphone).
+The phone runs Work’s agent loop and saves the conversation. Model requests
+and web tools still use Maple.
 
 ## Layout
 
 ```
 app/                  The maple-agent binary. Owns the window, login, chat,
                       settings, notifications, and the backend adapter.
-crates/maple-agent/   Maple's transport-neutral agent runtime. Runs tasks on
-                      the pi-* crates, and owns the Maple provider over the
-                      Maple Rust SDK, account-scoped task storage, Maple's
-                      tools, and the ACP server.
+crates/maple-agent/   Desktop task runtime, account-scoped task storage,
+                      computer tools and ACP server.
+crates/maple-work-session/
+                      Shared Pi session driver, Maple provider, permission
+                      decisions, web tools and transcript projection.
 crates/maple-agent-kdf/
                       Argon2id scratch memory for the encrypted store.
 crates/maple-agent-updater/
@@ -520,10 +524,11 @@ uses a separate application ID and the workspace’s loopback services.
 
 ### Control a Mac from Maple Work Dev on iPhone
 
-Use **Maple Work Dev** on both devices. [Sign in or register](docs/iphone-controller.md#sign-in-or-register)
+For a phone chat, [sign in on the iPhone](docs/iphone-controller.md#chat-on-this-iphone).
+To work on files on a Mac, use **Maple Work Dev** on both devices. [Sign in or register](docs/iphone-controller.md#sign-in-or-register)
 with the same Dev account, then [pair the computer](docs/iphone-controller.md#pair-and-switch-computers).
 The phone uses the packaged Dev channel. It can connect to the installed
-Dev desktop app over the Dev relay. The computer runs the agent. See
+Dev desktop app over the Dev relay. The Mac runs remote tasks. See
 [Maple Work Dev on TestFlight](docs/ios-dev-testflight.md) for device
 installation, archiving and export verification.
 
@@ -567,7 +572,10 @@ them. Keep real credentials out of XCTest, screenshots, build
 settings and launch arguments. Stop a dedicated simulator with
 `xcrun simctl shutdown "$udid"`.
 
-After login, tap **Find computers**. A verified account on a paid plan is
+For a [phone chat test](docs/iphone-controller.md#test-a-phone-chat), start
+with an empty **This iPhone** conversation. To control a Mac, tap
+**This iPhone → Remote computers → Find computers** instead.
+A verified account on a paid plan is
 required for discovery. A free account can sign in and see the eligibility
 message. To register the Mac for this local exercise, use a separate
 [desktop profile](#check-host-ownership) with the same Local API and project,

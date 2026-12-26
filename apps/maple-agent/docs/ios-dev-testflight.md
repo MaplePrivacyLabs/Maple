@@ -9,9 +9,14 @@ iPhone target or automatic upload.
 
 ## Try the build
 
-1. Install the internal build from TestFlight. [Sign in](iphone-controller.md#sign-in-or-register) with the same
-   eligible Dev account as the installed **Maple Work Dev** desktop app.
-2. Enable **Settings → Remote computers** on the computer. On iPhone use
+1. Install the internal build from TestFlight. [Sign in](iphone-controller.md#sign-in-or-register)
+   with your Dev account. Open [This iPhone](iphone-controller.md#chat-on-this-iphone)
+   from **Computers** if Work restores a paired computer. Try a web search,
+   leave a follow-up in the composer and reopen Work. Check the answer
+   and the unsent draft. You can do this without a computer.
+2. To try remote control, sign in on **Maple Work Dev** on the Mac with the
+   same eligible Dev account. Enable **Settings → Remote computers** there.
+   On iPhone choose **This iPhone → Remote computers**, tap
    **Find computers**, check the endpoint suffix and [pair](iphone-controller.md#pair-and-switch-computers).
    A packaged phone lists only accepting Dev computers on the Dev relay.
    Local source builds and production belong to separate channels.

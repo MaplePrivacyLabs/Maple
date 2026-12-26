@@ -9,6 +9,8 @@ mod intents;
 mod markdown;
 mod model;
 mod organization;
+#[cfg(any(target_os = "ios", test))]
+mod phone;
 pub use crate::remote::catalog::Shelf;
 pub use markdown::{BlockStyle, RichBlock, RichSpan};
 pub use organization::{Organize, ProjectEdit, TaskEdit, TaskList};
@@ -305,6 +307,8 @@ impl Driver {
             _ => None,
         };
         self.freeze_presentation();
+        #[cfg(any(target_os = "ios", test))]
+        self.model.phone.drain().await;
         self.model.suspend();
         self.publish(true);
         if let Some(request) = sign_out {
@@ -445,6 +449,10 @@ impl Driver {
                                 .any(|p| p.state == crate::remote::PairState::Paired))
                         .then_some(heartbeat)
                     });
+                #[cfg(any(target_os = "ios", test))]
+                let phone = self.model.phone.changed();
+                #[cfg(not(any(target_os = "ios", test)))]
+                let phone = pending::<()>();
                 tokio::select! {
                     biased;
                     status = self.lifecycle.changed() => {
@@ -458,6 +466,23 @@ impl Driver {
                         if ticket != self.model.ticket { continue; }
                         self.capture();
                         job = self.model.accept(intent);
+                    }
+                    update = phone => {
+                        #[cfg(any(target_os = "ios", test))]
+                        {
+                            let rows_only = matches!(update, phone::Change::Paint { review: false });
+                            self.capture();
+                            job = self.model.phone_changed(update);
+                            if self.model.phone.visible() && job.is_none() {
+                                // Reuse the last state during token streaming. In particular, do
+                                // not copy the chat list or a long draft across FFI on every paint.
+                                let state = (!rows_only).then(|| self.model.state(false));
+                                Publication::publish(&self.out, state, self.model.rows());
+                            }
+                        }
+                        #[cfg(not(any(target_os = "ios", test)))]
+                        let () = update;
+                        if job.is_none() { continue; }
                     }
                     _ = self.edited.notified() => {
                         save_at=Some(Instant::now()+Duration::from_millis(650));

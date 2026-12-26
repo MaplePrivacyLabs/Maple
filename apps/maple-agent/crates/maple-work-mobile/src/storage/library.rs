@@ -9,6 +9,10 @@ use zeroize::Zeroizing;
 
 const MAX_BYTES: usize = 128 * 1024;
 
+/// Device-only layout key. It cannot be a remote endpoint ID.
+#[cfg(any(target_os = "ios", test))]
+pub(crate) const PHONE: &str = "this-iphone";
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Layout {
@@ -56,6 +60,19 @@ impl Library {
         if self.data.focus != focus {
             self.data.focus = focus;
             self.flush();
+        }
+    }
+
+    /// The global focus now belongs to Computers. Keep the phone's last
+    /// page in its own layout so a process restart on a Mac task does not
+    /// lose it. Reuse the per-destination task order with just one entry
+    /// (empty for history). Older clients reject new preference fields.
+    #[cfg(any(target_os = "ios", test))]
+    pub fn leave_phone(&mut self) {
+        if let Some(page) = self.data.focus.take_if(|f| f.host == PHONE) {
+            self.change(PHONE, &page.store, |layout| {
+                layout.tasks = page.task.into_iter().collect();
+            });
         }
     }
 
@@ -122,6 +139,8 @@ impl Library {
 
     pub fn clear_drafts(&mut self) {
         self.data.focus = None;
+        #[cfg(any(target_os = "ios", test))]
+        self.data.layouts.remove(PHONE);
         for layout in self.data.layouts.values_mut() {
             layout.drafts.clear();
         }
@@ -256,6 +275,40 @@ mod tests {
             library = Library::read(item.clone()).unwrap();
             assert!(library.focus().is_none());
         }
+    }
+
+    #[test]
+    fn parking_a_phone_chat_keeps_the_desktop_focus_and_both_drafts_until_sign_out() {
+        let (_, item) = super::super::tests::slot();
+        let mut library = Library::read(item.clone()).unwrap();
+        library.remember(Some(Focus {
+            host: PHONE.into(),
+            store: "chats".into(),
+            task: Some("chat".into()),
+        }));
+        library.draft(PHONE, "chats", "chat", "phone text");
+        library.leave_phone();
+        assert!(library.focus().is_none());
+        library.remember(Some(Focus {
+            host: "mac".into(),
+            store: "store".into(),
+            task: Some("task".into()),
+        }));
+        library.draft("mac", "store", "task", "computer text");
+        let mut opened = Library::read(item.clone()).unwrap();
+        assert_eq!(opened.focus().unwrap().host, "mac");
+        assert_eq!(
+            opened.layout("mac", "store").unwrap().drafts["task"].as_str(),
+            "computer text"
+        );
+        let phone = opened.layout(PHONE, "chats").unwrap();
+        assert_eq!(phone.tasks, ["chat"]);
+        assert_eq!(phone.drafts["chat"].as_str(), "phone text");
+        opened.clear_drafts();
+        let signed_out = Library::read(item).unwrap();
+        assert!(signed_out.focus().is_none());
+        assert!(signed_out.layout(PHONE, "chats").is_none());
+        assert!(signed_out.layout("mac", "store").unwrap().drafts.is_empty());
     }
 
     #[test]

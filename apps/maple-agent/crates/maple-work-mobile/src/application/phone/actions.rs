@@ -1,0 +1,212 @@
+use super::*;
+use crate::application::model::PanelState;
+
+/// Limit a single mobile paste, independent of the shared model's context
+/// budgeting, compaction and configured generation limit.
+const MAX_PASTE: usize = 96 * 1024;
+
+impl Model {
+    pub(in crate::application) fn on_phone(
+        &mut self,
+        intent: Intent,
+    ) -> Result<Option<Request>, Issue> {
+        if matches!(intent, Intent::ThisPhone)
+            && self.stage == Stage::Computers
+            && self.selected.is_none()
+        {
+            self.matches = None;
+            self.enter_phone()?;
+            return Ok(None);
+        }
+        if !self.phone.visible() {
+            return Err(CHANGED);
+        }
+        if matches!(intent, Intent::Computers) {
+            self.detach();
+            self.phone.away = true;
+            self.restore_focus = false;
+            self.library.leave_phone();
+            self.stage = Stage::Computers;
+            return Ok(Some(Request::Discover));
+        }
+        if matches!(intent, Intent::ToolDetail { .. }) {
+            return self.tools(intent);
+        }
+        if matches!(
+            intent,
+            Intent::Projects | Intent::OpenTask { .. } | Intent::NewPhoneChat
+        ) {
+            self.persist_editor();
+        }
+        let home = self.phone.mounted.as_mut().ok_or(CHANGED)?;
+        if !(home.authorized)() {
+            return Ok(Some(Request::Restore));
+        }
+        match intent {
+            Intent::Projects | Intent::OpenTask { .. } | Intent::NewPhoneChat => {
+                home.selection = match intent {
+                    Intent::OpenTask { id } => home.read(&id)?,
+                    Intent::NewPhoneChat => Selection::Chat(Page::fresh(SessionManager::new_id())),
+                    _ => Selection::History,
+                };
+                home.select_default();
+                self.move_editor();
+            }
+            Intent::DeletePhoneChat {
+                id,
+                confirmed: true,
+            } if matches!(home.selection, Selection::History)
+                && home.history.iter().any(|s| s.id == id)
+                && !home.active.as_ref().is_some_and(|a| a.page.id == id) =>
+            {
+                home.chats.delete(&id)?;
+                home.history.retain(|s| s.id != id);
+                self.library.draft(HERE, LIBRARY, &id, "");
+            }
+            Intent::DismissPanel => self.panel = None,
+            Intent::ChooseModel { project: None }
+                if home.active.is_none() && !home.models.is_empty() =>
+            {
+                let page = home.page().ok_or(CHANGED)?;
+                self.panel = Some(PanelState::Models(
+                    None,
+                    home.models.clone(),
+                    Some(page.model.clone()),
+                ));
+            }
+            Intent::PickModel { model }
+                if home.active.is_none()
+                    && home.models.contains(&model)
+                    && matches!(&self.panel, Some(PanelState::Models(None, choices, _)) if choices.contains(&model)) =>
+            {
+                let Selection::Chat(page) = &mut home.selection else {
+                    return Err(CHANGED);
+                };
+                page.model = model;
+                self.panel = None;
+            }
+            Intent::Submit {
+                text,
+                delivery: Delivery::Send,
+            } if !text.trim().is_empty() => {
+                if text.len() > MAX_PASTE {
+                    if let Selection::Chat(page) = &mut home.selection {
+                        page.notice = Some(PhoneNotice::Limit);
+                    }
+                    return Ok(None);
+                }
+                let key = home.page().ok_or(CHANGED)?.draft_key().to_owned();
+                let keep = !self.text.is_empty() && *self.text != text;
+                home.start(Some(Zeroizing::new(text.clone())))?;
+                home.save_submit(&mut self.library, &key, text);
+                home.remember(&mut self.library);
+                self.editor += 1;
+                if !keep {
+                    self.text = Zeroizing::default();
+                }
+                self.persist_editor();
+                self.panel = None;
+            }
+            Intent::ContinuePhone
+                if home.page().is_some_and(|page| {
+                    matches!(
+                        page.notice,
+                        Some(PhoneNotice::Failed | PhoneNotice::Interrupted)
+                    ) && page.users() > 0
+                }) =>
+            {
+                home.start(None)?
+            }
+            Intent::RetryPhoneSave if matches!(home.selection, Selection::Active) => {
+                let active = home
+                    .active
+                    .as_mut()
+                    .filter(|a| a.turn.is_none())
+                    .ok_or(CHANGED)?;
+                if let Some(chat) = active.unsaved.take() {
+                    active.turn = Some(Turn::retry(*chat, active.outcome));
+                    active.page.notice = None;
+                } else {
+                    home.commit();
+                    self.recover_submit();
+                }
+            }
+            Intent::Refresh => {
+                let service = self
+                    .account
+                    .as_ref()
+                    .and_then(|a| a.services.clone())
+                    .ok_or(CHANGED)?;
+                home.load(service);
+            }
+            Intent::Decide { request, allow }
+                if home.turn().is_some_and(|t| t.decide(&request, allow)) => {}
+            Intent::Stop { run } => {
+                let turn = home.turn().filter(|t| t.id == run).ok_or(CHANGED)?;
+                turn.stop.cancel();
+            }
+            // No fall-through to a remote operation, even for a stale tap.
+            _ => return Err(CHANGED),
+        }
+        Ok(None)
+    }
+}
+
+impl Home {
+    fn start(&mut self, text: Option<Zeroizing<String>>) -> Result<(), Issue> {
+        let Selection::Chat(page) = &mut self.selection else {
+            return Err(CHANGED);
+        };
+        if self.active.is_some() || !self.models.contains(&page.model) {
+            return Err(CHANGED);
+        }
+        let catalog = self.catalog.clone().ok_or(Issue::Unavailable)?;
+        let manager = if page.title.is_empty() {
+            let prompt = text.as_ref().ok_or(CHANGED)?;
+            let title = prompt
+                .trim()
+                .chars()
+                .take(88)
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let store = self.chats.create(&page.id, &title, &page.model)?;
+            page.title = title;
+            store
+        } else {
+            let store = self.chats.open(&page.id)?;
+            let saved = self
+                .history
+                .iter()
+                .find(|s| s.id == page.id)
+                .ok_or(CHANGED)?;
+            self.chats
+                .update(&page.id, &page.model, saved.interrupted)?;
+            store
+        };
+        // The journal marks admission atomically with the user entry.
+        page.notice = None;
+        let id = page.id.clone();
+        self.update_history(&id)?;
+        let Selection::Chat(page) = std::mem::replace(&mut self.selection, Selection::Active)
+        else {
+            return Err(CHANGED);
+        };
+        let turn = Turn::start(self, catalog, manager, &page, text);
+        self.active = Some(Active {
+            page,
+            turn: Some(turn),
+            unsaved: None,
+            outcome: None,
+        });
+        Ok(())
+    }
+
+    pub(super) fn turn(&self) -> Option<&Turn> {
+        if !matches!(self.selection, Selection::Active) {
+            return None;
+        }
+        self.active.as_ref()?.turn.as_ref()
+    }
+}

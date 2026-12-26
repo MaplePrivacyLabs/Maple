@@ -4,10 +4,12 @@ struct ConversationView: View {
   let state: WorkState
   let chat: Chat
   let reconnecting: Bool
+  @Binding var settings: Bool
   @Environment(WorkStore.self) private var store
   @State private var reviewID: String?
   @State private var voice = WorkVoice()
   @State private var queue = false
+  @State private var phoneTitleWidth: CGFloat = 180
   @State private var fullAccessRevision: UInt64?
 
   @Environment(\.verticalSizeClass) private var verticalSize
@@ -16,10 +18,11 @@ struct ConversationView: View {
 
   private var fresh: Bool {
     chat.history == nil && !chat.earlier && chat.run == nil && chat.review == nil
-      && chat.canSend && store.rows.isEmpty && store.outgoing == nil
+      && (state.phone != nil || chat.canSend) && store.rows.isEmpty && store.outgoing == nil
   }
 
   private var title: Text {
+    if state.phone != nil && chat.title.isEmpty { return Text("New chat") }
     // The host supplies its English placeholder before the first prompt.
     // Localize the empty state only. Keep named conversations verbatim.
     if chat.title.isEmpty || (fresh && chat.title == "New task") { return Text("New task") }
@@ -31,12 +34,13 @@ struct ConversationView: View {
       let first = fresh
       let room =
         first && area.size.height >= 320 && !typeSize.isAccessibilitySize
-        && state.issue == nil && chat.attachments.isEmpty && !voice.dictating
+        && state.issue == nil && state.phone?.notice == nil && chat.attachments.isEmpty
+        && !voice.dictating
       VStack(spacing: 0) {
         if first {
           Spacer(minLength: 0)
           if room {
-            Text("Work on anything…")
+            Text(state.phone == nil ? "Work on anything…" : "Ask Maple anything…")
               .font(.display(33)).foregroundStyle(Color.displayInk)
               .multilineTextAlignment(.center).minimumScaleFactor(0.83)
               .padding(.horizontal, 18)
@@ -44,7 +48,7 @@ struct ConversationView: View {
               .accessibilityAddTraits(.isHeader)
               .transition(.identity)
           }
-          if area.size.height >= 250 && !voice.dictating {
+          if state.phone == nil && area.size.height >= 250 && !voice.dictating {
             Label {
               Text(verbatim: chat.project).lineLimit(1).truncationMode(.middle)
             } icon: {
@@ -71,10 +75,20 @@ struct ConversationView: View {
 
         if first {
           if room && area.size.height >= 480 {
-            Label("Encrypted and private at every step", systemImage: "lock")
-              .font(.footnote).foregroundStyle(Color.quietInk)
-              .padding(.horizontal).padding(.top, 18).multilineTextAlignment(.center)
+            if state.phone != nil {
+              VStack(spacing: 14) {
+                PhonePrivacy()
+                RemoteComputersButton(state: state)
+                  .font(.chrome(14, emphasis: true)).tint(Color.ink).frame(minHeight: 44)
+              }
+              .padding(.horizontal).padding(.top, 18)
               .transition(.identity)
+            } else {
+              Label("Encrypted and private at every step", systemImage: "lock")
+                .font(.footnote).foregroundStyle(Color.quietInk)
+                .padding(.horizontal).padding(.top, 18).multilineTextAlignment(.center)
+                .transition(.identity)
+            }
           }
           Spacer(minLength: 0)
         }
@@ -83,53 +97,54 @@ struct ConversationView: View {
       .animation(still ? nil : .smooth(duration: 0.23), value: first)
       .background(Color.paper.ignoresSafeArea())
     }
+    // A principal Menu asks its label for the full, unbounded intrinsic
+    // title. Reserve both native controls before laying out the first line.
+    .onGeometryChange(for: CGFloat.self) { geometry in
+      max(148, min(356, geometry.size.width - 160))
+    } action: { width in
+      if state.phone != nil { phoneTitleWidth = width }
+    }
     .navigationTitle(title)
     .navigationBarTitleDisplayMode(.inline)
     .toolbar {
-      ToolbarItem(placement: .principal) {
-        Button {
-          store.send(.inspect, from: state)
-        } label: {
-          VStack(spacing: 1) {
-            HStack(spacing: 5) {
-              title
-                .font(.chrome(16, emphasis: true)).foregroundStyle(Color.heading).lineLimit(1)
-              if chat.history == nil {
+      if state.phone != nil {
+        ToolbarItem(placement: .principal) {
+          Menu {
+            RemoteComputersButton(state: state)
+            PhoneSettingsButton(state: state, settings: $settings)
+          } label: {
+            VStack(spacing: 1) {
+              if !chat.title.isEmpty {
+                title.font(.chrome(16, emphasis: true)).foregroundStyle(Color.heading).lineLimit(1)
+              }
+              HStack(spacing: 5) {
+                Text("This iPhone")
+                  .font(chat.title.isEmpty ? .chrome(16, emphasis: true) : .caption2)
+                  .foregroundStyle(chat.title.isEmpty ? Color.heading : Color.quietInk)
+                  .lineLimit(1)
                 Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
                   .foregroundStyle(Color.quietInk)
-                  .opacity(state.resuming ? 0 : 1)
               }
-            }
-            if let peer = state.selected {
-              // Use the subtitle's space while the task is unavailable. The
-              // toolbar and transcript keep their size and VoiceOver identity.
-              Group {
-                if reconnecting {
-                  Label("Reconnecting…", systemImage: "arrow.triangle.2.circlepath")
-                    .labelStyle(.titleAndIcon)
-                    .foregroundStyle(Color.workTint)
-                } else {
-                  Text(verbatim: peer.name).foregroundStyle(Color.quietInk)
-                }
-              }
-              .font(.caption2).lineLimit(1)
-              .accessibilityLabel(Text(verbatim: peer.name))
-            }
-          }.frame(minHeight: 44).contentShape(Rectangle())
+            }.frame(maxWidth: phoneTitleWidth, minHeight: 44).contentShape(Rectangle())
+          }.accessibilityIdentifier("phone-menu")
         }
-        .buttonStyle(PressSurface(dimWhenDisabled: !state.resuming))
-        .accessibilityIdentifier("task-details")
-        .accessibilityValue(reconnecting ? Text("Reconnecting…") : Text(verbatim: ""))
-        .accessibilityHint("Task details")
-        .disabled(state.busy || chat.history != nil)
+        ToolbarItem(placement: .topBarTrailing) {
+          if fresh {
+            PhoneSettingsButton(state: state, settings: $settings)
+          } else {
+            NewChatButton(state: state)
+          }
+        }
+      } else {
+        ToolbarItem(placement: .principal) { remoteTitle }
+        ToolbarItem(placement: .topBarTrailing) { ActivityButton(state: state) }
       }
-      ToolbarItem(placement: .topBarTrailing) { ActivityButton(state: state) }
     }
     .environment(voice)
     .modifier(
       VoiceLifetime(
         voice: voice, client: state.account?.services,
-        target: [state.selected?.endpoint ?? "", chat.id], editor: chat.editor)
+        target: state.conversationPage, editor: chat.editor)
     )
     .modifier(WorkPanel(state: state, enabled: true))
     .sheet(
@@ -138,7 +153,7 @@ struct ConversationView: View {
         set: { if !$0 { reviewID = nil } })
     ) {
       CurrentWork { current in
-        if let active = current.chat, active.id == chat.id,
+        if current.conversationPage == state.conversationPage, let active = current.chat,
           let review = active.review, review.id == reviewID
         {
           ReviewSheet(state: current, chat: active, review: review)
@@ -176,22 +191,85 @@ struct ConversationView: View {
     }
   }
 
+  private var remoteTitle: some View {
+    Button {
+      store.send(.inspect, from: state)
+    } label: {
+      VStack(spacing: 1) {
+        HStack(spacing: 5) {
+          title
+            .font(.chrome(16, emphasis: true)).foregroundStyle(Color.heading).lineLimit(1)
+          if chat.history == nil {
+            Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+              .foregroundStyle(Color.quietInk)
+              .opacity(state.resuming ? 0 : 1)
+          }
+        }
+        if let peer = state.selected {
+          // Use the subtitle's space while the task is unavailable. The
+          // toolbar and transcript keep their size and VoiceOver identity.
+          Group {
+            if reconnecting {
+              Label("Reconnecting…", systemImage: "arrow.triangle.2.circlepath")
+                .labelStyle(.titleAndIcon)
+                .foregroundStyle(Color.workTint)
+            } else {
+              Text(verbatim: peer.name).foregroundStyle(Color.quietInk)
+            }
+          }
+          .font(.caption2).lineLimit(1)
+          .accessibilityLabel(Text(verbatim: peer.name))
+        }
+      }.frame(minHeight: 44).contentShape(Rectangle())
+    }
+    .buttonStyle(PressSurface(dimWhenDisabled: !state.resuming))
+    .accessibilityIdentifier("task-details")
+    .accessibilityValue(reconnecting ? Text("Reconnecting…") : Text(verbatim: ""))
+    .accessibilityHint("Task details")
+    .disabled(state.busy || chat.history != nil)
+  }
+
   private func dock(first: Bool, height: CGFloat) -> some View {
     let compactAccessories =
       verticalSize == .compact ? height < 180 : typeSize.isAccessibilitySize && height < 420
-    let editing = chat.review == nil && chat.canSend
+    let editing = chat.review == nil && (chat.canSend || state.phone != nil)
     let tools =
       chat.compacting || chat.aside != nil || !(chat.agents?.isEmpty ?? true)
       || !chat.queued.isEmpty
     return VStack(spacing: 6) {
       StatusMessage(state: state)
+      if let phone = state.phone {
+        if let active = state.list.rows.first(where: { $0.working || $0.waiting }),
+          active.id != chat.id
+        {
+          Button {
+            store.send(.openTask(id: active.id), from: state)
+          } label: {
+            VStack(spacing: 3) {
+              Label(
+                "Return to active chat",
+                systemImage: active.waiting ? "hand.raised" : "bubble.left.and.bubble.right"
+              ).font(.chrome(15, emphasis: true))
+              if !compactAccessories {
+                Text("One chat can run at a time on this iPhone.")
+                  .font(.caption).foregroundStyle(Color.quietInk)
+              }
+            }
+            .frame(minHeight: 44)
+          }
+          .disabled(state.busy).accessibilityIdentifier("active-phone-chat")
+          .accessibilityHint(Text(verbatim: active.title))
+        } else if let notice = phone.notice {
+          PhoneNoticeBar(state: state, notice: notice)
+        }
+      }
       VoiceBar()
       if let history = chat.history {
         historyControls(history)
       } else {
         // At larger text sizes even a portrait keyboard can leave too little
         // room. Dismissing it restores agents, side questions and the queue.
-        if tools && (!editing || !compactAccessories) {
+        if state.phone == nil && tools && (!editing || !compactAccessories) {
           HStack(spacing: 8) {
             ConversationTools(state: state, chat: chat)
             if !chat.queued.isEmpty {

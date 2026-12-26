@@ -26,7 +26,9 @@ pub struct AccountServices {
     verified: std::sync::atomic::AtomicBool,
     queue: mpsc::Sender<Work>,
     voice: watch::Sender<u64>,
-    catalog: tokio::sync::OnceCell<catalog::WorkCatalog>,
+    catalog: tokio::sync::OnceCell<Arc<maple_sdk::ModelCatalogResponse>>,
+    #[cfg(any(target_os = "ios", test))]
+    phone: (std::sync::Weak<OpenSecretClient>, std::sync::Weak<Rotation>),
 }
 
 pub(super) struct Worker(JoinHandle<()>);
@@ -80,6 +82,8 @@ impl AccountServices {
         info: &AccountInfo,
     ) -> (Self, Worker) {
         let route = rotation.route();
+        #[cfg(any(target_os = "ios", test))]
+        let phone = (Arc::downgrade(&client), Arc::downgrade(&rotation));
         let (queue, mut incoming) = mpsc::channel::<Work>(4);
         let worker = tokio::spawn(async move {
             while let Some(job) = incoming.recv().await {
@@ -94,6 +98,8 @@ impl AccountServices {
         (
             Self {
                 queue,
+                #[cfg(any(target_os = "ios", test))]
+                phone,
                 user: info.id,
                 route,
                 verified: info.verified.into(),
@@ -102,6 +108,20 @@ impl AccountServices {
             },
             Worker(worker),
         )
+    }
+
+    // Rust-only. The exported mailbox cannot keep a client or the rotation
+    // writer alive, nor can an old handle acquire a new account's authority.
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn phone_lease(&self) -> Option<(Arc<OpenSecretClient>, Arc<Rotation>)> {
+        let (client, rotation) = (self.phone.0.upgrade()?, self.phone.1.upgrade()?);
+        if self.queue.is_closed()
+            || rotation.check().is_err()
+            || client.get_tokens().ok()?.is_none()
+        {
+            return None;
+        }
+        Some((client, rotation))
     }
 
     async fn run<T: Send + 'static, F: Future<Output = T> + Send + 'static>(

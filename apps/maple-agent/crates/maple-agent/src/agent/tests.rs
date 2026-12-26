@@ -4816,9 +4816,7 @@ async fn shared_session_recovers_within_budget() {
     );
 }
 
-#[path = "session_fixture.rs"]
-#[allow(dead_code)]
-mod session_fixture;
+use maple_work_session::session_fixture;
 
 struct TranscriptFixture {
     account: pi_coding_agent::ModelRegistry,

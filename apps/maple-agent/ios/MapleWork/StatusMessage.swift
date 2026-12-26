@@ -4,10 +4,19 @@ struct StatusMessage: View {
   let state: WorkState
   @Environment(WorkStore.self) private var store
 
+  private func message(_ issue: Issue) -> LocalizedStringKey {
+    guard state.phone != nil else { return issue.label }
+    switch issue {
+    case .storage: return "Couldn’t access chat history on this iPhone."
+    case .remote(.changed): return "This chat changed. Try again."
+    default: return issue.label
+    }
+  }
+
   var body: some View {
     if let issue = state.issue {
       Label {
-        Text(issue.label).fixedSize(horizontal: false, vertical: true)
+        Text(message(issue)).fixedSize(horizontal: false, vertical: true)
       } icon: {
         Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.workTint)
       }

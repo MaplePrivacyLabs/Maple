@@ -39,11 +39,12 @@ struct Composer: View {
   }
 
   private var canSubmit: Bool {
-    !state.busy && !preparing && !voice.dictating && hasContent
+    chat.canSend && !state.busy && !preparing && !voice.dictating && hasContent
       && chat.attachments.allSatisfy { $0.phase == .ready }
   }
 
   private var prompt: LocalizedStringKey {
+    if state.phone != nil { return "Message Maple…" }
     if first { return "Ask Maple to work in this folder…" }
     return chat.run == nil ? "Reply to Maple…" : "Send a follow-up…"
   }
@@ -78,7 +79,8 @@ struct Composer: View {
       }
       if voice.dictating {
         DictationControls { text in
-          guard let active = store.state?.chat, active.editor == chat.editor, active.id == chat.id
+          guard let current = store.state, current.conversationPage == state.conversationPage,
+            current.chat?.editor == chat.editor
           else { return }
           if let last = draft.last, !last.isWhitespace { draft += " " }
           draft += text
@@ -212,8 +214,8 @@ struct Composer: View {
         }.padding(.horizontal, 11)
       }
       HStack(spacing: 0) {
-        AttachmentPicker(chat: chat, preparing: $preparing)
-        if !modelAbove { modelButton }
+        if state.phone == nil { AttachmentPicker(chat: chat, preparing: $preparing) }
+        if !modelAbove { modelButton.padding(.leading, state.phone == nil ? 0 : 10) }
         if !modeAbove && !modeInBar { accessButton }
         if !narrowHeight { Spacer(minLength: 0) }
         if !voice.dictating, voice.availability?.transcription == true {
@@ -232,7 +234,9 @@ struct Composer: View {
   }
 
   @ViewBuilder private var modelButton: some View {
-    if !narrowHeight, let model = chat.nextModel ?? chat.model, chat.run == nil || !hasContent {
+    if !narrowHeight, let model = chat.nextModel ?? chat.model,
+      state.phone != nil || chat.run == nil || !hasContent
+    {
       Button {
         store.send(.chooseModel(project: nil), from: state)
       } label: {
@@ -252,6 +256,9 @@ struct Composer: View {
       .disabled(state.busy || !chat.canChooseModel)
       .accessibilityValue(Text(verbatim: model))
       .accessibilityIdentifier("next-model")
+    } else if !narrowHeight, let phone = state.phone, chat.model == nil, phone.notice == nil {
+      ProgressView("Loading models…").controlSize(.small).font(.caption)
+        .frame(minHeight: 44)
     }
   }
 
@@ -282,7 +289,7 @@ struct Composer: View {
 
   @ViewBuilder private var delivery: some View {
     if let run = chat.run {
-      if hasContent {
+      if state.phone == nil && hasContent {
         if draft.split(maxSplits: 1, whereSeparator: \.isWhitespace).first == "/btw" {
           action("Ask", .send).accessibilityIdentifier("ask-command")
         } else {
@@ -347,7 +354,7 @@ struct ModeMenu: View {
   @Environment(WorkStore.self) private var store
 
   var body: some View {
-    if let revision = chat.settingsRevision {
+    if state.phone == nil, let revision = chat.settingsRevision {
       Menu {
         ForEach([Access.readOnly, .auto, .fullAccess], id: \.self) { mode in
           Button {

@@ -369,6 +369,21 @@ impl Worker {
                     };
                     Reply::Remote(update.map(Box::new))
                 }
+                #[cfg(any(target_os = "ios", test))]
+                Request::Restore => {
+                    if let Err(issue) = current.rotation.check() {
+                        return self.sign_out(Some(issue)).await;
+                    }
+                    if current
+                        .info
+                        .services
+                        .as_ref()
+                        .is_none_or(|s| s.phone_lease().is_none())
+                    {
+                        return self.sign_out(Some(Issue::Expired)).await;
+                    }
+                    Reply::SignedIn(current.info.clone())
+                }
                 // Switching users requires an explicit sign-out.
                 _ => return Reply::SignedIn(current.info.clone()),
             };

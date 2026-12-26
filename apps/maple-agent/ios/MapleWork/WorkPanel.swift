@@ -77,7 +77,7 @@ private struct ModelPicker: View {
             HStack {
               ModelName(model: model)
               Spacer()
-              if model == saved {
+              if model == saved && state.phone == nil {
                 Label("Default", systemImage: "checkmark.circle.fill").font(.caption)
               } else if model == (state.chat?.nextModel ?? state.chat?.model) {
                 Image(systemName: "checkmark").accessibilityLabel("Selected")
@@ -87,7 +87,9 @@ private struct ModelPicker: View {
           .accessibilityIdentifier("select-model")
         }
       } header: {
-        if project == nil && (!store.rows.isEmpty || state.chat?.earlier != false) {
+        if state.phone != nil
+          || (project == nil && (!store.rows.isEmpty || state.chat?.earlier != false))
+        {
           Text("Your selection applies to the next message you send.")
         } else {
           Text("Your choice becomes the default for new tasks on this computer.")

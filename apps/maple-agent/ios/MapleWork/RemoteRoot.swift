@@ -17,9 +17,10 @@ struct RemoteRoot: View {
   private typealias Page = WorkNavigation.Page
 
   private var hostPath: [Page] {
-    guard let peer = state.selected, state.stage != .computers else { return [] }
-    var pages: [Page] = [.computer(peer.endpoint)]
-    if let chat = state.chat { pages.append(.task(peer.endpoint, chat.id)) }
+    guard state.stage != .computers else { return [] }
+    var pages: [Page] = []
+    if let peer = state.selected { pages.append(.computer(peer.endpoint)) }
+    if let chat = state.conversationPage { pages.append(chat) }
     return pages
   }
 
@@ -47,10 +48,18 @@ struct RemoteRoot: View {
           reconcile()
         })
     ) {
-      computerList
-        .navigationDestination(for: Page.self) { page in
-          Destination(page: page, departure: $departure, forget: $forget, showResume: $showResume)
+      Group {
+        if state.phone != nil {
+          PhoneChats(state: state, settings: $settings)
+        } else {
+          computerList
         }
+      }
+      .navigationDestination(for: Page.self) { page in
+        Destination(
+          page: page, departure: $departure, forget: $forget, showResume: $showResume,
+          settings: $settings)
+      }
     }
     // A pop can complete during a send or an authority refresh, when
     // there isn't an available command ticket yet.
@@ -60,8 +69,9 @@ struct RemoteRoot: View {
     .environment(\.workNames, names)
     // UniFFI creates a new Swift wrapper for the same account on each
     // frame. Load once on entering work, independent of frame identities.
-    .task(id: state.selected != nil) {
-      if state.selected != nil, names.isEmpty, let service = state.account?.services,
+    .task(id: state.selected != nil || state.phone != nil) {
+      if state.selected != nil || state.phone != nil, names.isEmpty,
+        let service = state.account?.services,
         let catalog = await service.workCatalog(),
         !Task.isCancelled
       {
@@ -81,7 +91,7 @@ struct RemoteRoot: View {
           .accessibilityIdentifier("resume-progress")
           .allowsHitTesting(false)
         }
-      } else {
+      } else if state.phone == nil {
         ActivityBanner(state: state)
       }
     }
@@ -145,6 +155,7 @@ struct RemoteRoot: View {
     @Binding var departure: Departure?
     @Binding var forget: Peer?
     @Binding var showResume: Bool
+    @Binding var settings: Bool
     @Environment(WorkStore.self) private var store
 
     var body: some View {
@@ -155,9 +166,11 @@ struct RemoteRoot: View {
           if let peer = state.selected, peer.endpoint == endpoint {
             ComputerView(state: state, peer: peer, forget: $forget)
           }
-        case .task(let endpoint, let id):
-          if state.selected?.endpoint == endpoint, let chat = state.chat, chat.id == id {
-            ConversationView(state: state, chat: chat, reconnecting: state.resuming && showResume)
+        case .task, .phoneChat:
+          if state.conversationPage == page, let chat = state.chat {
+            ConversationView(
+              state: state, chat: chat, reconnecting: state.resuming && showResume,
+              settings: $settings)
           }
         }
       }
@@ -170,6 +183,20 @@ struct RemoteRoot: View {
   private var computerList: some View {
     let paired = state.computers.contains(where: { $0.pairing == .paired })
     return List {
+      Section {
+        Button {
+          store.send(.thisPhone, from: state)
+        } label: {
+          HStack(spacing: 10) {
+            Label("This iPhone", systemImage: "iphone")
+              .font(.chrome(16, emphasis: true)).foregroundStyle(Color.ink)
+            Spacer()
+            Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
+          }.frame(minHeight: 44)
+        }
+        .buttonStyle(PressSurface()).accessibilityIdentifier("this-phone")
+        .accessibilityHint("Chats")
+      }.listRowBackground(Color.surface)
       if !paired {
         ComputerGuide()
           .listRowBackground(Color.clear)
@@ -224,10 +251,7 @@ struct RemoteRoot: View {
     .toolbar {
       ToolbarItem(placement: .principal) { Wordmark() }
       ToolbarItem(placement: .topBarLeading) {
-        Button("Settings", systemImage: "gearshape") { settings = true }
-          .foregroundStyle(Color.ink)
-          .tint(Color.ink)
-          .accessibilityIdentifier("settings").disabled(state.account?.services == nil)
+        PhoneSettingsButton(state: state, settings: $settings)
       }
       ToolbarItem(placement: .topBarTrailing) {
         if paired { ActivityButton(state: state) }

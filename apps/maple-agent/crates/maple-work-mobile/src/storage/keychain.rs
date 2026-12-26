@@ -19,9 +19,7 @@ use zeroize::Zeroizing;
 
 use super::{Issue, Item, Profile, Secret};
 
-/// Keychain items may outlive the app. Bind the record to a random,
-/// non-secret marker inside this installation's private container.
-pub(super) fn installation() -> Result<Uuid, Issue> {
+pub(super) fn private_directory() -> Result<PathBuf, Issue> {
     let dir =
         PathBuf::from(NSHomeDirectory().to_string()).join("Library/Application Support/Work Local");
     fs::create_dir_all(&dir).map_err(|_| Issue::Storage)?;
@@ -35,6 +33,13 @@ pub(super) fn installation() -> Result<Uuid, Issue> {
         )
     }
     .map_err(|_| Issue::Storage)?;
+    Ok(dir)
+}
+
+/// Keychain items may outlive the app. Bind the record to a random,
+/// non-secret marker inside this installation's private container.
+pub(super) fn installation() -> Result<Uuid, Issue> {
+    let dir = private_directory()?;
     let file = dir.join("installation");
     match fs::read(&file) {
         Ok(bytes) => {
@@ -77,11 +82,20 @@ impl Keychain {
         }
     }
 
-    pub(super) fn controller(profile: Profile, installation: Uuid, user: Uuid) -> Self {
+    pub(super) fn for_account(
+        profile: Profile,
+        installation: Uuid,
+        user: Uuid,
+        purpose: &str,
+    ) -> Self {
         Self {
-            service: Self::service(profile, "controller"),
+            service: Self::service(profile, purpose),
             account: format!("{}/{installation}/{user}", profile.keychain_scope()),
         }
+    }
+
+    pub(super) fn controller(profile: Profile, installation: Uuid, user: Uuid) -> Self {
+        Self::for_account(profile, installation, user, "controller")
     }
 
     pub(super) fn updates(profile: Profile, installation: Uuid, user: Uuid, host: &str) -> Self {
@@ -97,10 +111,7 @@ impl Keychain {
     }
 
     pub(super) fn library(profile: Profile, installation: Uuid, user: Uuid) -> Self {
-        Self {
-            service: Self::service(profile, "library"),
-            account: format!("{}/{installation}/{user}", profile.keychain_scope()),
-        }
+        Self::for_account(profile, installation, user, "library")
     }
 
     fn query(&self, extra: &[(&CFString, &CFType)]) -> CFRetained<CFDictionary<CFString, CFType>> {

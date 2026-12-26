@@ -39,6 +39,8 @@ pub(super) enum PanelState {
 }
 
 pub(super) struct Model {
+    #[cfg(any(target_os = "ios", test))]
+    pub phone: super::phone::Device,
     pub profile: Option<crate::Profile>,
     pub library: crate::storage::library::Library,
     pub stage: Stage,
@@ -75,6 +77,8 @@ pub(super) struct Model {
 impl Model {
     pub fn new(dev_relay: bool) -> Self {
         Self {
+            #[cfg(any(target_os = "ios", test))]
+            phone: Default::default(),
             profile: None,
             library: Default::default(),
             stage: Stage::Restoring,
@@ -176,7 +180,11 @@ impl Model {
                 attachments: self.files.active.iter().map(|file| file.view()).collect(),
             })
         });
+        #[cfg(any(target_os = "ios", test))]
+        let (phone, chat, list) = self.present_phone(chat, list);
         WorkState {
+            #[cfg(any(target_os = "ios", test))]
+            phone,
             ticket: self.ticket,
             session_scope: self.session_scope,
             stage: self.stage,
@@ -248,6 +256,10 @@ impl Model {
     }
 
     pub fn rows(&self) -> &[TimelineItem] {
+        #[cfg(any(target_os = "ios", test))]
+        if let Some(rows) = self.phone.rows() {
+            return rows;
+        }
         if let Some(page) = &self.history {
             return &page.items;
         }
@@ -313,6 +325,8 @@ impl Model {
 
     pub fn suspend(&mut self) {
         self.detach();
+        #[cfg(any(target_os = "ios", test))]
+        self.phone.suspend();
         self.files.interrupt();
         self.stage = Stage::Suspended;
         self.issue = None;
@@ -499,6 +513,10 @@ impl Model {
                 }
                 self.signed_in_as = Some(info.id);
                 self.account = Some(info);
+                #[cfg(any(target_os = "ios", test))]
+                if self.launch_phone() {
+                    return None;
+                }
                 // Keep the launch screen until we can open the saved destination
                 // or know that the user actually needs the computer picker.
                 self.stage = if self.restore_focus && self.library.focus().is_some() {

@@ -55,6 +55,19 @@ pub enum Intent {
         endpoint: String,
     },
     Computers,
+    #[cfg(any(target_os = "ios", test))]
+    ThisPhone,
+    #[cfg(any(target_os = "ios", test))]
+    NewPhoneChat,
+    #[cfg(any(target_os = "ios", test))]
+    ContinuePhone,
+    #[cfg(any(target_os = "ios", test))]
+    RetryPhoneSave,
+    #[cfg(any(target_os = "ios", test))]
+    DeletePhoneChat {
+        id: String,
+        confirmed: bool,
+    },
     Reconnect,
     Refresh,
     Projects,
@@ -224,8 +237,26 @@ pub enum Stage {
     Suspended,
 }
 
+#[cfg(any(target_os = "ios", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PhoneNotice {
+    Interrupted,
+    Failed,
+    Unsaved,
+    Offline,
+    Limit,
+}
+
+#[cfg(any(target_os = "ios", test))]
+#[derive(Clone, uniffi::Record)]
+pub struct PhoneState {
+    pub notice: Option<PhoneNotice>,
+}
+
 #[derive(Clone, uniffi::Record)]
 pub struct WorkState {
+    #[cfg(any(target_os = "ios", test))]
+    pub phone: Option<PhoneState>,
     /// Single-use command target. Streaming text does not invalidate taps.
     pub ticket: u64,
     /// Reset native navigation and view-local caches on an account change.
