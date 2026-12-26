@@ -36,6 +36,8 @@ export type BillingSubscription = {
   auto_renew_enabled?: boolean | null;
 };
 
+export type AppleCreditPack = { product_id: string; credits: number };
+
 export type BillingStatus = {
   is_subscribed: boolean;
   stripe_customer_id?: string | null;
@@ -53,6 +55,8 @@ export type BillingStatus = {
   usage_period_start?: string | null;
   api_credit_balance?: number;
   ios_iap_enabled?: boolean;
+  ios_credit_packs?: AppleCreditPack[];
+  ios_sandbox_credits_enabled?: boolean;
   ios_us_external_link_enabled?: boolean;
   subscriptions?: BillingSubscription[];
   conflict?: { other_provider: string; action: string } | null;

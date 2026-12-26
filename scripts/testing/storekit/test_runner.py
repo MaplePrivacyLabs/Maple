@@ -22,6 +22,7 @@ import run as runner
 def fresh_status(bootstrap=False):
     return {
         "fixture_only": True,
+        "bundle_id": runner.MAPLE_BUNDLE,
         "bootstrap_only": bootstrap,
         "mode": "ok",
         "acknowledged_transactions": [],
@@ -81,6 +82,15 @@ class SelectionPolicyTests(IsolatedRunnerTest):
     def test_default_suite_has_stable_order_and_excludes_capture(self):
         self.assertEqual(runner.selected_cases([]), list(runner.SUITE_ORDER))
         self.assertNotIn(runner.CAPTURE, runner.selected_cases([]))
+
+    def test_payment_sheet_is_opt_in_and_requires_acknowledgment(self):
+        case = runner.PAYMENT_SHEET
+        self.assertNotIn(case, runner.selected_cases([]))
+        self.assertEqual(runner.selected_cases([case]), [case])
+        self.assertIn(case, runner.ACKNOWLEDGEMENT_CASES)
+        self.assertEqual(runner.fixture_policy([case], certificate=Path("pin.cer")), "pinned")
+        with self.assertRaises(ValueError):
+            runner.fixture_policy([case], bootstrap=True)
 
     def test_rejects_unknown_duplicate_and_mixed_capture_cases(self):
         selections = [
@@ -150,6 +160,14 @@ class FixtureStatusTests(IsolatedRunnerTest):
             with self.subTest(missing=key), self.assertRaises(ValueError):
                 runner.validate_fresh_fixture(status, False)
 
+    def test_dev_fixture_cannot_mix_app_identities(self):
+        dev_status = dict(fresh_status(), bundle_id=runner.DEV_BUNDLE)
+        runner.validate_external_fixture(dev_status, True, runner.DEV_BUNDLE)
+        with self.assertRaises(ValueError):
+            runner.validate_external_fixture(dev_status, True)
+        with self.assertRaises(ValueError):
+            runner.validate_fresh_fixture(fresh_status(), False, runner.DEV_BUNDLE)
+
     def test_external_acknowledgment_requires_pinned_fresh_fixture(self):
         runner.validate_external_fixture(fresh_status(), True)
         for status in (fresh_status(True),
@@ -196,6 +214,16 @@ class TestReportTests(IsolatedRunnerTest):
 
 
 class FixtureProcessTests(IsolatedRunnerTest):
+    def test_dev_process_explicitly_selects_the_internal_catalog(self):
+        process = self.fake_process()
+        fixture = runner.FixtureProcess(self.directory, bootstrap=True, bundle_id=runner.DEV_BUNDLE)
+        status = dict(fresh_status(True), bundle_id=runner.DEV_BUNDLE)
+        with patch.object(runner, "fixture_listener_pids", side_effect=[set(), {process.pid}, {process.pid}]), \
+                patch.object(runner.shutil, "which", return_value="/mock/node"), \
+                patch.object(runner, "fixture_status", return_value=status), fixture:
+            self.assertIn("--dev", self.spawn.call_args.args[0])
+        self.assertTrue(fixture.log.closed)
+
     def test_occupied_port_does_not_spawn_contact_or_kill_existing_owner(self):
         with patch.object(runner, "fixture_listener_pids", return_value={99999}):
             with self.assertRaisesRegex(RuntimeError, "occupied"):
@@ -448,6 +476,13 @@ class AttachmentExportTests(IsolatedRunnerTest):
         self.assertEqual(self.original.read_bytes(), b"original xcresult")
 
     def test_successful_bounded_export_retains_certificate_attachment(self):
+        self.check_certificate_attachment("MapleStoreKitSigningCertificate.cer")
+
+    def test_xcode_indexed_certificate_export(self):
+        self.check_certificate_attachment(
+            "MapleStoreKitSigningCertificate_0_CCD71AF9-20DA-4ED1-9A3B-FEB1E05C3B45.cer")
+
+    def check_certificate_attachment(self, name):
         process = self.fake_process()
 
         def wait(timeout):
@@ -460,7 +495,7 @@ class AttachmentExportTests(IsolatedRunnerTest):
         (attachments / "public.cer").write_bytes(b"mock public certificate")
         (attachments / "manifest.json").write_text(json.dumps([{
             "attachments": [{
-                "suggestedHumanReadableName": "MapleStoreKitSigningCertificate.cer",
+                "suggestedHumanReadableName": name,
                 "exportedFileName": "public.cer",
             }],
         }]))
@@ -552,6 +587,24 @@ class AttachmentExportTests(IsolatedRunnerTest):
 
 
 class MainOrchestrationTests(IsolatedRunnerTest):
+    def test_wrong_bundle_rejected_before_install_or_storekit_changes(self):
+        app = self.directory / "Wrong.app"
+        app.mkdir()
+        for args, bundle in [([], runner.DEV_BUNDLE), (["--dev"], runner.MAPLE_BUNDLE),
+                             (["--dev"], "com.example.unrelated")]:
+            (app / "Info.plist").write_bytes(plistlib.dumps({
+                "DTPlatformName": "iphonesimulator", "CFBundleIdentifier": bundle,
+            }))
+            argv = ["run.py", "--app", str(app), "--udid", "mock-device", "--only", runner.CATALOG, *args]
+            with self.subTest(args=args, bundle=bundle), patch.object(runner.sys, "argv", argv), \
+                    patch.dict(runner.os.environ, {"MAPLE_XCODE_VERSION": "mock", "DEVELOPER_DIR": "/mock"}), \
+                    patch.object(runner.os, "umask"), redirect_stderr(io.StringIO()) as diagnostic, \
+                    self.assertRaises(SystemExit):
+                runner.main()
+            self.assertIn("iOS Simulator bundle", diagnostic.getvalue())
+        self.command.assert_not_called()
+        self.spawn.assert_not_called()
+
     def test_fixture_teardown_failure_after_passed_case_fails_run_and_stops_remaining_cases(self):
         app = self.directory / "Maple.app"
         app.mkdir()
@@ -587,11 +640,15 @@ class MainOrchestrationTests(IsolatedRunnerTest):
             }),
             ("git", "rev-parse", "HEAD"): "mock-head\n",
             ("git", "status", "--porcelain=v1"): "",
+            ("/usr/bin/xcrun", "simctl", "get_app_container", "mock-device",
+             runner.MAPLE_BUNDLE, "app"): str(app),
         }
+        self.command.side_effect = None
+        self.command.return_value = subprocess.CompletedProcess([], 0, "", "")
         self.output.side_effect = lambda args, **kwargs: responses[tuple(args)]
         argv = ["run.py", "--app", str(app), "--udid", "mock-device",
                 "--output", str(output), "--skip-build", "--fixture-bootstrap",
-                "--only", runner.CERTIFICATE, "--only", runner.SUITE_ORDER[-1]]
+                "--only", runner.CERTIFICATE, "--only", "MapleStoreKitUITests/test05CancelledPurchase"]
         with patch.object(runner.sys, "argv", argv), \
                 patch.dict(runner.os.environ, {"MAPLE_XCODE_VERSION": "mock", "DEVELOPER_DIR": str(developer)}), \
                 patch.object(runner.os, "umask"), \
@@ -602,6 +659,9 @@ class MainOrchestrationTests(IsolatedRunnerTest):
             fixture.return_value.__exit__.side_effect = RuntimeError("mock fixture teardown failed")
             self.assertNotEqual(runner.main(), 0)
         run_case.assert_called_once()
+        target = run_case.call_args.args[1]["MapleStoreKitUITests"]
+        self.assertEqual(target["UITargetAppEnvironmentVariables"]["OS_ACTIVITY_DT_MODE"], "NO")
+        self.assertEqual(target["EnvironmentVariables"]["MAPLE_TEST_BUNDLE_ID"], runner.MAPLE_BUNDLE)
         reports = list(output.glob("*/run-results.json"))
         self.assertEqual(len(reports), 1)
         report = json.loads(reports[0].read_text())
@@ -612,7 +672,8 @@ class MainOrchestrationTests(IsolatedRunnerTest):
         self.assertEqual(len(errors), 1)
         self.assertEqual(json.loads(errors[0].read_text())["message"], "mock fixture teardown failed")
         self.spawn.assert_not_called()
-        self.command.assert_not_called()
+        self.command.assert_called_once_with(
+            ["/usr/bin/xcrun", "simctl", "install", "mock-device", str(app.resolve())], check=True, timeout=90)
         self.kill.assert_not_called()
         self.network.assert_not_called()
 

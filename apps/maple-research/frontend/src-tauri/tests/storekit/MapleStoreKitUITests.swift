@@ -96,7 +96,7 @@ private func storeKitStatus(_ app: XCUIApplication) -> [String: Any]? {
 final class MapleStoreKitCaptureUITests: XCTestCase {
     func testExportPublicSigningCertificate() throws {
         continueAfterFailure = false
-        let app = XCUIApplication(bundleIdentifier: "cloud.opensecret.maple")
+        let app = XCUIApplication(bundleIdentifier: try MapleTestCatalog.selected().rawValue)
         XCTAssertEqual(app.state, .runningForeground, "Keep Maple's verified transaction diagnostic screen open")
         let description = app.debugDescription
         let tree = XCTAttachment(string: description)
@@ -128,12 +128,14 @@ final class MapleStoreKitCaptureUITests: XCTestCase {
 final class MapleStoreKitUITests: XCTestCase {
     private var session: SKTestSession!
     private var app: XCUIApplication!
-    private let proMonthly = "cloud.opensecret.maple.pro.monthly"
+    private var bundle = MapleTestCatalog.standard.rawValue
+    private var proMonthly: String { "\(bundle).pro.monthly" }
 
     override func setUp() async throws {
         continueAfterFailure = false
-        let config = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "Maple", withExtension: "storekit"))
-        session = try SKTestSession(contentsOf: config)
+        let catalog = try MapleTestCatalog.selected()
+        bundle = catalog.rawValue
+        session = try catalog.session(for: self)
         session.resetToDefaultState()
         session.clearTransactions()
         XCTAssertTrue(session.allTransactions().isEmpty, "StoreKit transaction history did not clear")
@@ -172,13 +174,16 @@ final class MapleStoreKitUITests: XCTestCase {
     }
 
     func test01CatalogAndStorefront() throws {
-        let expected = [proMonthly, "cloud.opensecret.maple.max.monthly",
-                        "cloud.opensecret.maple.pro.yearly"]
+        let expected = [proMonthly, "\(bundle).max.monthly",
+                        "\(bundle).pro.yearly"] +
+            [20000, 40000, 100000, 400000].map { "\(bundle).credits.\($0)" }
         assertStatus("productIDs", file: #filePath, line: #line) { value in
             guard let ids = value as? [String] else { return false }
             return ids.count == expected.count && Set(ids) == Set(expected)
         }
         assertJSON("storefront", string: "USA")
+        session.storefront = "CAN"
+        assertJSON("storefront", string: "CAN")
         XCTAssertTrue(session.allTransactions().isEmpty)
     }
 
@@ -255,7 +260,7 @@ final class MapleStoreKitUITests: XCTestCase {
         assertJSON("purchaseStatus", string: "pending")
         let pending = try XCTUnwrap(session.allTransactions().first(where: { $0.pendingAskToBuyConfirmation }))
         let pendingIdentity = JournalIdentity(id: String(pending.identifier),
-                                             originalID: String(pending.originalTransactionIdentifier))
+                                             originalID: String(pending.originalTransactionIdentifier), productID: pending.productIdentifier)
         try await assertJournal(pendingIdentity, present: false)
         try session.approveAskToBuyTransaction(identifier: pending.identifier)
         assertStatus("listenerCount", file: #filePath, line: #line) { ($0 as? Int ?? 0) >= 1 }
@@ -266,7 +271,7 @@ final class MapleStoreKitUITests: XCTestCase {
         XCTAssertEqual(status["acknowledgedTransactionId"] as? String, listenerID)
         let approved = try XCTUnwrap(session.allTransactions().first { String($0.identifier) == listenerID })
         try await assertJournal(JournalIdentity(id: listenerID,
-                                               originalID: String(approved.originalTransactionIdentifier)),
+                                               originalID: String(approved.originalTransactionIdentifier), productID: approved.productIdentifier),
                                 present: true)
         // Initial UI state is zero, so it cannot prove finishing. A cold launch
         // removes cached fields; only a new successful native query sets them.
@@ -296,6 +301,206 @@ final class MapleStoreKitUITests: XCTestCase {
         assertJSON("unfinishedCount", number: 0)
         let status = try await fixtureJSON("/__test__/status")
         XCTAssertTrue(try journalRecords(status).isEmpty)
+    }
+
+    func test06ConsumableOutageRecoveryAndRepeat() async throws {
+        try await requireFreshFixture()
+        let product = "\(bundle).credits.20000"
+        try await fixtureMode("unavailable")
+        button("Purchase credits").tap()
+        assertJSON("unfinishedCount", number: 1)
+        let first = try purchaseIdentity(product: product)
+        try await assertJournal(first, present: false)
+        button("Recover purchases").tap()
+        assertText("storekit_recovery_incomplete")
+        try await assertJournal(first, present: false)
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(button("Load products").waitForExistence(timeout: 30))
+        button("Load products").tap()
+        assertText(product)
+        try await fixtureMode("ok")
+        button("Recover purchases").tap()
+        assertJSON("acknowledgedTransactionId", string: first.id)
+        assertJSON("unfinishedCount", number: 0)
+        try await assertJournal(first, present: true)
+        button("Purchase credits").tap()
+        assertJSON("unfinishedCount", number: 1)
+        let second = try purchaseIdentity(product: product)
+        XCTAssertNotEqual(first.id, second.id)
+        try await assertJournal(second, present: false)
+        button("Recover purchases").tap()
+        assertJSON("acknowledgedTransactionId", string: second.id)
+        assertJSON("unfinishedCount", number: 0)
+        try await assertJournal(first, present: true)
+        try await assertJournal(second, present: true)
+    }
+
+    func test07CreditCheckoutRetryAndBalance() async throws {
+        try await requireFreshFixture()
+        button("Credit checkout").tap()
+        assertText("Buy extra credits")
+        // WebKit exposes HTML buttons with aria-pressed as switches in the iOS accessibility tree.
+        XCTAssertTrue(app.switches["20,000 credits for $23.00"].waitForExistence(timeout: 15))
+        let secondPack = app.switches["40,000 credits for $46.00"]
+        XCTAssertTrue(secondPack.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.switches["100,000 credits for $114.99"].exists)
+        XCTAssertTrue(app.switches["400,000 credits for $459.99"].exists)
+        XCTAssertFalse(button("Pay with Card").exists)
+        XCTAssertFalse(button("Pay with Bitcoin").exists)
+        secondPack.tap()
+        let pay = button("Buy for $46.00")
+        XCTAssertTrue(pay.waitForExistence(timeout: 10))
+        captureCheckout("Maple-credit-checkout")
+        try await fixtureMode("unavailable")
+        pay.tap()
+        XCTAssertTrue(button("Retry confirmation").waitForExistence(timeout: 20))
+        XCTAssertFalse(pay.isEnabled)
+        captureCheckout("Maple-credit-retry")
+        XCTAssertEqual(session.allTransactions().count, 1)
+        let before = try journalRecords(try await fixtureJSON("/__test__/status"))
+        XCTAssertTrue(before.isEmpty)
+        try await fixtureMode("ok")
+        button("Retry confirmation").tap()
+        XCTAssertTrue(app.staticTexts["40,000"].waitForExistence(timeout: 20))
+        XCTAssertEqual(session.allTransactions().count, 1, "Retry must never charge again")
+        assertText("Apple purchases checked")
+        captureCheckout("Maple-credit-confirmed")
+        pay.tap()
+        XCTAssertTrue(app.staticTexts["80,000"].waitForExistence(timeout: 20))
+        assertText("40,000 credits added")
+        captureCheckout("Maple-credit-repeat")
+        let purchases = session.allTransactions()
+        XCTAssertEqual(purchases.count, 2)
+        XCTAssertEqual(Set(purchases.map(\.identifier)).count, 2)
+        for tx in purchases {
+            XCTAssertEqual(tx.productIdentifier, "\(bundle).credits.40000")
+            try await assertJournal(JournalIdentity(id: String(tx.identifier),
+                originalID: String(tx.originalTransactionIdentifier), productID: tx.productIdentifier), present: true)
+        }
+    }
+
+    func test08BuyAllCreditPacks() async throws {
+        try await requireFreshFixture()
+        button("Credit checkout").tap()
+        let offers = [
+            ("20,000", "$23.00", "20,000"),
+            ("40,000", "$46.00", "60,000"),
+            ("100,000", "$114.99", "160,000"),
+            ("400,000", "$459.99", "560,000"),
+        ]
+        for (index, offer) in offers.enumerated() {
+            let (count, price, balance) = offer
+            let selector = app.switches["\(count) credits for \(price)"]
+            XCTAssertTrue(selector.waitForExistence(timeout: 15))
+            selector.tap()
+            let pay = button("Buy for \(price)")
+            XCTAssertTrue(pay.waitForExistence(timeout: 10))
+            pay.tap()
+            XCTAssertTrue(app.staticTexts[balance].waitForExistence(timeout: 20))
+            assertText("\(count) credits added")
+            let expected = "\(bundle).credits." + count.replacingOccurrences(of: ",", with: "")
+            let purchases = session.allTransactions()
+            XCTAssertEqual(purchases.count, index + 1)
+            let tx = try XCTUnwrap(purchases.first { $0.productIdentifier == expected })
+            try await assertJournal(JournalIdentity(id: String(tx.identifier),
+                originalID: String(tx.originalTransactionIdentifier), productID: expected), present: true)
+        }
+        captureCheckout("Maple-credit-all-packs")
+    }
+
+    func test09CreditApprovalAndRecovery() async throws {
+        try await requireFreshFixture()
+        session.askToBuyEnabled = true
+        button("Credit checkout").tap()
+        let pay = button("Buy for $23.00")
+        XCTAssertTrue(pay.waitForExistence(timeout: 15))
+        pay.tap()
+        assertText("Purchase pending")
+        let pending = try XCTUnwrap(session.allTransactions().first { $0.pendingAskToBuyConfirmation })
+        XCTAssertEqual(pending.productIdentifier, "\(bundle).credits.20000")
+        let before = try journalRecords(try await fixtureJSON("/__test__/status"))
+        XCTAssertTrue(before.isEmpty)
+        try session.approveAskToBuyTransaction(identifier: pending.identifier)
+        XCTAssertTrue(app.staticTexts["20,000"].waitForExistence(timeout: 20))
+        assertText("Your extra credit balance has been updated.")
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Purchase pending")).firstMatch.exists)
+        captureCheckout("Maple-credit-approved")
+        let records = try journalRecords(try await fixtureJSON("/__test__/status"))
+        XCTAssertEqual(records.count, 1)
+        XCTAssertEqual(records.first?["product_id"] as? String, pending.productIdentifier)
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(button("List transactions").waitForExistence(timeout: 30))
+        button("List transactions").tap()
+        assertJSON("signedTransactionsPresent", bool: true)
+        assertJSON("unfinishedCount", number: 0)
+    }
+
+    // Opt in on an English iOS Simulator. Check Xcode's test disclosure and
+    // exact product details before interacting with either system dialog.
+    func test10CreditPaymentSheet() async throws {
+        try await requireFreshFixture()
+        session.disableDialogs = false
+        XCTAssertFalse(session.disableDialogs)
+        button("Credit checkout").tap()
+        let pay = button("Buy for $23.00")
+        XCTAssertTrue(pay.waitForExistence(timeout: 15))
+        let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let purchase = system.buttons["Purchase"].firstMatch
+
+        func captureSheet(_ name: String) async throws {
+            // The accessibility tree is ready before the sheet finishes animating.
+            // Delay the attachment only. Assertions above use the actual UI state.
+            try await Task.sleep(nanoseconds: 600_000_000)
+            let screen = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            screen.name = "Maple-local-credit-sheet-\(name)"
+            screen.lifetime = .keepAlways
+            add(screen)
+        }
+
+        func openSheet() async throws {
+            let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: pay)
+            await fulfillment(of: [ready], timeout: 15)
+            pay.tap()
+            XCTAssertTrue(purchase.waitForExistence(timeout: 15))
+            let labels = system.staticTexts.allElementsBoundByIndex.map { $0.label }
+            guard labels.contains("Xcode"), labels.contains("20,000 Maple credits"),
+                  labels.contains("$23.00"), labels.contains("One-time charge"),
+                  labels.contains(where: { $0.contains("You will not be charged") })
+            else { throw HarnessFailure.configurationNotApplied }
+            let records = try journalRecords(try await fixtureJSON("/__test__/status"))
+            XCTAssertTrue(records.isEmpty)
+        }
+
+        try await openSheet()
+        system.buttons["close"].firstMatch.tap()
+        XCTAssertTrue(purchase.waitForNonExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["0"].waitForExistence(timeout: 10))
+
+        try await openSheet()
+        try await captureSheet("confirm")
+        purchase.tap()
+        let dismiss = system.buttons["OK"].firstMatch
+        XCTAssertTrue(dismiss.waitForExistence(timeout: 15))
+        let result = system.staticTexts.allElementsBoundByIndex.map { $0.label }
+        guard result.contains(where: { $0.contains("Environment: Xcode") && $0.contains("successful") })
+        else { throw HarnessFailure.configurationNotApplied }
+        try await captureSheet("success")
+        dismiss.tap()
+        XCTAssertTrue(app.staticTexts["20,000"].waitForExistence(timeout: 20))
+        assertText("20,000 credits added")
+        let records = try journalRecords(try await fixtureJSON("/__test__/status"))
+        XCTAssertEqual(records.count, 1)
+        XCTAssertEqual(records.first?["product_id"] as? String, "\(bundle).credits.20000")
+        captureCheckout("Maple-credit-after-sheet")
+    }
+
+    private func captureCheckout(_ name: String) {
+        let preview = XCTAttachment(screenshot: app.screenshot())
+        preview.name = name
+        preview.lifetime = .keepAlways
+        add(preview)
     }
 
     private func button(_ label: String) -> XCUIElement {
@@ -329,20 +534,21 @@ final class MapleStoreKitUITests: XCTestCase {
     private struct JournalIdentity {
         let id: String
         let originalID: String
+        let productID: String
     }
 
-    private func purchaseIdentity() throws -> JournalIdentity {
+    private func purchaseIdentity(product: String? = nil) throws -> JournalIdentity {
         let status = try XCTUnwrap(storeKitStatus(app))
         XCTAssertEqual(status["environment"] as? String, "Xcode")
         XCTAssertEqual(status["purchaseJwsPresent"] as? Bool, true)
         let id = try XCTUnwrap(status["purchaseTransactionId"] as? String)
         let record = try XCTUnwrap(session.allTransactions().first { String($0.identifier) == id })
-        XCTAssertEqual(record.productIdentifier, proMonthly)
-        return JournalIdentity(id: id, originalID: String(record.originalTransactionIdentifier))
+        XCTAssertEqual(record.productIdentifier, product ?? proMonthly)
+        return JournalIdentity(id: id, originalID: String(record.originalTransactionIdentifier), productID: record.productIdentifier)
     }
 
     private func journalRecords(_ status: [String: Any]) throws -> [[String: Any]] {
-        guard status["fixture_only"] as? Bool == true,
+        guard status["fixture_only"] as? Bool == true, status["bundle_id"] as? String == bundle,
               let records = status["acknowledged_transactions"] as? [[String: Any]] else {
             XCTFail("Unexpected fixture status schema")
             throw HarnessFailure.invalidFixtureResponse
@@ -368,7 +574,7 @@ final class MapleStoreKitUITests: XCTestCase {
             XCTAssertEqual(matches.count, 1, "Expected this exact transaction in the durable fixture journal")
             let record = try XCTUnwrap(matches.first)
             XCTAssertEqual(record["original_transaction_id"] as? String, transaction.originalID)
-            XCTAssertEqual(record["product_id"] as? String, proMonthly)
+            XCTAssertEqual(record["product_id"] as? String, transaction.productID)
             XCTAssertEqual(record["environment"] as? String, "Xcode")
         } else {
             XCTAssertTrue(matches.isEmpty, "This transaction must not already be acknowledged")

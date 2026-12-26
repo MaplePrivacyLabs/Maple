@@ -104,13 +104,18 @@ export class AppleBillingSession {
         sync: () => this.native(() => options.bridge.sync()),
         finishTransaction: (id) => this.native(() => options.bridge.finishTransaction(id))
       },
-      async (signedTransaction, expectedTransactionId) => {
+      async (signedTransaction, expectedTransactionId, expectedProductId) => {
         this.assertCurrent();
         this.retryPolicy.assertMaySubmit(expectedTransactionId, signedTransaction);
         let response: AppleTransactionResponse;
         try {
           response = await this.request((request) =>
-            submitAppleTransaction({ ...request, signedTransaction, expectedTransactionId })
+            submitAppleTransaction({
+              ...request,
+              signedTransaction,
+              expectedTransactionId,
+              expectedProductId
+            })
           );
         } catch (error) {
           this.assertCurrent();
@@ -245,6 +250,9 @@ export class AppleBillingSession {
     const token = await this.getAccountToken();
     const result = await this.native(() => this.options.bridge.purchase(productId, token));
     if (result.status !== "success") return result;
+    if (result.transaction.productId !== productId) {
+      throw new AppleBillingApiError("transaction_mismatch");
+    }
     return { status: "success", acknowledgement: await this.acknowledge(result.transaction) };
   }
 

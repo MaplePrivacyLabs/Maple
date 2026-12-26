@@ -1,4 +1,4 @@
-import type { BillingStatus, BillingSubscription } from "./billingApi";
+import type { AppleCreditPack, BillingStatus, BillingSubscription } from "./billingApi";
 
 export interface AppleBillingRequestOptions {
   billingUrl: string;
@@ -19,6 +19,7 @@ export type AppleSubscriptionHint = BillingSubscription;
 
 export type AppleTransactionResponse = BillingStatus & {
   acknowledged_transaction_id: string;
+  credit_purchase?: AppleCreditPack;
 };
 
 export type AppleBillingErrorCode =
@@ -233,7 +234,18 @@ function subscription(value: unknown): AppleSubscriptionHint {
   };
 }
 
-function transactionResponse(body: unknown, expectedId: string): AppleTransactionResponse {
+function creditPack(value: unknown): AppleCreditPack {
+  const pack = record(value);
+  const credits = number(pack.credits);
+  if (!Number.isSafeInteger(credits) || credits < 0) invalidResponse();
+  return { product_id: string(pack.product_id), credits };
+}
+
+function transactionResponse(
+  body: unknown,
+  expectedId: string,
+  expectedProductId?: string
+): AppleTransactionResponse {
   const value = record(body);
   const acknowledgedId = string(value.acknowledged_transaction_id);
   if (!decimalId.test(acknowledgedId)) invalidResponse();
@@ -265,6 +277,32 @@ function transactionResponse(body: unknown, expectedId: string): AppleTransactio
     used_tokens: nullable(value.used_tokens, number),
     usage_reset_date: nullable(value.usage_reset_date, string)
   };
+  for (const key of ["plan_key", "plan_group", "plan_display_name"] as const) {
+    if (value[key] !== undefined) result[key] = string(value[key]);
+  }
+  if (value.plan_rank !== undefined) result.plan_rank = nullable(value.plan_rank, number);
+  if (value.usage_period_start !== undefined) {
+    result.usage_period_start = nullable(value.usage_period_start, string);
+  }
+  if (value.ios_credit_packs !== undefined) {
+    if (!Array.isArray(value.ios_credit_packs)) invalidResponse();
+    result.ios_credit_packs = value.ios_credit_packs.map(creditPack);
+  }
+  if (expectedProductId?.includes(".credits.")) {
+    const purchase = creditPack(value.credit_purchase);
+    // Refunds may reduce a grant, but it can never exceed the signed pack size.
+    const size = Number(expectedProductId.split(".").at(-1));
+    if (
+      purchase.product_id !== expectedProductId ||
+      !Number.isSafeInteger(size) ||
+      size <= 0 ||
+      purchase.credits > size
+    )
+      invalidResponse();
+    result.credit_purchase = purchase;
+  } else if (value.credit_purchase !== undefined) {
+    invalidResponse();
+  }
   if (value.api_credit_balance !== undefined) {
     result.api_credit_balance = number(value.api_credit_balance);
   }
@@ -280,7 +318,11 @@ function transactionResponse(body: unknown, expectedId: string): AppleTransactio
       };
     });
   }
-  for (const flag of ["ios_iap_enabled", "ios_us_external_link_enabled"] as const) {
+  for (const flag of [
+    "ios_iap_enabled",
+    "ios_us_external_link_enabled",
+    "ios_sandbox_credits_enabled"
+  ] as const) {
     if (value[flag] !== undefined) result[flag] = boolean(value[flag]);
   }
   if (value.subscriptions !== undefined) {
@@ -309,6 +351,7 @@ export async function submitAppleTransaction(
   options: AppleBillingRequestOptions & {
     signedTransaction: string;
     expectedTransactionId: string;
+    expectedProductId?: string;
   }
 ): Promise<AppleTransactionResponse> {
   if (
@@ -321,6 +364,7 @@ export async function submitAppleTransaction(
   }
   return transactionResponse(
     await request(options, "/v1/maple/subscription/apple/transactions", options.signedTransaction),
-    options.expectedTransactionId
+    options.expectedTransactionId,
+    options.expectedProductId
   );
 }

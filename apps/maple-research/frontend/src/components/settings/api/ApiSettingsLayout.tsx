@@ -1,3 +1,4 @@
+import { useOpenSecret } from "@mapleai/sdk";
 import { Link, Outlet } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -13,6 +14,7 @@ import { hasApiAccess } from "@/billing/billingAccess";
 import { getBillingService } from "@/billing/billingService";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { assertChatAccountCredential } from "@/services/chatAccountCredential";
 import { useBillingState } from "@/state/useLocalState";
 import { isAndroid, isIOS, isTauriDesktop } from "@/utils/platform";
 import { cn } from "@/utils/utils";
@@ -63,6 +65,8 @@ function ApiSettingsLoading() {
 
 export function ApiSettingsLayout() {
   const { billingStatus, setBillingStatus } = useBillingState();
+  const { auth } = useOpenSecret();
+  const userId = auth.user?.user.id;
   const isIOSPlatform = isIOS();
   const isTauriDesktopPlatform = isTauriDesktop();
 
@@ -72,9 +76,12 @@ export function ApiSettingsLayout() {
     isError: billingStatusError,
     refetch: refetchBillingStatus
   } = useQuery({
-    queryKey: ["billingStatus"],
+    queryKey: ["billingStatus", userId],
+    enabled: !!userId && !auth.loading,
     queryFn: async () => {
+      assertChatAccountCredential(userId);
       const status = await getBillingService().getBillingStatus();
+      assertChatAccountCredential(userId);
       setBillingStatus(status);
       return status;
     }

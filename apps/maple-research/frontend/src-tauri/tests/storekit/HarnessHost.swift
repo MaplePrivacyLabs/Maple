@@ -1,19 +1,10 @@
-import UIKit
+import SwiftUI
 
-// Build-only placeholder. run.py replaces the UI test target with the exact
-// prebuilt Maple.app before testing; this application is never the test subject.
+// The native StoreKit tests run here. The UI suite retargets the prebuilt
+// Maple app instead, and never launches this host.
 @main
-final class HarnessHost: UIResponder, UIApplicationDelegate {
-    var window: UIWindow?
-
-    func application(
-        _ application: UIApplication,
-        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
-    ) -> Bool {
-        let window = UIWindow(frame: UIScreen.main.bounds)
-        window.rootViewController = UIViewController()
-        window.makeKeyAndVisible()
-        self.window = window
-        return true
+struct HarnessHost: App {
+    var body: some Scene {
+        WindowGroup { Text("Maple StoreKit tests") }
     }
 }

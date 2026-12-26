@@ -14,6 +14,7 @@ import { isIOS } from "@/utils/platform";
 import { createAppleBillingSession } from "./appleBillingSession";
 import { AppleBillingLifecycle, registerAppleBillingLifecycle } from "./appleBillingLifecycle";
 import { AppleBillingContext } from "./useAppleBilling";
+import { refreshAppleCreditBalance } from "./useUsage";
 
 function IOSAppleBillingProvider({ children }: { children: ReactNode }) {
   const os = useOpenSecret();
@@ -49,7 +50,11 @@ function IOSAppleBillingProvider({ children }: { children: ReactNode }) {
           // Refetch legacy readers and usage displays; none may assume the Apple
           // purchase is the selected plan (a Team or another provider can win).
           void queryClient.invalidateQueries({ queryKey: ["billingStatus"] });
-          void queryClient.invalidateQueries({ queryKey: ["apiCreditBalance"] });
+          if (status.credit_purchase) {
+            refreshAppleCreditBalance(queryClient, owner, status.api_credit_balance);
+          } else {
+            void queryClient.invalidateQueries({ queryKey: ["apiCreditBalance", owner] });
+          }
         }
       }),
     [queryClient, setBillingStatus]

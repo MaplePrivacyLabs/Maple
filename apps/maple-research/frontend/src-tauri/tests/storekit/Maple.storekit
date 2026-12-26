@@ -1,11 +1,72 @@
 {
   "identifier": "MAPLELOCAL01",
   "nonRenewingSubscriptions": [],
-  "products": [],
+  "products": [
+    {
+      "displayPrice": "23.00",
+      "familyShareable": false,
+      "internalID": "maple-credits-20000",
+      "localizations": [
+        {
+          "description": "Applies after your plan credits run out.",
+          "displayName": "20,000 Maple credits",
+          "locale": "en_US"
+        }
+      ],
+      "productID": "cloud.opensecret.maple.credits.20000",
+      "referenceName": "20,000 Maple credits",
+      "type": "Consumable"
+    },
+    {
+      "displayPrice": "46.00",
+      "familyShareable": false,
+      "internalID": "maple-credits-40000",
+      "localizations": [
+        {
+          "description": "Applies after your plan credits run out.",
+          "displayName": "40,000 Maple credits",
+          "locale": "en_US"
+        }
+      ],
+      "productID": "cloud.opensecret.maple.credits.40000",
+      "referenceName": "40,000 Maple credits",
+      "type": "Consumable"
+    },
+    {
+      "displayPrice": "114.99",
+      "familyShareable": false,
+      "internalID": "maple-credits-100000",
+      "localizations": [
+        {
+          "description": "Applies after your plan credits run out.",
+          "displayName": "100,000 Maple credits",
+          "locale": "en_US"
+        }
+      ],
+      "productID": "cloud.opensecret.maple.credits.100000",
+      "referenceName": "100,000 Maple credits",
+      "type": "Consumable"
+    },
+    {
+      "displayPrice": "459.99",
+      "familyShareable": false,
+      "internalID": "maple-credits-400000",
+      "localizations": [
+        {
+          "description": "Applies after your plan credits run out.",
+          "displayName": "400,000 Maple credits",
+          "locale": "en_US"
+        }
+      ],
+      "productID": "cloud.opensecret.maple.credits.400000",
+      "referenceName": "400,000 Maple credits",
+      "type": "Consumable"
+    }
+  ],
   "settings": {
     "_applicationInternalID": "1234567890",
     "_developerTeamID": "X773Y823TN",
-    "_disableDialogs": false,
+    "_disableDialogs": true,
     "_failTransactionsEnabled": false,
     "_locale": "en_US",
     "_storefront": "USA"

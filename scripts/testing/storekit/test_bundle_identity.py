@@ -1,6 +1,8 @@
-"""Focused checks for the exact-bundle identity boundary used by run.py."""
+"""Checks for the bundle identity used when preparing and running simulator tests."""
 
 from pathlib import Path
+import plistlib
+import runpy
 import tempfile
 import unittest
 
@@ -8,6 +10,30 @@ from run import bundle_digest
 
 
 class BundleIdentityTests(unittest.TestCase):
+    def test_preparation_accepts_only_the_selected_app_on_simulator(self):
+        script = Path(__file__).with_name("prepare-simulator-products.py")
+        validate = runpy.run_path(str(script))["validate"]
+        with tempfile.TemporaryDirectory() as temporary:
+            for dev in (False, True):
+                bundle = Path(temporary) / ("Maple Dev.app" if dev else "Maple.app")
+                bundle.mkdir()
+                (bundle / "Maple").touch()
+                path = bundle / "Info.plist"
+                info = {
+                    "CFBundleIdentifier": "cloud.opensecret.maple.dev" if dev else "cloud.opensecret.maple",
+                    "CFBundleExecutable": "Maple",
+                    "DTPlatformName": "iphonesimulator",
+                }
+                path.write_bytes(plistlib.dumps(info))
+                _, original, updated = validate(bundle, dev=dev)
+                self.assertTrue(updated["NSAppTransportSecurity"]["NSAllowsLocalNetworking"])
+                with self.assertRaises(ValueError):
+                    validate(bundle, dev=not dev)
+                self.assertEqual(path.read_bytes(), original)
+                path.write_bytes(plistlib.dumps(dict(info, DTPlatformName="iphoneos")))
+                with self.assertRaises(ValueError):
+                    validate(bundle, dev=dev)
+
     def test_debug_dylib_and_resources_are_part_of_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
             bundle = Path(temporary) / "Maple.app"

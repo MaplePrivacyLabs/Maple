@@ -1,3 +1,4 @@
+import { canBuyCredits } from "@/billing/appleCreditPacks";
 import {
   Dialog,
   DialogContent,
@@ -72,6 +73,7 @@ export function UpgradePromptDialog({
   const isPro = currentPlan.includes("pro") && !currentPlan.includes("max");
   const isMax = currentPlan.includes("max");
   const userHasApiAccess = hasApiAccess(billingStatus);
+  const showCredits = userHasApiAccess && canBuyCredits(billingStatus);
 
   const getNextPlan = () => {
     if (isFreeTier) return "Pro";
@@ -142,9 +144,11 @@ export function UpgradePromptDialog({
         title: isFreeTier ? "Daily Usage Limit Reached" : "Monthly Usage Limit Reached",
         description: isFreeTier
           ? "You've reached your daily free tier limit. Upgrade to Pro for unlimited daily usage."
-          : isPro
-            ? "You've reached your Pro plan's monthly limit. Upgrade to Max for 10x more usage, or purchase extra credits to continue chatting."
-            : "You've reached your monthly usage limit. Purchase extra credits to continue chatting, or wait for the next billing cycle.",
+          : !showCredits
+            ? "You've reached your monthly usage limit. Your plan credits reset next billing cycle."
+            : isPro
+              ? "You've reached your Pro plan's monthly limit. Upgrade to Max for 10x more usage, or purchase extra credits to continue chatting."
+              : "You've reached your monthly usage limit. Purchase extra credits to continue chatting, or wait for the next billing cycle.",
         requiredPlan: nextPlan,
         benefits: isFreeTier
           ? [
@@ -161,11 +165,11 @@ export function UpgradePromptDialog({
                 "Access to all AI models including GLM 5.3 and Kimi K3",
                 "Highest priority during peak times",
                 "Maximum rate limits for power users",
-                "Or purchase extra credits to keep chatting now"
+                ...(showCredits ? ["Or purchase extra credits to keep chatting now"] : [])
               ]
             : [
                 "You're already on our highest individual plan",
-                "Purchase extra credits to extend your usage",
+                ...(showCredits ? ["Purchase extra credits to extend your usage"] : []),
                 "Monthly usage automatically refreshes",
                 "Contact support for custom enterprise plans"
               ]
@@ -285,7 +289,7 @@ export function UpgradePromptDialog({
             </Button>
           )}
           {/* Show Buy Credits button for paid users hitting usage limits */}
-          {feature === "usage" && userHasApiAccess && (
+          {feature === "usage" && showCredits && (
             <Button variant="outline" onClick={handleBuyCredits} className="w-full gap-2">
               <Coins className="h-4 w-4" />
               Buy Extra Credits

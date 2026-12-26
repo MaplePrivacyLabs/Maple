@@ -39,6 +39,9 @@ pub struct Product {
     pub description: String,
     pub formatted_price: String,
     pub price_currency_code: String,
+    pub is_consumable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_environment: Option<String>,
     pub subscription_period: Option<String>,
 }
 
@@ -77,6 +80,26 @@ pub(crate) struct FinishRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credit_products_keep_the_storefront_price_and_have_no_subscription_period() {
+        let value = serde_json::json!({
+            "products": [{
+                "productId": "cloud.opensecret.maple.dev.credits.20000",
+                "title": "20,000 Maple credits",
+                "description": "One-time purchase",
+                "formattedPrice": "22,90 €",
+                "priceCurrencyCode": "EUR",
+                "isConsumable": true,
+                "appEnvironment": "Sandbox",
+                "subscriptionPeriod": null
+            }]
+        });
+        let catalog: ProductsResponse = serde_json::from_value(value.clone()).unwrap();
+        assert!(catalog.products[0].is_consumable);
+        assert!(catalog.products[0].subscription_period.is_none());
+        assert_eq!(serde_json::to_value(catalog).unwrap(), value);
+    }
 
     #[test]
     fn transaction_identifiers_preserve_full_unsigned_precision() {

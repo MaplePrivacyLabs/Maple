@@ -35,13 +35,14 @@ def simulator_products():
     return list(dict.fromkeys(path.resolve(strict=True) for path in paths))
 
 
-def validate(app):
+def validate(app, *, dev=False):
     if not app.is_dir() or app.suffix != ".app":
         raise ValueError(f"Expected a built application bundle: {app}")
     path = app / "Info.plist"
     raw = path.read_bytes()
     info = plistlib.loads(raw)
-    if info.get("DTPlatformName") != "iphonesimulator" or info.get("CFBundleIdentifier") != "cloud.opensecret.maple":
+    expected = "cloud.opensecret.maple.dev" if dev else "cloud.opensecret.maple"
+    if info.get("DTPlatformName") != "iphonesimulator" or info.get("CFBundleIdentifier") != expected:
         raise ValueError(f"Refusing to patch a non-Maple or non-simulator bundle: {app}")
     executable = info.get("CFBundleExecutable")
     if not isinstance(executable, str) or Path(executable).name != executable or not (app / executable).is_file():
@@ -58,9 +59,11 @@ def validate(app):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check-only", action="store_true", help="Resolve and validate existing products without changing them")
+    parser.add_argument("--dev", action="store_true", help="Prepare only the exported internal Dev simulator app")
     args = parser.parse_args()
     # Validate every product before changing either one.
-    products = [(app, validate(app)) for app in simulator_products()]
+    paths = [TAURI / "gen/apple/build/arm64-sim/Maple Dev.app"] if args.dev else simulator_products()
+    products = [(app, validate(app, dev=args.dev)) for app in paths]
     for app, (path, raw, info) in products:
         if not args.check_only:
             data = plistlib.dumps(info, fmt=plistlib.FMT_BINARY if raw.startswith(b"bplist") else plistlib.FMT_XML, sort_keys=False)

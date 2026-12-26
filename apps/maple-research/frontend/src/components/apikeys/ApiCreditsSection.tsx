@@ -8,7 +8,9 @@ import { useQuery } from "@tanstack/react-query";
 import { getBillingService } from "@/billing/billingService";
 import { billingReturnOrigin } from "@/billing/returnOrigin";
 import { useOpenSecret } from "@mapleai/sdk";
-import { isMobile, isTauri } from "@/utils/platform";
+import { AppleCreditPacks } from "@/components/billing/AppleCreditPacks";
+import { assertChatAccountCredential } from "@/services/chatAccountCredential";
+import { isIOS, isMobile, isTauri } from "@/utils/platform";
 import {
   MIN_PURCHASE_CREDITS,
   MIN_PURCHASE_AMOUNT,
@@ -34,7 +36,7 @@ function formatCredits(credits: number): string {
   return CREDIT_NUMBER_FORMATTER.format(credits);
 }
 
-function CreditBalanceCard({ balance }: { balance: number }) {
+export function CreditBalanceCard({ balance }: { balance: number }) {
   return (
     <Card className="p-4">
       <div className="flex items-center justify-between">
@@ -46,8 +48,8 @@ function CreditBalanceCard({ balance }: { balance: number }) {
           </p>
           <p className="text-xs text-muted-foreground mt-1">
             {!isMobile() && "$1 per 1,000 credits • "}
-            Extends your subscription when plan credits run out. Credits don't expire and require an
-            active subscription to use.
+            Used after your plan credits run out. Credits don't expire and require an active
+            subscription to use.
           </p>
         </div>
       </div>
@@ -82,22 +84,25 @@ export function ApiCreditsSection({ showSuccessMessage = false }: ApiCreditsSect
     }
   }, [showSuccessMessage]);
 
-  // Fetch credit balance
+  const userId = auth.user?.user.id;
   const {
     data: creditBalance,
     isLoading: isLoadingBalance,
-    error: balanceError
+    error: balanceError,
+    refetch: refetchBalance
   } = useQuery<ApiCreditBalance, Error>({
-    queryKey: ["apiCreditBalance"],
+    queryKey: ["apiCreditBalance", userId],
     queryFn: async () => {
-      const billingService = getBillingService();
-      return await billingService.getApiCreditBalance();
+      assertChatAccountCredential(userId);
+      const balance = await getBillingService().getApiCreditBalance();
+      assertChatAccountCredential(userId);
+      return balance;
     },
-    enabled: !!auth.user && !auth.loading
+    enabled: !!userId && !auth.loading
   });
 
   const handlePurchase = async (method: "stripe" | "zaprite") => {
-    // Mobile apps can consume existing credits but do not sell credit top-ups.
+    // Mobile never starts web checkout. The iOS purchase flow uses StoreKit.
     if (isMobile()) return;
     // Clear any previous errors
     setPurchaseError(null);
@@ -211,16 +216,32 @@ export function ApiCreditsSection({ showSuccessMessage = false }: ApiCreditsSect
     );
   }
 
-  if (balanceError) {
+  if (balanceError && !creditBalance) {
     return (
-      <Card className="p-4">
+      <Card className="space-y-2 p-4">
         <p className="text-sm text-destructive">Failed to load credit balance</p>
+        <Button type="button" variant="outline" onClick={() => void refetchBalance()}>
+          Retry balance
+        </Button>
       </Card>
     );
   }
 
   if (isMobile()) {
-    return <CreditBalanceCard balance={creditBalance?.balance ?? 0} />;
+    const user = auth.user?.user;
+    return (
+      <div className="space-y-4">
+        <CreditBalanceCard balance={creditBalance?.balance ?? 0} />
+        {balanceError && (
+          <Button type="button" variant="outline" onClick={() => void refetchBalance()}>
+            Refresh last known balance
+          </Button>
+        )}
+        {isIOS() && user && !auth.loading && (
+          <AppleCreditPacks key={user.id} userId={user.id} isGuest={isGuestUser} />
+        )}
+      </div>
+    );
   }
 
   return (

@@ -44,9 +44,9 @@ function signedTransaction(changes = {}, source = signer) {
 }
 
 let sequence = 0;
-async function runningFixture(t, journalPath = join(output, `journal-${sequence++}.jsonl`), bootstrapOnly = false) {
+async function runningFixture(t, journalPath = join(output, `journal-${sequence++}.jsonl`), bootstrapOnly = false, bundleId = FIXTURE_BUNDLE_ID) {
   const server = createFixtureServer({ localFixture: true,
-    certificateBytes: bootstrapOnly ? undefined : signer.certificateBytes, journalPath, bootstrapOnly });
+    certificateBytes: bootstrapOnly ? undefined : signer.certificateBytes, journalPath, bootstrapOnly, bundleId });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', resolve);
@@ -168,7 +168,7 @@ test('a durably acknowledged lineage permits tokenless product changes and survi
   })).status, 200);
   const records = readFileSync(fixture.journalPath, 'utf8').trim().split('\n').map(JSON.parse);
   assert.equal(records.length, 3);
-  assert.deepEqual(records.map((record) => record.product_id), FIXTURE_PRODUCTS);
+  assert.deepEqual(records.map((record) => record.product_id), FIXTURE_PRODUCTS.slice(0, 3));
   assert.ok(records.every((record) => record.original_transaction_id === '9007199254740993'));
 });
 
@@ -363,7 +363,7 @@ test('host diagnostics expose only the last transaction rejection code and clear
   assert.equal(rejected.status, 400);
   assert.deepEqual(rejected.body, { error: 'wrong_product' });
   const diagnostic = (await status()).body;
-  assert.deepEqual(diagnostic, { fixture_only: true, bootstrap_only: false, mode: 'ok',
+  assert.deepEqual(diagnostic, { fixture_only: true, bundle_id: FIXTURE_BUNDLE_ID, bootstrap_only: false, mode: 'ok',
     acknowledged_transactions: [], last_rejection: { status: 400, code: 'wrong_product' } });
   assert.ok(!JSON.stringify(diagnostic).includes(rejectedJws));
   assert.ok(!JSON.stringify(diagnostic).includes(FIXTURE_ACCOUNT_TOKEN));
@@ -455,4 +455,55 @@ test('rejects algorithm confusion before signature verification', () => {
   header.alg = 'none';
   parts[0] = Buffer.from(JSON.stringify(header)).toString('base64url');
   assert.throws(() => verify(parts.join('.')), /invalid_jws_algorithm/);
+});
+
+test('consumables require a token and unique purchase identity, never a subscription lineage', async (t) => {
+  const fixture = await runningFixture(t);
+  const submit = (changes) => fixture.request(transactionRoute, {
+    method: 'POST', body: { signed_transaction: signedTransaction(changes) },
+  });
+  const credit = { type: 'Consumable', quantity: 1, productId: FIXTURE_PRODUCTS[3],
+    transactionId: '3000', originalTransactionId: '3000' };
+  for (const changes of [{quantity: 2}, {type: 'Non-Consumable'}, {originalTransactionId: '2999'}]) {
+    assert.equal((await submit({...credit, ...changes})).status, 400);
+  }
+  for (let i = 0; i < 2; i++) {
+    const { status, body } = await submit(credit);
+    assert.equal(status, 200);
+    assert.equal(body.acknowledged_transaction_id, '3000');
+    assert.deepEqual(body.credit_purchase, { product_id: credit.productId, credits: 20000 });
+    assert.equal(body.api_credit_balance, 20000);
+  }
+  assert.equal((await submit({...credit, appAccountToken: undefined})).status, 409);
+  assert.equal((await submit({originalTransactionId: '3000', appAccountToken: undefined})).status, 409);
+  const next = await submit({...credit, transactionId: '3001', originalTransactionId: '3001'});
+  assert.equal(next.status, 200);
+  assert.equal(next.body.api_credit_balance, 40000);
+  assert.equal(readFileSync(fixture.journalPath, 'utf8').trim().split('\n').length, 2);
+});
+
+test('the Dev fixture accepts only its own signed products and journal', async (t) => {
+  const bundleId = FIXTURE_BUNDLE_ID + '.dev';
+  const fixture = await runningFixture(t, undefined, false, bundleId);
+  const submit = (fields) => fixture.request(transactionRoute, {
+    method: 'POST', body: { signed_transaction: signedTransaction(fields) },
+  });
+  const dev = { bundleId, productId: bundleId + '.credits.100000', type: 'Consumable', quantity: 1,
+    transactionId: '9000', originalTransactionId: '9000' };
+  assert.equal((await submit({})).body.error, 'wrong_bundle');
+  assert.equal((await submit({ ...dev, productId: FIXTURE_PRODUCTS[3] })).body.error, 'wrong_product');
+  assert.equal((await submit(dev)).body.api_credit_balance, 100000);
+  await fixture.close();
+  assert.throws(() => createFixtureServer({ localFixture: true, certificateBytes: signer.certificateBytes,
+    journalPath: fixture.journalPath }), /Invalid fixture journal/);
+  const restarted = await runningFixture(t, fixture.journalPath, false, bundleId);
+  const status = await restarted.request('/__test__/status', { headers: controlHeaders });
+  assert.equal(status.body.bundle_id, bundleId);
+  assert.equal(status.body.acknowledged_transactions.length, 1);
+});
+
+test('the default fixture rejects Dev transactions and unknown fixture bundles', () => {
+  const verify = createTransactionVerifier(signer.certificateBytes);
+  assert.throws(() => verify(signedTransaction({ bundleId: FIXTURE_BUNDLE_ID + '.dev' })), /wrong_bundle/);
+  assert.throws(() => createTransactionVerifier(signer.certificateBytes, { bundleId: 'other' }), /Unknown fixture bundle/);
 });

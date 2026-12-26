@@ -123,6 +123,24 @@ function fixture() {
 }
 
 describe("Apple billing app lifecycle", () => {
+  test("credit confirmations are visible only during the current account session", async () => {
+    const f = fixture();
+    f.lifecycle.setUser("a");
+    f.starts[0].resolve([]);
+    await flush();
+    const pack = { product_id: "cloud.opensecret.maple.credits.20000", credits: 20000 };
+    f.sessions[0].ack({ ...acknowledgement, credit_purchase: pack });
+    expect(f.lifecycle.getSnapshot().lastCreditPurchase).toEqual(pack);
+    f.identity("b", 2);
+    f.lifecycle.setUser("b");
+    expect(f.lifecycle.getSnapshot().lastCreditPurchase).toBeUndefined();
+    f.sessions[0].ack({ ...acknowledgement, credit_purchase: pack });
+    expect(f.lifecycle.getSnapshot().lastCreditPurchase).toBeUndefined();
+    f.starts[1].resolve([]);
+    await flush();
+    f.lifecycle.dispose();
+  });
+
   test("listener completion reconciles all failures before clearing an old ownership message", async () => {
     const f = fixture();
     f.lifecycle.setUser("a");

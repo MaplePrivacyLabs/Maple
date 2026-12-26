@@ -2,7 +2,7 @@
 
 This harness targets an exact prebuilt **Maple.app** through its real WebView,
 Tauri IPC, and vendored `tauri-plugin-iap`. The tiny `StoreKitHarnessHost` target
-exists only so Xcode can build an independent UI-test runner. The Python runner
+hosts a separate native contract suite and builds the UI-test runner. The Python runner
 replaces `UITargetAppPath` in Xcode's generated `.xctestrun` with the supplied
 Maple bundle, then calls `test-without-building`. It never rebuilds Maple.
 
@@ -19,12 +19,25 @@ The runner does not choose or boot a device. Build Maple separately when needed:
 nix develop --no-update-lock-file .#apple -c scripts/testing/storekit/build-simulator.sh
 ```
 
-That build uses the repository Xcode pin and prepares both the exported
+The default build uses the repository Xcode pin and prepares both the exported
 `arm64-sim/Maple.app` and the exact debug simulator product resolved with
-`xcodebuild -showBuildSettings`. It enables local networking in the built bundles,
-re-signs/verifies them, and generates the local experiment scheme. Source plist
-and entitlements are restored. Preserve the existing frozen artifact when
-comparing toolchains; rebuilding Maple is a separate action.
+`xcodebuild -showBuildSettings`. It generates a local experiment scheme. For
+**Maple Dev**, build the internal variant with the existing Dev profile instead.
+
+```sh
+MAPLE_IOS_DEV_AUTH_ORIGIN=https://auth-dev.maple.ai \
+  nix develop --no-update-lock-file .#apple -c scripts/testing/storekit/build-simulator.sh --dev
+```
+
+For Dev, pass `--dev` to **every** `run.sh` command and use
+`--app "apps/maple-research/frontend/src-tauri/gen/apple/build/arm64-sim/Maple Dev.app"`.
+The Dev path prepares only the exported simulator app and restores the project
+profile. Both builds allow local networking in the prepared apps and verify
+their ad hoc signatures. Copy the app you want to preserve before another
+simulator build replaces the export directory. The runner rejects a bundle
+that doesn't match the requested variant before installation. The UI test and
+managed loopback fixture use only that variant's product IDs. No Apple account
+or hosted billing endpoint is needed.
 
 These test commands use the Xcode selected by the pinned Apple shell
 (`scripts/ci/apple-toolchain.json`). The dated notes below record earlier runs on
@@ -74,17 +87,21 @@ nix develop --no-update-lock-file .#apple -c \
   --only MapleStoreKitUITests/test02PurchaseAcknowledgmentThenFinish \
   --only MapleStoreKitUITests/test03FailureRelaunchAndRecovery \
   --only MapleStoreKitUITests/test04PendingApprovalUsesListener \
-  --only MapleStoreKitUITests/test05CancelledPurchase
+  --only MapleStoreKitUITests/test05CancelledPurchase \
+  --only MapleStoreKitUITests/test06ConsumableOutageRecoveryAndRepeat \
+  --only MapleStoreKitUITests/test07CreditCheckoutRetryAndBalance \
+  --only MapleStoreKitUITests/test08BuyAllCreditPacks \
+  --only MapleStoreKitUITests/test09CreditApprovalAndRecovery
 ```
 
-`--fixture-certificate` without `--only` selects all six cases. Bootstrap mode
+`--fixture-certificate` without `--only` selects all ten cases. Bootstrap mode
 rejects acknowledgment cases. `--fixture-external` supports an explicitly owned
 manual fixture for **one purchase case per invocation**; restart that server with
 a fresh journal between cases. Both runner and XCTest reject stale journals.
 See [`fixture-server.README.md`](../../../../../../scripts/testing/storekit/fixture-server.README.md).
 
 The tests check a StoreKit control round-trip before launching Maple, then cover
-the exact three-product catalog/default USA storefront, deferred finish until
+three subscriptions and four consumables, a live USA-to-CAN storefront change, deferred finish until
 local acknowledgment, failed acknowledgment followed by relaunch/recovery,
 Ask to Buy approval through the transaction listener, and simulated cancellation.
 Acknowledgment tests check the exact transaction ID is absent from the durable
@@ -92,8 +109,14 @@ journal before recovery, remains absent during an outage, and appears with its
 matching original ID/product afterward. Reused local transaction IDs cannot make
 an old fixture record count as fresh proof. Each test clears StoreKit transactions
 for this app; use dedicated simulator test state. These are local Xcode purchases.
-The separate CAN storefront-override diagnostic remains unresolved; the default
-USA check does not claim to test dynamic storefront changes.
+The consumable cases exercise two orders of the same product, an outage,
+relaunch and the production checkout component against the loopback fixture.
+The checkout case selects the 40,000 pack, confirms that retry leaves the
+transaction count at one, then verifies an 80,000 balance after another order.
+Its named screenshots show the selection, outage, retry and repeat purchase.
+The last two cases buy all four packs in sequence and verify 560,000 credits,
+then independently exercise Ask to Buy, a matching balance update and an empty
+unfinished queue on cold launch.
 
 Artifacts under `.local/storekit-harness/<timestamp>/<case>/` include the exact
 test configuration, log, `.xcresult`, screenshots, public certificate, fixture
@@ -112,7 +135,59 @@ Interrupted `.xcresult` bundles may be incomplete; logs and available evidence
 remain preserved. Capture-only does not launch, terminate, configure or reinstall
 Maple and cannot manage or contact a fixture.
 
+## Native StoreKit tests
+
+From the repository root, with a dedicated booted simulator, run the hosted
+tests against the same Swift actor that powers the Tauri plugin. Use the pinned
+Apple shell and the workspace's Nix guards when running in MDE.
+
+```sh
+export MAPLE_IOS_TEST_UDID="<YOUR_BOOTED_SIMULATOR_UDID>"
+nix develop --no-update-lock-file .#apple -c bash -ec '
+  source scripts/ci/_common.sh
+  use_xcode_toolchain
+  unset LIBRARY_PATH
+  xcodebuild -project apps/maple-research/frontend/src-tauri/tests/storekit/StoreKitHarness.xcodeproj \
+    -scheme MapleStoreKitNativeTests -parallel-testing-enabled NO \
+    -destination "platform=iOS Simulator,id=$MAPLE_IOS_TEST_UDID" \
+    -derivedDataPath "$PWD/.local/storekit-native" test'
+```
+
+These tests check product type and prices, Canadian currency, quantity and
+token binding, purchase failure, cancellation, pending approval and decline,
+unfinished recovery, refunds, repeat purchase and preserved subscriptions.
+The Dev case creates a temporary copy of the local catalog under the distinct
+`cloud.opensecret.maple.dev` prefix. The full-app tests use the
+same catalog helper. Neither suite connects to a live App Store catalog.
+
+## Optional system payment sheet test
+
+Use an English iOS simulator for this additional Xcode-only case. Its system
+button and dialog names can vary by language and OS version. The test enables
+dialogs only for its own session. It checks the Xcode test disclosure, the
+product name, $23.00 price and one-time charge before interacting with the
+system sheet. It cancels the first attempt, confirms the second, checks the
+Xcode success alert, and expects one 20,000-credit grant. The exported XCTest
+attachments include the system confirmation sheet and result. No Apple
+credentials are required.
+
+```sh
+nix develop --no-update-lock-file .#apple -c \
+  bash scripts/testing/storekit/run.sh --dev \
+  --fixture-certificate /absolute/path/to/MapleStoreKitSigningCertificate.cer \
+  --app "apps/maple-research/frontend/src-tauri/gen/apple/build/arm64-sim/Maple Dev.app" \
+  --udid "<YOUR_BOOTED_SIMULATOR_UDID>" \
+  --only MapleStoreKitUITests/test10CreditPaymentSheet
+```
+
+For the regular simulator build use `Maple.app` and omit `--dev`.
+
 ## Interactive payment sheet
+
+The checked-in configuration disables dialogs for repeatable automated tests.
+For an interactive local run, deselect **Disable Dialogs** in the StoreKit
+configuration in Xcode and restore the setting afterward. Never enter real
+Apple credentials in a local StoreKit experiment.
 
 ```sh
 open apps/maple-research/frontend/src-tauri/gen/apple/maple.xcodeproj
@@ -221,6 +296,15 @@ runner and XCTest checks still require coordinated simulator validation; these
 changes do not resolve the previous WebKit accessibility hang by construction.
 
 ## Validation and handoff
+
+### December 26, 2026 · Xcode 27.1 and iOS 27.2
+
+XCTest can now launch the frozen app by installing it before selecting the
+UI target. The test configuration disables the debugger's activity stream
+for that app so WebView startup does not stall on log output. The certificate
+export accepts Xcode's attachment suffix and still selects exactly one
+public certificate. The catalog canary observes the live storefront change.
+The earlier limitations below describe previous toolchains.
 
 ### September 20: Xcode 26.6 / iOS 27 follow-up
 

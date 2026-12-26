@@ -41,6 +41,7 @@ function monthlyProduct(
   const matches = products.filter((product) => product.productId === productId);
   const product = matches.length === 1 ? matches[0] : undefined;
   return product?.subscriptionPeriod === "P1M" &&
+    !product.isConsumable &&
     product.formattedPrice.trim() &&
     /^[A-Z]{3}$/.test(product.priceCurrencyCode)
     ? product

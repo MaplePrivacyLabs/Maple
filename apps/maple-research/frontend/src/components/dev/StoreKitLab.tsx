@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AppleBillingRuntime } from "@/billing/AppleBillingProvider";
+import { AppleBillingLifecycle } from "@/billing/appleBillingLifecycle";
+import { AppleBillingSession } from "@/billing/appleBillingSession";
+import { useStoreKitCatalog } from "@/billing/useAppleProducts";
+import { CreditBalanceCard } from "@/components/apikeys/ApiCreditsSection";
+import { AppleCreditCheckout } from "@/components/billing/AppleCreditPacks";
+import { mapleAppVariant, nativeCallbackScheme } from "@/config/mapleAppVariant";
 import "../../index.css";
 import {
   storeKit,
@@ -9,10 +16,17 @@ import {
   type StoreKitProduct
 } from "@/services/storeKitService";
 
+const bundle = nativeCallbackScheme(mapleAppVariant());
+const creditPacks = [20000, 40000, 100000, 400000].map((credits) => ({
+  credits,
+  product_id: `${bundle}.credits.${credits}`
+}));
+const creditIds = creditPacks.map((pack) => pack.product_id);
 const productIds = [
-  "cloud.opensecret.maple.pro.monthly",
-  "cloud.opensecret.maple.max.monthly",
-  "cloud.opensecret.maple.pro.yearly"
+  `${bundle}.pro.monthly`,
+  `${bundle}.max.monthly`,
+  `${bundle}.pro.yearly`,
+  ...creditIds
 ];
 const fixtureOrigin = "http://127.0.0.1:38863";
 
@@ -57,6 +71,68 @@ async function fixtureRequest<T>(path: string, body?: unknown): Promise<T> {
 
 /** A fixture-only screen loaded by main.tsx after the native simulator guard. */
 export default function StoreKitLab() {
+  const [checkout, setCheckout] = useState(false);
+  return checkout ? <FixtureCheckout /> : <Diagnostics onCheckout={() => setCheckout(true)} />;
+}
+
+// Exercise the shipped checkout, account lifecycle and strict billing response
+// parser against only the loopback verifier. No SDK credentials enter the lab.
+function FixtureCheckout() {
+  const [balance, setBalance] = useState(0);
+  const catalog = useStoreKitCatalog(creditIds);
+  const offers = creditPacks.flatMap((pack) => {
+    const item = catalog.products.find((product) => product.productId === pack.product_id);
+    return item?.isConsumable && item.subscriptionPeriod === null && item.formattedPrice
+      ? [{ ...pack, price: item.formattedPrice }]
+      : [];
+  });
+  const reset = useCallback(() => setBalance(0), []);
+  const userId = "fixture";
+  const lifecycle = useMemo(() => {
+    const readIdentity = () => ({ principalId: userId, apiOrigin: fixtureOrigin, revision: 1 });
+    return new AppleBillingLifecycle({
+      readIdentity,
+      createSession: (owner, onAcknowledged, onListenerError, retryPolicy, onListenerRecovered) =>
+        new AppleBillingSession({
+          userId: owner,
+          openSecretApiUrl: fixtureOrigin,
+          billingUrl: fixtureOrigin,
+          allowInsecureLoopback: true,
+          readIdentity,
+          bridge: storeKit,
+          auth: { generateThirdPartyToken: async () => ({ token: "fixture-only" }) },
+          fetch: async (input, init) => {
+            if (new URL(String(input)).origin !== fixtureOrigin) throw new Error("fixture_origin");
+            return fetch(input, {
+              ...init,
+              redirect: "error",
+              headers: { "Content-Type": "application/json", "X-Maple-StoreKit-Fixture": "1" }
+            });
+          },
+          onAcknowledged,
+          onListenerError,
+          retryPolicy,
+          onListenerRecovered
+        }),
+      onAcknowledged: (ack) => {
+        if (ack.api_credit_balance !== undefined) setBalance(ack.api_credit_balance);
+      }
+    });
+  }, []);
+  return (
+    <AppleBillingRuntime lifecycle={lifecycle} userId={userId} onAccountChange={reset}>
+      <main className="h-dvh space-y-4 overflow-y-auto bg-background px-4 pb-8 pt-16 text-foreground">
+        <p className="text-center text-xs text-muted-foreground">
+          Local StoreKit test · No real charges
+        </p>
+        <CreditBalanceCard balance={balance} />
+        <AppleCreditCheckout catalog={catalog} offers={offers} isGuest={false} checking={false} />
+      </main>
+    </AppleBillingRuntime>
+  );
+}
+
+function Diagnostics({ onCheckout }: { onCheckout: () => void }) {
   const [products, setProducts] = useState<StoreKitProduct[]>([]);
   const [busy, setBusy] = useState(false);
   const [showCertificate, setShowCertificate] = useState(false);
@@ -186,18 +262,19 @@ export default function StoreKitLab() {
     }
   }
 
-  async function purchase() {
+  async function purchase(productId: string) {
     await withTransactionRefresh(async () => {
       const token = await fixtureRequest<{ app_account_token: string }>(
         "/v1/maple/subscription/apple/account-token"
       );
-      const result = await storeKit.purchase(productIds[0], token.app_account_token);
+      const result = await storeKit.purchase(productId, token.app_account_token);
       update({ purchaseStatus: result.status });
       if (result.status === "success") {
         const tx: SignedStoreKitTransaction = result.transaction;
         update({
           ...localSigningMetadata(tx, "verified_purchase"),
           purchaseTransactionId: tx.transactionId,
+          purchaseProductId: tx.productId,
           purchaseJwsPresent: tx.jws.split(".").length === 3
         });
         if (automaticRef.current && recoveryRef.current) {
@@ -266,7 +343,7 @@ export default function StoreKitLab() {
         <button
           className={buttonClass}
           disabled={busy || products.length === 0}
-          onClick={() => void run(purchase)}
+          onClick={() => void run(() => purchase(productIds[0]))}
         >
           Purchase Pro
         </button>
@@ -314,6 +391,16 @@ export default function StoreKitLab() {
           onClick={() => setShowCertificate(true)}
         >
           Show public certificate
+        </button>
+        <button
+          className={buttonClass}
+          disabled={busy || !products.some((p) => p.productId === creditIds[0] && p.isConsumable)}
+          onClick={() => void run(() => purchase(creditIds[0]))}
+        >
+          Purchase credits
+        </button>
+        <button className={buttonClass} disabled={busy} onClick={onCheckout}>
+          Credit checkout
         </button>
       </div>
       {products.map((product) => (

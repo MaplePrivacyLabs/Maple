@@ -19,6 +19,14 @@ pending and cancellation; explicit sync, storefront changes and management are
 exposed. The backend must verify JWS and account ownership. Native StoreKit
 verification does not authorize a Maple entitlement. Never log signed payloads.
 
+The native `StoreKitClient.swift` actor is shared with the hosted StoreKitTest
+target. Catalog and purchase accept the exact bundle's four consumable credit
+products alongside renewable subscriptions. The bridge preserves localized
+price and currency, explicitly identifies consumables and supplies the verified
+app environment on release consumables. Recovery still reads signed StoreKit
+transactions independently of the current catalog. Finished consumables do
+not provide enduring entitlements. Maple billing owns the spendable balance.
+
 `finish_transaction` is the sole StoreKit finish site. It must only be invoked
 after the server acknowledges exactly that transaction ID. It requires a verified
 StoreKit transaction with that exact ID: it searches unfinished transactions first,

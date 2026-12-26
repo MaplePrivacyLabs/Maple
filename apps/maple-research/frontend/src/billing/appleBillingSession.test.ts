@@ -171,6 +171,110 @@ function fixture() {
   };
 }
 
+describe("consumable credit delivery", () => {
+  const productId = "cloud.opensecret.maple.dev.credits.20000";
+  const credit = { ...transaction, productId };
+  const grant = { product_id: productId, credits: 20000 };
+
+  function creditFixture(confirm: () => Response) {
+    const f = fixture();
+    f.result({ status: "success", transaction: credit });
+    f.list([credit]);
+    const session = f.session({
+      fetch: async (input, init) => {
+        if (String(input).endsWith("/account-token")) {
+          return json({ app_account_token: accountToken });
+        }
+        expect(JSON.parse(init!.body as string)).toEqual({ signed_transaction: credit.jws });
+        return confirm();
+      }
+    });
+    return { ...f, session };
+  }
+
+  for (const credits of [20000, 15000, 0]) {
+    test(`acknowledges exactly ${credits} net credits without changing the selected plan`, async () => {
+      const ack = {
+        ...response(),
+        ios_iap_enabled: true,
+        ios_credit_packs: [grant],
+        credit_purchase: { ...grant, credits },
+        api_credit_balance: 5000 + credits,
+        plan_group: "individual",
+        plan_rank: 2,
+        plan_display_name: "Max",
+        plan_key: "max",
+        usage_period_start: "2026-12-01T00:00:00Z"
+      };
+      const f = creditFixture(() => json(ack));
+      expect(await f.session.purchase(productId)).toEqual({
+        status: "success",
+        acknowledgement: ack
+      });
+      expect(f.purchases).toEqual([{ productId, token: accountToken }]);
+      expect(f.notifications).toEqual([ack]);
+      expect(f.finished).toEqual([credit.transactionId]);
+      f.session.dispose();
+    });
+  }
+
+  for (const invalid of [
+    {},
+    { credit_purchase: { ...grant, product_id: "cloud.opensecret.maple.credits.20000" } },
+    { credit_purchase: { ...grant, credits: 20001 } },
+    { credit_purchase: { ...grant, credits: 50.2 } },
+    { credit_purchase: { ...grant, credits: -5 } },
+    { credit_purchase: { ...grant, credits: "20000" } },
+    { credit_purchase: grant, acknowledged_transaction_id: "77" }
+  ]) {
+    test(`keeps an invalid grant unfinished through recovery ${JSON.stringify(invalid)}`, async () => {
+      let valid = false;
+      const ack = { ...response(), credit_purchase: grant };
+      const f = creditFixture(() => json(valid ? ack : { ...response(), ...invalid }));
+      await expect(f.session.purchase(productId)).rejects.toBeInstanceOf(AppleBillingApiError);
+      f.list([]);
+      await expect(f.session.recover()).rejects.toBeInstanceOf(StoreKitRecoveryError);
+      expect(f.notifications).toEqual([]);
+      expect(f.finished).toEqual([]);
+      valid = true;
+      expect(await f.session.recover()).toEqual([ack]);
+      expect(f.finished).toEqual([credit.transactionId]);
+      expect(f.purchases).toHaveLength(1);
+      f.session.dispose();
+    });
+  }
+
+  test("a subscription response cannot finish a credit, or vice versa", async () => {
+    const f = creditFixture(() => json({ ...response(), credit_purchase: grant }));
+    await expect(f.session.purchase(transaction.productId)).rejects.toBeInstanceOf(
+      AppleBillingApiError
+    );
+    await expect(f.session.acknowledge(transaction)).rejects.toBeInstanceOf(AppleBillingApiError);
+    expect(f.finished).toEqual([]);
+    expect(f.notifications).toEqual([]);
+    f.session.dispose();
+  });
+
+  test("a delayed credit confirmation cannot update or finish for another account", async () => {
+    const f = fixture();
+    const started = deferred<void>();
+    const reply = deferred<Response>();
+    const session = f.session({
+      fetch: async () => {
+        started.resolve();
+        return reply.promise;
+      }
+    });
+    const pending = session.acknowledge(credit);
+    await started.promise;
+    f.advance("another-account");
+    reply.resolve(json({ ...response(), credit_purchase: grant }));
+    await expect(pending).rejects.toBeInstanceOf(AppleBillingSessionChangedError);
+    expect(f.finished).toEqual([]);
+    expect(f.notifications).toEqual([]);
+  });
+});
+
 describe("authenticated Apple billing session", () => {
   test("listener completion is published only after every revision acknowledges and finish succeeds", async () => {
     const f = fixture();

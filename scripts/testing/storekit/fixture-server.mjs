@@ -13,11 +13,18 @@ export const FIXTURE_PORT = 38863;
 export const FIXTURE_HEADER = '1';
 export const FIXTURE_ACCOUNT_TOKEN = '11111111-1111-4111-8111-111111111111';
 export const FIXTURE_BUNDLE_ID = 'cloud.opensecret.maple';
-export const FIXTURE_PRODUCTS = Object.freeze([
-  'cloud.opensecret.maple.pro.monthly',
-  'cloud.opensecret.maple.max.monthly',
-  'cloud.opensecret.maple.pro.yearly',
-]);
+const DEV_BUNDLE_ID = FIXTURE_BUNDLE_ID + '.dev';
+
+function catalog(bundleId) {
+  if (![FIXTURE_BUNDLE_ID, DEV_BUNDLE_ID].includes(bundleId)) throw new Error('Unknown fixture bundle.');
+  const credits = new Map([20000, 40000, 100000, 400000].map(
+    amount => [`${bundleId}.credits.${amount}`, amount],
+  ));
+  const subscriptions = ['pro.monthly', 'max.monthly', 'pro.yearly'].map(suffix => `${bundleId}.${suffix}`);
+  return { credits, products: Object.freeze([...subscriptions, ...credits.keys()]) };
+}
+
+export const FIXTURE_PRODUCTS = catalog(FIXTURE_BUNDLE_ID).products;
 const ALLOWED_ORIGINS = new Set(['tauri://localhost', 'http://tauri.localhost']);
 const MAX_BODY_BYTES = 64 * 1024;
 
@@ -56,7 +63,10 @@ function transactionId(value) {
   return value;
 }
 
-export function createTransactionVerifier(certificateBytes, { isKnownOriginalTransaction = () => false } = {}) {
+export function createTransactionVerifier(certificateBytes, {
+  isKnownOriginalTransaction = () => false, bundleId = FIXTURE_BUNDLE_ID,
+} = {}) {
+  const { credits, products } = catalog(bundleId);
   if (typeof isKnownOriginalTransaction !== 'function') throw new Error('Expected an explicit known-lineage predicate.');
   const pinned = new X509Certificate(certificateBytes);
   if (pinned.publicKey.asymmetricKeyType !== 'ec'
@@ -87,10 +97,15 @@ export function createTransactionVerifier(certificateBytes, { isKnownOriginalTra
       { key: pinned.publicKey, dsaEncoding: 'ieee-p1363' }, signature), 'invalid_jws_signature');
     const payload = decodeJson(encodedPayload);
     rejectUnless(payload.environment === 'Xcode', 'wrong_environment');
-    rejectUnless(payload.bundleId === FIXTURE_BUNDLE_ID, 'wrong_bundle');
-    rejectUnless(FIXTURE_PRODUCTS.includes(payload.productId), 'wrong_product');
+    rejectUnless(payload.bundleId === bundleId, 'wrong_bundle');
+    rejectUnless(products.includes(payload.productId), 'wrong_product');
     const id = transactionId(payload.transactionId);
     const originalId = transactionId(payload.originalTransactionId);
+    if (credits.has(payload.productId)) {
+      rejectUnless(payload.type === 'Consumable' && payload.quantity === 1 && id === originalId,
+        'invalid_consumable');
+      rejectUnless(payload.appAccountToken !== undefined, 'missing_account_token', 409);
+    }
     if (payload.appAccountToken === undefined) {
       // StoreKit management can omit the token on a later transaction. Only
       // an already acknowledged exact original ID can establish its ownership.
@@ -109,7 +124,8 @@ export function createTransactionVerifier(certificateBytes, { isKnownOriginalTra
 }
 
 class AcknowledgementJournal {
-  constructor(path) {
+  constructor(path, catalog) {
+    this.credits = catalog.credits;
     if (!isAbsolute(path)) throw new Error('The fixture journal path must be absolute.');
     this.fd = openSync(path, constants.O_RDWR | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
     try {
@@ -121,7 +137,7 @@ class AcknowledgementJournal {
         const record = JSON.parse(line);
         transactionId(record.transaction_id);
         transactionId(record.original_transaction_id);
-        if (record.environment !== 'Xcode' || !FIXTURE_PRODUCTS.includes(record.product_id)
+        if (record.environment !== 'Xcode' || !catalog.products.includes(record.product_id)
           || Object.keys(record).sort().join(',') !== 'environment,original_transaction_id,product_id,transaction_id'
           || this.records.has(record.transaction_id)) throw new Error('Invalid fixture journal.');
         this.records.set(record.transaction_id, record);
@@ -142,7 +158,7 @@ class AcknowledgementJournal {
 
   hasOriginalTransaction(originalId) {
     for (const record of this.records.values()) {
-      if (record.original_transaction_id === originalId) return true;
+      if (!this.credits.has(record.product_id) && record.original_transaction_id === originalId) return true;
     }
     return false;
   }
@@ -191,15 +207,19 @@ async function readJson(request) {
   }
 }
 
-export function createFixtureServer({ certificateBytes, journalPath, localFixture = false, bootstrapOnly = false }) {
+export function createFixtureServer({
+  certificateBytes, journalPath, localFixture = false, bootstrapOnly = false, bundleId = FIXTURE_BUNDLE_ID,
+}) {
+  const selected = catalog(bundleId);
   if (localFixture !== true) throw new Error('Refusing startup without explicit local-fixture mode.');
   if (bootstrapOnly && certificateBytes !== undefined) throw new Error('Bootstrap mode cannot configure a signing certificate.');
   // The predicate runs only when handling a verified request, after journal
   // construction has validated and synced all restored acknowledgements.
   const verify = bootstrapOnly ? undefined : createTransactionVerifier(certificateBytes, {
+    bundleId,
     isKnownOriginalTransaction: (originalId) => journal.hasOriginalTransaction(originalId),
   });
-  const journal = new AcknowledgementJournal(journalPath);
+  const journal = new AcknowledgementJournal(journalPath, selected);
   let mode = 'ok';
   let lastRejection = null;
   const server = createServer(async (request, response) => {
@@ -240,7 +260,7 @@ export function createFixtureServer({ certificateBytes, journalPath, localFixtur
           return;
         }
         if (request.method === 'GET' && request.url === '/__test__/status') {
-          send(200, { fixture_only: true, bootstrap_only: bootstrapOnly, mode,
+          send(200, { fixture_only: true, bundle_id: bundleId, bootstrap_only: bootstrapOnly, mode,
             acknowledged_transactions: [...journal.records.values()], last_rejection: lastRejection });
           return;
         }
@@ -258,7 +278,22 @@ export function createFixtureServer({ certificateBytes, journalPath, localFixtur
         const record = verify(body.signed_transaction);
         journal.acknowledge(record);
         lastRejection = null;
-        send(200, { acknowledged_transaction_id: record.transaction_id, payment_provider: 'stripe', fixture_only: true });
+        const ack = { acknowledged_transaction_id: record.transaction_id, payment_provider: 'stripe', fixture_only: true };
+        const credits = selected.credits.get(record.product_id);
+        if (credits) {
+          // Only the fixture's durable, unique transaction IDs contribute to this simulated balance.
+          const balance = [...journal.records.values()].reduce(
+            (total, row) => total + (selected.credits.get(row.product_id) ?? 0), 0,
+          );
+          send(200, {
+            ...ack, credit_purchase: { product_id: record.product_id, credits }, api_credit_balance: balance,
+            is_subscribed: true, product_id: 'fixture-pro', product_name: 'Pro', subscription_status: 'active',
+            current_period_end: null, can_chat: true, chats_remaining: null, total_tokens: null,
+            used_tokens: null, usage_reset_date: null,
+          });
+        } else {
+          send(200, ack);
+        }
         return;
       }
       send(404, { error: 'not_found' });
@@ -286,17 +321,18 @@ async function main() {
   const options = {};
   for (let index = 0; index < args.length; index += 1) {
     if (args[index] === '--local-fixture') continue;
+    if (args[index] === '--dev') { options.bundleId = DEV_BUNDLE_ID; continue; }
     if (args[index] === '--bootstrap-only') { options.bootstrapOnly = true; continue; }
     const option = args[index];
     if (!['--certificate', '--journal'].includes(option) || options[option] || !args[index + 1]) {
-      throw new Error('Usage: fixture-server.mjs --local-fixture (--bootstrap-only | --certificate <public-test-certificate>) --journal <absolute-existing-output-directory>/acknowledgements.jsonl');
+      throw new Error('Usage: fixture-server.mjs --local-fixture [--dev] (--bootstrap-only | --certificate <public-test-certificate>) --journal <absolute-existing-output-directory>/acknowledgements.jsonl');
     }
     options[option] = args[++index];
   }
   if (!options['--journal'] || (!options.bootstrapOnly && !options['--certificate'])) throw new Error('--journal and either --certificate or --bootstrap-only are required.');
   if (options.bootstrapOnly && options['--certificate']) throw new Error('--bootstrap-only and --certificate are mutually exclusive.');
   const server = createFixtureServer({ localFixture: true,
-    bootstrapOnly: options.bootstrapOnly === true,
+    bundleId: options.bundleId, bootstrapOnly: options.bootstrapOnly === true,
     certificateBytes: options['--certificate'] ? readFileSync(options['--certificate']) : undefined,
     journalPath: options['--journal'] });
   await new Promise((resolveListen, rejectListen) => {
