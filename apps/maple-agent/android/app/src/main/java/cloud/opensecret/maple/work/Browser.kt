@@ -10,6 +10,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
@@ -110,15 +111,23 @@ internal fun BrowserOptions(state: WorkState, browser: LoginBrowser, clear: () -
             Caption(s("Or continue with"))
             HorizontalDivider(Modifier.weight(1f), color = ink.border)
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-            for ((name, provider) in listOf("Apple" to SignInProvider.APPLE,
-                "Google" to SignInProvider.GOOGLE, "GitHub" to SignInProvider.GITHUB)) {
-                FilledTonalButton(
-                    { if (browser.start(work, state, provider, language)) clear() },
-                    Modifier.weight(1f).heightIn(min = 48.dp).testTag("oauth-${name.lowercase()}"),
-                    enabled = !state.busy,
-                    contentPadding = PaddingValues(horizontal = 5.dp),
-                ) { Text(name) }
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            // Keep all provider names on one line, even with large text on small phones.
+            val perButton = (maxWidth - 18.dp) / 3
+            FlowRow(
+                maxItemsInEachRow = if (perButton < 80.dp * LocalDensity.current.fontScale) 1 else 3,
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                for ((name, provider) in listOf("Apple" to SignInProvider.APPLE,
+                    "Google" to SignInProvider.GOOGLE, "GitHub" to SignInProvider.GITHUB)) {
+                    FilledTonalButton(
+                        { if (browser.start(work, state, provider, language)) clear() },
+                        Modifier.weight(1f).heightIn(min = 48.dp).testTag("oauth-${name.lowercase()}"),
+                        enabled = !state.busy,
+                        contentPadding = PaddingValues(horizontal = 5.dp),
+                    ) { Text(name) }
+                }
             }
         }
     }

@@ -1,5 +1,9 @@
 package cloud.opensecret.maple.work
 
+import android.icu.text.DisplayContext
+import android.icu.text.RelativeDateTimeFormatter
+import android.icu.text.RelativeDateTimeFormatter.RelativeUnit
+import android.icu.util.ULocale
 import android.text.format.DateUtils
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
@@ -26,6 +30,7 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.util.Locale
 import kotlinx.coroutines.delay
 import uniffi.maple_work_mobile.*
 
@@ -51,6 +56,8 @@ internal fun Projects(state: WorkState, back: () -> Unit, bell: @Composable () -
     var add by remember { mutableStateOf(false) }
     var filter by remember { mutableStateOf(false) }
     var opening by remember { mutableStateOf<String?>(null) }
+    val locale = workLocale
+    val ages = remember(locale) { TaskAge(locale) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
         while (true) { delay(60_000); now = System.currentTimeMillis() }
@@ -80,7 +87,8 @@ internal fun Projects(state: WorkState, back: () -> Unit, bell: @Composable () -
 
     fun LazyListScope.rows(tasks: List<TaskSummary>) {
         items(tasks, key = { "task:${it.id}" }, contentType = { "task" }) { task ->
-            TaskLine(task, now, unread[task.id]?.kind, !normal, task.id == opening,
+            val age = remember(task.updatedMs, now, ages) { ages.format(task.updatedMs, now) }
+            TaskLine(task, age, unread[task.id]?.kind, !normal, task.id == opening,
                 state.list.personal, available, state.unresolved, Modifier.animateItem(),
                 edit = { form = it }, change = { arrange(Organize.Task(task.id, it)) },
                 open = { if (send(Intent.OpenTask(task.id))) opening = task.id })
@@ -281,16 +289,35 @@ private fun OrderChoices(rows: List<TaskSummary>, choose: (OrganizationForm.Orde
     }
 }
 
+internal class TaskAge(private val locale: Locale) {
+    private val relative = RelativeDateTimeFormatter.getInstance(
+        ULocale.forLocale(locale), null, RelativeDateTimeFormatter.Style.SHORT, DisplayContext.CAPITALIZATION_NONE,
+    )
+
+    fun format(updatedMs: Long, now: Long): String {
+        // A remote update can be newer than the list's minute tick, or the phone's clock.
+        val elapsed = now - updatedMs
+        fun ago(unit: RelativeUnit, interval: Long) =
+            relative.format((elapsed / interval).toDouble(), RelativeDateTimeFormatter.Direction.LAST, unit)
+        return when {
+            elapsed < DateUtils.MINUTE_IN_MILLIS -> relative.format(
+                RelativeDateTimeFormatter.Direction.PLAIN, RelativeDateTimeFormatter.AbsoluteUnit.NOW,
+            )
+            elapsed < DateUtils.HOUR_IN_MILLIS -> ago(RelativeUnit.MINUTES, DateUtils.MINUTE_IN_MILLIS)
+            elapsed < DateUtils.DAY_IN_MILLIS -> ago(RelativeUnit.HOURS, DateUtils.HOUR_IN_MILLIS)
+            elapsed < DateUtils.WEEK_IN_MILLIS -> ago(RelativeUnit.DAYS, DateUtils.DAY_IN_MILLIS)
+            else -> dateLabel(updatedMs / 1000, locale)
+        }
+    }
+}
+
 @Composable
 private fun TaskLine(
-    task: TaskSummary, now: Long, marker: ActivityKind?, project: Boolean, opening: Boolean,
+    task: TaskSummary, age: String, marker: ActivityKind?, project: Boolean, opening: Boolean,
     personal: Boolean, available: Boolean, unresolved: Boolean, modifier: Modifier,
     edit: (OrganizationForm) -> Unit, change: (TaskEdit) -> Unit, open: () -> Unit,
 ) {
     val large = LocalDensity.current.fontScale > 1.35f
-    val age = remember(task.updatedMs, now) {
-        DateUtils.getRelativeTimeSpanString(task.updatedMs, now, DateUtils.MINUTE_IN_MILLIS, DateUtils.FORMAT_ABBREV_RELATIVE).toString()
-    }
     Row(modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(ink.sidebar)
         .clickable(enabled = available, onClick = open).testTag("open-task").heightIn(min = 49.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {

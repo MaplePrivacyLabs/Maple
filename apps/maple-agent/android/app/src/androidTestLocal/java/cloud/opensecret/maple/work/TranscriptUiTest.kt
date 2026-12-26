@@ -4,10 +4,12 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Rule
@@ -31,6 +33,35 @@ class TranscriptUiTest {
                 }
             }
         }
+    }
+
+    @Test fun signInAndRegistrationKeepEveryProviderReadableAtLargeTextSizes() {
+        val signedOut = state.copy(stage = Stage.SIGNED_OUT, devRelay = true, chat = null)
+        display {
+            val density = Density(LocalDensity.current.density, fontScale = 2f)
+            CompositionLocalProvider(LocalDensity provides density) {
+                Box(Modifier.requiredWidth(320.dp)) { SignIn(signedOut, remember { LoginBrowser() }) }
+            }
+        }
+        fun verifyProviders() {
+            for (name in listOf("Apple", "Google", "GitHub")) {
+                val layouts = mutableListOf<TextLayoutResult>()
+                rule.onNodeWithText(name).performScrollTo().assertIsDisplayed().assertIsEnabled()
+                    .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+                val label = layouts.single()
+                val button = rule.onNodeWithTag("oauth-${name.lowercase()}").fetchSemanticsNode().boundsInRoot
+                check(label.lineCount == 1 && !label.didOverflowHeight && !label.isLineEllipsized(0) &&
+                    label.multiParagraph.maxIntrinsicWidth <= label.size.width + 1 && button.width > label.size.width) {
+                    "$name lines=${label.lineCount}, size=${label.size}, textWidth=${label.multiParagraph.maxIntrinsicWidth}, " +
+                        "width=${label.multiParagraph.width}, button=${button.width}"
+                }
+            }
+        }
+        verifyProviders()
+        rule.onNodeWithTag("switch-auth").performScrollTo().performClick()
+        rule.onNodeWithTag("confirmation").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithTag("register").performScrollTo().assertIsEnabled()
+        verifyProviders()
     }
 
     @Test fun doneUsesTheCurrentPanelEvenWhenTheBusyFrameWasSkipped() {

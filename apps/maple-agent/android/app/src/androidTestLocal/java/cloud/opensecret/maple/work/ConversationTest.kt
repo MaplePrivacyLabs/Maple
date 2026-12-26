@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.util.Locale
 import kotlin.random.Random
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -32,6 +33,22 @@ internal fun conversation(): WorkState {
 }
 
 class ConversationTest {
+    @Test fun recentRemoteUpdatesNeverReadAsScheduledInTheFuture() {
+        val tick = 1_800_000_000_000L
+        val en = TaskAge(Locale.ENGLISH)
+        val de = TaskAge(Locale.GERMAN)
+        for (delta in listOf(-59_999L, 0L, 15_000L, 120_000L)) {
+            assertEquals("now", en.format(tick + delta, tick))
+        }
+        for (minutes in listOf(0, 1, 60, 1440)) {
+            val updated = tick - 60_000L * minutes
+            if (minutes > 0) assertNotEquals("now", en.format(updated, tick))
+            assertNotEquals(en.format(updated, tick), de.format(updated, tick))
+        }
+        val week = tick - 604_800_000L
+        assertEquals(dateLabel(week / 1000, Locale.ENGLISH), en.format(week, tick))
+    }
+
     @Test fun aSpliceThatCutsOrJoinsAGroupMatchesAFullRelayout() {
         val random = Random(118)
         var next = 0
