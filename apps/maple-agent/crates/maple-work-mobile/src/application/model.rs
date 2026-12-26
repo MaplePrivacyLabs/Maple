@@ -43,6 +43,7 @@ pub(super) struct Model {
     pub library: crate::storage::library::Library,
     pub stage: Stage,
     pub ticket: u64,
+    pub session_scope: u64,
     pub dev_relay: bool,
     pub account: Option<AccountInfo>,
     pub peers: Vec<Computer>,
@@ -60,6 +61,7 @@ pub(super) struct Model {
     pub retry_at: Option<Instant>,
     pub attempts: u8,
     pub reopen: Option<String>,
+    restore_focus: bool,
     pub editor: u64,
     pub text: Zeroizing<String>,
     pub side: super::side::Thread,
@@ -76,6 +78,7 @@ impl Model {
             library: Default::default(),
             stage: Stage::Restoring,
             ticket: 0,
+            session_scope: 0,
             dev_relay,
             account: None,
             peers: vec![],
@@ -93,6 +96,7 @@ impl Model {
             retry_at: None,
             attempts: 0,
             reopen: None,
+            restore_focus: false,
             editor: 1,
             text: Zeroizing::default(),
             side: Default::default(),
@@ -171,9 +175,11 @@ impl Model {
         });
         WorkState {
             ticket: self.ticket,
+            session_scope: self.session_scope,
             stage: self.stage,
             dev_relay: self.dev_relay,
             busy,
+            resuming: false,
             account: self.account.as_ref().map(User::from),
             computers: self
                 .peers
@@ -253,6 +259,7 @@ impl Model {
         // Invalidate every existing action and editor, even on the same account.
         *self = Self {
             ticket: self.ticket,
+            session_scope: self.session_scope + 1,
             profile: self.profile,
             editor: self.editor + 1,
             stage,
@@ -333,6 +340,11 @@ impl Model {
         self.issue = None;
         self.retry_at = None;
         Some(Request::Remote(Action::Join {
+            expected_store: self
+                .library
+                .focus()
+                .filter(|focus| focus.host == host && focus.task == self.reopen)
+                .map(|focus| focus.store.clone()),
             host,
             code,
             reopen: self.reopen.clone(),
@@ -422,6 +434,21 @@ impl Model {
         }
         self.remember_order(&state);
         self.reopen = state.task().map(String::from);
+        if switched && let Some(host) = &self.selected {
+            self.library.remember(
+                state
+                    .chat()
+                    .map_or(state.navigation.store_incarnation.as_ref(), |c| {
+                        c.store_incarnation.as_ref()
+                    })
+                    .filter(|store| !store.is_empty())
+                    .map(|store| crate::storage::library::Focus {
+                        host: host.endpoint.clone(),
+                        store: store.clone(),
+                        task: self.reopen.clone(),
+                    }),
+            );
+        }
         self.stage = if state.chat().is_some() {
             Stage::Conversation
         } else {
@@ -443,9 +470,14 @@ impl Model {
             Reply::Blocked(issue) => self.clear_session(Stage::Blocked, Some(issue)),
             Reply::SignedIn(info) => {
                 if self.signed_in_as != Some(info.id) {
+                    let restore = self.signed_in_as.is_none() && self.stage == Stage::Restoring;
                     self.clear_session(Stage::Computers, None);
                     if let Some(profile) = self.profile {
                         self.library = crate::storage::library::Library::load(profile, info.id);
+                        self.restore_focus = restore;
+                        if !restore {
+                            self.library.remember(None);
+                        }
                     }
                 }
                 self.signed_in_as = Some(info.id);
@@ -462,6 +494,16 @@ impl Model {
                         self.activity.inbox = Some(directory.inbox);
                         self.activity.refresh();
                         self.issue = None;
+                        if std::mem::take(&mut self.restore_focus)
+                            && let Some(focus) = self.library.focus()
+                            && let Some(host) = self.peers.iter().find(|peer| {
+                                peer.endpoint() == focus.host && peer.state == PairState::Paired
+                            })
+                        {
+                            self.selected = Some(Peer::new(host, &self.peers));
+                            self.reopen.clone_from(&focus.task);
+                            return self.join(None);
+                        }
                         if let Some(previous) = self.selected.take()
                             && previous.pairing == PairState::Paired
                             && let Some(host) = self.peers.iter().find(|p| {
@@ -471,6 +513,7 @@ impl Model {
                             self.selected = Some(Peer::new(host, &self.peers));
                             return self.join(None);
                         }
+                        self.library.remember(None);
                     }
                     Err(issue) => {
                         self.issue = Some(issue);
@@ -593,6 +636,7 @@ impl Model {
                     }
                     self.selected = None;
                     self.reopen = None;
+                    self.library.remember(None);
                     self.stage = Stage::Computers;
                     return Some(Request::Discover);
                 }

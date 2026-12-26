@@ -147,7 +147,7 @@ struct MapleWorkApp: App {
           case .blocked, .signedOut:
             SignIn(state: state)
           case .computers, .connecting, .disconnected, .projects, .conversation:
-            RemoteRoot(state: state)
+            RemoteRoot(state: state).id(state.sessionScope)
           }
         } else if store.stopped {
           ContentUnavailableView(

@@ -220,9 +220,14 @@ pub enum Stage {
 pub struct WorkState {
     /// Single-use command target. Streaming text does not invalidate taps.
     pub ticket: u64,
+    /// Reset native navigation and view-local caches on an account change.
+    pub session_scope: u64,
     pub stage: Stage,
     pub dev_relay: bool,
     pub busy: bool,
+    /// An in-memory view of the last foreground screen. It cannot issue
+    /// commands, edit drafts, or access an account while we revalidate it.
+    pub resuming: bool,
     pub account: Option<User>,
     pub computers: Vec<Peer>,
     pub connected: Vec<String>,

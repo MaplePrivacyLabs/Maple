@@ -158,7 +158,11 @@ pub(super) async fn next(mut receiver: Receiver, after: u64) -> Option<WorkFrame
 
 impl Publication {
     pub fn editor(&self) -> Option<u64> {
-        self.state.chat.as_ref().map(|chat| chat.editor)
+        self.state
+            .chat
+            .as_ref()
+            .filter(|_| !self.state.resuming)
+            .map(|chat| chat.editor)
     }
 
     pub fn publish(tx: &Publisher, state: Option<WorkState>, items: &[TimelineItem]) {

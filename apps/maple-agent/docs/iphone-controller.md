@@ -434,7 +434,21 @@ account restores its saved pairings. **Forget computer** removes the local
 pairing and any pending receipt. Revoke the iPhone on the Mac to invalidate
 its authority there, including when the phone is lost or uninstalled.
 
-Foreground access resumes from host state. After losing the connection,
+When you switch apps, the app switcher hides your work. On return, the
+phone keeps the last conversation or project list in place while it
+checks your account and reconnects. A **Reconnecting…** indicator appears
+if that takes a moment. Controls become available again when the host
+supplies fresh state. The phone never resends a message or a decision
+as part of reconnecting.
+
+This screen cache stays in memory. If iOS closes the app, the phone
+uses the last computer, store and task identifiers saved with your
+device-only preferences. It can reopen a task only after checking the
+account, pairing and host. An unavailable task or replaced store takes
+you back to the computer's task list. Signing out clears the saved
+destination and drafts. Signing in again starts at Computers.
+
+After losing the connection,
 the phone drops the old subscription, attempts a bounded reconnect and
 checks host state again. If access was revoked, forget the pairing and
 open a new window on the computer. An older host without guarded task

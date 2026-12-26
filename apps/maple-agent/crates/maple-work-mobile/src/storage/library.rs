@@ -26,6 +26,17 @@ pub(crate) struct Layout {
 struct Preferences {
     names: BTreeMap<String, String>,
     layouts: BTreeMap<String, Layout>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    focus: Option<Focus>,
+}
+
+/// Navigation hints only. Always intersect these with current pairings
+/// and host state before reopening anything after process death.
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct Focus {
+    pub host: String,
+    pub store: String,
+    pub task: Option<String>,
 }
 
 #[derive(Default)]
@@ -37,6 +48,17 @@ pub(crate) struct Library {
 }
 
 impl Library {
+    pub fn focus(&self) -> Option<&Focus> {
+        self.data.focus.as_ref()
+    }
+
+    pub fn remember(&mut self, focus: Option<Focus>) {
+        if self.data.focus != focus {
+            self.data.focus = focus;
+            self.flush();
+        }
+    }
+
     pub fn load(profile: crate::Profile, user: Uuid) -> Self {
         let result = Storage::open(profile)
             .and_then(|storage| storage.library_item(user))
@@ -99,6 +121,7 @@ impl Library {
     }
 
     pub fn clear_drafts(&mut self) {
+        self.data.focus = None;
         for layout in self.data.layouts.values_mut() {
             layout.drafts.clear();
         }
@@ -106,6 +129,9 @@ impl Library {
     }
 
     pub fn forget(&mut self, host: &str) {
+        if self.focus().is_some_and(|f| f.host == host) {
+            self.data.focus = None;
+        }
         self.data.names.remove(host);
         self.data.layouts.remove(host);
         self.flush()
@@ -203,6 +229,35 @@ mod tests {
             forgotten.nickname("a").is_none() && forgotten.layout("a", "replacement").is_none()
         );
     }
+    #[test]
+    fn navigation_survives_process_death_without_surviving_forget_or_sign_out() {
+        let (_, item) = super::super::tests::slot();
+        let mut library = Library::read(item.clone()).unwrap();
+        library.name("a", "Desktop");
+        for forget in [false, true] {
+            library.remember(Some(Focus {
+                host: "a".into(),
+                store: "store".into(),
+                task: Some("task".into()),
+            }));
+            let mut reopened = Library::read(item.clone()).unwrap();
+            let at = reopened.focus().unwrap();
+            assert_eq!(
+                (at.host.as_str(), at.store.as_str(), at.task.as_deref()),
+                ("a", "store", Some("task"))
+            );
+            if forget {
+                reopened.forget("b");
+                assert!(reopened.focus().is_some());
+                reopened.forget("a");
+            } else {
+                reopened.clear_drafts();
+            }
+            library = Library::read(item.clone()).unwrap();
+            assert!(library.focus().is_none());
+        }
+    }
+
     #[test]
     fn oversized_draft_never_overwrites_device_state() {
         let (_, item) = super::super::tests::slot();

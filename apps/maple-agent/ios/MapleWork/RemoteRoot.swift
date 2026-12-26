@@ -9,6 +9,8 @@ struct RemoteRoot: View {
   @State private var settings = false
   @State private var names: [String: String] = [:]
   @State private var nickname: NameChange?
+  @Environment(\.scenePhase) private var phase
+  @State private var showResume = false
 
   @State private var navigation = WorkNavigation()
   @State private var departure: Departure?
@@ -66,7 +68,31 @@ struct RemoteRoot: View {
         names = catalog.names
       }
     }
-    .overlay(alignment: state.chat == nil ? .bottom : .top) { ActivityBanner(state: state) }
+    .overlay(alignment: state.chat == nil ? .bottom : .top) {
+      if state.resuming {
+        if showResume {
+          HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text("Reconnecting…").font(.footnote.weight(.medium))
+          }
+          .padding(.horizontal, 14).padding(.vertical, 9)
+          .background(.regularMaterial, in: Capsule()).padding(.vertical, 8)
+          .accessibilityElement(children: .combine)
+          .accessibilityIdentifier("resume-progress")
+          .allowsHitTesting(false)
+        }
+      } else {
+        ActivityBanner(state: state)
+      }
+    }
+    .task(id: state.resuming && phase == .active) {
+      showResume = false
+      guard state.resuming, phase == .active else { return }
+      do {
+        try await Task.sleep(for: .milliseconds(450))
+        showResume = true
+      } catch {}
+    }
     .sheet(item: $pairing) { host in
       PairComputer(peer: host, state: state)
         .presentationDetents([.large])
@@ -100,6 +126,8 @@ struct RemoteRoot: View {
       CurrentWork { current in
         if let service = current.account?.services {
           WorkSettings(state: current, account: service)
+        } else if current.resuming {
+          ProgressView("Reconnecting…")
         }
       }.privateWhenInactive()
     }

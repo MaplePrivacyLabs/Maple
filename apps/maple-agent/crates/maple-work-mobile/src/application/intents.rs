@@ -119,6 +119,7 @@ impl Model {
                 let link = self.link;
                 self.detach();
                 self.selected = None;
+                self.library.remember(None);
                 self.reopen = None;
                 self.attempts = 0;
                 self.stage = Stage::Computers;

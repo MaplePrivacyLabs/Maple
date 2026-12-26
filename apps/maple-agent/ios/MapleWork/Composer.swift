@@ -191,7 +191,7 @@ struct Composer: View {
     .fixedSize(horizontal: false, vertical: true)
     .contentShape(Rectangle())
     .onTapGesture { focus = true }
-    .disabled(store.outgoing != nil)
+    .disabled(store.outgoing != nil || state.resuming)
     .accessibilityIdentifier("composer")
   }
 

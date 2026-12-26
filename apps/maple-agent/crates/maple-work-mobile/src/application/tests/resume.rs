@@ -1,0 +1,168 @@
+use super::*;
+use crate::remote::Directory;
+
+fn paired(endpoint: String, inbox: crate::remote::activity::Inbox) -> Reply {
+    Reply::Computers(Ok(Directory {
+        peers: vec![crate::Computer::saved(endpoint, PairState::Paired)],
+        inbox,
+    }))
+}
+
+#[tokio::test]
+async fn foreground_round_trip_never_publishes_a_pop_or_replays_a_write() {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let (client, mut driver, mut jobs) = WorkCore::channels(false);
+        driver.model = model(chat());
+        let endpoint = driver.model.selected.as_ref().unwrap().endpoint.clone();
+        let task = driver.model.reopen.clone().unwrap();
+        let actor = tokio::spawn(driver.run());
+        let (Request::Restore, ready) = jobs.recv().await.unwrap() else {
+            panic!()
+        };
+        assert!(
+            ready
+                .send(Reply::Remote(Ok(Box::new(Update::Viewed(chat())))))
+                .is_ok()
+        );
+        let mut seq = 0;
+        let first = loop {
+            let frame = client.next_frame(seq).await.unwrap();
+            seq = frame.sequence;
+            if let Some(state) = frame.state
+                && !state.busy
+            {
+                break state;
+            }
+        };
+        let editor = first.chat.unwrap().editor;
+        client.edit_draft(editor, "Keep this".into());
+        client.foreground(false);
+        // The OS may coalesce background and foreground before the actor runs.
+        client.foreground(true);
+        let (Request::Suspend, suspended) = jobs.recv().await.unwrap() else {
+            panic!()
+        };
+        let frozen = client.next_frame(seq).await.unwrap();
+        seq = frozen.sequence;
+        assert!(frozen.rows.is_none());
+        let page = frozen.state.unwrap();
+        assert_eq!(page.stage, Stage::Conversation);
+        assert!(page.busy && page.resuming && page.ticket == 0);
+        assert!(page.panel.is_none() && page.account.unwrap().services.is_none());
+        assert_eq!(page.chat.unwrap().draft, "Keep this");
+        assert!(!client.dispatch(first.ticket, Intent::Refresh));
+        client.edit_draft(editor, "Too late".into());
+        assert!(suspended.send(Reply::SignedOut(None)).is_ok());
+        let (Request::Restore, restore) = jobs.recv().await.unwrap() else {
+            panic!()
+        };
+        assert!(restore.send(Reply::SignedIn(user(1))).is_ok());
+        let (Request::Discover, peers) = jobs.recv().await.unwrap() else {
+            panic!()
+        };
+        let (_activity, inbox) = watch::channel(Default::default());
+        assert!(peers.send(paired(endpoint.clone(), inbox)).is_ok());
+        let (
+            Request::Remote(Action::Join {
+                host,
+                code: None,
+                reopen,
+                ..
+            }),
+            join,
+        ) = jobs.recv().await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(endpoint, host);
+        assert_eq!(reopen.as_ref(), Some(&task));
+        // No intervening computer list, empty transcript, or connecting page.
+        assert_eq!(client.next_frame(0).await.unwrap().sequence, seq);
+        let (_tx, feed) = mpsc::channel(1);
+        let new = Update::Connected {
+            id: LinkId(Uuid::from_u128(2)),
+            feed,
+            summaries: Default::default(),
+            state: chat(),
+        };
+        assert!(join.send(Reply::Remote(Ok(Box::new(new)))).is_ok());
+        let fresh = client.next_frame(seq).await.unwrap();
+        assert!(fresh.rows.is_none());
+        let page = fresh.state.unwrap();
+        assert!(!page.busy && !page.resuming && page.ticket > first.ticket);
+        assert_eq!(page.session_scope, first.session_scope);
+        assert_eq!(page.stage, Stage::Conversation);
+        let current = page.chat.unwrap();
+        assert_eq!(current.id, task);
+        assert_ne!(current.editor, editor);
+        assert_eq!(current.draft, "Keep this");
+        client.shutdown();
+        let (Request::Suspend, stop) = jobs.recv().await.unwrap() else {
+            panic!()
+        };
+        assert!(stop.send(Reply::SignedOut(None)).is_ok());
+        actor.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn revocation_failed_verification_and_another_user_replace_the_cached_screen() {
+    for reply in [
+        Reply::SignedIn(user(2)),
+        Reply::SignedOut(Some(Issue::Expired)),
+        Reply::Blocked(Issue::Locked),
+    ] {
+        let (client, mut driver, _) = WorkCore::channels(false);
+        driver.model = model(chat());
+        driver.publish(false);
+        let scope = driver.model.session_scope;
+        driver.freeze_presentation();
+        driver.model.suspend();
+        driver.publish(true);
+        let frame = client.next_frame(0).await.unwrap();
+        assert!(frame.state.unwrap().resuming);
+        let job = driver.received(reply, false, false);
+        driver.publish(job.is_some());
+        let frame = client.next_frame(frame.sequence).await.unwrap();
+        assert!(frame.rows.unwrap().insert.is_empty());
+        let page = frame.state.unwrap();
+        assert!(page.session_scope > scope);
+        assert!(!page.resuming && page.selected.is_none() && page.chat.is_none());
+        assert!(driver.resume.is_none() && driver.model.reopen.is_none());
+    }
+}
+
+#[tokio::test]
+async fn second_app_switch_during_discovery_keeps_the_original_frame() {
+    let (client, mut d, _) = WorkCore::channels(false);
+    d.model = model(chat());
+    d.freeze_presentation();
+    let first = client.next_frame(0).await.unwrap();
+    for _ in 0..3 {
+        d.model.suspend();
+        d.received(Reply::SignedIn(user(1)), false, false);
+        d.publish(true);
+        d.freeze_presentation();
+        assert_eq!(client.next_frame(0).await.unwrap().sequence, first.sequence);
+    }
+    // The original pairing has since been removed. Don't follow a new host.
+    assert!(
+        d.received(
+            paired("b".repeat(64), watch::channel(Default::default()).1),
+            false,
+            false
+        )
+        .is_none()
+    );
+    d.publish(false);
+    let page = client
+        .next_frame(first.sequence)
+        .await
+        .unwrap()
+        .state
+        .unwrap();
+    assert_eq!(page.stage, Stage::Computers);
+    assert!(page.chat.is_none() && page.selected.is_none() && !page.resuming);
+}

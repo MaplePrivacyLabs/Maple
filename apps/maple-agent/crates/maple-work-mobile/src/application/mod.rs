@@ -13,6 +13,7 @@ pub use crate::remote::catalog::Shelf;
 pub use markdown::{BlockStyle, RichBlock, RichSpan};
 pub use organization::{Organize, ProjectEdit, TaskEdit, TaskList};
 mod report;
+mod resume;
 mod search;
 mod side;
 mod stream;
@@ -138,6 +139,10 @@ impl WorkCore {
     /// The keyboard never waits for a render round-trip. Keep just the last
     /// edit. A late callback from an old text field cannot rebind a draft.
     pub fn edit_draft(&self, editor: u64, text: String) {
+        let activity = self.lifecycle.borrow();
+        if *activity != Lifecycle::Active {
+            return;
+        }
         let current = self.frames.borrow();
         if current.as_ref().and_then(|p| p.editor()) == Some(editor)
             && let Ok(mut edit) = self.edits.lock()
@@ -198,6 +203,7 @@ impl WorkCore {
             edited: edited.clone(),
             account: Account(sender),
             model: Model::new(dev_relay),
+            resume: None,
             commands: incoming,
             ticket: active_ticket.clone(),
             lifecycle: activity,
@@ -242,6 +248,7 @@ impl WorkCore {
 struct Driver {
     account: Account,
     model: Model,
+    resume: Option<resume::Resume>,
     commands: mpsc::Receiver<(u64, Intent)>,
     ticket: Arc<AtomicU64>,
     lifecycle: watch::Receiver<Lifecycle>,
@@ -268,6 +275,9 @@ impl Driver {
     }
 
     fn publish(&mut self, busy: bool) {
+        if self.hold_presentation(busy) {
+            return;
+        }
         if !busy {
             self.update_summaries();
         }
@@ -294,6 +304,7 @@ impl Driver {
             }
             _ => None,
         };
+        self.freeze_presentation();
         self.model.suspend();
         self.publish(true);
         if let Some(request) = sign_out {
@@ -363,7 +374,7 @@ impl Driver {
                     // message as if the user had never tapped Send.
                     self.model.retire_saved_editor();
                 }
-                let result = self.request(request, &mut stream).await;
+                let result = self.request_with_resume(request, &mut stream).await;
                 let Some(mut reply) = result else {
                     if self.lifecycle.has_changed().is_err() {
                         return;
@@ -448,12 +459,12 @@ impl Driver {
                         if success {job=self.model.on_link(Operation::Refresh)}
                         else {self.model.issue=Some(Problem::CompactFailed.into())}
                     }
-                    _ = self.model.files.notify.notified() => {
+                    _ = self.model.files.notify.notified(), if self.resume.is_none() => {
                         self.capture();
                         Publication::publish(&self.out, Some(self.model.state(false)), self.model.rows());
                         continue;
                     }
-                    _ = self.model.activity.changed() => {
+                    _ = self.model.activity.changed(), if self.resume.is_none() => {
                         self.capture();
                         self.model.activity.refresh();
                         self.model.read_visible();
@@ -471,7 +482,7 @@ impl Driver {
                         self.update_summaries();
                         continue;
                     }
-                    _ = self.model.summaries.changed() => {
+                    _ = self.model.summaries.changed(), if self.resume.is_none() => {
                         self.update_summaries();
                         // An optional label never takes the action ticket
                         // or forces an authority read on the computer.

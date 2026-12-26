@@ -104,6 +104,7 @@ pub enum Action {
         host: String,
         code: Option<Zeroizing<String>>,
         reopen: Option<String>,
+        expected_store: Option<String>,
     },
     Forget {
         host: String,
@@ -386,7 +387,12 @@ impl Session {
         let ctrl = self.remote.as_mut().unwrap();
         match action {
             Action::Search(query) => ctrl.search(query).await.map(Update::Matches),
-            Action::Join { host, code, reopen } => {
+            Action::Join {
+                host,
+                code,
+                reopen,
+                expected_store,
+            } => {
                 let (peers, devices) = listed.unwrap();
                 if !peers
                     .iter()
@@ -398,7 +404,8 @@ impl Session {
                     .into_iter()
                     .find(|d| d.endpoint == host)
                     .ok_or(Problem::Offline)?;
-                ctrl.join(&self.client, device, code, reopen).await
+                ctrl.join(&self.client, device, code, reopen, expected_store)
+                    .await
             }
             Action::Leave(id) => {
                 if ctrl.link.as_ref().is_some_and(|l| l.id == id) {
@@ -556,6 +563,7 @@ impl Controller {
         device: RemoteDevice,
         code: Option<Zeroizing<String>>,
         reopen: Option<String>,
+        expected_store: Option<String>,
     ) -> Result<Update, Issue> {
         let (host, destination) = destination(&device, self.route)?;
         self.prepare(client).await?;
@@ -676,6 +684,14 @@ impl Controller {
         let notice = link.recover(&mut self.saved).await?;
         let state = match reopen {
             Some(task) => match link.open(&self.saved, task, notice).await {
+                Ok(view)
+                    if expected_store.is_some()
+                        && view.chat().and_then(|chat| chat.store_incarnation.as_ref())
+                            != expected_store.as_ref() =>
+                {
+                    link.overview(&self.saved, notice.or(Some(Notice::Changed)))
+                        .await?
+                }
                 // The desktop can archive or remove a task while the phone
                 // is suspended. A stale selection must not strand the user.
                 Err(Issue::Remote(Problem::Changed | Problem::Refused)) => {

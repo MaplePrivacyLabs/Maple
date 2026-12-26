@@ -479,7 +479,7 @@ fn matching_titles_and_task_ids_stay_separate_when_switching_computers() {
     assert!(model.edit(model.editor, Zeroizing::new("mine".into())));
     model.activity.update(board);
     assert!(matches!(model.accept(Intent::OpenActivity{id}),
-        Some(Request::Remote(Action::Join{host,code:None,reopen:Some(selected)}))
+        Some(Request::Remote(Action::Join{host,code:None,reopen:Some(selected),..}))
             if host==b && selected==task));
     model.install(chat(), false);
     assert!(model.text.is_empty());
@@ -840,6 +840,7 @@ fn editing_requires_the_matching_hold_and_full_text_and_preserves_an_unsent_draf
 }
 
 mod live;
+mod resume;
 mod transcript;
 
 mod organization;
