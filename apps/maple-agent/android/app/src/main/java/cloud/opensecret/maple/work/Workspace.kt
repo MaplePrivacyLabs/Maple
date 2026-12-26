@@ -39,7 +39,7 @@ internal fun Workspace(frame: Screen, state: WorkState) {
         if (state.resuming) { delay(450); progress = true }
     }
     var back by remember { mutableStateOf<Pair<String, String?>?>(null) }
-    fun navigateBack() {
+    val navigateBack: () -> Unit = {
         state.selected?.let { back = it.endpoint to state.chat?.id }
     }
     LaunchedEffect(back, state.ticket, state.busy) {
@@ -66,9 +66,9 @@ internal fun Workspace(frame: Screen, state: WorkState) {
                 val bell: @Composable () -> Unit = { ActivityButton(current) { activity = true } }
                 when (current.stage) {
                     Stage.COMPUTERS -> Computers(current, bell, { settings = true }, { forget = it })
-                    Stage.CONNECTING, Stage.DISCONNECTED -> Connecting(current, ::navigateBack) { forget = it }
-                    Stage.PROJECTS -> Projects(current, ::navigateBack, bell) { forget = it }
-                    Stage.CONVERSATION -> current.chat?.let { Conversation(page, current, it, ::navigateBack, bell) }
+                    Stage.CONNECTING, Stage.DISCONNECTED -> Connecting(current, navigateBack) { forget = it }
+                    Stage.PROJECTS -> Projects(current, navigateBack, bell) { forget = it }
+                    Stage.CONVERSATION -> current.chat?.let { Conversation(page, current, it, navigateBack, bell) }
                     else -> Unit
                 }
             }

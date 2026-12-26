@@ -41,7 +41,7 @@ class WorkspaceTest {
     }
 
     private fun closePanel() {
-        rule.onNodeWithTag("panel-done").performClick()
+        rule.onNodeWithTag("panel-done").assertIsEnabled().performClick()
         awaitState { it.panel == null }
     }
 
@@ -80,8 +80,8 @@ class WorkspaceTest {
         closePanel()
 
         tap("Add two numbers")
-        val task = awaitState { it.stage == Stage.CONVERSATION }
-        rule.runOnIdle { check(work.dispatch(task, Intent.Inspect)) }
+        awaitState { it.stage == Stage.CONVERSATION }
+        rule.onNodeWithTag("task-details").performClick()
         awaitState { it.panel is Panel.Details }
         see("Task integrations")
         rule.onNodeWithText("Skills and commands").performScrollTo().performClick()

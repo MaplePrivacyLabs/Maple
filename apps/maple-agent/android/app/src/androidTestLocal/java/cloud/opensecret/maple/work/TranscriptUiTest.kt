@@ -33,6 +33,20 @@ class TranscriptUiTest {
         }
     }
 
+    @Test fun doneUsesTheCurrentPanelEvenWhenTheBusyFrameWasSkipped() {
+        var active by mutableStateOf("Task details")
+        var closed: String? = null
+        display {
+            val panel = active
+            PanelPage(panel, busy = false, close = { closed = panel }) {}
+        }
+        rule.onNodeWithText("Task details").assertIsDisplayed()
+        rule.runOnIdle { active = "Commands" }
+        rule.onNodeWithText("Commands").assertIsDisplayed()
+        rule.onNodeWithTag("panel-done").assertIsEnabled().performClick()
+        rule.runOnIdle { check(closed == "Commands") }
+    }
+
     @Test fun aReaderCanFollowOrInspectDuringContinuedStreaming() {
         val live = chat.copy(run = "running")
         val view = state.copy(chat = live)

@@ -43,16 +43,16 @@ internal fun dateLabel(stamp: Long, locale: Locale, time: Boolean = false): Stri
 @Composable
 internal fun Settings(state: WorkState, close: () -> Unit) {
     var page by remember { mutableStateOf(PreferencePage.MENU) }
-    fun leave() { page.parent?.let { page = it } ?: close() }
+    val leave: () -> Unit = { page.parent?.let { page = it } ?: close() }
     val work = LocalWork.current
     val available = !state.busy && !state.resuming
     val user = state.account
     val service = user?.services
-    Dialog(onDismissRequest = ::leave, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+    Dialog(onDismissRequest = leave, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         BackHandler { leave() }
         Surface(Modifier.fillMaxSize(), color = ink.paper, contentColor = ink.text) {
             Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding(), horizontalAlignment = Alignment.CenterHorizontally) {
-                Header(s(page.title), up = ::leave) {
+                Header(s(page.title), up = leave) {
                     if (page.parent != null) TextButton(close) { Text(s("Done")) }
                 }
                 AnimatedContent(

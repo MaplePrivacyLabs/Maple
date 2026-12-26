@@ -192,15 +192,17 @@ private fun TranscriptLine(
         }
         if (!writing && !row.more && (row.kind == RowKind.ASSISTANT || user && !first)) {
             Row {
-                fun fullText() = rows.asSequence().filter { it.id == row.id && it.kind == row.kind }.joinToString("") { it.text }
-                CopyAction(s(if (user) "Copy message" else "Copy reply"), Modifier.testTag("copy-reply"), ::fullText)
+                val fullText = {
+                    rows.asSequence().filter { it.id == row.id && it.kind == row.kind }.joinToString("") { it.text }
+                }
+                CopyAction(s(if (user) "Copy message" else "Copy reply"), Modifier.testTag("copy-reply"), fullText)
                 if (!user && LocalCatalog.current?.speech == true && !row.shortened) {
                     val prefs = LocalPreferences.current
                     val playing = voice.row == row.id
                     ToolButton(if (playing) Icons.Outlined.Stop else Icons.AutoMirrored.Outlined.VolumeUp,
                         s(if (playing) "Stop reading" else "Read aloud"), Modifier.testTag("read-aloud"),
                         enabled = !voice.dictating && !state.resuming, tinted = playing) {
-                        if (playing) voice.stop() else voice.speak(row.id, prefs, ::fullText)
+                        if (playing) voice.stop() else voice.speak(row.id, prefs, fullText)
                     }
                 }
             }

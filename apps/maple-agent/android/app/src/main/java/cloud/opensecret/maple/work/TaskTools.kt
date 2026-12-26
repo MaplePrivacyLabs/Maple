@@ -101,18 +101,18 @@ internal fun FolderBrowser(state: WorkState, page: DirectoryPage) {
     var create by remember(page.path) { mutableStateOf(false) }
     if (create) {
         var name by remember { mutableStateOf("") }
-        fun submit() {
+        val submit: () -> Unit = {
             if (name.isNotBlank() && !state.busy) { create = false; send(FolderAction.Create(name)) }
         }
         AlertDialog(onDismissRequest = { create = false }, title = { Text(s("Create folder")) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Caption(page.path)
-                    WorkField(name, { name = it }, s("Folder name"), submit = ::submit)
+                    WorkField(name, { name = it }, s("Folder name"), submit = submit)
                 }
             },
             dismissButton = { TextButton({ create = false }) { Text(s("Cancel")) } },
-            confirmButton = { TextButton(::submit, enabled = name.isNotBlank() && !state.busy) { Text(s("Create")) } })
+            confirmButton = { TextButton(submit, enabled = name.isNotBlank() && !state.busy) { Text(s("Create")) } })
     }
     key(page.path) {
         LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(9.dp), contentPadding = PaddingValues(bottom = 32.dp)) {

@@ -196,7 +196,7 @@ internal fun Composer(
                 Layout(content = {
                     BasicTextField(
                         value = if (pending) TextFieldValue() else draft,
-                        onValueChange = ::edit, enabled = !pending && !state.resuming,
+                        onValueChange = { edit(it) }, enabled = !pending && !state.resuming,
                         modifier = Modifier.fillMaxWidth().testTag("composer").focusRequester(requester)
                             .onFocusChanged { focused = it.isFocused }
                             .heightIn(min = 48.dp).padding(horizontal = 15.dp, vertical = 12.dp),
@@ -216,7 +216,7 @@ internal fun Composer(
                         else if (!inline) Spacer(Modifier.weight(1f))
                         if (!stack) TaskMode(state, chat, compact = narrow || midTurn || inline)
                         if (!midTurn || !narrow) Dictate(voice, ready)
-                        DeliveryActions(state, chat, text, hasContent, canSend, pending, ::submit)
+                        DeliveryActions(state, chat, text, hasContent, canSend, pending) { submit(it) }
                     }
                 }) { children, bounds ->
                     val actions = children[1].measure(bounds.copy(minWidth = 0, minHeight = 0))

@@ -36,8 +36,9 @@ private val Panel.title: String get() = when (this) {
 @Composable
 internal fun WorkPanel(state: WorkState, panel: Panel, hasMessages: Boolean, preview: ULong) {
     val work = LocalWork.current
-    fun dismiss() { if (!state.busy) work.dispatch(state, Intent.DismissPanel) }
-    PanelPage(s(panel.title), state.busy, ::dismiss) {
+    // A reference to a local function can compare equal across panels
+    // even when its captured ticket changed. Bind the displayed frame.
+    PanelPage(s(panel.title), state.busy, close = { work.dispatch(state, Intent.DismissPanel) }) {
         Status(state)
         when (panel) {
             is Panel.Models -> ModelList(state, panel, hasMessages)
@@ -75,15 +76,15 @@ internal fun WorkPanel(state: WorkState, panel: Panel, hasMessages: Boolean, pre
 internal fun PanelPage(
     title: String, busy: Boolean, close: () -> Unit, editing: Boolean = false, content: @Composable ColumnScope.() -> Unit,
 ) {
-    fun dismiss() { if (!busy && !editing) close() }
-    Dialog(onDismissRequest = ::dismiss, properties = DialogProperties(
+    val dismiss: () -> Unit = { if (!busy && !editing) close() }
+    Dialog(onDismissRequest = dismiss, properties = DialogProperties(
         dismissOnClickOutside = false, usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
-        BackHandler { dismiss() }
+        BackHandler(onBack = dismiss)
         Surface(Modifier.fillMaxSize(), color = ink.paper, contentColor = ink.text) {
             Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding(), horizontalAlignment = Alignment.CenterHorizontally) {
                 Header(title) {
                     if (busy) SmallSpinner()
-                    if (!editing) TextButton(::dismiss, enabled = !busy, modifier = Modifier.testTag("panel-done")) { Text(s("Done")) }
+                    if (!editing) TextButton(dismiss, enabled = !busy, modifier = Modifier.testTag("panel-done")) { Text(s("Done")) }
                 }
                 Column(Modifier.widthIn(max = 720.dp).fillMaxSize().padding(horizontal = 18.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
