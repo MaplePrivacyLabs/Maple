@@ -60,7 +60,7 @@ def check_identity(info, metadata, build, source, *, exported):
         require(info.get("TFInternalTestingOnly") is True, "Missing internal-only TestFlight restriction")
     require(DEV["bundle_id"] == BUNDLE and DEV["pcr_environment"] == "development", "Wrong Dev profile")
     runtime = {k: DEV[k] for k in (
-        "bundle_id", "api_url", "billing_api_url", "web_url", "client_id", "pcr_environment",
+        "bundle_id", "api_url", "billing_api_url", "web_url", "client_id", "pcr_environment", "auth_origin",
     )}
     runtime.update(lane="dev", source_sha=source, relay="https://relay-dev.maple.ai/")
     require(metadata == runtime, "Unexpected Rust profile or source revision")

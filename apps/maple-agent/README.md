@@ -509,8 +509,8 @@ cleared. No other environment values or credentials are copied into the bundle.
 
 ### Control a Mac from Maple Work Dev on iPhone
 
-Use **Maple Work Dev** on both devices. Sign in with the same Dev account
-using email and password, then [pair the computer](docs/iphone-controller.md#pair-and-switch-computers).
+Use **Maple Work Dev** on both devices. [Sign in or register](docs/iphone-controller.md#sign-in-or-register)
+with the same Dev account, then [pair the computer](docs/iphone-controller.md#pair-and-switch-computers).
 The phone uses the packaged Dev channel. It can connect to the installed
 Dev desktop app over the Dev relay. The computer runs the agent. See
 [Maple Work Dev on TestFlight](docs/ios-dev-testflight.md) for device
@@ -551,7 +551,7 @@ For Swift-only edits you can open `ios/MapleWork.xcodeproj` after the first
 build. The generated Swift, C header and module map stay under `target/ios`.
 
 Use test accounts with email and password. The UI tests check invalid input,
-language changes and cold launch. Choose **System** for language before running
+registration confirmation, language changes and cold launch. Choose **System** for language before running
 them. Keep real credentials out of XCTest, screenshots, build
 settings and launch arguments. Stop a dedicated simulator with
 `xcrun simctl shutdown "$udid"`.

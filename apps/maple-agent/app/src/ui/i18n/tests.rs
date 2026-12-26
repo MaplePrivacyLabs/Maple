@@ -781,6 +781,11 @@ fn every_source_message_is_used_by_production_code() {
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
         &mut strings,
     );
+    // Browser returns share the Work catalog across desktop and both phones.
+    visit_production_source(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/maple-work-auth/src"),
+        &mut strings,
+    );
     let unused: Vec<_> = catalog_keys(ENGLISH_CATALOG)
         .into_iter()
         .filter(|key| !strings.0.contains(key))

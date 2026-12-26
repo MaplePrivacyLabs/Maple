@@ -9,14 +9,14 @@ iPhone target or automatic upload.
 
 ## Try the build
 
-1. Install the internal build from TestFlight. Sign in by email with the same
+1. Install the internal build from TestFlight. [Sign in](iphone-controller.md#sign-in-or-register) with the same
    eligible Dev account as the installed **Maple Work Dev** desktop app.
 2. Enable **Settings → Remote computers** on the computer. On iPhone use
    **Find computers**, check the endpoint suffix and [pair](iphone-controller.md#pair-and-switch-computers).
    A packaged phone lists only accepting Dev computers on the Dev relay.
    Local source builds and production belong to separate channels.
-3. Open a project or task. Quit and reopen the phone app. Open the same
-   computer again and confirm the saved pairing works. The computer must
+3. Open a project or task. Leave Work and return. Confirm the task stays
+   visible. Quit and reopen the app to check the saved pairing. The computer must
    stay online. **Sign out** ends the phone session. To remove the pairing,
    forget the computer on the phone and revoke the phone on the computer.
 

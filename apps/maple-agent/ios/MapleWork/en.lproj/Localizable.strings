@@ -47,6 +47,7 @@
 "Background" = "Background";
 "Billed through" = "Billed through";
 "Browse folders" = "Browse folders";
+"Browser sign-in didn’t finish. Try again." = "Browser sign-in didn’t finish. Try again.";
 "Build" = "Build";
 "By app" = "By app";
 "By model" = "By model";
@@ -102,6 +103,7 @@
 "Computer updates" = "Computer updates";
 "Computer use" = "Computer use";
 "Computers" = "Computers";
+"Confirm password" = "Confirm password";
 "Confirm" = "Confirm";
 "Confirm new password" = "Confirm new password";
 "Confirm pairing again on this computer." = "Confirm pairing again on this computer.";
@@ -120,6 +122,7 @@
 "Couldn’t add the selection" = "Couldn’t add the selection";
 "Couldn’t confirm compaction. The task may be too short or still working." = "Couldn’t confirm compaction. The task may be too short or still working.";
 "Couldn’t connect" = "Couldn’t connect";
+"Couldn’t create this account. Check your email address or try signing in." = "Couldn’t create this account. Check your email address or try signing in.";
 "Couldn’t finish this answer." = "Couldn’t finish this answer.";
 "Couldn’t load usage for this period." = "Couldn’t load usage for this period.";
 "Couldn’t load your account." = "Couldn’t load your account.";
@@ -138,6 +141,9 @@
 "Couldn’t start recording." = "Couldn’t start recording.";
 "Couldn’t verify the computer list." = "Couldn’t verify the computer list.";
 "Couldn’t verify this account. Sign in again." = "Couldn’t verify this account. Sign in again.";
+"Create account" = "Create account";
+"Create an account" = "Create an account";
+"Create your Maple account" = "Create your Maple account";
 "Create" = "Create";
 "Create a new code on the computer and try again." = "Create a new code on the computer and try again.";
 "Create a pairing code on the computer and enter it before it expires." = "Create a pairing code on the computer and enter it before it expires.";
@@ -209,6 +215,7 @@
 "High" = "High";
 "Hindi-accented — Female" = "Hindi-accented — Female";
 "Hindi-accented — Male" = "Hindi-accented — Male";
+"I already have an account" = "I already have an account";
 "I checked this computer" = "I checked this computer";
 "Image preview" = "Image preview";
 "Image unavailable" = "Image unavailable";
@@ -333,6 +340,7 @@
 "Open your Stripe billing portal in the browser?" = "Open your Stripe billing portal in the browser?";
 "Opening billing…" = "Opening billing…";
 "Opening Maple Work" = "Opening Maple Work";
+"Or continue with" = "Or continue with";
 "Output tokens" = "Output tokens";
 "Pair" = "Pair";
 "Pair this iPhone" = "Pair this iPhone";
@@ -522,6 +530,7 @@
 "The host omitted a tool image." = "The host omitted a tool image.";
 "The new name will appear on every connected device." = "The new name will appear on every connected device.";
 "The new passwords don’t match." = "The new passwords don’t match.";
+"The passwords don’t match." = "The passwords don’t match.";
 "The queue is paused while you edit. Leaving the app cancels the edit." = "The queue is paused while you edit. Leaving the app cancels the edit.";
 "The selected device will need to sign in again." = "The selected device will need to sign in again.";
 "The task changed. Review it again." = "The task changed. Review it again.";
@@ -602,6 +611,8 @@
 "Upload failed. Remove and retry." = "Upload failed. Remove and retry.";
 "Uploading…" = "Uploading…";
 "Usage and billing" = "Usage and billing";
+"Use 8 to 64 characters." = "Use 8 to 64 characters.";
+"Use a password with 8 to 64 characters." = "Use a password with 8 to 64 characters.";
 "Use at least 8 characters." = "Use at least 8 characters.";
 "Use full access" = "Use full access";
 "Use full access?" = "Use full access?";
@@ -611,12 +622,13 @@
 "Verification code" = "Verification code";
 "Verified" = "Verified";
 "Verify email" = "Verify email";
-"Verify your email, then sign in again." = "Verify your email, then sign in again.";
+"Verify your email to connect a computer." = "Verify your email to connect a computer.";
 "View commands" = "View commands";
 "View full output" = "View full output";
 "View text" = "View text";
 "Voice" = "Voice";
 "Voice isn’t available on this plan." = "Voice isn’t available on this plan.";
+"Waiting for browser…" = "Waiting for browser…";
 "Waiting" = "Waiting";
 "Waiting for you" = "Waiting for you";
 "We couldn’t confirm this request. Check again or inspect the computer directly before trying another update." = "We couldn’t confirm this request. Check again or inspect the computer directly before trying another update.";

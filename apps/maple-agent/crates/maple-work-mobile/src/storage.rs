@@ -193,6 +193,13 @@ pub(super) fn simulated_store() -> Storage {
 }
 
 #[cfg(test)]
+pub(super) fn test_slot(profile: Profile) -> Storage {
+    let mut slot = tests::slot().0;
+    slot.profile = profile;
+    slot
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

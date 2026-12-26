@@ -1,6 +1,8 @@
 //! The one-attempt browser return endpoint. It accepts a session-bound grant,
 //! never provider codes, browser credentials, arbitrary URLs, or a general API.
 
+pub mod sign_in_page;
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
@@ -9,13 +11,13 @@ use rand::RngCore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
-pub(crate) const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+pub const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_REQUEST_BYTES: usize = 8192;
 const CALLBACK_PATH: &str = "/auth/callback";
 const RETURN_ERROR: &str = "Browser sign-in could not finish. Start again in Maple Work.";
 
-pub(crate) struct HandoffListener {
+pub struct HandoffListener {
     listener: TcpListener,
     port: u16,
     state: String,
@@ -24,11 +26,11 @@ pub(crate) struct HandoffListener {
 
 impl HandoffListener {
     #[cfg(test)]
-    pub(crate) fn bind() -> Result<Self, String> {
+    fn bind() -> Result<Self, String> {
         Self::bind_localized("en")
     }
 
-    pub(crate) fn bind_localized(locale: &str) -> Result<Self, String> {
+    pub fn bind_localized(locale: &str) -> Result<Self, String> {
         let socket = TcpSocket::new_v4().map_err(|_| RETURN_ERROR.to_string())?;
         // Do not enable address/port reuse. Windows additionally needs an
         // exclusive bind so another local process cannot take this endpoint.
@@ -55,14 +57,14 @@ impl HandoffListener {
         })
     }
 
-    pub(crate) fn start_url(
+    pub fn start_url(
         &self,
         origin: &str,
         provider: &str,
         session_id: &str,
         request_id: &str,
     ) -> String {
-        let mut url = reqwest::Url::parse(origin).expect("validated compiled Auth origin");
+        let mut url = url::Url::parse(origin).expect("validated compiled Auth origin");
         url.set_path("/agent/start");
         url.query_pairs_mut()
             .append_pair("transport", "v2")
@@ -74,7 +76,7 @@ impl HandoffListener {
         url.into()
     }
 
-    pub(crate) async fn receive(
+    pub async fn receive(
         &self,
         prepared: &PreparedNativeOAuthHandoff,
     ) -> Result<(NativeOAuthHandoffGrant, CompletionResponse), String> {
@@ -158,7 +160,7 @@ fn parse_request(bytes: &[u8], port: u16, state: &str) -> Option<NativeOAuthHand
     if path != CALLBACK_PATH || target.contains('#') {
         return None;
     }
-    let url = reqwest::Url::parse(&format!("http://{host}{target}")).ok()?;
+    let url = url::Url::parse(&format!("http://{host}{target}")).ok()?;
     let mut received_state = None;
     let mut grant = None;
     for (key, value) in url.query_pairs() {
@@ -208,51 +210,41 @@ fn exclusive_bind(socket: &TcpSocket) -> std::io::Result<()> {
 #[derive(Clone, Copy)]
 enum CompletionLocale {
     English,
-    #[cfg(feature = "desktop")]
     Spanish,
-    #[cfg(feature = "desktop")]
     German,
-    #[cfg(feature = "desktop")]
     Korean,
 }
 
 impl CompletionLocale {
     fn from_requested(locale: &str) -> Self {
-        #[cfg(feature = "desktop")]
         if locale == "es" {
             return Self::Spanish;
         }
-        #[cfg(feature = "desktop")]
         if locale == "de" {
             return Self::German;
         }
-        #[cfg(feature = "desktop")]
         if locale == "ko" {
             return Self::Korean;
         }
-        let _ = locale;
         Self::English
     }
 
     fn tag(self) -> &'static str {
         match self {
             Self::English => "en",
-            #[cfg(feature = "desktop")]
             Self::Spanish => "es",
-            #[cfg(feature = "desktop")]
             Self::German => "de",
-            #[cfg(feature = "desktop")]
             Self::Korean => "ko",
         }
     }
 }
 
-pub(crate) struct CompletionResponse(TcpStream, CompletionLocale);
+pub struct CompletionResponse(TcpStream, CompletionLocale);
 
 impl CompletionResponse {
     /// Native publication decides the message. Delivery failure cannot undo a
     /// committed session, and never causes another redemption or redirect.
-    pub(crate) fn finish(self, outcome: Result<bool, ()>) {
+    pub fn finish(self, outcome: Result<bool, ()>) {
         tokio::spawn(async move {
             let response = completion_response(outcome, self.1);
             let mut stream = self.0;
@@ -261,25 +253,11 @@ impl CompletionResponse {
     }
 }
 
+include!(concat!(env!("OUT_DIR"), "/browser-text.rs"));
+
 fn completion_response(outcome: Result<bool, ()>, locale: CompletionLocale) -> String {
     // Only fixed outcome text enters the document, never request or account data.
-    #[cfg(not(feature = "desktop"))]
-    let (title, message) = match outcome {
-        Ok(true) => ("Signed in", "You can close this tab."),
-        Ok(false) => (
-            "Signed in to Maple Work",
-            "Your session could not be saved. You will need to sign in again when you restart the app. You can close this tab.",
-        ),
-        Err(()) => (
-            "Sign-in could not finish",
-            "Return to Maple Work and start again. You can close this tab.",
-        ),
-    };
-    #[cfg(not(feature = "desktop"))]
-    let (title, message) = (title.to_owned(), message.to_owned());
-    #[cfg(feature = "desktop")]
     let (title, message) = {
-        use crate::ui::i18n::oauth_completion_text;
         let (title, message) = match outcome {
             Ok(true) => ("flows-oauth-signed-in", "flows-oauth-close"),
             Ok(false) => ("flows-oauth-signed-in-maple", "flows-oauth-not-saved"),
@@ -291,13 +269,13 @@ fn completion_response(outcome: Result<bool, ()>, locale: CompletionLocale) -> S
         )
     };
     // Catalog text is trusted release content, escaped for its HTML text context.
-    let title = escape_html(&title);
-    let message = escape_html(&message);
-    let body = include_str!("../../crates/maple-agent/src/sign_in_page.html")
+    let title = escape_html(title);
+    let message = escape_html(message);
+    let body = include_str!("sign_in_page.html")
         .replace("{{locale}}", locale.tag())
         .replace("{{title}}", &title)
         .replace("{{message}}", &message);
-    maple_agent::sign_in_page::page_response("200 OK", &body)
+    sign_in_page::page_response("200 OK", &body)
 }
 
 fn escape_html(text: &str) -> String {
@@ -321,7 +299,6 @@ mod tests {
         )
     }
 
-    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn completion_uses_listener_locale_not_browser_headers_or_other_attempts() {
         let spanish = HandoffListener::bind_localized("es").unwrap();
@@ -352,7 +329,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "desktop")]
     #[test]
     fn german_completion_formats_every_outcome() {
         let locale = CompletionLocale::from_requested("de");
@@ -371,7 +347,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "desktop")]
     #[test]
     fn korean_completion_formats_every_outcome() {
         let locale = CompletionLocale::from_requested("ko");
@@ -432,8 +407,7 @@ mod tests {
         let request = "b".repeat(32);
         for origin in ["https://auth-dev.maple.ai", "https://auth.maple.ai"] {
             let url =
-                reqwest::Url::parse(&listener.start_url(origin, "google", &session, &request))
-                    .unwrap();
+                url::Url::parse(&listener.start_url(origin, "google", &session, &request)).unwrap();
             assert_eq!(url.origin().ascii_serialization(), origin);
             assert_eq!(url.path(), "/agent/start");
             let query: std::collections::BTreeMap<_, _> = url.query_pairs().collect();

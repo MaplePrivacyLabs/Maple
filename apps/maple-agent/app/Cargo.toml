@@ -70,7 +70,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # tables measure unbreakable runs by the same rule.
 icu_segmenter = { version = "2.3.0", default-features = false, features = ["compiled_data"], optional = true }
 base64 = { version = "0.22", optional = true }
-httparse = "1"
+maple-work-auth = { path = "../crates/maple-work-auth" }
 rand = "0.8.6"
 tokio = { workspace = true }
 serde = { workspace = true }

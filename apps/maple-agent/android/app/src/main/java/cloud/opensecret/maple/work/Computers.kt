@@ -49,7 +49,12 @@ internal fun Computers(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (!paired) item { Guide() } else item { ScreenTitle(s("Computers")) }
-            item { Status(state) }
+            val account = state.account
+            val service = account?.services
+            if (service != null && !account.verified && account.email != null) {
+                item { VerifyEmail(service, state.busy) { work.dispatch(state, Intent.Discover) } }
+            }
+            if (state.issue != Issue.VerifyEmail || service == null) item { Status(state) }
             if (paired && (state.connected.isNotEmpty() || state.matches != null)) {
                 item {
                     SearchField(query, s("Search connected computers"), !state.busy, { query = it }) {

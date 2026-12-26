@@ -49,14 +49,47 @@ class LocalControllerTest {
         }
     }
 
-    private fun awaitStage(vararg stages: Stage): WorkState {
+    private fun awaitStage(vararg stages: Stage, after: ULong? = null): WorkState {
         rule.waitUntil(60_000) {
             val current = work.frames.value.state
-            current != null && !current.busy && (current.stage in stages || current.issue != null)
+            current != null && current.ticket != after && !current.busy &&
+                (current.stage in stages || current.issue != null)
         }
         val state = requireNotNull(work.frames.value.state)
         check(state.stage in stages) { "Unexpected stage ${state.stage}, issue ${state.issue?.message()}" }
         return state
+    }
+
+    @Test fun localRegistrationValidationAndLogin() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("workLocal") == "register")
+        check(app.packageName == "cloud.opensecret.maple.agent.native_local")
+        awaitStage(Stage.SIGNED_OUT)
+        rule.onNodeWithTag("switch-auth").performClick()
+        rule.onNodeWithTag("oauth-google").assertDoesNotExist()
+        rule.onNodeWithTag("oauth-apple").assertDoesNotExist()
+        rule.onNodeWithTag("oauth-github").assertDoesNotExist()
+        // Throwaway identity for this Local server only.
+        val email = "mobile-${UUID.randomUUID()}@example.invalid"
+        val password = UUID.randomUUID().toString()
+        rule.onNodeWithTag("email").performTextInput(email)
+        rule.onNodeWithTag("password").performTextInput(password)
+        rule.onNodeWithTag("confirmation").performTextInput("different")
+        rule.onNodeWithTag("register").performScrollTo().performClick()
+        rule.waitUntil(5_000) { work.frames.value.state?.issue == Issue.PasswordMismatch }
+        rule.onNodeWithTag("password").performTextInput(password)
+        rule.onNodeWithTag("confirmation").performTextInput(password)
+        rule.onNodeWithTag("register").performScrollTo().performClick()
+        val first = awaitStage(Stage.COMPUTERS)
+        check(first.account?.email == email && first.account?.services != null)
+        rule.runOnIdle { check(work.dispatch(first, Intent.SignOut)) }
+        awaitStage(Stage.SIGNED_OUT, after = first.ticket)
+        rule.onNodeWithTag("email").performTextInput(email)
+        rule.onNodeWithTag("password").performTextInput(password)
+        rule.onNodeWithTag("sign-in").performScrollTo().performClick()
+        val restored = awaitStage(Stage.COMPUTERS)
+        check(restored.account?.email == email && restored.account?.services != null)
+        rule.runOnIdle { check(work.dispatch(restored, Intent.SignOut)) }
+        awaitStage(Stage.SIGNED_OUT, after = restored.ticket)
     }
 
     @Test fun signInPairAndReadTheDesktopTask() {

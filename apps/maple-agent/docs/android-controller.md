@@ -51,6 +51,20 @@ ADB's TCP reverse alone only covers the account services. Keep this fixture
 isolated to the test host. The Dev build uses the normal authenticated Iroh
 connection and needs no port forwarding.
 
+## Sign in or register
+
+Use the same Maple account as the computer. **Create an account** accepts
+an email and password. Enter the verification code on the Computers screen.
+The account needs an eligible plan before a computer can connect.
+
+Dev also offers Apple, Google and GitHub in the system browser. The Dev
+site may prompt for Cloudflare Access. Confirm the intended account in
+Maple Auth, then return to Work. Tap **Cancel** to stop waiting if you
+closed the browser early. Each attempt expires after 15 minutes and uses
+the same [single-use desktop grant](../../maple-auth/README.md#agent-return-contract).
+Only the pending sign-in can continue while the browser is open.
+Local offers email only.
+
 ## Lifetime and data
 
 * The application owns one Rust actor. Activity restarts resubscribe. A stop
@@ -74,6 +88,9 @@ adb -s "$ANDROID_SERIAL" install -r android/app/build/outputs/apk/androidTest/lo
 adb -s "$ANDROID_SERIAL" shell am instrument -w \
     cloud.opensecret.maple.agent.native_local.test/androidx.test.runner.AndroidJUnitRunner
 ```
+
+Use `-e workLocal register` before the runner name on an empty Local install
+to create a throwaway MDE account, sign out, sign in and sign out again.
 
 The opt-in `LocalControllerTest` live path requires `workLocal=live`, a private
 MDE account, and an isolated test computer with a completed “Add two numbers”

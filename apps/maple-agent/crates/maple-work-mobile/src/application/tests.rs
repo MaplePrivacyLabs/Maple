@@ -80,6 +80,80 @@ async fn swift_receives_bounded_edits_and_one_full_frame_after_a_gap() {
 }
 
 #[tokio::test]
+async fn leaving_for_the_browser_keeps_only_the_single_signed_out_attempt_alive() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for completed in [false, true] {
+            let (client, driver, mut jobs) = WorkCore::channels(true);
+            let actor = tokio::spawn(driver.run());
+            let (request, reply) = jobs.recv().await.unwrap();
+            assert!(matches!(request, Request::Restore));
+            assert!(reply.send(Reply::SignedOut(None)).is_ok());
+            let mut sequence = 0;
+            let ticket = loop {
+                let frame = client.next_frame(sequence).await.unwrap();
+                sequence = frame.sequence;
+                if let Some(page) = frame.state
+                    && !page.busy
+                {
+                    assert_eq!(page.stage, Stage::SignedOut);
+                    break page.ticket;
+                }
+            };
+            let form = crate::browser_sign_in(crate::SignInProvider::Github, "en".into());
+            assert!(client.dispatch(
+                ticket,
+                Intent::Browser {
+                    login: form.clone()
+                }
+            ));
+            let (request, reply) = jobs.recv().await.unwrap();
+            assert!(matches!(request, Request::Browser(_)));
+            client.foreground(false);
+            tokio::task::yield_now().await;
+            assert!(!reply.is_closed());
+            assert!(!client.dispatch(ticket, Intent::Discover));
+            if completed {
+                assert!(reply.send(Reply::SignedIn(user(1))).is_ok());
+                // Never discover in the background, even with a valid grant.
+                let (request, reply) = jobs.recv().await.unwrap();
+                assert!(matches!(request, Request::Suspend));
+                assert!(reply.send(Reply::SignedOut(None)).is_ok());
+                client.foreground(true);
+                let (request, reply) = jobs.recv().await.unwrap();
+                assert!(matches!(request, Request::Restore));
+                assert!(reply.send(Reply::SignedIn(user(1))).is_ok());
+                let (request, reply) = jobs.recv().await.unwrap();
+                assert!(matches!(request, Request::Discover));
+                assert!(reply.send(Reply::Computers(Err(Issue::Plan))).is_ok());
+            } else {
+                assert!(reply.send(Reply::SignedOut(Some(Issue::Browser))).is_ok());
+                tokio::task::yield_now().await;
+                client.foreground(true);
+                loop {
+                    let frame = client.next_frame(sequence).await.unwrap();
+                    sequence = frame.sequence;
+                    if let Some(page) = frame.state
+                        && !page.busy
+                    {
+                        assert_eq!(page.stage, Stage::SignedOut);
+                        assert!(matches!(page.issue, Some(Issue::Browser)));
+                        break;
+                    }
+                }
+            }
+            client.shutdown();
+            while let Some((request, reply)) = jobs.recv().await {
+                assert!(matches!(request, Request::Suspend));
+                let _ = reply.send(Reply::SignedOut(None));
+            }
+            actor.await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn a_sign_out_accepted_just_before_background_or_close_reaches_the_worker_once() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (client, driver, mut jobs) = WorkCore::channels(false);

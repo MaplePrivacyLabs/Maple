@@ -5780,6 +5780,7 @@ dependencies = [
  "maple-agent-kdf",
  "maple-code-mode",
  "maple-sdk",
+ "maple-work-auth",
  "maple-work-voice",
  "pi-agent-core",
  "pi-ai",
@@ -5830,7 +5831,6 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "hostname",
- "httparse",
  "hyper",
  "hyper-util",
  "iana-time-zone",
@@ -5844,6 +5844,7 @@ dependencies = [
  "maple-billing",
  "maple-proxy",
  "maple-sdk",
+ "maple-work-auth",
  "maple-work-remote",
  "maple-work-voice",
  "objc",
@@ -6001,6 +6002,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "maple-work-auth"
+version = "0.0.35"
+dependencies = [
+ "base64 0.22.1",
+ "fluent-syntax",
+ "httparse",
+ "maple-sdk",
+ "rand 0.8.7",
+ "sha2 0.10.9",
+ "tokio",
+ "url",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "maple-work-mobile"
 version = "0.0.35"
 dependencies = [
@@ -6011,6 +6027,7 @@ dependencies = [
  "libc",
  "maple-billing",
  "maple-sdk",
+ "maple-work-auth",
  "maple-work-remote",
  "maple-work-voice",
  "objc2-core-foundation",

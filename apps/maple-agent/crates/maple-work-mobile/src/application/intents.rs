@@ -35,6 +35,20 @@ impl Model {
             Intent::SignIn { email, password } if self.stage == Stage::SignedOut => {
                 return Ok(Some(Request::SignIn(Credentials::new(email, password)?)));
             }
+            Intent::Register {
+                email,
+                password,
+                confirmation,
+            } if self.stage == Stage::SignedOut => {
+                return Ok(Some(Request::SignIn(Credentials::register(
+                    email,
+                    password,
+                    confirmation,
+                )?)));
+            }
+            Intent::Browser { login } if self.stage == Stage::SignedOut && self.dev_relay => {
+                return Ok(Some(Request::Browser(login.take()?)));
+            }
             Intent::Restore if self.stage == Stage::Blocked => {
                 self.stage = Stage::Restoring;
                 return Ok(Some(Request::Restore));

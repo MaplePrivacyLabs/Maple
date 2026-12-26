@@ -328,6 +328,7 @@ impl Driver {
     /// rendering the current task while its baseline is valid.
     async fn request(&mut self, request: Request, stream: &mut stream::Stream) -> Option<Reply> {
         let signing_out = matches!(request, Request::SignOut);
+        let browser = matches!(request, Request::Browser(_));
         // The busy publication just flushed all pending paints. Carry
         // a hard gap across that boundary: leave subsequent deltas in
         // the bounded feed until the recovery snapshot has arrived.
@@ -346,8 +347,31 @@ impl Driver {
             tokio::select! {
                 biased;
                 // Drop the waiter before scheduling Suspend on this same worker.
-                _ = self.lifecycle.changed(), if !signing_out => return None,
-                reply = &mut response => return Some(reply.unwrap_or(Reply::Blocked(Issue::Unavailable))),
+                lifecycle = self.lifecycle.changed(), if !signing_out => {
+                    // Launching a system browser can stop the activity. Only
+                    // an explicit, bounded login from SignedOut may survive it.
+                    if !browser || lifecycle.is_err() || *self.lifecycle.borrow() == Lifecycle::Closed {
+                        return None;
+                    }
+                }
+                reply = &mut response => {
+                    let reply = reply.unwrap_or(Reply::Blocked(Issue::Unavailable));
+                    if browser && *self.lifecycle.borrow() == Lifecycle::Background {
+                        // A completed login in the background must release
+                        // its SDK client and verify again before discovery.
+                        if matches!(reply, Reply::SignedIn(_)) {
+                            return None;
+                        }
+                        // Preserve the reason for a failed browser return.
+                        while *self.lifecycle.borrow_and_update() == Lifecycle::Background {
+                            self.lifecycle.changed().await.ok()?;
+                        }
+                        if *self.lifecycle.borrow() == Lifecycle::Closed {
+                            return None;
+                        }
+                    }
+                    return Some(reply);
+                },
                 _ = wait_until(stream.due()) => stream.publish(&self.model, &self.out, true),
                 change = next_change(&mut self.model.feed), if receive => match change {
                     Some(change) => stream.observe(&mut self.model, change),

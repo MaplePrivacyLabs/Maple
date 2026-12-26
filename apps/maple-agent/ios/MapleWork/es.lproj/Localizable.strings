@@ -47,6 +47,7 @@
 "Background" = "En segundo plano";
 "Billed through" = "Facturación a través de";
 "Browse folders" = "Explorar carpetas";
+"Browser sign-in didn’t finish. Try again." = "No se completó el inicio de sesión en el navegador. Inténtalo de nuevo.";
 "Build" = "Compilación";
 "By app" = "Por app";
 "By model" = "Por modelo";
@@ -102,6 +103,7 @@
 "Computer updates" = "Actualizaciones de la computadora";
 "Computer use" = "Uso de la computadora";
 "Computers" = "Computadoras";
+"Confirm password" = "Confirmar contraseña";
 "Confirm" = "Confirmar";
 "Confirm new password" = "Confirma la contraseña nueva";
 "Confirm pairing again on this computer." = "Vuelve a confirmar el enlace en la computadora.";
@@ -120,6 +122,7 @@
 "Couldn’t add the selection" = "No se pudo agregar la selección";
 "Couldn’t confirm compaction. The task may be too short or still working." = "No se pudo confirmar la compactación. Es posible que la tarea sea muy corta o siga en curso.";
 "Couldn’t connect" = "No se pudo conectar";
+"Couldn’t create this account. Check your email address or try signing in." = "No se pudo crear la cuenta. Comprueba el correo o intenta iniciar sesión.";
 "Couldn’t finish this answer." = "No se pudo completar la respuesta.";
 "Couldn’t load usage for this period." = "No se pudo cargar el uso de este periodo.";
 "Couldn’t load your account." = "No se pudo cargar tu cuenta.";
@@ -138,6 +141,9 @@
 "Couldn’t start recording." = "No se pudo iniciar la grabación.";
 "Couldn’t verify the computer list." = "No se pudo verificar la lista de computadoras.";
 "Couldn’t verify this account. Sign in again." = "No se pudo verificar la cuenta. Vuelve a iniciar sesión.";
+"Create account" = "Crear cuenta";
+"Create an account" = "Crear una cuenta";
+"Create your Maple account" = "Crea tu cuenta de Maple";
 "Create" = "Crear";
 "Create a new code on the computer and try again." = "Genera otro código en la computadora e inténtalo de nuevo.";
 "Create a pairing code on the computer and enter it before it expires." = "Genera un código de emparejamiento en la computadora e ingrésalo antes de que venza.";
@@ -209,6 +215,7 @@
 "High" = "Alto";
 "Hindi-accented — Female" = "Con acento hindi — Femenina";
 "Hindi-accented — Male" = "Con acento hindi — Masculina";
+"I already have an account" = "Ya tengo una cuenta";
 "I checked this computer" = "Ya revisé la computadora";
 "Image preview" = "Vista previa de la imagen";
 "Image unavailable" = "Imagen no disponible";
@@ -333,6 +340,7 @@
 "Open your Stripe billing portal in the browser?" = "¿Abrir el portal de facturación de Stripe en el navegador?";
 "Opening billing…" = "Abriendo facturación…";
 "Opening Maple Work" = "Abriendo Maple Work";
+"Or continue with" = "O continúa con";
 "Output tokens" = "Tokens de salida";
 "Pair" = "Emparejar";
 "Pair this iPhone" = "Emparejar este iPhone";
@@ -522,6 +530,7 @@
 "The host omitted a tool image." = "La computadora omitió una imagen de la herramienta.";
 "The new name will appear on every connected device." = "El nombre nuevo aparecerá en todos los dispositivos conectados.";
 "The new passwords don’t match." = "Las contraseñas nuevas no coinciden.";
+"The passwords don’t match." = "Las contraseñas no coinciden.";
 "The queue is paused while you edit. Leaving the app cancels the edit." = "La cola se pausa mientras editas. Si sales de la app se cancela la edición.";
 "The selected device will need to sign in again." = "Será necesario volver a iniciar sesión en el dispositivo seleccionado.";
 "The task changed. Review it again." = "La tarea cambió. Vuelve a revisarla.";
@@ -602,6 +611,8 @@
 "Upload failed. Remove and retry." = "No se pudo subir. Quita el archivo y vuelve a intentarlo.";
 "Uploading…" = "Subiendo…";
 "Usage and billing" = "Uso y facturación";
+"Use 8 to 64 characters." = "Usa entre 8 y 64 caracteres.";
+"Use a password with 8 to 64 characters." = "Usa una contraseña de entre 8 y 64 caracteres.";
 "Use at least 8 characters." = "Usa al menos 8 caracteres.";
 "Use full access" = "Usar acceso total";
 "Use full access?" = "¿Usar acceso total?";
@@ -611,12 +622,13 @@
 "Verification code" = "Código de verificación";
 "Verified" = "Verificado";
 "Verify email" = "Verificar correo";
-"Verify your email, then sign in again." = "Verifica tu correo electrónico y vuelve a iniciar sesión.";
+"Verify your email to connect a computer." = "Verifica tu correo para conectar un ordenador.";
 "View commands" = "Ver comandos";
 "View full output" = "Ver salida completa";
 "View text" = "Ver texto";
 "Voice" = "Voz";
 "Voice isn’t available on this plan." = "Las funciones de voz no están disponibles con este plan.";
+"Waiting for browser…" = "Esperando al navegador…";
 "Waiting" = "En espera";
 "Waiting for you" = "Esperando tu respuesta";
 "We couldn’t confirm this request. Check again or inspect the computer directly before trying another update." = "No pudimos confirmar la solicitud. Antes de volver a actualizar, revisa el estado o compruébalo directamente en la computadora.";

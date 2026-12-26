@@ -47,6 +47,7 @@
 "Background" = "백그라운드";
 "Billed through" = "결제 제공업체";
 "Browse folders" = "폴더 탐색";
+"Browser sign-in didn’t finish. Try again." = "브라우저에서 로그인을 완료하지 못했어요. 다시 시도하세요.";
 "Build" = "빌드";
 "By app" = "앱별";
 "By model" = "모델별";
@@ -102,6 +103,7 @@
 "Computer updates" = "컴퓨터 업데이트";
 "Computer use" = "컴퓨터 사용";
 "Computers" = "컴퓨터";
+"Confirm password" = "비밀번호 확인";
 "Confirm" = "확인";
 "Confirm new password" = "새 비밀번호 확인";
 "Confirm pairing again on this computer." = "컴퓨터에서 페어링을 다시 확인하세요.";
@@ -120,6 +122,7 @@
 "Couldn’t add the selection" = "선택한 항목을 추가할 수 없어요";
 "Couldn’t confirm compaction. The task may be too short or still working." = "압축 여부를 확인하지 못했어요. 작업이 너무 짧거나 아직 진행 중일 수 있어요.";
 "Couldn’t connect" = "연결할 수 없음";
+"Couldn’t create this account. Check your email address or try signing in." = "계정을 만들지 못했어요. 이메일 주소를 확인하거나 로그인해 보세요.";
 "Couldn’t finish this answer." = "답변을 완료하지 못했어요.";
 "Couldn’t load usage for this period." = "이 기간의 사용량을 불러올 수 없어요.";
 "Couldn’t load your account." = "계정을 불러올 수 없어요.";
@@ -138,6 +141,9 @@
 "Couldn’t start recording." = "녹음을 시작할 수 없어요.";
 "Couldn’t verify the computer list." = "컴퓨터 목록을 확인하지 못했어요.";
 "Couldn’t verify this account. Sign in again." = "계정을 확인하지 못했어요. 다시 로그인하세요.";
+"Create account" = "계정 만들기";
+"Create an account" = "새 계정 만들기";
+"Create your Maple account" = "Maple 계정 만들기";
 "Create" = "만들기";
 "Create a new code on the computer and try again." = "컴퓨터에서 새 코드를 만들고 다시 시도하세요.";
 "Create a pairing code on the computer and enter it before it expires." = "컴퓨터에서 페어링 코드를 만들고 만료되기 전에 입력하세요.";
@@ -209,6 +215,7 @@
 "High" = "높음";
 "Hindi-accented — Female" = "힌디어 억양 — 여성";
 "Hindi-accented — Male" = "힌디어 억양 — 남성";
+"I already have an account" = "이미 계정이 있어요";
 "I checked this computer" = "컴퓨터에서 확인했어요";
 "Image preview" = "이미지 미리보기";
 "Image unavailable" = "이미지를 사용할 수 없음";
@@ -333,6 +340,7 @@
 "Open your Stripe billing portal in the browser?" = "브라우저에서 Stripe 결제 포털을 열까요?";
 "Opening billing…" = "결제 페이지 여는 중…";
 "Opening Maple Work" = "Maple Work 여는 중";
+"Or continue with" = "또는 다음으로 계속";
 "Output tokens" = "출력 토큰";
 "Pair" = "페어링";
 "Pair this iPhone" = "이 iPhone 페어링";
@@ -522,6 +530,7 @@
 "The host omitted a tool image." = "호스트가 도구 이미지 1개를 생략했어요.";
 "The new name will appear on every connected device." = "연결된 모든 기기에 새 이름이 표시돼요.";
 "The new passwords don’t match." = "새 비밀번호가 일치하지 않아요.";
+"The passwords don’t match." = "비밀번호가 일치하지 않아요.";
 "The queue is paused while you edit. Leaving the app cancels the edit." = "편집 중에는 대기열이 일시 정지돼요. 앱을 나가면 편집이 취소돼요.";
 "The selected device will need to sign in again." = "선택한 기기에서 다시 로그인해야 해요.";
 "The task changed. Review it again." = "작업이 변경됐어요. 다시 검토하세요.";
@@ -602,6 +611,8 @@
 "Upload failed. Remove and retry." = "업로드하지 못했어요. 파일을 삭제한 후 다시 시도하세요.";
 "Uploading…" = "업로드 중…";
 "Usage and billing" = "사용량 및 결제";
+"Use 8 to 64 characters." = "8~64자로 입력하세요.";
+"Use a password with 8 to 64 characters." = "비밀번호는 8~64자로 입력하세요.";
 "Use at least 8 characters." = "8자 이상 입력하세요.";
 "Use full access" = "전체 접근 사용";
 "Use full access?" = "전체 접근을 사용할까요?";
@@ -611,12 +622,13 @@
 "Verification code" = "인증 코드";
 "Verified" = "인증됨";
 "Verify email" = "이메일 인증";
-"Verify your email, then sign in again." = "이메일을 인증하고 다시 로그인하세요.";
+"Verify your email to connect a computer." = "컴퓨터에 연결하려면 이메일을 인증하세요.";
 "View commands" = "명령 보기";
 "View full output" = "전체 출력 보기";
 "View text" = "텍스트 보기";
 "Voice" = "음성";
 "Voice isn’t available on this plan." = "이 요금제에서는 음성 기능을 사용할 수 없어요.";
+"Waiting for browser…" = "브라우저 응답을 기다리는 중…";
 "Waiting" = "대기 중";
 "Waiting for you" = "응답을 기다리고 있어요";
 "We couldn’t confirm this request. Check again or inspect the computer directly before trying another update." = "요청을 확인할 수 없어요. 다른 업데이트를 시도하기 전에 다시 확인하거나 컴퓨터에서 직접 확인하세요.";

@@ -12,6 +12,14 @@ pub enum Intent {
         email: String,
         password: String,
     },
+    Register {
+        email: String,
+        password: String,
+        confirmation: String,
+    },
+    Browser {
+        login: std::sync::Arc<crate::BrowserSignIn>,
+    },
     Restore,
     SignOut,
     Features {

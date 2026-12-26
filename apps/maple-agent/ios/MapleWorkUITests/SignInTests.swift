@@ -3,6 +3,41 @@ import XCTest
 /// Use an empty simulator installation and a loopback server. Real account and
 /// pairing credentials never enter XCTest's launch arguments or activity log.
 final class SignInTests: XCTestCase {
+  @MainActor func testLocalRegistrationChecksConfirmationAndKeepsProvidersIsolated() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-AppleLanguages", "(en)"]
+    app.launch()
+    let toggle = app.buttons["switch-auth"]
+    XCTAssertTrue(toggle.waitForExistence(timeout: 15))
+    toggle.tap()
+    XCTAssertTrue(app.buttons["register"].waitForExistence(timeout: 5))
+    for name in ["google", "github", "apple"] {
+      XCTAssertFalse(app.buttons["oauth-\(name)"].exists)
+    }
+    let email = app.textFields["email"]
+    email.tap()
+    email.typeText("unregistered@example.invalid")
+    let password = app.secureTextFields["password"]
+    password.tap()
+    // Wait for the system's new-password suggestion before entering our
+    // deliberate mismatch. Don't accept a randomly generated password.
+    let strong = app.buttons["Fill Strong Password"].firstMatch
+    if strong.waitForExistence(timeout: 2) {
+      let close = app.buttons["Close"].firstMatch
+      if close.exists { close.tap() } else { password.tap() }
+    }
+    password.typeText("example-one")
+    let confirmation = app.secureTextFields["confirmation"]
+    confirmation.tap()
+    confirmation.typeText("example-two\n")
+    XCTAssertTrue(app.staticTexts["The passwords don’t match."].waitForExistence(timeout: 5))
+    toggle.tap()
+    XCTAssertTrue(app.buttons["sign-in"].waitForExistence(timeout: 5))
+    XCTAssertFalse(confirmation.exists)
+    XCTAssertEqual(password.value as? String, password.placeholderValue)
+  }
+
   @MainActor func testLocalSignIn() {
     continueAfterFailure = false
     let app = XCUIApplication()

@@ -4,6 +4,8 @@
 uniffi::setup_scaffolding!();
 
 pub mod application;
+mod auth;
+pub use auth::{BrowserSignIn, SignInProvider, browser_sign_in};
 mod discovery;
 pub mod remote;
 mod services;
@@ -33,6 +35,10 @@ pub enum Issue {
     Configuration,
     Required,
     Credentials,
+    NewPassword,
+    PasswordMismatch,
+    Registration,
+    Browser,
     Unavailable,
     RateLimited,
     Identity,
@@ -126,6 +132,22 @@ impl Profile {
         })
     }
 
+    fn auth_origin(self) -> Result<String, Issue> {
+        if !self.route.uses_dev_relay() {
+            return Err(Issue::Configuration);
+        }
+        #[derive(serde::Deserialize)]
+        struct Broker {
+            auth_origin: String,
+        }
+        let broker: Broker =
+            serde_json::from_slice(&MOBILE_BUILD).map_err(|_| Issue::Configuration)?;
+        if broker.auth_origin != "https://auth-dev.maple.ai" {
+            return Err(Issue::Configuration);
+        }
+        Ok(broker.auth_origin)
+    }
+
     pub fn is_dev_relay(self) -> bool {
         self.route.uses_dev_relay()
     }
@@ -175,6 +197,7 @@ impl Profile {
 pub struct Credentials {
     email: String,
     password: Zeroizing<String>,
+    register: bool,
 }
 
 impl Credentials {
@@ -184,7 +207,24 @@ impl Credentials {
         if email.is_empty() || password.is_empty() {
             return Err(Issue::Required);
         }
-        Ok(Self { email, password })
+        Ok(Self {
+            email,
+            password,
+            register: false,
+        })
+    }
+
+    fn register(email: String, password: String, confirmation: String) -> Result<Self, Issue> {
+        let confirmation = Zeroizing::new(confirmation);
+        let mut form = Self::new(email, password)?;
+        if !(8..=64).contains(&form.password.chars().count()) {
+            return Err(Issue::NewPassword);
+        }
+        if form.password != confirmation {
+            return Err(Issue::PasswordMismatch);
+        }
+        form.register = true;
+        Ok(form)
     }
 }
 
@@ -201,6 +241,7 @@ pub enum Request {
     Suspend,
     Restore,
     SignIn(Credentials),
+    Browser(auth::BrowserAttempt),
     Discover,
     Remote(remote::Action),
     SignOut,
@@ -249,7 +290,8 @@ impl Account {
             if reply.is_closed() {
                 continue;
             }
-            let fresh = matches!(request, Request::SignIn(_)) && worker.session.is_none();
+            let fresh = matches!(request, Request::SignIn(_) | Request::Browser(_))
+                && worker.session.is_none();
             let result = worker.handle(request, &mut reply).await;
             if matches!(reply.send(result), Err(Reply::SignedIn(_))) && fresh {
                 // Cancellation won the race after the Keychain write.
@@ -347,6 +389,13 @@ impl Worker {
         let result = match request {
             Request::SignIn(credentials) => {
                 sign_in(self.profile, credentials, &storage, reply).await
+            }
+            Request::Browser(attempt) => {
+                match auth::sign_in(self.profile, attempt, &storage, reply).await {
+                    Ok(Some(session)) => Ok(session),
+                    Ok(None) => return Reply::SignedOut(None),
+                    Err(issue) => Err(issue),
+                }
             }
             Request::Restore => match storage.load() {
                 Ok(Some((id, client))) => tokio::select! {
@@ -456,14 +505,36 @@ async fn sign_in(
     let password = std::mem::take(&mut *credentials.password);
     // Once sent, await the bounded login even if cancelled. The server
     // may already have issued a session we need to revoke.
-    let id = timeout(
-        Duration::from_secs(20),
-        client.login(credentials.email, password, profile.project),
-    )
+    let id = timeout(Duration::from_secs(20), async {
+        if credentials.register {
+            client
+                .register(credentials.email, password, profile.project, None)
+                .await
+        } else {
+            client
+                .login(credentials.email, password, profile.project)
+                .await
+        }
+    })
     .await
     .map_err(|_| Issue::Unavailable)?
-    .map_err(login_failure)?
+    .map_err(|error| {
+        if credentials.register && matches!(error.api_status(), Some(400 | 401 | 403 | 409 | 422)) {
+            Issue::Registration
+        } else {
+            login_failure(error)
+        }
+    })?
     .id;
+    finish_sign_in(client, id, storage, reply).await
+}
+
+async fn finish_sign_in(
+    client: OpenSecretClient,
+    id: Uuid,
+    storage: &Storage,
+    reply: &mut oneshot::Sender<Reply>,
+) -> Result<Session, Issue> {
     let validate = async {
         let info = verify(&client, id).await?;
         let rotation = Rotation::attach(storage, id, &client)?;

@@ -29,6 +29,7 @@ fn main() {
         "api_url": dev.api_url,
         "billing_api_url": dev.billing_api_url,
         "web_url": dev.web_url,
+        "auth_origin": dev.auth_origin,
         "client_id": dev.client_id,
         "pcr_environment": dev.pcr_environment,
         "relay": "https://relay-dev.maple.ai/",

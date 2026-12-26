@@ -181,7 +181,13 @@ struct RemoteRoot: View {
           .listRowInsets(EdgeInsets(top: 12, leading: 2, bottom: 0, trailing: 0))
         if !state.connected.isEmpty || state.matches != nil { ComputerSearch(state: state) }
       }
-      if state.issue != nil {
+      if let account = state.account, !account.verified, account.email != nil,
+        let service = account.services
+      {
+        VerifyEmail(service: service) { store.send(.discover, from: state) }
+          .listRowBackground(Color.surface)
+      }
+      if state.issue != nil && state.issue != .verifyEmail {
         Section { StatusMessage(state: state) }.listRowBackground(Color.surface)
       }
       Section {

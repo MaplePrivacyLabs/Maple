@@ -91,7 +91,7 @@ struct AccountSettings: View {
   }
 }
 
-private struct VerifyEmail: View {
+struct VerifyEmail: View {
   let service: AccountServices
   let verified: () -> Void
   @State private var code = ""

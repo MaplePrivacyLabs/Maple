@@ -1,0 +1,28 @@
+[package]
+name = "maple-work-auth"
+description = "One-attempt browser handoff shared by Maple Work desktop and mobile"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+httparse = "1"
+maple-sdk.workspace = true
+rand = "0.8.6"
+tokio = { version = "1", features = ["net", "io-util", "time", "rt"] }
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+
+[build-dependencies]
+fluent-syntax = "0.12"
+
+[dev-dependencies]
+base64 = "0.22"
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros"] }

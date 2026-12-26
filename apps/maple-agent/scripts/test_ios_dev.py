@@ -19,7 +19,7 @@ class WorkDevTests(unittest.TestCase):
             MapleWorkLane="dev", MapleWorkSource=SOURCE, TFInternalTestingOnly=True,
         )
         self.rust = {k: ios.DEV[k] for k in (
-            "bundle_id", "api_url", "billing_api_url", "web_url", "client_id", "pcr_environment",
+            "bundle_id", "api_url", "billing_api_url", "web_url", "client_id", "pcr_environment", "auth_origin",
         )}
         self.rust.update(lane="dev", source_sha=SOURCE, relay="https://relay-dev.maple.ai/")
         self.grants = {

@@ -7,6 +7,24 @@ remote task authority as desktop. The host owns the files, agent, tool
 processes, task history and queue. Leaving the conversation or quitting
 the phone app does not stop a run.
 
+## Sign in or register
+
+Use **Create an account** to register with an email and password. Enter the
+verification code on the Computers screen, or use **Settings → Account**.
+Verification and plan eligibility still apply before a computer can connect.
+
+In Dev you can also choose Apple, Google or GitHub from either form.
+Work opens Maple Auth in Safari. Dev may first ask for Cloudflare Access.
+Confirm the intended Maple account in the browser. Cancel to abandon a
+pending attempt. Use the same provider identity as on the computer.
+Work Local uses the local account service and offers email only.
+
+The phone uses [the desktop Work return contract](../../maple-auth/README.md#agent-return-contract).
+One attempt opens an exclusive loopback listener with a random state and
+an SDK-bound target. It expires after 15 minutes. The browser hands a
+one-use grant to that listener. No provider secrets, custom URL handlers
+or clipboard steps are required. Keep browser URLs out of support logs.
+
 ## Pair and switch computers
 
 1. Sign in on both devices with the same verified, eligible account,

@@ -74,19 +74,26 @@ internal fun WorkField(
 }
 
 @Composable
-internal fun SignIn(state: WorkState) {
+internal fun SignIn(state: WorkState, browser: LoginBrowser) {
     val work = LocalWork.current
     val focus = LocalFocusManager.current
     val passwordFocus = remember { FocusRequester() }
+    val confirmFocus = remember { FocusRequester() }
+    var registering by remember { mutableStateOf(false) }
+    var confirmation by remember { mutableStateOf("") }
     // Keep credentials out of Bundles, saved-state registries and preferences.
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     val blocked = state.stage == Stage.BLOCKED
+    fun clear() {
+        password = ""
+        confirmation = ""
+        focus.clearFocus()
+    }
     fun login() {
-        if (work.dispatch(state, Intent.SignIn(email.trim(), password))) {
-            password = ""
-            focus.clearFocus()
-        }
+        val action = if (registering) Intent.Register(email.trim(), password, confirmation)
+            else Intent.SignIn(email.trim(), password)
+        if (work.dispatch(state, action)) clear()
     }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(
@@ -98,7 +105,7 @@ internal fun SignIn(state: WorkState) {
                 LanguageMenu()
             }
             Text(
-                s(if (blocked) "Restore your account" else "Sign in to Maple Work"),
+                s(when { blocked -> "Restore your account"; registering -> "Create your Maple account"; else -> "Sign in to Maple Work" }),
                 style = MaterialTheme.typography.titleLarge, color = ink.heading, fontSize = 25.sp,
             )
             if (blocked) {
@@ -113,9 +120,26 @@ internal fun SignIn(state: WorkState) {
                 WorkField(email, { email = it }, s("Email"), Modifier.testTag("email"), !state.busy,
                     email = true, next = { passwordFocus.requestFocus() })
                 WorkField(password, { password = it }, s("Password"), Modifier.focusRequester(passwordFocus)
-                    .testTag("password"), !state.busy, secret = true, submit = ::login)
+                    .testTag("password"), !state.busy, secret = true,
+                    next = if (registering) ({ confirmFocus.requestFocus() }) else null, submit = ::login)
+                if (registering) {
+                    Caption(s("Use 8 to 64 characters."))
+                    WorkField(confirmation, { confirmation = it }, s("Confirm password"),
+                        Modifier.focusRequester(confirmFocus).testTag("confirmation"), !state.busy,
+                        secret = true, submit = ::login)
+                }
                 Status(state)
-                Primary(s("Sign in"), Modifier.testTag("sign-in"), busy = state.busy, press = ::login)
+                if (!browser.waiting) {
+                    Column {
+                        Primary(s(if (registering) "Create account" else "Sign in"),
+                            Modifier.testTag(if (registering) "register" else "sign-in"), busy = state.busy, press = ::login)
+                        TextButton({ clear(); registering = !registering },
+                            Modifier.fillMaxWidth().testTag("switch-auth"), enabled = !state.busy) {
+                            Text(s(if (registering) "I already have an account" else "Create an account"), color = ink.heading)
+                        }
+                    }
+                }
+                if (state.devRelay) BrowserOptions(state, browser, ::clear)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Outlined.Devices, null, Modifier.size(18.dp), tint = ink.quiet)
