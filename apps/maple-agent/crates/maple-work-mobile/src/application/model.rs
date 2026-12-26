@@ -39,7 +39,6 @@ pub(super) enum PanelState {
 }
 
 pub(super) struct Model {
-    #[cfg(any(target_os = "ios", test))]
     pub phone: super::phone::Device,
     pub profile: Option<crate::Profile>,
     pub library: crate::storage::library::Library,
@@ -77,7 +76,6 @@ pub(super) struct Model {
 impl Model {
     pub fn new(dev_relay: bool) -> Self {
         Self {
-            #[cfg(any(target_os = "ios", test))]
             phone: Default::default(),
             profile: None,
             library: Default::default(),
@@ -180,12 +178,9 @@ impl Model {
                 attachments: self.files.active.iter().map(|file| file.view()).collect(),
             })
         });
-        #[cfg(any(target_os = "ios", test))]
         let (phone, chat, list) = self.present_phone(chat, list);
         WorkState {
-            #[cfg(any(target_os = "ios", test))]
             workspace: self.workspaces(),
-            #[cfg(any(target_os = "ios", test))]
             phone,
             ticket: self.ticket,
             session_scope: self.session_scope,
@@ -258,7 +253,6 @@ impl Model {
     }
 
     pub fn rows(&self) -> &[TimelineItem] {
-        #[cfg(any(target_os = "ios", test))]
         if let Some(rows) = self.phone.rows() {
             return rows;
         }
@@ -323,17 +317,14 @@ impl Model {
         self.panel = None;
         self.history = None;
         self.retry_at = None;
-        #[cfg(any(target_os = "ios", test))]
         self.phone.cancel_shortcut();
     }
 
     fn detach_for_reconnect(&mut self) {
         // Preserve the back stack for a task we can reopen. A pending
         // project creation must never be carried over to a new link.
-        #[cfg(any(target_os = "ios", test))]
         let direct = self.reopen.is_some() && self.phone.shortcut.is_some();
         self.detach();
-        #[cfg(any(target_os = "ios", test))]
         if direct {
             self.phone.shortcut = Some(Default::default());
         }
@@ -341,7 +332,6 @@ impl Model {
 
     pub fn suspend(&mut self) {
         self.detach_for_reconnect();
-        #[cfg(any(target_os = "ios", test))]
         self.phone.suspend();
         self.files.interrupt();
         self.stage = Stage::Suspended;
@@ -391,7 +381,6 @@ impl Model {
             .focus()
             .filter(|focus| focus.host == host && focus.task == self.reopen)
             .map(|focus| focus.store.clone());
-        #[cfg(any(target_os = "ios", test))]
         let expected_store = expected_store.or_else(|| {
             self.activity
                 .spaces
@@ -537,7 +526,6 @@ impl Model {
                 }
                 self.signed_in_as = Some(info.id);
                 self.account = Some(info);
-                #[cfg(any(target_os = "ios", test))]
                 if self.launch_phone() {
                     return None;
                 }
@@ -567,7 +555,6 @@ impl Model {
                         {
                             self.selected = Some(Peer::new(host, &self.peers));
                             self.reopen.clone_from(&focus.task);
-                            #[cfg(any(target_os = "ios", test))]
                             if focus.task.is_some() {
                                 self.phone.shortcut = Some(Default::default());
                             }
@@ -591,7 +578,6 @@ impl Model {
                 }
                 self.selected = None;
                 self.reopen = None;
-                #[cfg(any(target_os = "ios", test))]
                 self.phone.cancel_shortcut();
             }
             Reply::Remote(Ok(update)) => match *update {
@@ -616,7 +602,6 @@ impl Model {
                         }
                     }
                     self.install(state, false);
-                    #[cfg(any(target_os = "ios", test))]
                     return self.finish_shortcut();
                 }
                 Update::Viewed(state) => {
@@ -699,7 +684,6 @@ impl Model {
                     }
                 }
                 Update::Left | Update::Forgotten => {
-                    #[cfg(any(target_os = "ios", test))]
                     if matches!(*update, Update::Left) && self.phone.visible() {
                         return None;
                     }
@@ -719,7 +703,6 @@ impl Model {
                 }
             },
             Reply::Remote(Err(issue)) => {
-                #[cfg(any(target_os = "ios", test))]
                 if self.stage == Stage::Projects {
                     self.phone.cancel_shortcut();
                 }

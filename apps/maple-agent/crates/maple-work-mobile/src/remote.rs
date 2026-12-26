@@ -6,7 +6,6 @@ pub mod catalog;
 mod connections;
 pub mod controls;
 pub use activity::ActivityKind;
-#[cfg(any(target_os = "ios", test))]
 pub use activity::{WorkspaceProject, WorkspaceTask};
 pub use connections::Directory;
 mod display;
@@ -355,9 +354,8 @@ impl Session {
 
     /// Only the explicit computer picker should discover unpaired devices.
     /// For a phone without grants, never list devices or register a controller.
-    #[cfg(any(target_os = "ios", test))]
     pub(super) async fn paired_computers(&mut self, storage: &Storage) -> Result<Directory, Issue> {
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         if self.remote.is_none() && !storage.has_controller(self.id)? {
             return Ok(Directory {
                 peers: vec![],

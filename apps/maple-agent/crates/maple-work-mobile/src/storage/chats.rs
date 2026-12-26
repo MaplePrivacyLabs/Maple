@@ -1,28 +1,26 @@
-//! Phone-owned Pi sessions. One device-only Keychain key per verified account
+//! Phone-owned Pi sessions. One device-protected key per verified account
 //! and install. Only the worker uses this synchronous API, never a UI callback.
 //!
 //! The small encrypted manifest is the commit point. List reads no transcripts.
 //! First sync a new frame to the journal, then atomically publish its extent.
 //! An interrupted write leaves at most an uncommitted tail to overwrite.
 
-use super::{Issue, Item, Storage};
-use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
+use super::{Issue, Storage};
+use chacha20poly1305::XChaCha20Poly1305;
 use pi_ai::Message;
 use pi_coding_agent::{
     messages::SessionMessage,
     session::{EntryKind, SessionEntry, SessionHeader, SessionManager},
     store::SessionStore,
 };
-use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs, io,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
 };
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 mod files;
 #[cfg(test)]
@@ -73,7 +71,7 @@ struct Files {
 }
 
 impl Storage {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     pub(crate) fn chats(&self, user: Uuid) -> Result<Chats, Issue> {
         use super::keychain::{Keychain, private_directory};
         let key = Keychain::for_account(self.profile, self.installation, user, "chat-key");
@@ -86,7 +84,7 @@ impl Storage {
         )
     }
 
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub(crate) fn chats(&self, _: Uuid) -> Result<Chats, Issue> {
         Err(Issue::Configuration)
     }
@@ -101,13 +99,18 @@ fn stem(id: &str) -> Result<String, Issue> {
 }
 
 impl Chats {
+    #[cfg(any(target_os = "ios", target_os = "android", test))]
     fn load(
-        directory: &Path,
+        directory: &std::path::Path,
         profile: &str,
         installation: Uuid,
         user: Uuid,
-        item: &dyn Item,
+        item: &dyn super::Item,
     ) -> Result<Self, Issue> {
+        use chacha20poly1305::KeyInit;
+        use rand::{RngCore, rngs::OsRng};
+        use zeroize::Zeroizing;
+
         if user.is_nil() || installation.is_nil() || profile.is_empty() {
             return Err(Issue::Identity);
         }
@@ -151,7 +154,8 @@ impl Chats {
     }
 
     #[cfg(test)]
-    pub(crate) fn temporary(root: &Path) -> Self {
+    pub(crate) fn temporary(root: &std::path::Path) -> Self {
+        use super::Item;
         let key = super::tests::FakeItem::default();
         key.add(&[42; 32]).unwrap();
         Self::load(root, "test", Uuid::from_u128(1), Uuid::from_u128(2), &key).unwrap()

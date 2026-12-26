@@ -89,17 +89,112 @@ class LocalControllerTest {
         rule.onNodeWithTag("password").performTextInput(password)
         rule.onNodeWithTag("confirmation").performTextInput(password)
         rule.onNodeWithTag("register").performScrollTo().performClick()
-        val first = awaitStage(Stage.COMPUTERS)
-        check(first.account?.email == email && first.account?.services != null)
+        val first = awaitStage(Stage.CONVERSATION)
+        check(first.phone != null && first.account?.email == email && first.account?.services != null)
         rule.runOnIdle { check(work.dispatch(first, Intent.SignOut)) }
         awaitStage(Stage.SIGNED_OUT, after = first.ticket)
         rule.onNodeWithTag("email").performTextInput(email)
         rule.onNodeWithTag("password").performTextInput(password)
         rule.onNodeWithTag("sign-in").performScrollTo().performClick()
-        val restored = awaitStage(Stage.COMPUTERS)
-        check(restored.account?.email == email && restored.account?.services != null)
+        val restored = awaitStage(Stage.CONVERSATION)
+        check(restored.phone != null && restored.account?.email == email && restored.account?.services != null)
         rule.runOnIdle { check(work.dispatch(restored, Intent.SignOut)) }
         awaitStage(Stage.SIGNED_OUT, after = restored.ticket)
+    }
+
+    private fun signInOnThisPhone(): WorkState {
+        val email = privateInput("email")
+        val password = privateInput("password")
+        rule.onNodeWithTag("email").performTextInput(email)
+        rule.onNodeWithTag("password").performTextInput(password)
+        rule.onNodeWithTag("sign-in").performScrollTo().performClick()
+        return awaitStage(Stage.CONVERSATION).also {
+            check(it.phone != null && it.selected == null)
+        }
+    }
+
+    @Test fun chatWithoutAComputer() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("workLocal") == "phone")
+        check(app.packageName == "cloud.opensecret.maple.agent.native_local")
+        val start = awaitStage(Stage.SIGNED_OUT, Stage.CONVERSATION)
+        val fresh = if (start.stage == Stage.SIGNED_OUT) signInOnThisPhone() else start
+        val page = requireNotNull(fresh.chat)
+        // One opt-in inference on a fresh local account. Never submit
+        // into a task, an existing conversation or a saved draft.
+        check(fresh.phone != null && fresh.selected == null && fresh.list.rows.isEmpty())
+        check(page.draft.isEmpty() && page.run == null && work.frames.value.rows.isEmpty())
+        rule.waitUntil(30_000) { work.frames.value.state?.chat?.canSend == true }
+        rule.onNodeWithTag("phone-menu").assertIsDisplayed()
+        rule.onNodeWithTag("task-details").assertDoesNotExist()
+        val field = rule.onNodeWithTag("composer")
+        field.performTextInput("Name one planet in our solar system. Just its name.")
+        rule.onNodeWithTag("send").assertIsEnabled().performClick()
+        rule.waitUntil(90_000) {
+            val frame = work.frames.value
+            frame.state?.chat?.canSend == true && frame.rows.any { it.kind == RowKind.ASSISTANT && it.text.isNotBlank() }
+        }
+        val reply = requireNotNull(work.frames.value.state)
+        check(reply.phone?.notice == null && reply.list.rows.single().id == page.id)
+        val marker = "Keep this follow-up"
+        field.performTextReplacement(marker)
+        val client = work
+        rule.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
+        rule.waitUntil(10_000) { client.frames.value.state?.resuming == true }
+        val preview = requireNotNull(client.frames.value.state)
+        check(preview.ticket == 0uL && preview.chat?.id == page.id && preview.account?.services == null)
+        rule.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+        rule.waitUntil(30_000) { client.frames.value.state?.let { it.ticket != 0uL && !it.resuming && !it.busy } == true }
+        field.assertTextContains(marker)
+        rule.onNodeWithContentDescription("Back").performClick()
+        check(awaitStage(Stage.PROJECTS).phone != null)
+        rule.onNodeWithTag("this-phone").performClick()
+        rule.onNodeWithTag("open-phone-chat").assertDoesNotExist()
+        rule.onNodeWithTag("new-phone-chat").performClick()
+        val next = awaitStage(Stage.CONVERSATION)
+        check(next.chat?.id != page.id && next.chat?.draft == "" && next.phone != null)
+        rule.waitUntil(20_000) { client.frames.value.state?.chat?.model == reply.chat?.model }
+        rule.onNodeWithContentDescription("Back").performClick()
+        awaitStage(Stage.PROJECTS)
+        rule.onNodeWithTag("open-phone-chat").performClick()
+        val reopened = awaitStage(Stage.CONVERSATION)
+        check(reopened.phone != null && reopened.chat?.id == page.id)
+        field.assertTextContains(marker)
+        check(client.frames.value.rows.count { it.kind == RowKind.USER } == 1)
+    }
+
+    @Test fun phoneHistoryBelongsToTheAccountButDraftsEndAtSignOut() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("workLocal") == "accounts")
+        check(app.packageName == "cloud.opensecret.maple.agent.native_local")
+        // Only the disposable fixture prepared by chatWithoutAComputer.
+        val first = awaitStage(Stage.CONVERSATION)
+        val id = first.list.rows.single().id
+        check(first.phone != null && first.chat?.id == id && first.chat?.draft == "Keep this follow-up")
+        check(first.chat?.run == null && first.computers.none { it.pairing == PairState.PAIRED })
+        fun signOut(state: WorkState) {
+            rule.runOnIdle { check(work.dispatch(state, Intent.SignOut)) }
+            awaitStage(Stage.SIGNED_OUT, after = state.ticket)
+            check(work.frames.value.rows.isEmpty())
+        }
+        signOut(first)
+        rule.onNodeWithTag("switch-auth").performClick()
+        val password = UUID.randomUUID().toString()
+        rule.onNodeWithTag("email").performTextInput("mobile-${UUID.randomUUID()}@example.invalid")
+        rule.onNodeWithTag("password").performTextInput(password)
+        rule.onNodeWithTag("confirmation").performTextInput(password)
+        rule.onNodeWithTag("register").performScrollTo().performClick()
+        val other = awaitStage(Stage.CONVERSATION)
+        check(other.phone != null && other.sessionScope != first.sessionScope)
+        check(other.list.rows.isEmpty() && other.chat?.draft == "" && work.frames.value.rows.isEmpty())
+        signOut(other)
+        val original = signInOnThisPhone()
+        check(original.list.rows.single().id == id && original.chat?.draft == "")
+        rule.onNodeWithContentDescription("Back").performClick()
+        awaitStage(Stage.PROJECTS)
+        rule.onNodeWithTag("open-phone-chat").performClick()
+        val reopened = awaitStage(Stage.CONVERSATION)
+        check(reopened.chat?.id == id && reopened.chat?.draft == "")
+        check(work.frames.value.rows.count { it.kind == RowKind.USER } == 1)
+        check(work.frames.value.rows.any { it.kind == RowKind.ASSISTANT && it.text.isNotBlank() })
     }
 
     @Test fun signInPairAndReadTheDesktopTask() {
@@ -107,15 +202,9 @@ class LocalControllerTest {
         check(app.packageName == "cloud.opensecret.maple.agent.native_local")
         val target = InstrumentationRegistry.getArguments().getString("workComputer") ?: "Maple Work Mac"
         val loggedOut = awaitStage(Stage.SIGNED_OUT, Stage.COMPUTERS, Stage.CONVERSATION, Stage.PROJECTS)
-        if (loggedOut.stage == Stage.CONVERSATION || loggedOut.stage == Stage.PROJECTS) {
-            rule.runOnIdle { check(work.dispatch(loggedOut, Intent.Computers)) }
-        }
-        if (loggedOut.stage == Stage.SIGNED_OUT) {
-            val email = privateInput("email")
-            val password = privateInput("password")
-            rule.onNodeWithTag("email").performTextInput(email)
-            rule.onNodeWithTag("password").performTextInput(password)
-            rule.onNodeWithTag("sign-in").performClick()
+        val initial = if (loggedOut.stage == Stage.SIGNED_OUT) signInOnThisPhone() else loggedOut
+        if (initial.stage != Stage.COMPUTERS) {
+            rule.runOnIdle { check(work.dispatch(initial, Intent.Computers)) }
         }
         val directory = awaitStage(Stage.COMPUTERS)
         val host = directory.computers.single { it.name == target }

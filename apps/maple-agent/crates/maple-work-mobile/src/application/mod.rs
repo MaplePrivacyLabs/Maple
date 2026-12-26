@@ -9,7 +9,6 @@ mod intents;
 mod markdown;
 mod model;
 mod organization;
-#[cfg(any(target_os = "ios", test))]
 mod phone;
 pub use crate::remote::catalog::Shelf;
 pub use markdown::{BlockStyle, RichBlock, RichSpan};
@@ -307,7 +306,6 @@ impl Driver {
             _ => None,
         };
         self.freeze_presentation();
-        #[cfg(any(target_os = "ios", test))]
         self.model.phone.drain().await;
         self.model.suspend();
         self.publish(true);
@@ -449,13 +447,7 @@ impl Driver {
                                 .any(|p| p.state == crate::remote::PairState::Paired))
                         .then_some(heartbeat)
                     });
-                #[cfg(any(target_os = "ios", test))]
-                let phone = {
-                    self.model.phone.discover(&self.account);
-                    self.model.phone.changed()
-                };
-                #[cfg(not(any(target_os = "ios", test)))]
-                let phone = pending::<()>();
+                self.model.phone.discover(&self.account);
                 tokio::select! {
                     biased;
                     status = self.lifecycle.changed() => {
@@ -470,22 +462,17 @@ impl Driver {
                         self.capture();
                         job = self.model.accept(intent);
                     }
-                    update = phone => {
-                        #[cfg(any(target_os = "ios", test))]
-                        {
-                            let rows_only = matches!(update, phone::Change::Paint { review: false });
-                            self.capture();
-                            job = self.model.phone_changed(update);
-                            if self.model.account.is_none() { break; }
-                            if job.is_none() && (self.model.phone.visible() || !rows_only) {
-                                // Reuse the last state during token streaming. In particular, do
-                                // not copy the chat list or a long draft across FFI on every paint.
-                                let state = (!rows_only).then(|| self.model.state(false));
-                                Publication::publish(&self.out, state, self.model.rows());
-                            }
+                    update = self.model.phone.changed() => {
+                        let rows_only = matches!(update, phone::Change::Paint { review: false });
+                        self.capture();
+                        job = self.model.phone_changed(update);
+                        if self.model.account.is_none() { break; }
+                        if job.is_none() && (self.model.phone.visible() || !rows_only) {
+                            // Reuse the last state during token streaming. In particular, do
+                            // not copy the chat list or a long draft across FFI on every paint.
+                            let state = (!rows_only).then(|| self.model.state(false));
+                            Publication::publish(&self.out, state, self.model.rows());
                         }
-                        #[cfg(not(any(target_os = "ios", test)))]
-                        let () = update;
                         if job.is_none() { continue; }
                     }
                     _ = self.edited.notified() => {

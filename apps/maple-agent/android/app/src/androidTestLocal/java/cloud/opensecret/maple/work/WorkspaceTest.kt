@@ -35,7 +35,7 @@ class WorkspaceTest {
     private fun checkPage(page: String, element: String) {
         rule.onNodeWithText(page).performScrollTo().performClick()
         see(element)
-        rule.onAllNodesWithContentDescription("Back").onLast().performClick()
+        rule.onNode(hasContentDescription("Back") and hasAnyAncestor(isDialog())).performClick()
         see("Settings")
         rule.waitForIdle()
     }
@@ -43,6 +43,61 @@ class WorkspaceTest {
     private fun closePanel() {
         rule.onNodeWithTag("panel-done").assertIsEnabled().performClick()
         awaitState { it.panel == null }
+    }
+
+    @Test fun phoneAndTwoComputersKeepIndependentDrafts() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("workLocal") == "workspaces")
+        check(rule.activity.packageName == "cloud.opensecret.maple.agent.native_local")
+        val first = awaitState { it.stage == Stage.PROJECTS || it.stage == Stage.CONVERSATION || it.stage == Stage.COMPUTERS }
+        rule.runOnIdle { check(work.dispatch(first, Intent.Workspaces)) }
+        fun home() = awaitState { it.place == Place.Home && it.workspace.hosts.size == 2 &&
+            it.workspace.hosts.all { host -> host.projects.any { p -> p.tasks.any { t -> t.title == "Add two numbers" } } } }
+        val list = home()
+        val hosts = list.computers.filter { it.endpoint in list.connected }
+        check(hosts.map { it.name }.toSet() == setOf("Maple Work Mac", "Maple Work Studio"))
+        val task = "Add two numbers"
+        fun back() {
+            rule.onNodeWithContentDescription("Back").performClick()
+            home()
+        }
+        fun draft(expected: String, next: String) {
+            val field = rule.onNodeWithTag("composer")
+            check(field.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.EditableText].text == expected)
+            field.performTextReplacement(next)
+            rule.waitForIdle()
+        }
+        fun open(host: Peer, expected: String, next: String) {
+            rule.onNodeWithTag("workspaces").performScrollToNode(hasText(task))
+            tap(task)
+            val state = awaitState { it.place is Place.Task }
+            check(state.phone == null && state.workspace.direct && state.selected?.endpoint == host.endpoint)
+            check(state.chat?.run == null && state.chat?.review == null)
+            draft(expected, next)
+            back()
+        }
+        fun swap(previous: Peer, next: Peer) {
+            for (host in listOf(previous, next)) {
+                rule.onNodeWithTag("workspaces").performScrollToNode(hasText(host.name))
+                tap(host.name)
+            }
+        }
+        fun phone(expected: String, next: String) {
+            rule.onNodeWithTag("workspaces").performScrollToIndex(0)
+            rule.onNodeWithTag("new-phone-chat").performClick()
+            val state = awaitState { it.place is Place.PhoneChat }
+            check(state.selected == null && work.frames.value.rows.isEmpty())
+            draft(expected, next)
+            back()
+        }
+        // Dedicated Local profiles with empty drafts. No message is sent.
+        phone("", "Phone idea")
+        open(hosts[0], "", "First computer")
+        swap(hosts[0], hosts[1])
+        open(hosts[1], "", "Second computer")
+        phone("Phone idea", "")
+        open(hosts[1], "Second computer", "")
+        swap(hosts[1], hosts[0])
+        open(hosts[0], "First computer", "")
     }
 
     @Test fun computerTaskAndAccountPages() {
@@ -58,7 +113,7 @@ class WorkspaceTest {
         checkPage("Signed-in devices", "Active sessions")
         checkPage("Usage and billing", "Uncached input tokens")
         checkPage("Voice", "Reading voice")
-        rule.onNodeWithContentDescription("Back").performClick()
+        rule.onNode(hasContentDescription("Back") and hasAnyAncestor(isDialog())).performClick()
         val target = directory.computers.first { it.name == "Maple Work Studio" }
         rule.onNode(hasText(target.name) and hasClickAction()).performClick()
         awaitState { it.stage == Stage.PROJECTS && it.selected?.endpoint == target.endpoint }

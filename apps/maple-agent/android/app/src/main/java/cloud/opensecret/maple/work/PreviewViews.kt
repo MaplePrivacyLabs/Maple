@@ -156,10 +156,10 @@ internal fun actionStatus(value: String): String = when (value) {
 @Composable
 internal fun ToolDetails(report: ToolReport?) {
     if (report == null) { Caption(s("This action is no longer on the current page.")); return }
-    val context = LocalContext.current
+    val strings = LocalStrings.current
     fun LazyListScope.entries(key: String, values: List<String>) {
         if (values.isEmpty()) return
-        item { SectionLabel(context.workText(key)); Spacer(Modifier.height(8.dp)) }
+        item { SectionLabel(strings.text(key)); Spacer(Modifier.height(8.dp)) }
         values.forEach { value ->
             textParts(value)
             item { Spacer(Modifier.height(8.dp)) }
@@ -185,16 +185,16 @@ internal fun ToolDetails(report: ToolReport?) {
                         if (child.turns > 0u) Caption(if (child.turns == 1u) s("1 turn") else s("%u turns", child.turns))
                     }
                 }
-                if (child.text.isNotEmpty()) textParts(child.text, context.workText("Agent report"))
-                child.error?.let { textParts(it, context.workText("Failed")) }
+                if (child.text.isNotEmpty()) textParts(child.text, strings.text("Agent report"))
+                child.error?.let { textParts(it, strings.text("Failed")) }
                 entries("Commands", child.commands)
                 entries("Files", child.files)
                 entries("Checklist", child.todos)
                 entries("Tools", child.tools)
             }
-            report.input?.let { textParts(it, context.workText("Input")) }
+            report.input?.let { textParts(it, strings.text("Input")) }
             val result = report.result
-            if (result != null) textParts(result, context.workText(if (report.thinking) "Thinking" else "Result"))
+            if (result != null) textParts(result, strings.text(if (report.thinking) "Thinking" else "Result"))
             else if (report.thinking) item { Caption(s("No thinking text was recorded.")) }
         }
     }

@@ -25,10 +25,11 @@ import uniffi.maple_work_mobile.*
 @Composable
 internal fun Conversation(
     frame: Screen, state: WorkState, chat: Chat, reconnecting: Boolean,
-    back: () -> Unit, bell: @Composable () -> Unit,
+    back: () -> Unit, bell: @Composable () -> Unit, settings: () -> Unit,
 ) {
+    val phone = state.phone != null
     val first = chat.history == null && !chat.earlier && chat.run == null && chat.review == null &&
-        chat.canSend && frame.rows.isEmpty() && frame.outgoing == null
+        (phone || chat.canSend) && frame.rows.isEmpty() && frame.outgoing == null
     val voice = rememberVoice(state, chat)
     val center by animateFloatAsState(if (first) 1f else 0f, tween(250, easing = FastOutSlowInEasing), label = "New task")
     var reviewId by remember { mutableStateOf<String?>(null) }
@@ -38,18 +39,22 @@ internal fun Conversation(
         val height = maxHeight
         val tiny = height < 180.dp
         val large = LocalDensity.current.fontScale > 1.35f
-        val welcome = height >= 360.dp && !large && state.issue == null && chat.attachments.isEmpty() && !voice.dictating
+        val welcome = height >= 360.dp && !large && state.issue == null && state.phone?.notice == null &&
+            chat.attachments.isEmpty() && !voice.dictating
         Column(Modifier.widthIn(max = 780.dp).fillMaxSize()) {
-            if (!tiny) ConversationHeader(state, chat, first, reconnecting, back, bell)
+            if (!tiny) {
+                if (phone) PhoneHeader(state, chat, first, back, bell, settings)
+                else ConversationHeader(state, chat, first, reconnecting, back, bell)
+            }
             Box(Modifier.fillMaxWidth().weight(1f)) {
                 if (first) {
                     Column(Modifier.fillMaxWidth().align(Alignment.BottomCenter).padding(horizontal = 22.dp),
                         horizontalAlignment = Alignment.CenterHorizontally) {
-                        if (welcome) Text(s("Work on anything…"), Modifier.semantics { heading() }
+                        if (welcome) Text(s(if (phone) "Ask Maple anything…" else "Work on anything…"), Modifier.semantics { heading() }
                             .padding(bottom = if (height >= 520.dp) 37.dp else 16.dp),
                             fontFamily = Display, color = ink.display, fontSize = 33.sp, lineHeight = 38.sp,
                             textAlign = TextAlign.Center)
-                        if (height >= 280.dp && !voice.dictating) {
+                        if (!phone && height >= 280.dp && !voice.dictating) {
                             Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                                 Icon(Icons.Outlined.FolderOpen, null, Modifier.size(18.dp))
@@ -65,11 +70,12 @@ internal fun Conversation(
                 .verticalScroll(rememberScrollState(), reverseScrolling = true)
                 .padding(horizontal = 12.dp, vertical = if (tiny) 1.dp else 6.dp)) {
                 Status(state)
+                if (phone) PhoneStatus(state, chat, tiny)
                 VoiceBar(voice)
                 if (chat.history != null) History(state, chat.history!!)
                 else {
-                    if (!tiny || !chat.canSend) TaskStrip(state, chat) { queue = true }
-                    if (chat.canSend && chat.review == null) {
+                    if (!phone && (!tiny || !chat.canSend)) TaskStrip(state, chat) { queue = true }
+                    if ((phone || chat.canSend) && chat.review == null) {
                         Composer(state, chat, first, frame.outgoing != null, height, voice)
                     } else {
                         chat.review?.let { review ->
@@ -78,7 +84,7 @@ internal fun Conversation(
                             }
                         }
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            TaskMode(state, chat)
+                            if (!phone) TaskMode(state, chat)
                             Spacer(Modifier.weight(1f))
                             chat.run?.let { StopRun(state, it) }
                         }
@@ -86,7 +92,9 @@ internal fun Conversation(
                 }
             }
             if (center > 0f && !tiny) Box(Modifier.weight(center * 1.08f).fillMaxWidth()) {
-                if (first && welcome && height > 440.dp) Row(
+                if (first && welcome && height > 440.dp && phone) {
+                    PhoneWelcome(state, Modifier.align(Alignment.TopCenter).padding(top = 12.dp))
+                } else if (first && welcome && height > 440.dp) Row(
                     Modifier.align(Alignment.TopCenter).padding(top = 11.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -95,7 +103,7 @@ internal fun Conversation(
                 }
             }
         }
-        if (tiny && reconnecting) {
+        if ((tiny || phone) && reconnecting) {
             val status = s("Reconnecting…")
             LinearProgressIndicator(Modifier.fillMaxWidth().semantics { contentDescription = status })
         }

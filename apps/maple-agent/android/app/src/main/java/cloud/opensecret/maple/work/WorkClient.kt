@@ -36,7 +36,8 @@ internal data class Preferences(
 
 internal data class Outgoing(
     val ticket: ULong,
-    val host: String,
+    val sessionScope: ULong,
+    val host: String?,
     val task: String,
     val editor: ULong,
     val previousUser: String?,
@@ -44,17 +45,19 @@ internal data class Outgoing(
     val files: List<DraftFile>,
 ) {
     fun pending(state: WorkState): Boolean = state.stage == Stage.CONVERSATION &&
+        state.sessionScope == sessionScope && (state.phone != null) == (host == null) &&
         state.selected?.endpoint == host && state.chat?.id == task && state.chat?.editor == editor &&
         (state.busy || state.ticket == ticket) && !state.unresolved && !state.resuming
 
     companion object {
         fun create(state: WorkState, rows: List<TranscriptRow>, text: String): Outgoing? {
-            val host = state.selected?.endpoint ?: return null
+            val host = state.selected?.endpoint
+            if (host == null && state.phone == null) return null
             val chat = state.chat ?: return null
             if (!chat.canSend || state.unresolved || chat.history != null || chat.run != null ||
-                text.trimStart().startsWith('/')) return null
+                (host != null && text.trimStart().startsWith('/'))) return null
             val short = if (text.length > 2048) text.take(2048).trimEnd { it.isHighSurrogate() } + "…" else text
-            return Outgoing(state.ticket, host, chat.id, chat.editor,
+            return Outgoing(state.ticket, state.sessionScope, host, chat.id, chat.editor,
                 rows.lastOrNull { it.kind == RowKind.USER }?.id, short, chat.attachments)
         }
     }

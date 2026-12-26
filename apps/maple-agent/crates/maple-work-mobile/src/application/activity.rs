@@ -34,7 +34,6 @@ pub(super) struct Activity {
     serial: u64,
     records: BTreeMap<(String, String), Record>,
     pub connected: Vec<String>,
-    #[cfg(any(target_os = "ios", test))]
     pub spaces: BTreeMap<String, (String, WorkspaceHost)>,
 }
 
@@ -62,12 +61,10 @@ impl Activity {
     pub fn update(&mut self, board: Board) {
         let mut previous = std::mem::take(&mut self.records);
         self.connected = board.keys().cloned().collect();
-        #[cfg(any(target_os = "ios", test))]
         self.spaces.retain(|host, (store, _)| {
             board.get(host).and_then(|s| s.store.as_ref()) == Some(store)
         });
         for (host, summary) in board {
-            #[cfg(any(target_os = "ios", test))]
             if let Some(store) = summary.store.as_ref().filter(|s| !s.is_empty()) {
                 // Ignore stale taps after a reconnect or a host database reset,
                 // even if the computer, folder and task names look identical.

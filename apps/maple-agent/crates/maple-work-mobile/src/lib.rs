@@ -244,7 +244,6 @@ pub enum Request {
     SignIn(Credentials),
     Browser(auth::BrowserAttempt),
     Discover,
-    #[cfg(any(target_os = "ios", test))]
     PairedComputers,
     Remote(remote::Action),
     SignOut,
@@ -347,7 +346,6 @@ impl Worker {
         };
         if let Some(current) = &mut self.session {
             let response = match request {
-                #[cfg(any(target_os = "ios", test))]
                 Request::PairedComputers => {
                     let listing = tokio::select! {
                         biased;
@@ -380,7 +378,6 @@ impl Worker {
                     };
                     Reply::Remote(update.map(Box::new))
                 }
-                #[cfg(any(target_os = "ios", test))]
                 Request::Restore => {
                     if let Err(issue) = current.rotation.check() {
                         return self.sign_out(Some(issue)).await;

@@ -1,6 +1,5 @@
 package cloud.opensecret.maple.work
 
-import android.text.format.Formatter
 import androidx.compose.animation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -14,7 +13,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -233,7 +231,7 @@ internal fun FileChip(file: FileReference, row: String, state: WorkState) {
                 null, Modifier.size(21.dp), tint = ink.quiet)
             Column(Modifier.weight(1f, fill = false)) {
                 Text(file.name, style = label, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                file.size?.let { Caption(Formatter.formatShortFileSize(LocalContext.current, it.toLong())) }
+                file.size?.let { Caption(LocalStrings.current.fileSize(it.toLong())) }
             }
             Icon(Icons.Outlined.ChevronRight, null, Modifier.size(17.dp), tint = ink.quiet)
         }

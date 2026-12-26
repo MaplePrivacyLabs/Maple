@@ -10,8 +10,9 @@ iPhone target or automatic upload.
 ## Try the build
 
 1. Install the internal build from TestFlight. [Sign in](iphone-controller.md#sign-in-or-register)
-   with your Dev account. Open [This iPhone](iphone-controller.md#chat-on-this-iphone)
-   from **Computers** if Work restores a paired computer. Try a web search,
+   with your Dev account. If Work restores a paired computer, go back to
+   **Workspaces** and tap **+** beside [This iPhone](iphone-controller.md#chat-on-this-iphone).
+   Try a web search,
    leave a follow-up in the composer and reopen Work. Check the answer
    and the unsent draft. You can do this without a computer.
 2. To try remote control, sign in on **Maple Work Dev** on the Mac with the

@@ -55,29 +55,20 @@ pub enum Intent {
         endpoint: String,
     },
     Computers,
-    #[cfg(any(target_os = "ios", test))]
     ThisPhone,
-    #[cfg(any(target_os = "ios", test))]
     AllPhoneChats,
-    #[cfg(any(target_os = "ios", test))]
     Workspaces,
-    #[cfg(any(target_os = "ios", test))]
     OpenWorkspaceTask {
         workspace: u64,
         task: String,
     },
-    #[cfg(any(target_os = "ios", test))]
     NewWorkspaceTask {
         workspace: u64,
         project: String,
     },
-    #[cfg(any(target_os = "ios", test))]
     NewPhoneChat,
-    #[cfg(any(target_os = "ios", test))]
     ContinuePhone,
-    #[cfg(any(target_os = "ios", test))]
     RetryPhoneSave,
-    #[cfg(any(target_os = "ios", test))]
     DeletePhoneChat {
         id: String,
         confirmed: bool,
@@ -251,7 +242,6 @@ pub enum Stage {
     Suspended,
 }
 
-#[cfg(any(target_os = "ios", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum PhoneNotice {
     Interrupted,
@@ -261,14 +251,12 @@ pub enum PhoneNotice {
     Limit,
 }
 
-#[cfg(any(target_os = "ios", test))]
 #[derive(Clone, uniffi::Record)]
 pub struct PhoneState {
     pub all_chats: bool,
     pub notice: Option<PhoneNotice>,
 }
 
-#[cfg(any(target_os = "ios", test))]
 #[derive(Clone, uniffi::Record)]
 pub struct WorkspaceHost {
     pub endpoint: String,
@@ -278,7 +266,6 @@ pub struct WorkspaceHost {
     pub drafts: Vec<String>,
 }
 
-#[cfg(any(target_os = "ios", test))]
 #[derive(Clone, uniffi::Record)]
 pub struct WorkspaceState {
     pub hosts: Vec<WorkspaceHost>,
@@ -288,9 +275,7 @@ pub struct WorkspaceState {
 
 #[derive(Clone, uniffi::Record)]
 pub struct WorkState {
-    #[cfg(any(target_os = "ios", test))]
     pub workspace: WorkspaceState,
-    #[cfg(any(target_os = "ios", test))]
     pub phone: Option<PhoneState>,
     /// Single-use command target. Streaming text does not invalidate taps.
     pub ticket: u64,

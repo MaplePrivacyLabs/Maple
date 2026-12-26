@@ -34,11 +34,9 @@ pub(crate) struct Entry {
 pub(crate) struct Summary {
     pub store: Option<String>,
     pub entries: Vec<Entry>,
-    #[cfg(any(target_os = "ios", test))]
     pub projects: Vec<WorkspaceProject>,
 }
 
-#[cfg(any(target_os = "ios", test))]
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct WorkspaceProject {
     pub root: String,
@@ -46,7 +44,6 @@ pub struct WorkspaceProject {
     pub tasks: Vec<WorkspaceTask>,
 }
 
-#[cfg(any(target_os = "ios", test))]
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct WorkspaceTask {
     pub id: String,
@@ -71,7 +68,6 @@ impl Changes {
             return true;
         };
         match event.as_ref() {
-            #[cfg(any(target_os = "ios", test))]
             Event::ProjectsChanged { .. }
             | Event::ProjectRemoved { .. }
             | Event::SessionCreated(_) => true,
@@ -178,7 +174,6 @@ impl Summary {
     // Optional metadata only. Older computers still supply Activity even
     // when they do not implement grouped navigation. A partial root is
     // never a project destination.
-    #[cfg(any(target_os = "ios", test))]
     async fn projects(&mut self, client: &Client, account: &str, nav: &NavigationBootstrap) {
         if self.store.as_deref().is_none_or(str::is_empty) {
             return;
@@ -281,18 +276,15 @@ pub(super) async fn follow(
             })
         };
         publish(&summary);
-        #[cfg(any(target_os = "ios", test))]
-        {
-            // Never put a sidebar read in front of a pending approval.
-            tokio::select! {
-                biased;
-                changed = changes.changed() => {
-                    changed.map_err(|_| Failure::Offline)?;
-                    tokio::time::sleep(Duration::from_millis(80)).await;
-                    continue;
-                }
-                _ = summary.projects(client, account, &nav) => { publish(&summary); },
+        // Never put a sidebar read in front of a pending approval.
+        tokio::select! {
+            biased;
+            changed = changes.changed() => {
+                changed.map_err(|_| Failure::Offline)?;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                continue;
             }
+            _ = summary.projects(client, account, &nav) => { publish(&summary); },
         }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(60)) => {},

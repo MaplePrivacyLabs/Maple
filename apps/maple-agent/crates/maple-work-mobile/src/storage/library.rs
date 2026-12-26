@@ -10,7 +10,6 @@ use zeroize::Zeroizing;
 const MAX_BYTES: usize = 128 * 1024;
 
 /// Device-only layout key. It cannot be a remote endpoint ID.
-#[cfg(any(target_os = "ios", test))]
 pub(crate) const PHONE: &str = "this-iphone";
 
 #[derive(Default, Serialize, Deserialize)]
@@ -67,7 +66,6 @@ impl Library {
     /// page in its own layout so a process restart on a Mac task does not
     /// lose it. Reuse the per-destination task order with just one entry
     /// (empty for history). Older clients reject new preference fields.
-    #[cfg(any(target_os = "ios", test))]
     pub fn leave_phone(&mut self) {
         if let Some(page) = self.data.focus.take_if(|f| f.host == PHONE) {
             self.change(PHONE, &page.store, |layout| {
@@ -139,7 +137,6 @@ impl Library {
 
     pub fn clear_drafts(&mut self) {
         self.data.focus = None;
-        #[cfg(any(target_os = "ios", test))]
         self.data.layouts.remove(PHONE);
         for layout in self.data.layouts.values_mut() {
             layout.drafts.clear();

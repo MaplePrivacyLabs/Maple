@@ -19,6 +19,7 @@ ET.register_namespace("android", ANDROID)
 EXTRA = {
     "Back": ("Atrás", "Zurück", "뒤로"),
     "More": ("Más", "Mehr", "더 보기"),
+    "No matching chats": ("No hay chats que coincidan", "Keine passenden Chats", "일치하는 채팅이 없어요"),
     "Move up": ("Subir", "Nach oben", "위로 이동"),
     "Move down": ("Bajar", "Nach unten", "아래로 이동"),
     "Share": ("Compartir", "Teilen", "공유"),

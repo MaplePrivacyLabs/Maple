@@ -2,6 +2,7 @@ package cloud.opensecret.maple.work
 
 import android.content.Context
 import android.content.res.Configuration
+import android.text.format.Formatter
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -59,20 +60,30 @@ internal val small get() = TextStyle(fontFamily = Chrome, fontSize = 13.sp, line
 internal val label get() = TextStyle(fontFamily = Chrome, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
 private val placeholders = Regex("%(?:@|(?:ll|l)?[diu]|(?:[0-9]+[.])?[0-9]*[fg]|%)")
 
-internal fun Context.workText(key: String, vararg args: Any): String {
-    val resource = workString(key)
-    val template = if (resource == 0) key else getString(resource)
-    if (args.isEmpty()) return template
-    var at = 0
-    return placeholders.replace(template) {
-        if (it.value == "%%") "%" else args.getOrNull(at++)?.toString().orEmpty()
+// Only resource lookups use the selected language. Compose needs the Activity
+// in LocalContext for result launchers, and dialogs install their own context.
+internal class WorkStrings(private val context: Context) {
+    val locale: Locale = context.resources.configuration.locales[0]
+
+    fun fileSize(bytes: Long): String = Formatter.formatShortFileSize(context, bytes)
+
+    fun text(key: String, vararg args: Any): String {
+        val resource = workString(key)
+        val template = if (resource == 0) key else context.getString(resource)
+        if (args.isEmpty()) return template
+        var at = 0
+        return placeholders.replace(template) {
+            if (it.value == "%%") "%" else args.getOrNull(at++)?.toString().orEmpty()
+        }
     }
 }
 
-@Composable
-internal fun s(key: String, vararg args: Any): String = LocalContext.current.workText(key, *args)
+internal val LocalStrings = staticCompositionLocalOf<WorkStrings> { error("Missing Work strings") }
 
-internal val workLocale: Locale @Composable get() = LocalConfiguration.current.locales[0]
+@Composable
+internal fun s(key: String, vararg args: Any): String = LocalStrings.current.text(key, *args)
+
+internal val workLocale: Locale @Composable get() = LocalStrings.current.locale
 
 @Composable
 internal fun WorkTheme(preferences: Preferences, content: @Composable (Boolean) -> Unit) {
@@ -84,12 +95,12 @@ internal fun WorkTheme(preferences: Preferences, content: @Composable (Boolean) 
     val colors = remember(dark) { Ink(dark) }
     val context = LocalContext.current
     val config = LocalConfiguration.current
-    val selected = remember(config, preferences.language) {
-        if (preferences.language == "system") config
-        else Configuration(config).apply { setLocale(Locale.forLanguageTag(preferences.language)) }
-    }
-    val localized = remember(context, selected) {
-        if (selected == config) context else context.createConfigurationContext(selected)
+    val strings = remember(context, config, preferences.language) {
+        val localized = if (preferences.language == "system") context else {
+            val selected = Configuration(config).apply { setLocale(Locale.forLanguageTag(preferences.language)) }
+            context.createConfigurationContext(selected)
+        }
+        WorkStrings(localized)
     }
     val base = if (dark) darkColorScheme() else lightColorScheme()
     val scheme = base.copy(
@@ -110,8 +121,7 @@ internal fun WorkTheme(preferences: Preferences, content: @Composable (Boolean) 
             titleLarge = TextStyle(fontFamily = Chrome, fontSize = 23.sp, fontWeight = FontWeight.SemiBold),
         )
     }
-    CompositionLocalProvider(LocalInk provides colors, LocalContext provides localized,
-        LocalConfiguration provides selected) {
+    CompositionLocalProvider(LocalInk provides colors, LocalStrings provides strings) {
         MaterialTheme(colorScheme = scheme, typography = type) { content(dark) }
     }
 }

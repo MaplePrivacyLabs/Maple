@@ -7,12 +7,12 @@ and its executable is `maple-agent`.
 The same binary also runs as an Agent Client Protocol (ACP) agent and as an
 OpenAI-compatible proxy. See "Command line" below.
 
-The [iPhone app](docs/iphone-controller.md) uses SwiftUI and the
-[Android app](docs/android-controller.md) uses Jetpack Compose. Both control
-paired Work hosts through the same Rust remote controller as desktop.
-On iPhone you can also [chat without pairing a computer](docs/iphone-controller.md#chat-on-this-iphone).
-The phone runs Work’s agent loop and saves the conversation. Model requests
-and web tools still use Maple.
+You can chat without pairing a computer on [iPhone](docs/iphone-controller.md#chat-on-this-iphone)
+and [Android](docs/android-controller.md#chat-on-this-phone). The phone runs
+Work’s agent loop and saves the conversation. Model requests and web tools
+still use Maple. Both the SwiftUI and Jetpack Compose apps put phone chats
+and tasks on paired computers in **Workspaces**. They use the same Rust
+remote controller as desktop.
 
 ## Layout
 
@@ -518,9 +518,11 @@ cleared. No other environment values or credentials are copied into the bundle.
 ### Control a Mac from Maple Work Dev on Android
 
 Use the [Android build guide](docs/android-controller.md#build) to install
-Maple Work Dev on a 64-bit Android 9 or later device. Sign in to the same
-Dev account as the Mac and pair it under **Remote computers**. Work Local
-uses a separate application ID and the workspace’s loopback services.
+Maple Work Dev on a 64-bit Android 9 or later device. Sign in for a
+[chat on this phone](docs/android-controller.md#chat-on-this-phone).
+To control a Mac, sign in to the same Dev account on both devices and
+[pair the computer](docs/android-controller.md#use-a-computer).
+Work Local uses a separate application ID and the workspace’s loopback services.
 
 ### Control a Mac from Maple Work Dev on iPhone
 

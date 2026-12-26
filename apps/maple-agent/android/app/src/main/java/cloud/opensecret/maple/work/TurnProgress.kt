@@ -109,6 +109,7 @@ private fun TranscriptRow.step(): Pair<ImageVector, String> {
         "bash", "shell", "terminal" -> Icons.Outlined.Terminal to "Run command"
         "find", "grep", "ls", "search" -> Icons.Outlined.Search to "Find files"
         "web_search", "web_fetch" -> Icons.Outlined.Language to "Web search"
+        "open_url" -> Icons.Outlined.Language to "Open web link"
         "subagent", "agent" -> Icons.Outlined.People to "Agent"
         else -> Icons.Outlined.Build to "Tool"
     }

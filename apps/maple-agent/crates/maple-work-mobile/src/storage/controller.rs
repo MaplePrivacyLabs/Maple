@@ -130,7 +130,7 @@ pub struct ControllerStore {
 impl Storage {
     /// The initial phone screen only needs to know whether there can be
     /// saved pairings. Opening a controller for the first time creates it.
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     pub(crate) fn has_controller(&self, user: Uuid) -> Result<bool, Issue> {
         Ok(
             super::keychain::Keychain::controller(self.profile, self.installation, user)

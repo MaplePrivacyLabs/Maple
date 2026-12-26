@@ -1,5 +1,5 @@
 use super::*;
-use crate::storage::tests::FakeItem;
+use crate::storage::{Item, tests::FakeItem};
 use pi_ai::UserMessage;
 
 struct Sandbox(PathBuf);
@@ -287,7 +287,7 @@ fn malformed_or_swapped_files_are_never_loaded_as_a_different_chat() {
     assert_eq!(chats.open(b.id()).unwrap().entries(), b.entries());
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[test]
 fn a_host_build_never_opens_phone_history_except_via_the_test_fixture() {
     assert!(matches!(

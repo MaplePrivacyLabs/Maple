@@ -131,7 +131,6 @@ impl Model {
         }
     }
     pub(super) fn persist_editor(&mut self) {
-        #[cfg(any(target_os = "ios", test))]
         if self.phone.persist(&mut self.library, &self.text) {
             return;
         }

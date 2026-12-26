@@ -19,7 +19,7 @@ fn pair(store: &mut ControllerStore, host: &str) {
 }
 
 #[test]
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn no_host_platform_fallback() {
     assert!(matches!(
         slot().0.controller(USER),

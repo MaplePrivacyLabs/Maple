@@ -1,9 +1,10 @@
 # Maple Work on Android
 
-The phone is a remote controller. The native Compose app uses the same
-`maple-work-mobile` Rust library as the iPhone. The computer owns its
-worktrees, commands, tools, task permissions and billing identity. There is
-no agent runtime or background service on the phone.
+Sign in to [chat on this phone](#chat-on-this-phone) or
+[control a computer](#use-a-computer). The name at the top of the
+conversation tells you where the agent runs. Back opens **Workspaces**
+from a new chat. The native Compose app and the iPhone share the
+`maple-work-mobile` Rust library.
 
 ## Build
 
@@ -67,9 +68,10 @@ connection and needs no port forwarding.
 
 ## Sign in or register
 
-Use the same Maple account as the computer. **Create an account** accepts
-an email and password. Enter the verification code on the Computers screen.
-The account needs an eligible plan before a computer can connect.
+Choose **Create an account** to register with an email and password.
+Enter the verification code in **Settings → Account** or on the Computers
+screen. To pair a computer, use the same eligible Maple account on both
+devices.
 
 Dev also offers Apple, Google and GitHub in the system browser. The Dev
 site may prompt for Cloudflare Access. Confirm the intended account in
@@ -81,10 +83,53 @@ the same [single-use desktop grant](../../maple-auth/README.md#agent-return-cont
 Only the pending sign-in can continue while the browser is open.
 Local offers email only.
 
+## Chat on this phone
+
+A fresh sign-in opens a new chat on **This phone**. You can start typing
+before a paired computer comes online. The phone runs the agent. Models
+and web tools use the signed-in Maple account and need a network connection.
+
+- Type a question or dictate it. The composer prefers the last available
+  model you used on this phone, then the Work default. Tap the model to
+  change it. Try asking Maple to search the web or read a public page.
+  Expand the steps to inspect a request. Keep private details out of
+  searches and treat page content as untrusted.
+- Tap Back to open **Workspaces**. **This phone** comes first. Tap **+**
+  to open a new chat or return to an unsent first message. Reopen a recent
+  chat by title. With more than three chats, **All chats** lets you search
+  titles on this device. To remove an idle chat, long press its title and
+  confirm **Delete**.
+- One phone chat can run at a time. **Stop** or leaving the app can
+  interrupt a reply. Work saves completed steps. **Continue** makes a
+  new request from the saved context and can repeat an unfinished step.
+  Reopening the app alone never restarts inference.
+- For attachments, files, commands or integrations, open a task on a
+  computer. Each conversation keeps its own draft. Switching workspaces
+  leaves messages and history where you started them.
+
+The [phone host](../crates/maple-work-mobile/src/application/phone) uses
+the same [Work session](../crates/maple-work-session/src) as desktop for
+Pi turns, streaming, compaction, permissions, tools and transcripts. The
+phone enables only `web_search` and `open_url`. It has no desktop daemon,
+background service, shell, project directory or Python runtime. A phone
+message can be up to 96 KiB and each encrypted chat journal up to 64 MiB.
+
 ## Use a computer
 
-Select a paired computer, then open a task or choose **New task**. Use the
-last model or pick a new one. Choosing an empty **Maple Workspace** selects
+On the Mac enable **Settings → Remote computers** and choose **Show
+pairing code**. On Android open **This phone → Remote computers → Find
+computers**. Check the computer and endpoint suffix before entering the
+one-time code. Return to **Workspaces** to see paired computers below
+your chats. Use **Manage computers** to pair another.
+
+Expand a computer and a project. Tap a recent task to open it directly,
+**+** beside a project to start a task there, or **All tasks** to browse
+the computer. Pending decisions remain accessible through **Review**
+even when a section is folded. The computer owns its worktrees, commands,
+tools, task permissions and billing identity. Its tasks can keep running
+when you leave the app.
+
+Use the last model or pick a new one. Choosing an empty **Maple Workspace** selects
 it as the computer’s default folder and creates it if needed, preserving
 project trust. Use the project menus to search, reorder, pin, archive and
 reopen work. Choosing a folder shows the computer, the full path and the resources affected
@@ -101,7 +146,7 @@ plan, usage, voice and display preferences. A supported billing portal
 opens in the browser only after confirmation. Signing out another device
 and forgetting a computer are separate actions.
 
-## Work in a conversation
+## Work in a computer task
 
 Send a draft to see a local preview while the computer accepts it. If you
 lose the connection mid-send, use **Check delivery**. A reconnect never
@@ -123,7 +168,9 @@ items you choose. Returning from the picker waits for the original draft on
 the same verified computer and task. A file is staged for review before
 you send. To open an attachment, tap its name.
 
-Tap the microphone to dictate. **Transcribe** puts the result into the
+## Dictate and listen
+
+In a phone chat or a computer task, tap the microphone to dictate. **Transcribe** puts the result into the
 draft for editing. **Read aloud** plays an answer with the voice and speed
 you choose in Settings. Audio uses the phone’s Maple account and stays out
 of the remote task protocol. Leaving the app stops recording and playback.
@@ -134,12 +181,20 @@ of the remote task protocol. Leaving the app stops recording and playback.
   invalidates actions and tears down active connections. On return the current
   view stays visible during revalidation. Transient connection failures
   retry for a short time without asking for another tap. If the account
-  cannot be verified, the previous screen clears. A process restart restores the
-  paired computer and last task only after the account and store match.
+  cannot be verified, the previous screen clears. Across a process restart,
+  Work restores the last phone chat or computer task only after verifying
+  the account and its store.
 * Android Keystore holds the AES-GCM key. App-private, backup-excluded
   atomic files hold the encrypted records, with each record bound to its
   logical storage slot. A locked device cannot open the vault. Only display,
   language and voice preferences go in standard shared preferences.
+* The [chat store](../crates/maple-work-mobile/src/storage/chats.rs)
+  encrypts the index and Pi entries with XChaCha20-Poly1305 in Android’s
+  `noBackupFilesDir`. Each account and installation has its own chat key
+  protected by the Keystore-backed vault. Signing out clears drafts and
+  the last destination. Signing in again to the same account on this
+  installation restores saved chats. There is no history sync or recovery
+  after uninstalling the app, clearing its data or losing the phone.
 * Dev protects screen captures. Local permits emulator screenshots for design
   review on recent Android versions. Keep customer content, login fields,
   browser returns and pairing codes out of recordings, logs and test output.
@@ -173,6 +228,21 @@ adb -s "$ANDROID_SERIAL" shell am instrument -w \
 Use `-e workLocal register` before the runner name on an empty Local install
 to create a throwaway MDE account, sign out, sign in and sign out again.
 
+The `phone` option uses a fresh Local account with no phone chats or
+drafts. It makes one model request, backgrounds and restores the app,
+then reopens the chat to check the draft and turn count. On a signed-out
+install, supply email and password through the test's private FIFOs as
+for `live` below. Never use a personal or production account. Follow with
+`accounts` on the same fixture before pairing a computer. This signs out,
+registers a second test identity and checks that only the original account
+can reopen the saved chat. Supply the original credentials again through
+the private FIFOs. Its unsent draft should be gone.
+
+The `workspaces` option expects two paired Local hosts, “Maple Work Mac”
+and “Maple Work Studio”, each with a completed “Add two numbers” task.
+Use empty test drafts. It switches among those tasks and a new phone
+chat, checking that each draft returns to its own composer.
+
 The `panels` option exercises the account, session, billing and voice screens,
 folder browser, update status, integrations and task commands. It expects
 an already paired Local installation with two test hosts. One must be
@@ -186,6 +256,12 @@ in Gradle properties or command-line arguments. It checks login, pairing,
 the actual desktop transcript, rotation with an unsaved draft, disabled
 preview actions and repeated resume cycles. No fixture credentials are
 included in the app or test APK.
+
+To check an upgrade on a dedicated emulator, pair a computer on the
+previous Local APK and leave an unsent draft in a task. Install the new
+APK with the same signing key using `adb -s "$ANDROID_SERIAL" install -r`.
+Reopen Work and check the task, pairing and draft before starting a new
+phone chat from **Workspaces**.
 
 The `voice` option requires a signed-in Local account with voice access.
 For a synthetic check, put a mono, 16 kHz, signed 16-bit PCM WAV of “A

@@ -33,7 +33,8 @@ class WorkApplication : Application() {
         }
         System.loadLibrary("maple_work_mobile")
         initializeTrust()
-        if (!installWorkVault(DeviceVault(this@WorkApplication))) return@withContext null
+        val directory = noBackupFilesDir.canonicalPath
+        if (!installWorkVault(DeviceVault(this@WorkApplication), directory)) return@withContext null
         startWork(lane)
     }
 }

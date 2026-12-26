@@ -9,7 +9,6 @@ use zeroize::Zeroizing;
 
 use super::{Issue, Profile};
 
-#[cfg(any(target_os = "ios", test))]
 pub(crate) mod chats;
 pub(super) mod controller;
 pub(crate) mod library;
@@ -151,7 +150,6 @@ impl Rotation {
         self.storage.profile.route
     }
 
-    #[cfg(any(target_os = "ios", test))]
     pub(crate) fn phone_chats(&self) -> Result<chats::Chats, Issue> {
         self.check()?;
         self.storage.chats(self.user)

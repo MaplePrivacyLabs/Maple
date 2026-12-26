@@ -15,7 +15,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import uniffi.maple_work_mobile.*
 
-private val ActivityKind.title get() = when (this) {
+internal val ActivityKind.title get() = when (this) {
     ActivityKind.WORKING -> "Working"
     ActivityKind.PERMISSION -> "Permission requested"
     ActivityKind.QUESTION -> "Question for you"
