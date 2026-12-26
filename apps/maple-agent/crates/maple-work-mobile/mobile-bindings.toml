@@ -1,0 +1,3 @@
+[defaults.bindings.kotlin]
+# Android's lifecycle-aware cleaner on API 34+, JNA's cleaner on older devices.
+android = true

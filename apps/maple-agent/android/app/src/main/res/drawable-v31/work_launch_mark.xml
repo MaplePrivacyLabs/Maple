@@ -1,0 +1,3 @@
+<!-- Center the same 50dp mark as the app in Android's 288dp splash icon. -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:drawable="@drawable/maple_mark" android:inset="41.32%" />

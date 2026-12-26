@@ -1,0 +1,5 @@
+#include "Work.xcconfig"
+
+WORK_LANE = local
+WORK_DISPLAY_NAME = Work Local
+PRODUCT_BUNDLE_IDENTIFIER = cloud.opensecret.maple.agent.native-$(WORK_LANE)-simulator

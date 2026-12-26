@@ -1,0 +1,13 @@
+#include "Work.xcconfig"
+
+// A Dev archive and its simulator rehearsal use the same packaged Dev channel.
+WORK_LANE = dev
+WORK_LANE[sdk=iphonesimulator*] = dev-simulator
+ARCHS[sdk=iphonesimulator*] = arm64
+WORK_DISPLAY_NAME = Maple Work Dev
+PRODUCT_BUNDLE_IDENTIFIER = cloud.opensecret.maple.agent.dev
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) WORK_DEV
+SUPPORTS_MACCATALYST = NO
+SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO
+SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO
+VALIDATE_PRODUCT = YES

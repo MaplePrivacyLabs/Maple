@@ -1,0 +1,51 @@
+[package]
+name = "maple-work-mobile"
+description = "Maple Work mobile application core and native bindings"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+maple-work-auth = { path = "../maple-work-auth" }
+maple-billing = { path = "../maple-billing" }
+url = "2"
+maple-work-voice = { path = "../maple-work-voice" }
+futures-util.workspace = true
+http.workspace = true
+libc = "0.2"
+sha2 = "0.10"
+pulldown-cmark = { version = "0.13.6", default-features = false }
+maple-sdk.workspace = true
+maple-work-remote = { path = "../maple-work-remote" }
+iroh.workspace = true
+rand = "0.8.6"
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["fs", "rt", "sync", "time", "macros", "net"] }
+unicode-segmentation = "1"
+# The 0.31 scheduler invokes foreign continuations under a mutex. On
+# Android a callback that polls its future again can deadlock the actor.
+uniffi = { version = "=0.32.2", default-features = false }
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22.4"
+rustls-platform-verifier = { version = "0.7.0", default-features = false }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2-core-foundation = "0.3"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSPathUtilities", "NSString", "NSURL", "NSValue"] }
+objc2-security = { version = "0.3", default-features = false, features = ["std", "SecItem", "SecBase"] }
+
+[build-dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+uniffi = { version = "=0.32.2", default-features = false, features = ["bindgen"] }

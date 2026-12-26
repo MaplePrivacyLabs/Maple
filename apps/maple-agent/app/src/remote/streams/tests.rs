@@ -1,5 +1,6 @@
 use super::*;
 use iroh::{Endpoint, RelayMode, endpoint::presets};
+use serde::Deserialize;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

@@ -1,0 +1,6 @@
+<resources>
+    <style name="WorkTheme" parent="WorkBase">
+        <item name="android:windowSplashScreenBackground">@color/work_paper</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/work_launch_mark</item>
+    </style>
+</resources>

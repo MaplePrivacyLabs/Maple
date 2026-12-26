@@ -1638,7 +1638,25 @@ impl AgentRuntime {
         if state.compactions.contains_key(session_id) {
             return Err(super::tasks::COMPACTING_BUSY_ERROR.to_string());
         }
-        let joinable = match state.run_of(session_id) {
+        // A controller can be a network round trip behind the host. Check
+        // the selected turn under the same lock that moves a queued item
+        // or starts a new run, including each retry after Plan::Wait.
+        // Legacy requests without a target keep their existing behavior.
+        let current = state.run_of(session_id);
+        if let Some(
+            MessageAction::Steer {
+                run_id: Some(target),
+            }
+            | MessageAction::SteerQueued {
+                run_id: Some(target),
+                ..
+            },
+        ) = &request.action
+            && !current.is_some_and(|(id, run)| id == target && run.stageable())
+        {
+            return Err("The task stopped before accepting steering".to_string());
+        }
+        let joinable = match current {
             Some((run_id, run)) if run.stageable() => Some(run_id.clone()),
             Some(_) => return Ok(Plan::Wait),
             None => None,
@@ -3306,6 +3324,82 @@ mod tests {
                 && current.settings.permission_mode == AgentPermissionMode::ReadOnly
         ));
         assert!(harness.faux.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_steering_neither_starts_a_turn_nor_touches_a_replacement_run_or_its_queue() {
+        let harness = Harness::new().await;
+        let runtime = harness.runtime().await;
+        let task = harness.create_task().await;
+        let request = AgentSendMessageRequest {
+            session_id: task.clone(),
+            text: "Hold".into(),
+            model: None,
+            context_limit: None,
+            vision_capable: false,
+            steer: true,
+            queue_id: None,
+            attachments: Vec::new(),
+            expected_settings: None,
+            action: Some(MessageAction::Steer {
+                run_id: Some("earlier".into()),
+            }),
+        };
+        let apply = |r: &AgentSendMessageRequest| {
+            runtime.plan_desktop_send(r, &Outgoing::text(&r.text), None, None)
+        };
+        assert!(apply(&request).is_err());
+        assert!(!runtime.runs.is_running(&task));
+        let run = runtime.register_run(
+            &mut runtime.runs.state(),
+            &task,
+            vec![Outgoing::text("First")],
+            Vec::new(),
+        );
+        assert!(apply(&request).is_err());
+        let Plan::Joined(staged, SendDisposition::Queued) = apply(&AgentSendMessageRequest {
+            action: Some(MessageAction::Enqueue),
+            steer: false,
+            ..request.clone()
+        })
+        .unwrap() else {
+            panic!("a regular message should queue")
+        };
+        let id = staged.queued.unwrap().queue_id;
+        let move_chip = |target: &str| AgentSendMessageRequest {
+            action: Some(MessageAction::SteerQueued {
+                queue_id: id.clone(),
+                run_id: Some(target.into()),
+            }),
+            text: String::new(),
+            queue_id: Some(id.clone()),
+            ..request.clone()
+        };
+        assert!(apply(&move_chip("earlier")).is_err());
+        assert_eq!(runtime.runs.queue_snapshot(&task), staged.queue);
+        assert!(matches!(
+            apply(&move_chip(&run.run_id)),
+            Ok(Plan::Joined(_, SendDisposition::Steered))
+        ));
+        assert!(runtime.runs.queue_snapshot(&task).items.is_empty());
+        let same = AgentSendMessageRequest {
+            action: Some(MessageAction::Steer {
+                run_id: Some(run.run_id.clone()),
+            }),
+            ..request
+        };
+        assert!(matches!(
+            apply(&same),
+            Ok(Plan::Joined(_, SendDisposition::Steered))
+        ));
+        runtime
+            .runs
+            .state()
+            .runs
+            .get_mut(&run.run_id)
+            .unwrap()
+            .accepting = false;
+        assert!(apply(&same).is_err());
     }
 
     #[tokio::test]

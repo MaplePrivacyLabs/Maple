@@ -1,0 +1,11 @@
+<resources>
+    <color name="graphite">#1E1E24</color>
+    <color name="work_paper">#FFFFFF</color>
+    <style name="WorkBase" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowBackground">@drawable/work_launch</item>
+        <item name="android:colorAccent">#FF9771</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+    <style name="WorkTheme" parent="WorkBase" />
+</resources>

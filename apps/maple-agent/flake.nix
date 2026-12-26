@@ -206,7 +206,8 @@
           # The locked Nixpkgs still ships Git 2.55.0. Use the fixed 2.56.1
           # that git-nixpkgs serves from the binary cache.
           patchedGit = git-nixpkgs.legacyPackages.${system}.git;
-          rustToolchain = pkgs.rust-bin.stable.latest.default.override {
+          toolchainFor = targets: pkgs.rust-bin.stable.latest.default.override {
+            inherit targets;
             extensions = [
               "clippy"
               "rustfmt"
@@ -263,9 +264,7 @@
               ''
             else
               null;
-        in
-        {
-          default = mkDevShell {
+          workShell = rustToolchain: mkDevShell {
             env = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
               # The dev shell installs no libraries in outputs/out. Adding it
               # to RUNPATH makes otherwise identical binaries checkout-local.
@@ -378,7 +377,47 @@
               unset -f maple_nix_valid_developer_dir
             '';
           };
+        in
+        {
+          default = workShell (toolchainFor [ ]);
+          # The caller supplies an Android SDK/NDK (including Android
+          # Studio's SDK on Apple Silicon). Keep Rust pinned with Work.
+          android = (workShell (toolchainFor [
+            "aarch64-linux-android"
+            "x86_64-linux-android"
+          ])).overrideAttrs (_: {
+            JAVA_HOME = pkgs.jdk21.home;
+          });
         }
+        // pkgs.lib.optionalAttrs isDarwin (rec {
+          # Keep the upstream source and graph locked. iOS cannot import
+          # SystemConfiguration's macOS dynamic store, even if Work injects
+          # its own system resolver. Remove the reader only in this shell.
+          ios =
+            let
+              dns = pkgs.lib.findSingle
+                (p: p.name == "n0-dns-resolver" && p.version == "0.1.2")
+                (throw "Recheck the iOS DNS patch against Cargo.lock")
+                (throw "Ambiguous DNS dependency")
+                (builtins.fromTOML (builtins.readFile ./Cargo.lock)).package;
+              archive = pkgs.fetchurl {
+                url = "https://static.crates.io/crates/${dns.name}/${dns.name}-${dns.version}.crate";
+                sha256 = dns.checksum;
+              };
+              iosDns = pkgs.runCommand "work-ios-dns-${dns.version}" {
+                nativeBuildInputs = [ pkgs.gnutar pkgs.gzip pkgs.patch ];
+              } ''
+                mkdir "$out"
+                tar -xzf ${archive} -C "$out" --strip-components=1
+                cd "$out"
+                patch -p1 < ${./scripts/ios-system-dns.patch}
+              '';
+            in
+            (workShell (toolchainFor [ "aarch64-apple-ios" "aarch64-apple-ios-sim" ])).overrideAttrs (_: {
+              MAPLE_IOS_DNS = iosDns;
+            });
+          ios-simulator = ios;
+        })
       );
     };
 }

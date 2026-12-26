@@ -18,7 +18,7 @@ pub mod open_secret_config;
 pub mod private_file;
 pub mod sandbox;
 pub mod self_launch;
-pub mod sign_in_page;
+pub use maple_work_auth::sign_in_page;
 
 /// Host-owned profile store; callers use typed persistence APIs.
 pub mod store;

@@ -14,7 +14,7 @@ Read the repository-root `AGENTS.md` and `$develop-maple-agent`. Keep
   motion, accessibility, form/Vim, performance and localization requirements.
 
 Packaged Dev and Prod OAuth use compiled Auth origins and a one-attempt
-loopback listener in `app/src/hosted_oauth.rs`. Unpackaged builds retain the
+loopback listener shared with mobile in `crates/maple-work-auth`. Unpackaged desktop builds retain the
 provider callback paste flow. Keep the listener bound to `127.0.0.1` through
 completion, close it on cancellation/deadline/view disposal, and redeem the
 original SDK prepared handle only once. Publish through the existing backend
