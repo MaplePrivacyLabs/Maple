@@ -7,8 +7,9 @@ and its executable is `maple-agent`.
 The same binary also runs as an Agent Client Protocol (ACP) agent and as an
 OpenAI-compatible proxy. See "Command line" below.
 
-The [iPhone app](docs/iphone-controller.md) uses SwiftUI to control paired
-Work hosts. It shares the Rust remote controller with the desktop app.
+The [iPhone app](docs/iphone-controller.md) uses SwiftUI and the
+[Android app](docs/android-controller.md) uses Jetpack Compose. Both control
+paired Work hosts through the same Rust remote controller as desktop.
 
 ## Layout
 
@@ -39,6 +40,8 @@ crates/rquickjs-compat/
                       The rquickjs 0.14 API the pinned CUA driver needs, on the
                       patched 0.15 engine. Remove once CUA moves to 0.15.
 crates/store-bench/   Local store benchmarks.
+crates/maple-work-auth/
+                      Shared browser sign-in and one-use loopback return.
 crates/maple-work-remote/
                       The remote protocol and controller shared with desktop.
 crates/maple-work-voice/
@@ -46,6 +49,7 @@ crates/maple-work-voice/
 crates/maple-work-mobile/
                       Mobile account, foreground session, state and actions.
 ios/                  SwiftUI views and the iPhone Xcode project.
+android/              Compose UI, Android platform services and Gradle app.
 docs/                 Architecture, UI, testing and release guides.
 scripts/              Build, packaging and verification tools.
 ```
@@ -506,6 +510,13 @@ not copy `MAPLE_FORCE_FEATURE_FLAGS`.
 This preserves isolation when Finder or a GUI driver launches the bundle without
 the shell environment. Update checks are disabled and inherited proxy keys are
 cleared. No other environment values or credentials are copied into the bundle.
+
+### Control a Mac from Maple Work Dev on Android
+
+Use the [Android build guide](docs/android-controller.md#build) to install
+Maple Work Dev on a 64-bit Android 9 or later device. Sign in to the same
+Dev account as the Mac and pair it under **Remote computers**. Work Local
+uses a separate application ID and the workspace’s loopback services.
 
 ### Control a Mac from Maple Work Dev on iPhone
 

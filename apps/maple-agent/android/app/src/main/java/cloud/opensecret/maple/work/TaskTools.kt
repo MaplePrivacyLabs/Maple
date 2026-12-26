@@ -59,18 +59,15 @@ internal fun SideQuestion(state: WorkState, turns: List<Aside>) {
     var text by remember { mutableStateOf("") }
     val list = rememberLazyListState()
     val streaming = turns.lastOrNull()?.status == AnswerState.STREAMING
-    val follow by remember { derivedStateOf { !list.canScrollForward } }
-    LaunchedEffect(turns.size) { if (turns.isNotEmpty()) list.scrollToItem(turns.lastIndex) }
-    LaunchedEffect(turns.lastOrNull()?.answer?.length) {
-        if (follow && turns.isNotEmpty()) list.scrollToItem(turns.lastIndex, Int.MAX_VALUE / 2)
-    }
+    LaunchedEffect(turns.size) { if (turns.isNotEmpty()) list.scrollToItem(0) }
     Column(Modifier.fillMaxSize().padding(bottom = 9.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
         Caption(s("Uses this task’s context and model without adding messages to the task. Leaving the task closes the side conversation."))
         if (turns.isNotEmpty()) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
             TextButton({ work.dispatch(state, Intent.ClearAside) }, enabled = !state.busy) { Text(s("Clear")) }
         }
-        LazyColumn(Modifier.fillMaxWidth().weight(1f), state = list, verticalArrangement = Arrangement.spacedBy(18.dp)) {
-            items(turns) { turn ->
+        LazyColumn(Modifier.fillMaxWidth().weight(1f), state = list, reverseLayout = true,
+            verticalArrangement = Arrangement.spacedBy(18.dp, Alignment.Bottom)) {
+            items(turns.asReversed()) { turn ->
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     Surface(Modifier.align(Alignment.End).padding(start = 30.dp), shape = RoundedCornerShape(17.dp),
                         color = ink.bubble, contentColor = ink.text) {

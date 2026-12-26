@@ -85,6 +85,33 @@ plan, usage, voice and display preferences. A supported billing portal
 opens in the browser only after confirmation. Signing out another device
 and forgetting a computer are separate actions.
 
+## Work in a conversation
+
+Send a draft to see a local preview while the computer accepts it. If you
+lose the connection mid-send, use **Check delivery**. A reconnect never
+automatically sends the draft again. Scroll up to read without following new
+text. Tap the down arrow to follow it again. Code wraps to fit. **Copy
+code** preserves the original line breaks. Tables scroll horizontally.
+Tap the step count to inspect
+thinking and tool calls. Failed actions and pending decisions stay visible.
+
+Use **Review request** for a permission decision or question. Check the
+computer and action before allowing a tool. **Skip question** cannot approve
+a tool. While a turn is running, type a follow-up to **Steer** it or add the
+message to the queue. You can edit, steer or remove a queued message. See
+[task controls](iphone-controller.md#work-with-a-task) for the shared
+delivery, access and history behavior.
+
+Use the plus button for files, images and commands. Work reads only the
+items you choose. Returning from the picker waits for the original draft on
+the same verified computer and task. A file is staged for review before
+you send. To open an attachment, tap its name.
+
+Tap the microphone to dictate. **Transcribe** puts the result into the
+draft for editing. **Read aloud** plays an answer with the voice and speed
+you choose in Settings. Audio uses the phone’s Maple account and stays out
+of the remote task protocol. Leaving the app stops recording and playback.
+
 ## Lifetime and data
 
 * The application owns one Rust actor. Activity restarts resubscribe. A stop
@@ -106,7 +133,8 @@ and forgetting a computer are separate actions.
 
 ## Verification
 
-Install the Local test APK alongside Work Local and run the offline checks.
+Use a dedicated emulator and a fresh Work Local install for the offline
+checks. Install the Local test APK alongside Work Local.
 
 ```sh
 adb -s "$ANDROID_SERIAL" install -r android/app/build/outputs/apk/androidTest/local/debug/app-local-debug-androidTest.apk
@@ -127,5 +155,14 @@ The opt-in `LocalControllerTest` live path requires `workLocal=live`, a private
 MDE account, and an isolated test computer with a completed “Add two numbers”
 task. Supply test input only to its app-private FIFOs. Never pass credentials
 in Gradle properties or command-line arguments. It checks login, pairing,
-the actual desktop transcript, disabled preview actions, and three resume
-cycles. No fixture credentials are included in the app or test APK.
+the actual desktop transcript, rotation with an unsaved draft, disabled
+preview actions and repeated resume cycles. No fixture credentials are
+included in the app or test APK.
+
+The `voice` option requires a signed-in Local account with voice access.
+For a synthetic check, put a mono, 16 kHz, signed 16-bit PCM WAV of “A
+bright purple comet moves across the sky. The mountains are covered in
+snow.” in the test app’s private `cache/work-test-comet.wav` using
+`adb shell run-as cloud.opensecret.maple.agent.native_local`. The test
+deletes the fixture, transcribes the sample and checks playback, pause and
+resume. It does not use the microphone.

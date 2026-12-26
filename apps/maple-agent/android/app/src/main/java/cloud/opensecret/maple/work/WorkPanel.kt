@@ -37,48 +37,56 @@ private val Panel.title: String get() = when (this) {
 internal fun WorkPanel(state: WorkState, panel: Panel, hasMessages: Boolean, preview: ULong) {
     val work = LocalWork.current
     fun dismiss() { if (!state.busy) work.dispatch(state, Intent.DismissPanel) }
-    // Full-height pages leave room for the keyboard and long lists. Don't let
-    // the platform hide a sheet while Rust is settling an admitted command.
+    PanelPage(s(panel.title), state.busy, ::dismiss) {
+        Status(state)
+        when (panel) {
+            is Panel.Models -> ModelList(state, panel, hasMessages)
+            is Panel.Side -> SideQuestion(state, panel.turns)
+            is Panel.Commands -> CommandList(state, panel.choices)
+            is Panel.Folders -> FolderBrowser(state, panel.page)
+            is Panel.Preview -> FilePreview(preview)
+            is Panel.FullOutput -> FullOutput(preview)
+            is Panel.PreviewTool -> ToolDetails(panel.report)
+            else -> key(panel.title) {
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 36.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    when (panel) {
+                        is Panel.Features -> ComputerFeaturesView(state, panel.info)
+                        is Panel.Maintenance -> ComputerUpdates(state, panel.snapshot.details())
+                        is Panel.Agents -> {
+                            AgentRows(state)
+                            RowAction(s("Refresh"), Icons.Outlined.Refresh, enabled = !state.busy) {
+                                work.dispatch(state, Intent.Refresh)
+                            }
+                        }
+                        is Panel.Trust -> ProjectTrust(state, panel.info)
+                        is Panel.Details -> TaskDetails(state, panel.info)
+                        else -> Unit
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Full-height pages leave room for the keyboard and long lists. Don't let
+// the platform hide a sheet while Rust is settling an admitted command.
+@Composable
+internal fun PanelPage(
+    title: String, busy: Boolean, close: () -> Unit, editing: Boolean = false, content: @Composable ColumnScope.() -> Unit,
+) {
+    fun dismiss() { if (!busy && !editing) close() }
     Dialog(onDismissRequest = ::dismiss, properties = DialogProperties(
         dismissOnClickOutside = false, usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         BackHandler { dismiss() }
         Surface(Modifier.fillMaxSize(), color = ink.paper, contentColor = ink.text) {
             Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding(), horizontalAlignment = Alignment.CenterHorizontally) {
-                Header(s(panel.title)) {
-                    if (state.busy) SmallSpinner()
-                    TextButton(::dismiss, enabled = !state.busy, modifier = Modifier.testTag("panel-done")) { Text(s("Done")) }
+                Header(title) {
+                    if (busy) SmallSpinner()
+                    if (!editing) TextButton(::dismiss, enabled = !busy, modifier = Modifier.testTag("panel-done")) { Text(s("Done")) }
                 }
                 Column(Modifier.widthIn(max = 720.dp).fillMaxSize().padding(horizontal = 18.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Status(state)
-                    when (panel) {
-                        is Panel.Models -> ModelList(state, panel, hasMessages)
-                        is Panel.Side -> SideQuestion(state, panel.turns)
-                        is Panel.Commands -> CommandList(state, panel.choices)
-                        is Panel.Folders -> FolderBrowser(state, panel.page)
-                        is Panel.Preview -> FilePreview(preview)
-                        is Panel.FullOutput -> FullOutput(preview)
-                        is Panel.PreviewTool -> ToolDetails(panel.report)
-                        else -> key(panel.title) {
-                            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 36.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                when (panel) {
-                                    is Panel.Features -> ComputerFeaturesView(state, panel.info)
-                                    is Panel.Maintenance -> ComputerUpdates(state, panel.snapshot.details())
-                                    is Panel.Agents -> {
-                                        AgentRows(state)
-                                        RowAction(s("Refresh"), Icons.Outlined.Refresh, enabled = !state.busy) {
-                                            work.dispatch(state, Intent.Refresh)
-                                        }
-                                    }
-                                    is Panel.Trust -> ProjectTrust(state, panel.info)
-                                    is Panel.Details -> TaskDetails(state, panel.info)
-                                    else -> Unit
-                                }
-                            }
-                        }
-                    }
-                }
+                    verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
             }
         }
     }

@@ -30,6 +30,14 @@ EXTRA = {
     "Next day": ("Día siguiente", "Nächster Tag", "다음 날"),
     "Previous day": ("Día anterior", "Vorheriger Tag", "이전 날"),
     "Choose model": ("Elegir modelo", "Modell wählen", "모델 선택"),
+    "Couldn’t open this link.": (
+        "No se pudo abrir este enlace.", "Dieser Link konnte nicht geöffnet werden.", "이 링크를 열지 못했어요."
+    ),
+    "Couldn’t copy this text. Select a smaller section and try again.": (
+        "No se pudo copiar el texto. Selecciona un fragmento más corto e inténtalo de nuevo.",
+        "Text konnte nicht kopiert werden. Wähle einen kürzeren Abschnitt und versuche es erneut.",
+        "이 텍스트를 복사하지 못했어요. 더 짧게 선택한 후 다시 시도해 주세요."
+    ),
 }
 
 

@@ -2,12 +2,16 @@ package cloud.opensecret.maple.work
 
 import android.content.Context
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -62,6 +66,7 @@ internal data class Screen(
     val sequence: ULong = 0u,
     val state: WorkState? = null,
     val rows: List<TranscriptRow> = emptyList(),
+    val entries: List<TurnEntry> = emptyList(),
     val preview: ULong = 0u,
     val outgoing: Outgoing? = null,
     val stopped: Boolean = false,
@@ -90,7 +95,9 @@ internal data class Screen(
             is Panel.FullOutput -> if (sameTarget && state?.panel is Panel.FullOutput) preview else frame.sequence
             else -> 0uL
         }
-        return Screen(frame.sequence, next, updated, reader, outgoing?.takeIf { it.pending(next) })
+        val layout = if (edit == null) entries else
+            TurnEntry.update(entries, updated, if (edit.reset) 0 else edit.start.toInt())
+        return Screen(frame.sequence, next, updated, layout, reader, outgoing?.takeIf { it.pending(next) })
     }
 }
 
@@ -111,8 +118,15 @@ internal class WorkClient(private val app: WorkApplication) {
     private var core: WorkCore? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val previews = Previews(app, scope, frames)
+    val imports = FileImports(app, this, scope)
+    private var composing: Pair<ULong, TextFieldValue>? = null
 
     init {
+        scope.launch {
+            frames.map { it.state?.chat?.editor }.distinctUntilChanged().collect { editor ->
+                if (composing?.first != editor) composing = null
+            }
+        }
         scope.launch {
             try {
                 val client = app.connect() ?: return@launch
@@ -162,8 +176,18 @@ internal class WorkClient(private val app: WorkApplication) {
         return true
     }
 
-    fun edit(editor: ULong, text: String) {
-        if (active) core?.editDraft(editor, text)
+    // Rust consumes edits without echoing a whole frame per keystroke.
+    // Keep just this editor across Activity recreation. Never put a
+    // private message in savedInstanceState or restore stale IME spans.
+    fun input(chat: Chat): TextFieldValue =
+        composing?.takeIf { it.first == chat.editor }?.second?.copy(composition = null)
+            ?: TextFieldValue(chat.draft, TextRange(chat.draft.length))
+
+    fun edit(editor: ULong, value: TextFieldValue) {
+        if (!active || frames.value.state?.chat?.editor != editor) return
+        val prior = composing
+        composing = editor to value
+        if (prior?.first != editor || prior.second.text != value.text) core?.editDraft(editor, value.text)
     }
 
     fun foreground(on: Boolean) {

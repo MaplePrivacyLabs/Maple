@@ -122,6 +122,15 @@ class LocalControllerTest {
         val opened = awaitStage(Stage.CONVERSATION)
         assertEquals(task.id, opened.chat?.id)
         assertTrue(work.frames.value.rows.any { it.kind == RowKind.ASSISTANT })
+        val prior = requireNotNull(opened.chat).draft
+        val marker = prior + " Rotation check"
+        val field = rule.onNodeWithTag("composer")
+        field.performTextReplacement(marker)
+        // Rotate before the 650 ms persistence timer, without asking
+        // the Rust actor to publish a frame to echo the user's input.
+        rule.activityRule.scenario.recreate()
+        rule.waitForIdle()
+        check(field.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.EditableText].text == marker)
         val client = work
         repeat(3) {
             rule.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
@@ -134,7 +143,15 @@ class LocalControllerTest {
             val resumed = awaitStage(Stage.CONVERSATION)
             assertEquals(opened.sessionScope, resumed.sessionScope)
             check(resumed.selected?.endpoint == host.endpoint && resumed.chat?.id == task.id)
+            check(resumed.chat?.draft == marker)
+            assertEquals(opened.chat?.draftScope, resumed.chat?.draftScope)
             assertFalse(resumed.resuming)
         }
+        field.performTextReplacement(prior)
+        rule.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
+        rule.waitUntil(10_000) { client.frames.value.state?.resuming == true }
+        check(client.frames.value.state?.chat?.draft == prior)
+        rule.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+        awaitStage(Stage.CONVERSATION)
     }
 }

@@ -28,10 +28,10 @@ internal fun Workspace(frame: Screen, state: WorkState) {
     var activity by remember { mutableStateOf(false) }
     var forget by remember { mutableStateOf<Peer?>(null) }
     var progress by remember { mutableStateOf(false) }
-    val names = remember { mutableStateOf(emptyMap<String, String>()) }
+    var catalog by remember(state.sessionScope) { mutableStateOf<WorkCatalog?>(null) }
     LaunchedEffect(state.selected != null, state.resuming) {
-        if (!state.resuming && state.selected != null && names.value.isEmpty()) {
-            onWorker { state.account?.services?.workCatalog() }?.let { names.value = it.names }
+        if (!state.resuming && state.selected != null && catalog == null) {
+            catalog = onWorker { state.account?.services?.workCatalog() }
         }
     }
     LaunchedEffect(state.resuming) {
@@ -50,7 +50,7 @@ internal fun Workspace(frame: Screen, state: WorkState) {
     BackHandler(enabled = state.depth > 0) { navigateBack() }
 
     Box(Modifier.fillMaxSize()) {
-        CompositionLocalProvider(LocalModelNames provides names.value) {
+        CompositionLocalProvider(LocalModelNames provides catalog?.names.orEmpty(), LocalCatalog provides catalog) {
             AnimatedContent(
                 targetState = frame,
                 contentKey = { page -> page.state?.let { Triple(it.depth, it.selected?.endpoint, it.chat?.id) } },
@@ -90,7 +90,7 @@ internal fun Workspace(frame: Screen, state: WorkState) {
     if (settings) Settings(state) { settings = false }
     if (activity) ActivitySheet(state) { activity = false }
     state.panel?.let {
-        CompositionLocalProvider(LocalModelNames provides names.value) {
+        CompositionLocalProvider(LocalModelNames provides catalog?.names.orEmpty()) {
             WorkPanel(state, it, frame.rows.isNotEmpty(), frame.preview)
         }
     }
@@ -105,6 +105,7 @@ internal fun Workspace(frame: Screen, state: WorkState) {
 }
 
 internal val LocalModelNames = staticCompositionLocalOf { emptyMap<String, String>() }
+internal val LocalCatalog = staticCompositionLocalOf<WorkCatalog?> { null }
 
 @Composable
 internal fun modelName(model: String?): String = model?.let { LocalModelNames.current[it] ?: it } ?: s("Choose model")
