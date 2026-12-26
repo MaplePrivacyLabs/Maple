@@ -28,6 +28,10 @@ impl Model {
 
     pub(super) fn command(&mut self, intent: Intent) -> Result<Option<Request>, Issue> {
         #[cfg(any(target_os = "ios", test))]
+        if matches!(intent, Intent::Workspaces) {
+            return self.show_workspaces();
+        }
+        #[cfg(any(target_os = "ios", test))]
         if !matches!(intent, Intent::SignOut)
             && (self.phone.visible() || matches!(intent, Intent::ThisPhone))
         {

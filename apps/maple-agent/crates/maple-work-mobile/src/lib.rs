@@ -244,6 +244,8 @@ pub enum Request {
     SignIn(Credentials),
     Browser(auth::BrowserAttempt),
     Discover,
+    #[cfg(any(target_os = "ios", test))]
+    PairedComputers,
     Remote(remote::Action),
     SignOut,
 }
@@ -345,6 +347,15 @@ impl Worker {
         };
         if let Some(current) = &mut self.session {
             let response = match request {
+                #[cfg(any(target_os = "ios", test))]
+                Request::PairedComputers => {
+                    let listing = tokio::select! {
+                        biased;
+                        _ = reply.closed() => return Reply::Blocked(Issue::Unavailable),
+                        result = current.paired_computers(&storage) => result,
+                    };
+                    Reply::Computers(listing)
+                }
                 Request::Discover => {
                     let listing = tokio::select! {
                         biased;

@@ -1,7 +1,7 @@
 import SwiftUI
 
 extension ActivityKind {
-  fileprivate var title: LocalizedStringKey {
+  var title: LocalizedStringKey {
     switch self {
     case .working: "Working"
     case .permission: "Permission requested"
@@ -11,7 +11,7 @@ extension ActivityKind {
     }
   }
 
-  fileprivate var symbol: String {
+  var symbol: String {
     switch self {
     case .working: "waveform"
     case .permission: "hand.raised.fill"
@@ -21,7 +21,7 @@ extension ActivityKind {
     }
   }
 
-  fileprivate var color: Color {
+  var color: Color {
     switch self {
     case .working: .displayInk
     case .completed: .finishedDot

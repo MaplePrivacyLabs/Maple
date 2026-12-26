@@ -58,6 +58,20 @@ pub enum Intent {
     #[cfg(any(target_os = "ios", test))]
     ThisPhone,
     #[cfg(any(target_os = "ios", test))]
+    AllPhoneChats,
+    #[cfg(any(target_os = "ios", test))]
+    Workspaces,
+    #[cfg(any(target_os = "ios", test))]
+    OpenWorkspaceTask {
+        workspace: u64,
+        task: String,
+    },
+    #[cfg(any(target_os = "ios", test))]
+    NewWorkspaceTask {
+        workspace: u64,
+        project: String,
+    },
+    #[cfg(any(target_os = "ios", test))]
     NewPhoneChat,
     #[cfg(any(target_os = "ios", test))]
     ContinuePhone,
@@ -250,11 +264,32 @@ pub enum PhoneNotice {
 #[cfg(any(target_os = "ios", test))]
 #[derive(Clone, uniffi::Record)]
 pub struct PhoneState {
+    pub all_chats: bool,
     pub notice: Option<PhoneNotice>,
+}
+
+#[cfg(any(target_os = "ios", test))]
+#[derive(Clone, uniffi::Record)]
+pub struct WorkspaceHost {
+    pub endpoint: String,
+    pub id: u64,
+    pub projects: Vec<crate::remote::WorkspaceProject>,
+    /// Task IDs with a device draft outside the recent project rows.
+    pub drafts: Vec<String>,
+}
+
+#[cfg(any(target_os = "ios", test))]
+#[derive(Clone, uniffi::Record)]
+pub struct WorkspaceState {
+    pub hosts: Vec<WorkspaceHost>,
+    pub compose_draft: bool,
+    pub direct: bool,
 }
 
 #[derive(Clone, uniffi::Record)]
 pub struct WorkState {
+    #[cfg(any(target_os = "ios", test))]
+    pub workspace: WorkspaceState,
     #[cfg(any(target_os = "ios", test))]
     pub phone: Option<PhoneState>,
     /// Single-use command target. Streaming text does not invalidate taps.
@@ -380,7 +415,7 @@ impl TaskSummary {
     }
 }
 
-pub(super) fn project_name(name: Option<&str>, root: &str) -> String {
+pub(crate) fn project_name(name: Option<&str>, root: &str) -> String {
     name.filter(|s| !s.is_empty())
         .or_else(|| root.rsplit(['/', '\\']).find(|s| !s.is_empty()))
         .unwrap_or(root)

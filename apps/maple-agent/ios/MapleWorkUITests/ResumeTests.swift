@@ -45,5 +45,17 @@ final class ResumeTests: XCTestCase {
     XCTAssertTrue(details.waitForExistence(timeout: 30))
     waitForConnection()
     checkPage()
+
+    // A cold restored task has a direct route back to the workspace
+    // list. Reconnecting must not insert an extra project browser.
+    XCUIDevice.shared.press(.home)
+    XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5))
+    app.activate()
+    waitForConnection()
+    checkPage()
+    app.navigationBars.buttons.firstMatch.tap()
+    XCTAssertTrue(app.buttons["this-phone"].waitForExistence(timeout: 8))
+    XCTAssertFalse(app.buttons["computer-options"].exists)
+    XCTAssertFalse(app.buttons["discover"].exists)
   }
 }

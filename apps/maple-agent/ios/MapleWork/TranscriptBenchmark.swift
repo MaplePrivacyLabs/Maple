@@ -165,7 +165,7 @@
       // Neither optimistic bubble may follow a switch to the other one.
       var local = screen
       local.selected = nil
-      local.phone = PhoneState(notice: nil)
+      local.phone = PhoneState(allChats: false, notice: nil)
       guard !pending.isPending(in: local, rows: before),
         let preview = OutgoingMessage(text: "/plain text", from: local, rows: before),
         preview.isPending(in: local, rows: before), !preview.isPending(in: screen, rows: before),
@@ -203,7 +203,7 @@
       // Another Back before the first response must not surface the list twice.
       nav.pop(to: [], from: chat)
       nav.reconcile(projects, ticket: 4, busy: false) { intent in
-        guard case .computers = intent else { return false }
+        guard case .workspaces = intent else { return false }
         return accept(intent)
       }
       guard attempts == 2, nav.visible(projects).isEmpty else { throw Failure.incomplete }
@@ -214,8 +214,7 @@
       nav.reconcile(chat, ticket: 8, busy: false, dispatch: accept)
       guard nav.visible(chat) == chat, attempts == 3 else { throw Failure.incomplete }
 
-      // History is the root when chatting on the phone. Even an empty
-      // navigation path should return to Chats without discovering peers.
+      // Local back never opens the computer picker.
       let phone = [WorkNavigation.Page.phoneChat("one")]
       nav.pop(to: [], from: phone)
       nav.reconcile(phone, ticket: 9, busy: false) { intent in
@@ -225,6 +224,16 @@
       guard attempts == 4, nav.visible(phone).isEmpty, nav.visible(chat) == chat else {
         throw Failure.incomplete
       }
+      for direct: [WorkNavigation.Page] in [[.task("a", "one")], [.directory]] {
+        nav.reconcile([], ticket: 10, busy: false, dispatch: accept)
+        nav.pop(to: [], from: direct)
+        nav.reconcile(direct, ticket: 11, busy: false) { intent in
+          guard case .workspaces = intent else { return false }
+          return accept(intent)
+        }
+        guard nav.visible(direct).isEmpty else { throw Failure.incomplete }
+      }
+      guard attempts == 6 else { throw Failure.incomplete }
     }
 
     @objc private func pulse() {

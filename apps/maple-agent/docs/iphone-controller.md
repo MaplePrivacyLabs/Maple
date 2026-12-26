@@ -27,9 +27,9 @@ or clipboard steps are required. Keep browser URLs out of support logs.
 
 ## Chat on this iPhone
 
-A fresh sign-in opens **This iPhone**. If Work restores a Mac task,
-go back to **Computers** and choose **This iPhone**. You can start a
-chat without a Mac. Sending a message still needs a network connection.
+A fresh sign-in opens a new chat on **This iPhone**. You can start
+typing before a paired computer comes online. Sending a message still
+needs a network connection.
 Maple runs inference and handles web requests using your signed-in account.
 
 - Type a question or [dictate it](#dictate-and-listen). Choose a model
@@ -38,18 +38,21 @@ Maple runs inference and handles web requests using your signed-in account.
 - Ask Maple to search the web or read a public link. Expand a step to
   inspect what it did. Review any approval requests before continuing.
   Treat pages as untrusted and keep private details out of search queries.
-- Use Back to see **Chats**. You can browse history and return to the
-  running chat. One phone chat can run at a time. To delete an idle chat,
-  swipe left or long press it, then confirm **Delete**.
+- Use Back to see **Workspaces**. **This iPhone** comes first. Tap
+  **+** beside it for a new chat or to resume an unsent first message.
+  Tap a recent title to reopen a conversation. When you have more
+  than three chats, **All chats** shows the full history and lets you
+  search titles on this device. One phone chat can run at a time.
+  To delete an idle chat, swipe left or long press it, then confirm
+  **Delete**.
 - **Stop** or leaving the app can interrupt a reply. Work saves completed
   steps and offers **Continue** when it can resume. Returning to the app
   never starts a model request on its own. Continuing makes a new request
   from saved context. An unfinished step may run again.
 - To work on files, attach a document, run code or use computer integrations,
-  open the **This iPhone** menu and choose **Remote computers**. Switching
-  locations keeps their histories and drafts separate. Even if Work
-  restarts on a Mac task, **This iPhone** returns to the phone chat or
-  chat list you left.
+  choose a [computer in Workspaces](#pair-and-switch-computers).
+  Phone chats, computer tasks and their drafts stay with the place
+  where you started them.
 
 ### How a phone chat works
 
@@ -82,24 +85,36 @@ remote tasks running.
    installed **Maple Work Dev** desktop app. Unlock its profile locally
    if necessary. Enable access under **Settings → Remote computers**.
 2. On the iPhone, tap **This iPhone → Remote computers** from a chat
-   or **Remote computers** from Chats. Tap **Find computers**.
+   or **Remote computers** in Workspaces. If a computer is already
+   paired, use **Manage computers** in Workspaces. Tap **Find computers**.
    Match the endpoint suffix, including
    when two computers have the same name. Generate a fresh code on that Mac,
    choose **Pair** and type or paste the eight characters. Letters are
    capitalized for you and the middle dash is optional. Each window allows one
    attempt within five minutes. If interrupted during confirmation, try
    **Finish pairing** before opening a new window.
-3. Go back from **Tasks** to **Computers** to switch. Repeat pairing for each Mac.
-   Selection follows the endpoint ID. A saved entry can be managed even
-   when the computer no longer advertises itself.
+3. Go back to **Workspaces**. Expand a computer, then a project. Tap a
+   task to open it, or **+** next to the project to create a task there.
+   Back returns straight to Workspaces. A task with unsent text on
+   this iPhone shows **Draft**. If it isn't among the recent tasks,
+   use **Resume draft** under the computer. Choose **All tasks** to open
+   the full task browser, including search, organization and host tools.
+4. Repeat pairing for each Mac. Selection follows the endpoint ID. Use
+   **Manage computers** to edit a saved entry even when the computer
+   no longer advertises itself.
 
 ## Follow work across computers
 
-Open **Activity** with the bell on Computers, Tasks or a conversation.
+Open **Activity** with the bell in Workspaces, Computers or Tasks.
+The bell also appears in a phone chat when a computer needs your attention.
+Tap **Review** on a collapsed computer to open a pending request. The
+request still needs your decision inside the task.
+
 While Work is open, each available paired computer has its own authenticated
-connection. Those connections receive task summaries. Only the foreground
-conversation receives detailed transcript updates. Looking at activity
-doesn't start an agent or confirm a pending pairing.
+connection. Workspaces shows up to five projects and four recent tasks per
+project. Only the foreground conversation receives detailed transcript
+updates. Looking at activity doesn't start an agent or confirm a pending
+pairing. With no paired computers, phone chats skip device discovery.
 
 - Each computer lists running tasks, questions and permission requests.
   The bell and a short in-app banner flag requests and completed or failed
@@ -304,7 +319,7 @@ These actions do not use the microphone or speakers on the paired computer.
 
 ## Settings on the iPhone
 
-Open the gear on **Computers**. Appearance, language, reading voice and
+Open the gear in **Workspaces**. Appearance, language, reading voice and
 speed belong to this installation. Choose **System** to follow the phone
 again. The globe on the sign-in screen also changes the app language.
 Changing languages preserves task content and host-provided names.
@@ -358,7 +373,9 @@ nix develop --no-update-lock-file .#ios-simulator -c just ios-local-phone-test "
 
 This opt-in test sends one short question through Maple, types a follow-up
 without sending it and checks the reply and draft after backgrounding and
-a process restart. It leaves the chat and draft on that simulator.
+a process restart. It folds **This iPhone**, opens a new chat with **+**
+and checks that returning to Workspaces reveals the saved conversation.
+It leaves the original chat and draft on that simulator.
 The signed-out tests and transcript benchmark do not send this request.
 
 ## Test a return to a conversation
@@ -373,7 +390,9 @@ nix develop --no-update-lock-file .#ios-simulator -c just ios-local-resume-test 
 ```
 
 The test checks the same task and unsent draft across three Home and
-return cycles and a process restart. It leaves the draft in place.
+return cycles and a process restart. It backgrounds the restored task
+once more and checks that Back returns directly to Workspaces. The
+draft stays on the simulator.
 Use a separate, signed-out simulator for `ios-local-test`.
 
 ## Measure a heavy transcript

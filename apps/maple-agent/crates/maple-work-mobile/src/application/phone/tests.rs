@@ -396,3 +396,5 @@ async fn sign_out_revokes_a_pending_web_question_and_clears_the_view() {
     tokio::task::yield_now().await;
     assert!(script.ledger.lock().unwrap().searches.is_empty());
 }
+
+mod workspaces;

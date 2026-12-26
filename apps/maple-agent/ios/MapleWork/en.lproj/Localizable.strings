@@ -21,6 +21,8 @@
 "Add project" = "Add project";
 "Agent" = "Agent";
 "Agent report" = "Agent report";
+"All chats" = "All chats";
+"All tasks" = "All tasks";
 "Allow microphone access in Settings to dictate a message." = "Allow microphone access in Settings to dictate a message.";
 "Allow once" = "Allow once";
 "Allowance used" = "Allowance used";
@@ -62,7 +64,6 @@
 "Changes apply to this task. Set up providers, sign-ins and computer permissions on the computer." = "Changes apply to this task. Set up providers, sign-ins and computer permissions on the computer.";
 "Changes to drafts and preferences couldn’t be saved on this iPhone." = "Changes to drafts and preferences couldn’t be saved on this iPhone.";
 "Chat history stays on this iPhone." = "Chat history stays on this iPhone.";
-"Chats" = "Chats";
 "Chats remaining" = "Chats remaining";
 "Check again" = "Check again";
 "Check again reads the computer’s last status. After a restart, reconnect and return here to check the result." = "Check again reads the computer’s last status. After a restart, reconnect and return here to check the result.";
@@ -259,6 +260,7 @@
 "Main task working" = "Main task working";
 "Manage billing" = "Manage billing";
 "Manage computer" = "Manage computer";
+"Manage computers" = "Manage computers";
 "Manage to-do lists" = "Manage to-do lists";
 "Managed host" = "Managed host";
 "Manual order" = "Manual order";
@@ -341,6 +343,7 @@
 "On by default" = "On by default";
 "On this computer, open Remote computers and choose Show pairing code. Each code works once." = "On this computer, open Remote computers and choose Show pairing code. Each code works once.";
 "One chat can run at a time on this iPhone." = "One chat can run at a time on this iPhone.";
+"Online" = "Online";
 "Only clear this after verifying on the computer that installation has finished or never started. Clearing cannot stop an update." = "Only clear this after verifying on the computer that installation has finished or never started. Clearing cannot stop an update.";
 "Only this iPhone will stay signed in. Work on managed hosts may stop." = "Only this iPhone will stay signed in. Work on managed hosts may stop.";
 "Only this iPhone will use this nickname. Leave it blank to use the computer’s name." = "Only this iPhone will use this nickname. Leave it blank to use the computer’s name.";
@@ -412,6 +415,7 @@
 "Reading voice" = "Reading voice";
 "Ready to install" = "Ready to install";
 "Ready · %@" = "Ready · %@";
+"Reconnect" = "Reconnect";
 "Reconnecting…" = "Reconnecting…";
 "Record a longer clip and try again." = "Record a longer clip and try again.";
 "Record a message and tap Transcribe to send the audio to Maple. You can edit the draft before sending it." = "Record a message and tap Transcribe to send the audio to Maple. You can edit the draft before sending it.";
@@ -452,9 +456,11 @@
 "Results" = "Results";
 "Results for “%@” from connected computers." = "Results for “%@” from connected computers.";
 "Resume" = "Resume";
+"Resume draft" = "Resume draft";
 "Return to active chat" = "Return to active chat";
 "Review project trust" = "Review project trust";
 "Review request" = "Review request";
+"Review" = "Review";
 "Revoked" = "Revoked";
 "Run command" = "Run command";
 "Running" = "Running";
@@ -464,6 +470,7 @@
 "Saved computer" = "Saved computer";
 "Saving will start a new turn with the waiting messages." = "Saving will start a new turn with the waiting messages.";
 "Saving…" = "Saving…";
+"Search chat titles" = "Search chat titles";
 "Search connected computers" = "Search connected computers";
 "Search file contents" = "Search file contents";
 "Search models" = "Search models";
@@ -661,6 +668,7 @@
 "Work on this managed host may stop. It will need approval to connect again." = "Work on this managed host may stop. It will need approval to connect again.";
 "Worked" = "Worked";
 "Working" = "Working";
+"Workspaces" = "Workspaces";
 "Write files" = "Write files";
 "you@example.com" = "you@example.com";
 "Your account" = "Your account";

@@ -21,6 +21,10 @@ struct ConversationView: View {
       && (state.phone != nil || chat.canSend) && store.rows.isEmpty && store.outgoing == nil
   }
 
+  private var remoteActivity: Bool {
+    state.activity.contains { $0.unread || $0.kind == .permission || $0.kind == .question }
+  }
+
   private var title: Text {
     if state.phone != nil && chat.title.isEmpty { return Text("New chat") }
     // The host supplies its English placeholder before the first prompt.
@@ -29,7 +33,14 @@ struct ConversationView: View {
     return Text(verbatim: chat.title)
   }
 
+  private var workspaceButton: some View {
+    Button("Workspaces", systemImage: "sidebar.leading") {
+      store.send(.workspaces, from: state)
+    }.disabled(state.busy).accessibilityIdentifier("show-workspaces")
+  }
+
   var body: some View {
+    let titleGutter: CGFloat = remoteActivity && !fresh ? 211 : 160
     GeometryReader { area in
       let first = fresh
       let room =
@@ -78,8 +89,14 @@ struct ConversationView: View {
             if state.phone != nil {
               VStack(spacing: 14) {
                 PhonePrivacy()
-                RemoteComputersButton(state: state)
-                  .font(.chrome(14, emphasis: true)).tint(Color.ink).frame(minHeight: 44)
+                Group {
+                  if state.computers.contains(where: { $0.pairing == .paired }) {
+                    workspaceButton
+                  } else {
+                    RemoteComputersButton(state: state)
+                  }
+                }
+                .font(.chrome(14, emphasis: true)).tint(Color.ink).frame(minHeight: 44)
               }
               .padding(.horizontal).padding(.top, 18)
               .transition(.identity)
@@ -100,7 +117,7 @@ struct ConversationView: View {
     // A principal Menu asks its label for the full, unbounded intrinsic
     // title. Reserve both native controls before laying out the first line.
     .onGeometryChange(for: CGFloat.self) { geometry in
-      max(148, min(356, geometry.size.width - 160))
+      max(121, min(356, geometry.size.width - titleGutter))
     } action: { width in
       if state.phone != nil { phoneTitleWidth = width }
     }
@@ -110,6 +127,7 @@ struct ConversationView: View {
       if state.phone != nil {
         ToolbarItem(placement: .principal) {
           Menu {
+            workspaceButton
             RemoteComputersButton(state: state)
             PhoneSettingsButton(state: state, settings: $settings)
           } label: {
@@ -128,11 +146,12 @@ struct ConversationView: View {
             }.frame(maxWidth: phoneTitleWidth, minHeight: 44).contentShape(Rectangle())
           }.accessibilityIdentifier("phone-menu")
         }
-        ToolbarItem(placement: .topBarTrailing) {
-          if fresh {
-            PhoneSettingsButton(state: state, settings: $settings)
-          } else {
+        ToolbarItemGroup(placement: .topBarTrailing) {
+          if remoteActivity { ActivityButton(state: state) }
+          if !fresh {
             NewChatButton(state: state)
+          } else if !remoteActivity {
+            PhoneSettingsButton(state: state, settings: $settings)
           }
         }
       } else {

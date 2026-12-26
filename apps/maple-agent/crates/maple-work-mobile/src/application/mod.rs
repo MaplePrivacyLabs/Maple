@@ -450,7 +450,10 @@ impl Driver {
                         .then_some(heartbeat)
                     });
                 #[cfg(any(target_os = "ios", test))]
-                let phone = self.model.phone.changed();
+                let phone = {
+                    self.model.phone.discover(&self.account);
+                    self.model.phone.changed()
+                };
                 #[cfg(not(any(target_os = "ios", test)))]
                 let phone = pending::<()>();
                 tokio::select! {
@@ -473,7 +476,8 @@ impl Driver {
                             let rows_only = matches!(update, phone::Change::Paint { review: false });
                             self.capture();
                             job = self.model.phone_changed(update);
-                            if self.model.phone.visible() && job.is_none() {
+                            if self.model.account.is_none() { break; }
+                            if job.is_none() && (self.model.phone.visible() || !rows_only) {
                                 // Reuse the last state during token streaming. In particular, do
                                 // not copy the chat list or a long draft across FFI on every paint.
                                 let state = (!rows_only).then(|| self.model.state(false));

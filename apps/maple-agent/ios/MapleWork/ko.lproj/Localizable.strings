@@ -21,6 +21,8 @@
 "Add project" = "프로젝트 추가";
 "Agent" = "에이전트";
 "Agent report" = "에이전트 보고서";
+"All chats" = "모든 채팅";
+"All tasks" = "모든 작업";
 "Allow microphone access in Settings to dictate a message." = "메시지를 받아쓰려면 설정에서 마이크 접근을 허용하세요.";
 "Allow once" = "한 번 허용";
 "Allowance used" = "요금제 사용량";
@@ -62,7 +64,6 @@
 "Changes apply to this task. Set up providers, sign-ins and computer permissions on the computer." = "이 작업에 변경사항이 적용돼요. 제공업체, 로그인 및 시스템 권한은 컴퓨터에서 설정하세요.";
 "Changes to drafts and preferences couldn’t be saved on this iPhone." = "이 iPhone에 초안 및 설정 변경사항을 저장하지 못했어요.";
 "Chat history stays on this iPhone." = "대화 기록은 이 iPhone에만 저장돼요.";
-"Chats" = "대화";
 "Chats remaining" = "남은 채팅";
 "Check again" = "다시 확인";
 "Check again reads the computer’s last status. After a restart, reconnect and return here to check the result." = "다시 확인을 누르면 컴퓨터의 마지막 상태를 가져와요. 재시동 후 다시 연결하고 여기에서 결과를 확인하세요.";
@@ -259,6 +260,7 @@
 "Main task working" = "기본 작업 진행 중";
 "Manage billing" = "결제 관리";
 "Manage computer" = "컴퓨터 관리";
+"Manage computers" = "컴퓨터 관리";
 "Manage to-do lists" = "할 일 목록 관리";
 "Managed host" = "관리형 호스트";
 "Manual order" = "수동 순서";
@@ -341,6 +343,7 @@
 "On by default" = "기본으로 켜짐";
 "On this computer, open Remote computers and choose Show pairing code. Each code works once." = "컴퓨터에서 원격 컴퓨터를 열고 ‘페어링 코드 표시’를 선택하세요. 각 코드는 한 번만 사용할 수 있어요.";
 "One chat can run at a time on this iPhone." = "이 iPhone에서는 한 번에 대화 하나만 진행할 수 있어요.";
+"Online" = "온라인";
 "Only clear this after verifying on the computer that installation has finished or never started. Clearing cannot stop an update." = "컴퓨터에서 설치가 끝났거나 시작되지 않은 것을 확인한 경우에만 지우세요. 결과를 지워도 업데이트가 중단되지는 않아요.";
 "Only this iPhone will stay signed in. Work on managed hosts may stop." = "이 iPhone에서만 로그인 상태가 유지돼요. 관리형 호스트의 작업이 중단될 수 있어요.";
 "Only this iPhone will use this nickname. Leave it blank to use the computer’s name." = "이 iPhone에서만 별명을 사용해요. 컴퓨터 이름을 사용하려면 비워 두세요.";
@@ -412,6 +415,7 @@
 "Reading voice" = "읽기 음성";
 "Ready to install" = "설치 준비 완료";
 "Ready · %@" = "준비됨 · %@";
+"Reconnect" = "다시 연결";
 "Reconnecting…" = "다시 연결하는 중…";
 "Record a longer clip and try again." = "조금 더 길게 녹음한 후 다시 시도하세요.";
 "Record a message and tap Transcribe to send the audio to Maple. You can edit the draft before sending it." = "메시지를 녹음하고 ‘받아쓰기’를 탭하면 녹음이 Maple로 전송돼요. 보내기 전에 초안을 수정할 수 있어요.";
@@ -452,9 +456,11 @@
 "Results" = "결과";
 "Results for “%@” from connected computers." = "연결된 컴퓨터에서 검색한 ‘%@’ 결과예요.";
 "Resume" = "재개";
+"Resume draft" = "초안 이어 쓰기";
 "Return to active chat" = "진행 중인 대화로 돌아가기";
 "Review project trust" = "프로젝트 신뢰 검토";
 "Review request" = "요청 검토";
+"Review" = "검토";
 "Revoked" = "해지됨";
 "Run command" = "명령 실행";
 "Running" = "실행 중";
@@ -464,6 +470,7 @@
 "Saved computer" = "저장된 컴퓨터";
 "Saving will start a new turn with the waiting messages." = "저장하면 대기 중인 메시지로 새 턴이 시작돼요.";
 "Saving…" = "저장 중…";
+"Search chat titles" = "채팅 제목 검색";
 "Search connected computers" = "연결된 컴퓨터 검색";
 "Search file contents" = "파일 내용 검색";
 "Search models" = "모델 검색";
@@ -661,6 +668,7 @@
 "Work on this managed host may stop. It will need approval to connect again." = "이 관리형 호스트의 작업이 중단될 수 있어요. 다시 연결하려면 승인이 필요해요.";
 "Worked" = "작업 완료";
 "Working" = "작업 중";
+"Workspaces" = "작업 공간";
 "Write files" = "파일 쓰기";
 "you@example.com" = "you@example.com";
 "Your account" = "내 계정";

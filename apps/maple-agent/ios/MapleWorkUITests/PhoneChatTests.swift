@@ -53,5 +53,31 @@ final class PhoneChatTests: XCTestCase {
     XCTAssertTrue(copy.exists)
     XCTAssertFalse(app.buttons["stop-run"].exists)
     XCTAssertFalse(app.buttons["discover"].exists)
+
+    // The navigation root must always offer the phone first, even when a
+    // discovery reply arrives between dismissal and the next tap.
+    app.navigationBars.buttons.firstMatch.tap()
+    ready(app.buttons["this-phone"])
+    ready(app.buttons["new-phone-chat"])
+    let saved = app.buttons["open-phone-chat"].firstMatch
+    ready(saved)
+
+    // A plus tap on a folded phone section must never open the remote
+    // picker or leave the chat list hidden on the way back.
+    app.buttons["this-phone"].tap()
+    XCTAssertTrue(saved.waitForNonExistence(timeout: 5))
+    app.buttons["new-phone-chat"].tap()
+    ready(menu)
+    ready(composer)
+    XCTAssertFalse(copy.exists)
+    XCTAssertTrue(
+      (composer.value as? String ?? "").isEmpty || composer.value as? String == composer.placeholderValue)
+    app.navigationBars.buttons.firstMatch.tap()
+    ready(saved)
+    saved.tap()
+    ready(menu)
+    ready(composer)
+    XCTAssertTrue(composer.value as? String == draft)
+    XCTAssertTrue(copy.exists)
   }
 }

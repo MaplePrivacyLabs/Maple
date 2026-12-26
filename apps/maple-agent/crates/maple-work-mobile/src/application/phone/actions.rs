@@ -23,11 +23,18 @@ impl Model {
         }
         if matches!(intent, Intent::Computers) {
             self.detach();
-            self.phone.away = true;
-            self.restore_focus = false;
-            self.library.leave_phone();
+            self.leave_phone();
             self.stage = Stage::Computers;
             return Ok(Some(Request::Discover));
+        }
+        if matches!(
+            intent,
+            Intent::Connect { .. }
+                | Intent::OpenWorkspaceTask { .. }
+                | Intent::NewWorkspaceTask { .. }
+                | Intent::OpenActivity { .. }
+        ) {
+            return self.open_workspace(intent);
         }
         if matches!(intent, Intent::ToolDetail { .. }) {
             return self.tools(intent);
@@ -43,6 +50,9 @@ impl Model {
             return Ok(Some(Request::Restore));
         }
         match intent {
+            Intent::AllPhoneChats if matches!(home.selection, Selection::History) => {
+                self.phone.all_chats = true;
+            }
             Intent::Projects | Intent::OpenTask { .. } | Intent::NewPhoneChat => {
                 home.selection = match intent {
                     Intent::OpenTask { id } => home.read(&id)?,

@@ -17,8 +17,14 @@ struct RemoteRoot: View {
   private typealias Page = WorkNavigation.Page
 
   private var hostPath: [Page] {
-    guard state.stage != .computers else { return [] }
-    var pages: [Page] = []
+    if state.stage == .computers { return [.directory] }
+    // Do not push a project page for the brief interval between joining
+    // a host and opening the selected task (or creating an empty one).
+    if state.workspace.direct {
+      if let chat = state.conversationPage { return [chat] }
+      if state.busy { return [] }
+    }
+    var pages: [Page] = state.phone?.allChats == true ? [.phoneLibrary] : []
     if let peer = state.selected { pages.append(.computer(peer.endpoint)) }
     if let chat = state.conversationPage { pages.append(chat) }
     return pages
@@ -48,18 +54,12 @@ struct RemoteRoot: View {
           reconcile()
         })
     ) {
-      Group {
-        if state.phone != nil {
-          PhoneChats(state: state, settings: $settings)
-        } else {
-          computerList
+      Workspaces(state: state, settings: $settings)
+        .navigationDestination(for: Page.self) { page in
+          Destination(
+            page: page, departure: $departure, forget: $forget, showResume: $showResume,
+            settings: $settings, pairing: $pairing, nickname: $nickname)
         }
-      }
-      .navigationDestination(for: Page.self) { page in
-        Destination(
-          page: page, departure: $departure, forget: $forget, showResume: $showResume,
-          settings: $settings)
-      }
     }
     // A pop can complete during a send or an authority refresh, when
     // there isn't an available command ticket yet.
@@ -156,12 +156,19 @@ struct RemoteRoot: View {
     @Binding var forget: Peer?
     @Binding var showResume: Bool
     @Binding var settings: Bool
+    @Binding var pairing: Peer?
+    @Binding var nickname: NameChange?
     @Environment(WorkStore.self) private var store
 
     var body: some View {
       let exiting = departure?.page == page ? departure?.snapshot : nil
       CurrentWork { state in
         switch page {
+        case .phoneLibrary:
+          PhoneLibrary(state: state)
+        case .directory:
+          ComputerDirectory(
+            state: state, settings: $settings, pairing: $pairing, forget: $forget, nickname: $nickname)
         case .computer(let endpoint):
           if let peer = state.selected, peer.endpoint == endpoint {
             ComputerView(state: state, peer: peer, forget: $forget)
@@ -180,23 +187,19 @@ struct RemoteRoot: View {
     }
   }
 
-  private var computerList: some View {
+}
+
+private struct ComputerDirectory: View {
+  let state: WorkState
+  @Binding var settings: Bool
+  @Binding var pairing: Peer?
+  @Binding var forget: Peer?
+  @Binding var nickname: NameChange?
+  @Environment(WorkStore.self) private var store
+
+  var body: some View {
     let paired = state.computers.contains(where: { $0.pairing == .paired })
     return List {
-      Section {
-        Button {
-          store.send(.thisPhone, from: state)
-        } label: {
-          HStack(spacing: 10) {
-            Label("This iPhone", systemImage: "iphone")
-              .font(.chrome(16, emphasis: true)).foregroundStyle(Color.ink)
-            Spacer()
-            Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
-          }.frame(minHeight: 44)
-        }
-        .buttonStyle(PressSurface()).accessibilityIdentifier("this-phone")
-        .accessibilityHint("Chats")
-      }.listRowBackground(Color.surface)
       if !paired {
         ComputerGuide()
           .listRowBackground(Color.clear)
@@ -250,11 +253,9 @@ struct RemoteRoot: View {
     .navigationBarTitleDisplayMode(.inline)
     .toolbar {
       ToolbarItem(placement: .principal) { Wordmark() }
-      ToolbarItem(placement: .topBarLeading) {
-        PhoneSettingsButton(state: state, settings: $settings)
-      }
       ToolbarItem(placement: .topBarTrailing) {
         if paired { ActivityButton(state: state) }
+        else { PhoneSettingsButton(state: state, settings: $settings) }
       }
     }
   }

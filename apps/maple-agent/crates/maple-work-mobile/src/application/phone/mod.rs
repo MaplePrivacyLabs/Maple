@@ -8,6 +8,7 @@ mod presentation;
 #[cfg(test)]
 mod tests;
 mod turn;
+mod workspaces;
 
 use super::{model::Model, view::*};
 use crate::{
@@ -37,6 +38,9 @@ const CHANGED: Issue = Issue::Remote(Problem::Changed);
 pub(super) struct Device {
     mounted: Option<Box<Home>>,
     away: bool,
+    all_chats: bool,
+    directory: workspaces::Discovery,
+    pub(in crate::application) shortcut: Option<workspaces::Shortcut>,
 }
 
 struct Home {
@@ -314,6 +318,7 @@ impl Drop for Home {
 }
 
 pub(super) enum Change {
+    Directory(Box<crate::Reply>),
     Catalog(Option<Arc<ModelCatalogResponse>>),
     Paint { review: bool },
     Finished(End),
@@ -349,6 +354,7 @@ impl Device {
     }
 
     pub fn suspend(&mut self) {
+        self.directory = Default::default();
         self.mounted = None;
     }
 
@@ -357,6 +363,7 @@ impl Device {
             return pending().await;
         };
         tokio::select! {
+            reply = self.directory.receive() => Change::Directory(reply),
             result = async {match &mut home.loading {
                 Some(job) => job.await.ok().flatten(),
                 None => pending().await,
@@ -393,6 +400,13 @@ impl Model {
     }
 
     fn enter_phone(&mut self) -> Result<(), Issue> {
+        self.mount_phone(true)?;
+        self.phone.away = false;
+        self.move_editor();
+        Ok(())
+    }
+
+    fn mount_phone(&mut self, restore: bool) -> Result<(), Issue> {
         if self.phone.mounted.is_none() {
             let service = self
                 .account
@@ -401,12 +415,12 @@ impl Model {
                 .ok_or(CHANGED)?;
             let mut home = Home::mount(&service)?;
             home.reconcile(&mut self.library);
-            home.restore(&self.library)?;
+            if restore {
+                home.restore(&self.library)?;
+            }
             home.load(service);
             self.phone.mounted = Some(home);
         }
-        self.phone.away = false;
-        self.move_editor();
         Ok(())
     }
 
@@ -435,6 +449,7 @@ impl Model {
     pub(super) fn phone_changed(&mut self, change: Change) -> Option<Request> {
         let home = self.phone.mounted.as_mut()?;
         match change {
+            Change::Directory(reply) => return self.found_computers(*reply),
             Change::Catalog(value) => home.loaded(value),
             Change::Paint { .. } => {
                 if let Some(work) = &mut home.active

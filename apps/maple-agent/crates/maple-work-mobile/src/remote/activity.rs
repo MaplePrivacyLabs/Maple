@@ -34,6 +34,24 @@ pub(crate) struct Entry {
 pub(crate) struct Summary {
     pub store: Option<String>,
     pub entries: Vec<Entry>,
+    #[cfg(any(target_os = "ios", test))]
+    pub projects: Vec<WorkspaceProject>,
+}
+
+#[cfg(any(target_os = "ios", test))]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct WorkspaceProject {
+    pub root: String,
+    pub name: String,
+    pub tasks: Vec<WorkspaceTask>,
+}
+
+#[cfg(any(target_os = "ios", test))]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct WorkspaceTask {
+    pub id: String,
+    pub title: String,
+    pub draft: bool,
 }
 
 pub(crate) type Board = BTreeMap<String, Summary>;
@@ -53,6 +71,10 @@ impl Changes {
             return true;
         };
         match event.as_ref() {
+            #[cfg(any(target_os = "ios", test))]
+            Event::ProjectsChanged { .. }
+            | Event::ProjectRemoved { .. }
+            | Event::SessionCreated(_) => true,
             Event::Question { .. } | Event::QuestionResolved { .. } => true,
             Event::RuntimeStatus(status) if status.active_runs != self.active => {
                 self.active.clone_from(&status.active_runs);
@@ -98,12 +120,12 @@ impl Changes {
 }
 
 impl Summary {
-    fn project(&mut self, nav: NavigationBootstrap, changes: &Changes) {
+    fn project(&mut self, nav: &NavigationBootstrap, changes: &Changes) {
         let previous = std::mem::take(&mut self.entries);
         let same_store = self.store == nav.store_incarnation;
-        self.store = nav.store_incarnation;
+        self.store.clone_from(&nav.store_incarnation);
         let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
-        for event in nav.pending_questions {
+        for event in &nav.pending_questions {
             if let Event::Question {
                 session_id,
                 request_id,
@@ -114,9 +136,9 @@ impl Summary {
                     .iter()
                     .any(|q| q.id == "permission" || q.permission.is_some());
                 entries.entry(session_id.clone()).or_insert(Entry {
-                    task: session_id,
+                    task: session_id.clone(),
                     title: String::new(),
-                    key: request_id,
+                    key: request_id.clone(),
                     kind: if permission {
                         ActivityKind::Permission
                     } else {
@@ -126,11 +148,11 @@ impl Summary {
                 });
             }
         }
-        for (task, run) in nav.runtime_status.active_runs {
+        for (task, run) in &nav.runtime_status.active_runs {
             entries.entry(task.clone()).or_insert(Entry {
-                task,
+                task: task.clone(),
                 title: String::new(),
-                key: run,
+                key: run.clone(),
                 kind: ActivityKind::Working,
                 when: Instant::now(),
             });
@@ -151,6 +173,48 @@ impl Summary {
             }
         }
         self.entries = entries.into_values().collect();
+    }
+
+    // Optional metadata only. Older computers still supply Activity even
+    // when they do not implement grouped navigation. A partial root is
+    // never a project destination.
+    #[cfg(any(target_os = "ios", test))]
+    async fn projects(&mut self, client: &Client, account: &str, nav: &NavigationBootstrap) {
+        if self.store.as_deref().is_none_or(str::is_empty) {
+            return;
+        }
+        let Ok(mut page) = client.request(tasks::recent_project_groups(account)).await else {
+            return;
+        };
+        super::work::include_empty_projects(&mut page, nav);
+        self.projects = page
+            .groups
+            .into_iter()
+            .filter(|g| !g.project.truncated && !g.project.root.is_empty())
+            .take(5)
+            .map(|group| WorkspaceProject {
+                name: crate::application::project_name(
+                    group.project.display_name.as_deref(),
+                    &group.project.root,
+                ),
+                tasks: group
+                    .tasks
+                    .into_iter()
+                    .filter(|t| {
+                        t.project_root == group.project.root
+                            && !t.uuid.is_empty()
+                            && t.state != "archived"
+                    })
+                    .take(4)
+                    .map(|t| WorkspaceTask {
+                        id: t.uuid,
+                        title: t.title.chars().take(160).collect(),
+                        draft: false,
+                    })
+                    .collect(),
+                root: group.project.root,
+            })
+            .collect();
     }
 
     async fn titles(&mut self, client: &Client, account: &str) -> Result<(), Failure> {
@@ -205,15 +269,31 @@ pub(super) async fn follow(
             // Discard all activity and the subscription on a host store change.
             return Err(Failure::Offline);
         }
-        summary.project(nav, &latest);
+        summary.project(&nav, &latest);
         summary.titles(client, account).await?;
-        board.send_if_modified(|all| {
-            if all.get(host) == Some(&summary) {
-                return false;
+        let publish = |summary: &Summary| {
+            board.send_if_modified(|all| {
+                if all.get(host) == Some(summary) {
+                    return false;
+                }
+                all.insert(host.to_owned(), summary.clone());
+                true
+            })
+        };
+        publish(&summary);
+        #[cfg(any(target_os = "ios", test))]
+        {
+            // Never put a sidebar read in front of a pending approval.
+            tokio::select! {
+                biased;
+                changed = changes.changed() => {
+                    changed.map_err(|_| Failure::Offline)?;
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    continue;
+                }
+                _ = summary.projects(client, account, &nav) => { publish(&summary); },
             }
-            all.insert(host.to_owned(), summary.clone());
-            true
-        });
+        }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(60)) => {},
             changed = changes.changed() => {
@@ -263,14 +343,14 @@ mod tests {
         }];
         let changes = Changes::default();
         let mut summary = Summary::default();
-        summary.project(nav.clone(), &changes);
+        summary.project(&nav, &changes);
         assert_eq!(summary.entries.len(), 1);
         assert_eq!(summary.entries[0].kind, ActivityKind::Question);
         nav.pending_questions.clear();
-        summary.project(nav.clone(), &changes);
+        summary.project(&nav, &changes);
         assert_eq!(summary.entries[0].kind, ActivityKind::Working);
         nav.runtime_status.active_runs.clear();
-        summary.project(nav, &changes);
+        summary.project(&nav, &changes);
         assert!(summary.entries.is_empty());
     }
 }

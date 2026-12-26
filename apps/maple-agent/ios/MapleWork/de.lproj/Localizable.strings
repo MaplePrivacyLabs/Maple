@@ -21,6 +21,8 @@
 "Add project" = "Projekt hinzufügen";
 "Agent" = "Agent";
 "Agent report" = "Agentenbericht";
+"All chats" = "Alle Chats";
+"All tasks" = "Alle Aufgaben";
 "Allow microphone access in Settings to dictate a message." = "Erlaube in den Einstellungen den Mikrofonzugriff, um eine Nachricht zu diktieren.";
 "Allow once" = "Einmal erlauben";
 "Allowance used" = "Verbrauchtes Kontingent";
@@ -62,7 +64,6 @@
 "Changes apply to this task. Set up providers, sign-ins and computer permissions on the computer." = "Änderungen gelten für diese Aufgabe. Richte Anbieter, Anmeldungen und Systemberechtigungen am Computer ein.";
 "Changes to drafts and preferences couldn’t be saved on this iPhone." = "Änderungen an Entwürfen und Einstellungen konnten auf diesem iPhone nicht gesichert werden.";
 "Chat history stays on this iPhone." = "Der Chatverlauf bleibt auf diesem iPhone.";
-"Chats" = "Chats";
 "Chats remaining" = "Verbleibende Chats";
 "Check again" = "Erneut prüfen";
 "Check again reads the computer’s last status. After a restart, reconnect and return here to check the result." = "„Erneut prüfen“ liest den letzten Status des Computers ab. Verbinde dich nach dem Neustart erneut und sieh hier nach dem Ergebnis.";
@@ -259,6 +260,7 @@
 "Main task working" = "Hauptaufgabe läuft";
 "Manage billing" = "Abrechnung verwalten";
 "Manage computer" = "Computer verwalten";
+"Manage computers" = "Computer verwalten";
 "Manage to-do lists" = "Aufgabenlisten verwalten";
 "Managed host" = "Verwalteter Host";
 "Manual order" = "Manuelle Reihenfolge";
@@ -341,6 +343,7 @@
 "On by default" = "Standardmäßig an";
 "On this computer, open Remote computers and choose Show pairing code. Each code works once." = "Öffne am Computer „Entfernte Computer“ und wähle „Kopplungscode anzeigen“. Jeder Code ist nur einmal gültig.";
 "One chat can run at a time on this iPhone." = "Auf diesem iPhone kann nur ein Chat gleichzeitig laufen.";
+"Online" = "Online";
 "Only clear this after verifying on the computer that installation has finished or never started. Clearing cannot stop an update." = "Lösche das Ergebnis erst, wenn du am Computer geprüft hast, dass die Installation beendet ist oder nie begonnen hat. Das Löschen hält kein Update an.";
 "Only this iPhone will stay signed in. Work on managed hosts may stop." = "Nur dieses iPhone bleibt angemeldet. Die Arbeit auf verwalteten Hosts kann anhalten.";
 "Only this iPhone will use this nickname. Leave it blank to use the computer’s name." = "Nur dieses iPhone verwendet den Kurznamen. Lass das Feld leer, um den Computernamen zu verwenden.";
@@ -412,6 +415,7 @@
 "Reading voice" = "Vorlesestimme";
 "Ready to install" = "Bereit zur Installation";
 "Ready · %@" = "Bereit · %@";
+"Reconnect" = "Erneut verbinden";
 "Reconnecting…" = "Verbindung wird wiederhergestellt…";
 "Record a longer clip and try again." = "Nimm einen längeren Abschnitt auf und versuche es erneut.";
 "Record a message and tap Transcribe to send the audio to Maple. You can edit the draft before sending it." = "Nimm eine Nachricht auf und tippe auf „Transkribieren“, um die Aufnahme an Maple zu senden. Du kannst den Entwurf vor dem Senden bearbeiten.";
@@ -452,9 +456,11 @@
 "Results" = "Ergebnisse";
 "Results for “%@” from connected computers." = "Ergebnisse für „%@“ auf verbundenen Computern.";
 "Resume" = "Fortsetzen";
+"Resume draft" = "Entwurf fortsetzen";
 "Return to active chat" = "Zurück zum aktiven Chat";
 "Review project trust" = "Projektvertrauen prüfen";
 "Review request" = "Anfrage prüfen";
+"Review" = "Prüfen";
 "Revoked" = "Widerrufen";
 "Run command" = "Befehl ausführen";
 "Running" = "Läuft";
@@ -464,6 +470,7 @@
 "Saved computer" = "Gespeicherter Computer";
 "Saving will start a new turn with the waiting messages." = "Beim Speichern beginnt ein neuer Durchgang mit den wartenden Nachrichten.";
 "Saving…" = "Wird gespeichert…";
+"Search chat titles" = "Chattitel suchen";
 "Search connected computers" = "Verbundene Computer durchsuchen";
 "Search file contents" = "Dateiinhalte durchsuchen";
 "Search models" = "Modelle suchen";
@@ -661,6 +668,7 @@
 "Work on this managed host may stop. It will need approval to connect again." = "Die Arbeit auf diesem verwalteten Host kann anhalten. Für die nächste Verbindung ist eine Genehmigung erforderlich.";
 "Worked" = "Bearbeitet";
 "Working" = "In Arbeit";
+"Workspaces" = "Arbeitsbereiche";
 "Write files" = "Dateien schreiben";
 "you@example.com" = "du@example.com";
 "Your account" = "Dein Konto";

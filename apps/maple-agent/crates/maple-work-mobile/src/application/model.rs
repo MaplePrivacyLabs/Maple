@@ -184,6 +184,8 @@ impl Model {
         let (phone, chat, list) = self.present_phone(chat, list);
         WorkState {
             #[cfg(any(target_os = "ios", test))]
+            workspace: self.workspaces(),
+            #[cfg(any(target_os = "ios", test))]
             phone,
             ticket: self.ticket,
             session_scope: self.session_scope,
@@ -321,10 +323,24 @@ impl Model {
         self.panel = None;
         self.history = None;
         self.retry_at = None;
+        #[cfg(any(target_os = "ios", test))]
+        self.phone.cancel_shortcut();
+    }
+
+    fn detach_for_reconnect(&mut self) {
+        // Preserve the back stack for a task we can reopen. A pending
+        // project creation must never be carried over to a new link.
+        #[cfg(any(target_os = "ios", test))]
+        let direct = self.reopen.is_some() && self.phone.shortcut.is_some();
+        self.detach();
+        #[cfg(any(target_os = "ios", test))]
+        if direct {
+            self.phone.shortcut = Some(Default::default());
+        }
     }
 
     pub fn suspend(&mut self) {
-        self.detach();
+        self.detach_for_reconnect();
         #[cfg(any(target_os = "ios", test))]
         self.phone.suspend();
         self.files.interrupt();
@@ -342,7 +358,7 @@ impl Model {
     }
 
     pub fn lose(&mut self, issue: Issue) {
-        self.detach();
+        self.detach_for_reconnect();
         self.issue = Some(issue);
         self.stage = Stage::Disconnected;
         if self
@@ -370,12 +386,20 @@ impl Model {
         self.stage = stage;
         self.issue = None;
         self.retry_at = None;
+        let expected_store = self
+            .library
+            .focus()
+            .filter(|focus| focus.host == host && focus.task == self.reopen)
+            .map(|focus| focus.store.clone());
+        #[cfg(any(target_os = "ios", test))]
+        let expected_store = expected_store.or_else(|| {
+            self.activity
+                .spaces
+                .get(&host)
+                .map(|(store, _)| store.clone())
+        });
         Some(Request::Remote(Action::Join {
-            expected_store: self
-                .library
-                .focus()
-                .filter(|focus| focus.host == host && focus.task == self.reopen)
-                .map(|focus| focus.store.clone()),
+            expected_store,
             host,
             code,
             reopen: self.reopen.clone(),
@@ -543,6 +567,10 @@ impl Model {
                         {
                             self.selected = Some(Peer::new(host, &self.peers));
                             self.reopen.clone_from(&focus.task);
+                            #[cfg(any(target_os = "ios", test))]
+                            if focus.task.is_some() {
+                                self.phone.shortcut = Some(Default::default());
+                            }
                             return self.join_with_stage(None, Stage::Restoring);
                         }
                         if let Some(previous) = self.selected.take()
@@ -563,6 +591,8 @@ impl Model {
                 }
                 self.selected = None;
                 self.reopen = None;
+                #[cfg(any(target_os = "ios", test))]
+                self.phone.cancel_shortcut();
             }
             Reply::Remote(Ok(update)) => match *update {
                 Update::Connected {
@@ -586,6 +616,8 @@ impl Model {
                         }
                     }
                     self.install(state, false);
+                    #[cfg(any(target_os = "ios", test))]
+                    return self.finish_shortcut();
                 }
                 Update::Viewed(state) => {
                     if sending
@@ -667,6 +699,10 @@ impl Model {
                     }
                 }
                 Update::Left | Update::Forgotten => {
+                    #[cfg(any(target_os = "ios", test))]
+                    if matches!(*update, Update::Left) && self.phone.visible() {
+                        return None;
+                    }
                     if matches!(*update, Update::Forgotten)
                         && let Some(host) = &self.selected
                     {
@@ -683,6 +719,10 @@ impl Model {
                 }
             },
             Reply::Remote(Err(issue)) => {
+                #[cfg(any(target_os = "ios", test))]
+                if self.stage == Stage::Projects {
+                    self.phone.cancel_shortcut();
+                }
                 self.side.rejected();
                 if self.link.is_none()
                     || matches!(

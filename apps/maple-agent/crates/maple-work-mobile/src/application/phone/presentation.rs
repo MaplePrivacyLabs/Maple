@@ -74,6 +74,13 @@ impl Model {
                 compacting: false,
             }
         });
-        (Some(PhoneState { notice }), chat, list)
+        (
+            Some(PhoneState {
+                all_chats: self.phone.all_chats,
+                notice,
+            }),
+            chat,
+            list,
+        )
     }
 }

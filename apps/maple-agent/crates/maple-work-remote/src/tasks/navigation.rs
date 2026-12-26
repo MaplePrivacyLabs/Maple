@@ -24,9 +24,24 @@ pub fn list_projects(account: &str, cursor: Option<&str>) -> Request<ProjectPage
 }
 
 pub fn list_project_groups(account: &str, cursor: Option<&str>) -> Request<GroupPage> {
+    project_groups(account, cursor, 20, 20)
+}
+
+/// A sidebar can show several computers at once. Request only the leading
+/// rows of each host's usual projects page, using the same ordering.
+pub fn recent_project_groups(account: &str) -> Request<GroupPage> {
+    project_groups(account, None, 5, 4)
+}
+
+fn project_groups(
+    account: &str,
+    cursor: Option<&str>,
+    groups: u8,
+    tasks: u8,
+) -> Request<GroupPage> {
     request(
         Method::ListProjectGroups,
-        json!([account, {"limitGroups": 20, "perProject": 20, "cursor": cursor}]),
+        json!([account, {"limitGroups": groups, "perProject": tasks, "cursor": cursor}]),
     )
 }
 

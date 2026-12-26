@@ -2,6 +2,8 @@
 /// still owns the destination, the work on it and every forward transition.
 struct WorkNavigation {
   enum Page: Hashable {
+    case phoneLibrary
+    case directory
     case computer(String)
     case task(String, String)
     case phoneChat(String)
@@ -13,13 +15,14 @@ struct WorkNavigation {
     var sent: UInt64?
 
     var action: Intent {
-      // The phone's root is history. The remote root is the computer picker.
-      if case .phoneChat = source.last { return .projects }
-      return target.isEmpty ? .computers : .projects
+      // A task opened directly from a workspace has no intermediate
+      // browser. A task opened from All tasks keeps its browser.
+      if case .phoneChat = source.last, source.count == 1 { return .projects }
+      return target.isEmpty ? .workspaces : .projects
     }
 
     func isPending(on path: [Page]) -> Bool {
-      // A second Back can pass through Projects on the way to Computers.
+      // A second Back can pass through Projects on the way to Workspaces.
       // Never carry the gesture over to a different task or endpoint.
       source.starts(with: path) && path.count > target.count
     }
