@@ -128,20 +128,20 @@ pub struct ControllerStore {
 }
 
 impl Storage {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     pub fn controller(&self, user: Uuid) -> Result<ControllerStore, Issue> {
         let item = super::keychain::Keychain::controller(self.profile, self.installation, user);
         ControllerStore::open(self, user, Arc::new(item))
     }
 
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub fn controller(&self, _: Uuid) -> Result<ControllerStore, Issue> {
         Err(Issue::Configuration)
     }
 }
 
 impl ControllerStore {
-    #[cfg(any(test, target_os = "ios"))]
+    #[cfg(any(test, target_os = "ios", target_os = "android"))]
     fn open(storage: &Storage, user: Uuid, item: Arc<dyn Item>) -> Result<Self, Issue> {
         use rand::{RngCore, rngs::OsRng};
 

@@ -506,7 +506,12 @@ impl Controller {
             .registration(
                 &key,
                 RemoteAddresses::default(),
-                "Maple Work on iPhone".into(),
+                if cfg!(target_os = "android") {
+                    "Maple Work on Android"
+                } else {
+                    "Maple Work on iPhone"
+                }
+                .into(),
                 false,
                 None,
             )

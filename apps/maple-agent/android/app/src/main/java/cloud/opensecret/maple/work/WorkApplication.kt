@@ -1,0 +1,74 @@
+package cloud.opensecret.maple.work
+
+import android.app.Application
+import android.os.Build
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.SystemBarStyle
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import uniffi.maple_work_mobile.Deployment
+import uniffi.maple_work_mobile.WorkCore
+import uniffi.maple_work_mobile.installWorkVault
+import uniffi.maple_work_mobile.startWork
+
+class WorkApplication : Application() {
+    internal val work by lazy { WorkClient(this) }
+
+    private external fun initializeTrust()
+
+    internal suspend fun connect(): WorkCore? = withContext(Dispatchers.IO) {
+        val lane = when (packageName) {
+            "cloud.opensecret.maple.agent.native_local" -> Deployment.LOCAL
+            "cloud.opensecret.maple.agent.dev" -> Deployment.DEV
+            else -> return@withContext null
+        }
+        System.loadLibrary("maple_work_mobile")
+        initializeTrust()
+        if (!installWorkVault(DeviceVault(this@WorkApplication))) return@withContext null
+        startWork(lane)
+    }
+}
+
+class MainActivity : ComponentActivity() {
+    private val work by lazy { (application as WorkApplication).work }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
+        if (BuildConfig.FLAVOR != "local" || Build.VERSION.SDK_INT < 33) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
+        setContent {
+            val view by work.frames.collectAsStateWithLifecycle()
+            val preferences by work.preferences.collectAsStateWithLifecycle()
+            WorkTheme(preferences) { dark ->
+                SideEffect {
+                    val bar = if (dark) SystemBarStyle.dark(0) else SystemBarStyle.light(0, 0)
+                    enableEdgeToEdge(statusBarStyle = bar, navigationBarStyle = bar)
+                }
+                CompositionLocalProvider(LocalWork provides work, LocalPreferences provides preferences) {
+                    WorkRoot(view)
+                }
+            }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        work.foreground(true)
+    }
+
+    override fun onStop() {
+        if (!isChangingConfigurations) work.foreground(false)
+        super.onStop()
+    }
+}

@@ -1,0 +1,107 @@
+package cloud.opensecret.maple.work
+
+import android.system.Os
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.lifecycle.Lifecycle
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
+import java.util.UUID
+import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
+import org.junit.Rule
+import org.junit.Test
+import uniffi.maple_work_mobile.*
+
+/** The only live path is opt-in, compiled in the Local test APK only.
+ * Inputs are written to an app-private FIFO. No credentials in build
+ * settings, launch arguments, screenshots or test result messages. */
+class LocalControllerTest {
+    @get:Rule val rule = createAndroidComposeRule<MainActivity>()
+    private val app get() = rule.activity.application as WorkApplication
+    private val work get() = app.work
+
+    @Test fun deviceOnlyRecordsAreAtomicAndBoundToTheirSlot() {
+        val vault = DeviceVault(app)
+        val slot = "test/${UUID.randomUUID()}"
+        try {
+            assertEquals(VaultRead.Missing, vault.read(slot))
+            assertEquals(VaultResult.FAILED, vault.change(slot, VaultChange.UPDATE, byteArrayOf(1)))
+            assertEquals(VaultResult.DONE, vault.change(slot, VaultChange.ADD, byteArrayOf(2, 3)))
+            assertEquals(VaultResult.FAILED, vault.change(slot, VaultChange.ADD, byteArrayOf(5)))
+            assertArrayEquals(byteArrayOf(2, 3), (DeviceVault(app).read(slot) as VaultRead.Present).value)
+            assertEquals(VaultResult.DONE, vault.change(slot, VaultChange.UPDATE, byteArrayOf(4)))
+            assertArrayEquals(byteArrayOf(4), (vault.read(slot) as VaultRead.Present).value)
+        } finally {
+            assertEquals(VaultResult.DONE, vault.change(slot, VaultChange.DELETE, byteArrayOf()))
+        }
+        assertEquals(VaultRead.Missing, vault.read(slot))
+    }
+
+    private fun privateInput(name: String): String {
+        val file = File(app.cacheDir, "work-smoke-$name")
+        if (file.exists()) check(file.delete())
+        Os.mkfifo(file.absolutePath, 384) // 0600
+        try {
+            return file.bufferedReader().use { it.readLine() }.also { check(it.length in 1..4096) }
+        } finally {
+            file.delete()
+        }
+    }
+
+    private fun awaitStage(vararg stages: Stage): WorkState {
+        rule.waitUntil(60_000) {
+            val current = work.frames.value.state
+            current != null && !current.busy && (current.stage in stages || current.issue != null)
+        }
+        val state = requireNotNull(work.frames.value.state)
+        check(state.stage in stages) { "Unexpected stage ${state.stage}, issue ${state.issue?.message()}" }
+        return state
+    }
+
+    @Test fun signInPairAndReadTheDesktopTask() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("workLocal") == "live")
+        check(app.packageName == "cloud.opensecret.maple.agent.native_local")
+        val target = InstrumentationRegistry.getArguments().getString("workComputer") ?: "Maple Work Mac"
+        val loggedOut = awaitStage(Stage.SIGNED_OUT, Stage.COMPUTERS, Stage.CONVERSATION, Stage.PROJECTS)
+        if (loggedOut.stage == Stage.CONVERSATION || loggedOut.stage == Stage.PROJECTS) {
+            rule.runOnIdle { check(work.dispatch(loggedOut, Intent.Computers)) }
+        }
+        if (loggedOut.stage == Stage.SIGNED_OUT) {
+            val email = privateInput("email")
+            val password = privateInput("password")
+            rule.onNodeWithTag("email").performTextInput(email)
+            rule.onNodeWithTag("password").performTextInput(password)
+            rule.onNodeWithTag("sign-in").performClick()
+        }
+        val directory = awaitStage(Stage.COMPUTERS)
+        val host = directory.computers.single { it.name == target }
+        check(host.listed)
+        if (host.pairing == PairState.NEW) {
+            rule.onNode(hasText(target) and hasClickAction()).performClick()
+            val code = privateInput("pair")
+            rule.onNodeWithTag("pairing-code").performTextInput(code.lowercase())
+            rule.onAllNodesWithText("Pair").onLast().performClick()
+        } else rule.onNode(hasText(target) and hasClickAction()).performClick()
+        val projects = awaitStage(Stage.PROJECTS)
+        val task = projects.projects.flatMap { it.tasks }.single { it.title == "Add two numbers" }
+        rule.onNodeWithText(task.title).performClick()
+        val opened = awaitStage(Stage.CONVERSATION)
+        assertEquals(task.id, opened.chat?.id)
+        assertTrue(work.frames.value.rows.any { it.kind == RowKind.ASSISTANT })
+        val client = work
+        repeat(3) {
+            rule.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
+            rule.waitUntil(10_000) { client.frames.value.state?.resuming == true }
+            val preview = requireNotNull(client.frames.value.state)
+            check(preview.ticket == 0uL && preview.chat?.id == task.id)
+            assertNull(preview.account?.services)
+            assertTrue(client.frames.value.rows.any { it.kind == RowKind.ASSISTANT })
+            rule.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+            val resumed = awaitStage(Stage.CONVERSATION)
+            assertEquals(opened.sessionScope, resumed.sessionScope)
+            check(resumed.selected?.endpoint == host.endpoint && resumed.chat?.id == task.id)
+            assertFalse(resumed.resuming)
+        }
+    }
+}

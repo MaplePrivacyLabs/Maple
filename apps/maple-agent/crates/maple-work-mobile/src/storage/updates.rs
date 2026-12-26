@@ -15,7 +15,7 @@ pub(crate) struct Journal {
 }
 
 impl Storage {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     pub(crate) fn updates(
         &self,
         user: Uuid,
@@ -25,14 +25,14 @@ impl Storage {
         let slot = super::keychain::Keychain::updates(self.profile, self.installation, user, host);
         Journal::read(Arc::new(slot), grant)
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub(crate) fn updates(&self, _: Uuid, _: &str, _: [u8; 16]) -> Result<Journal, Issue> {
         Err(Issue::Configuration)
     }
 }
 
 impl Journal {
-    #[cfg(any(test, target_os = "ios"))]
+    #[cfg(any(test, target_os = "ios", target_os = "android"))]
     fn read(item: Arc<dyn Item>, grant: [u8; 16]) -> Result<Self, Issue> {
         let bytes = item.read()?;
         let pending = match bytes.as_deref() {

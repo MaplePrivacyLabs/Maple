@@ -15,6 +15,9 @@ pub(crate) mod updates;
 
 #[cfg(target_os = "ios")]
 mod keychain;
+#[cfg(target_os = "android")]
+#[path = "storage/android.rs"]
+mod keychain;
 
 type Secret = Zeroizing<Vec<u8>>;
 
@@ -49,7 +52,7 @@ impl Storage {
     pub(super) fn profile(&self) -> Profile {
         self.profile
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     pub fn open(profile: Profile) -> Result<Self, Issue> {
         Ok(Self {
             profile,
@@ -58,7 +61,7 @@ impl Storage {
         })
     }
 
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub fn open(_: Profile) -> Result<Self, Issue> {
         Err(Issue::Configuration)
     }

@@ -380,6 +380,14 @@
         in
         {
           default = workShell (toolchainFor [ ]);
+          # The caller supplies an Android SDK/NDK (including Android
+          # Studio's SDK on Apple Silicon). Keep Rust pinned with Work.
+          android = (workShell (toolchainFor [
+            "aarch64-linux-android"
+            "x86_64-linux-android"
+          ])).overrideAttrs (_: {
+            JAVA_HOME = pkgs.jdk21.home;
+          });
         }
         // pkgs.lib.optionalAttrs isDarwin (rec {
           # Keep the upstream source and graph locked. iOS cannot import

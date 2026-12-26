@@ -181,7 +181,7 @@ impl Library {
 }
 
 impl Storage {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     fn library_item(&self, user: Uuid) -> Result<Arc<dyn Item>, Issue> {
         Ok(Arc::new(super::keychain::Keychain::library(
             self.profile,
@@ -189,7 +189,7 @@ impl Storage {
             user,
         )))
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn library_item(&self, _: Uuid) -> Result<Arc<dyn Item>, Issue> {
         Err(Issue::Configuration)
     }

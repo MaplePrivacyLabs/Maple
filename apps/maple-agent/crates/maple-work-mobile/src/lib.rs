@@ -130,7 +130,7 @@ impl Profile {
         self.route.uses_dev_relay()
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     fn keychain_scope(self) -> String {
         match self.route {
             Route::Loopback(port) => format!("local/unpackaged/{}/{port}", self.project),

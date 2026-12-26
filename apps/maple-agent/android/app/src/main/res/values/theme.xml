@@ -1,0 +1,9 @@
+<resources>
+    <color name="graphite">#1E1E24</color>
+    <style name="WorkTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowBackground">@color/graphite</item>
+        <item name="android:colorAccent">#FF9771</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+</resources>

@@ -1,0 +1,126 @@
+package cloud.opensecret.maple.work
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import uniffi.maple_work_mobile.*
+
+internal val languages = listOf("system" to "System", "en" to "English", "es" to "Español", "de" to "Deutsch", "ko" to "한국어")
+
+@Composable
+internal fun LanguageMenu() {
+    val work = LocalWork.current
+    val current = LocalPreferences.current.language
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        ToolButton(Icons.Outlined.Language, s("Language"), Modifier.background(ink.sidebar, CircleShape)) { expanded = true }
+        DropdownMenu(expanded, { expanded = false }) {
+            languages.forEach { (code, name) ->
+                DropdownMenuItem(
+                    text = { Text(s(name)) },
+                    trailingIcon = { if (current == code) Icon(Icons.Outlined.Check, null) },
+                    onClick = {
+                        expanded = false
+                        work.preferences { copy(language = code) }
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun WorkField(
+    value: String, change: (String) -> Unit, title: String,
+    modifier: Modifier = Modifier, enabled: Boolean = true, secret: Boolean = false,
+    email: Boolean = false, next: (() -> Unit)? = null, submit: (() -> Unit)? = null,
+) {
+    OutlinedTextField(
+        value, change, modifier.fillMaxWidth(), enabled = enabled, label = { Text(title) },
+        singleLine = true, shape = RoundedCornerShape(15.dp),
+        visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
+        keyboardOptions = KeyboardOptions(
+            autoCorrectEnabled = false,
+            keyboardType = when { secret -> KeyboardType.Password; email -> KeyboardType.Email; else -> KeyboardType.Text },
+            imeAction = if (next != null) ImeAction.Next else ImeAction.Done,
+        ),
+        keyboardActions = KeyboardActions(
+            onNext = { next?.invoke() },
+            onDone = { if (submit != null) submit() else defaultKeyboardAction(ImeAction.Done) },
+        ),
+        colors = OutlinedTextFieldDefaults.colors(unfocusedBorderColor = ink.border),
+    )
+}
+
+@Composable
+internal fun SignIn(state: WorkState) {
+    val work = LocalWork.current
+    val focus = LocalFocusManager.current
+    val passwordFocus = remember { FocusRequester() }
+    // Keep credentials out of Bundles, saved-state registries and preferences.
+    var email by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    val blocked = state.stage == Stage.BLOCKED
+    fun login() {
+        if (work.dispatch(state, Intent.SignIn(email.trim(), password))) {
+            password = ""
+            focus.clearFocus()
+        }
+    }
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Column(
+            Modifier.widthIn(max = 500.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(26.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                MapleLogo(138)
+                LanguageMenu()
+            }
+            Text(
+                s(if (blocked) "Restore your account" else "Sign in to Maple Work"),
+                style = MaterialTheme.typography.titleLarge, color = ink.heading, fontSize = 25.sp,
+            )
+            if (blocked) {
+                Status(state)
+                if (state.issue != Issue.ClearFailed) Primary(s("Try again"), busy = state.busy) {
+                    work.dispatch(state, Intent.Restore)
+                }
+                TextButton({ work.dispatch(state, Intent.SignOut) }, Modifier.fillMaxWidth(), enabled = !state.busy) {
+                    Text(s("Sign out"))
+                }
+            } else {
+                WorkField(email, { email = it }, s("Email"), Modifier.testTag("email"), !state.busy,
+                    email = true, next = { passwordFocus.requestFocus() })
+                WorkField(password, { password = it }, s("Password"), Modifier.focusRequester(passwordFocus)
+                    .testTag("password"), !state.busy, secret = true, submit = ::login)
+                Status(state)
+                Primary(s("Sign in"), Modifier.testTag("sign-in"), busy = state.busy, press = ::login)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Outlined.Devices, null, Modifier.size(18.dp), tint = ink.quiet)
+                Caption(s(if (state.devRelay) "Maple Work Dev · Dev accounts only" else "Local server · Test account only"))
+            }
+        }
+    }
+}

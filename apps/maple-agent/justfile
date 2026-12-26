@@ -20,6 +20,16 @@ default:
 ios-local $udid:
     ./scripts/ios-simulator.sh "$udid" --local
 
+# Build the Work Local APK. Supply arm64-v8a or x86_64 for a single emulator.
+android-local abi="":
+    ./scripts/android-library.sh local {{ if abi == "" { "" } else { quote(abi) } }}
+    cd android && ./gradlew :app:assembleLocalDebug :app:assembleLocalDebugAndroidTest
+
+# Build the Work Dev APK for supported 64-bit Android phones and emulators.
+android-dev:
+    ./scripts/android-library.sh dev
+    cd android && ./gradlew :app:assembleDevDebug
+
 # Rehearse the packaged Dev app with a packaged Maple Work Dev computer.
 ios-dev $udid:
     ./scripts/ios-simulator.sh "$udid" --dev
