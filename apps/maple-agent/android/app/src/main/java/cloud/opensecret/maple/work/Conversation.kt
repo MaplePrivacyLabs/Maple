@@ -23,7 +23,10 @@ import androidx.compose.ui.unit.sp
 import uniffi.maple_work_mobile.*
 
 @Composable
-internal fun Conversation(frame: Screen, state: WorkState, chat: Chat, back: () -> Unit, bell: @Composable () -> Unit) {
+internal fun Conversation(
+    frame: Screen, state: WorkState, chat: Chat, reconnecting: Boolean,
+    back: () -> Unit, bell: @Composable () -> Unit,
+) {
     val first = chat.history == null && !chat.earlier && chat.run == null && chat.review == null &&
         chat.canSend && frame.rows.isEmpty() && frame.outgoing == null
     val voice = rememberVoice(state, chat)
@@ -37,7 +40,7 @@ internal fun Conversation(frame: Screen, state: WorkState, chat: Chat, back: () 
         val large = LocalDensity.current.fontScale > 1.35f
         val welcome = height >= 360.dp && !large && state.issue == null && chat.attachments.isEmpty() && !voice.dictating
         Column(Modifier.widthIn(max = 780.dp).fillMaxSize()) {
-            if (!tiny) ConversationHeader(state, chat, first, back, bell)
+            if (!tiny) ConversationHeader(state, chat, first, reconnecting, back, bell)
             Box(Modifier.fillMaxWidth().weight(1f)) {
                 if (first) {
                     Column(Modifier.fillMaxWidth().align(Alignment.BottomCenter).padding(horizontal = 22.dp),
@@ -92,6 +95,10 @@ internal fun Conversation(frame: Screen, state: WorkState, chat: Chat, back: () 
                 }
             }
         }
+        if (tiny && reconnecting) {
+            val status = s("Reconnecting…")
+            LinearProgressIndicator(Modifier.fillMaxWidth().semantics { contentDescription = status })
+        }
     }
     LaunchedEffect(chat.review?.id) {
         if (reviewId != chat.review?.id) reviewId = null
@@ -103,7 +110,10 @@ internal fun Conversation(frame: Screen, state: WorkState, chat: Chat, back: () 
 }
 
 @Composable
-private fun ConversationHeader(state: WorkState, chat: Chat, first: Boolean, back: () -> Unit, bell: @Composable () -> Unit) {
+private fun ConversationHeader(
+    state: WorkState, chat: Chat, first: Boolean, reconnecting: Boolean,
+    back: () -> Unit, bell: @Composable () -> Unit,
+) {
     val work = LocalWork.current
     val title = chat.title.takeUnless { it.isBlank() || first && it == "New task" } ?: s("New task")
     Row(Modifier.fillMaxWidth().heightIn(min = 58.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -118,7 +128,12 @@ private fun ConversationHeader(state: WorkState, chat: Chat, first: Boolean, bac
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Icon(Icons.Outlined.ExpandMore, null, Modifier.size(16.dp), tint = ink.quiet)
             }
-            state.selected?.let { Caption(it.name, lines = 1) }
+            if (reconnecting) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Icon(Icons.Outlined.Sync, null, Modifier.size(13.dp), tint = ink.accent)
+                    Text(s("Reconnecting…"), style = small, color = ink.accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            } else state.selected?.let { Caption(it.name, lines = 1) }
         }
         bell()
     }

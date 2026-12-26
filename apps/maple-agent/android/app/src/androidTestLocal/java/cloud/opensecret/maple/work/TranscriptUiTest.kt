@@ -78,6 +78,28 @@ class TranscriptUiTest {
         rule.runOnIdle { check(closed == "Commands") }
     }
 
+    @Test fun reconnectingUsesTheTaskSubtitleWithoutMovingTheConversation() {
+        var visible by mutableStateOf(state)
+        display {
+            val frame = remember(visible) {
+                Screen().applying(WorkFrame(1u, visible, RowPatch(true, 0u, 0u, listOf(message("Saved reply")))))
+            }
+            Workspace(frame, visible)
+        }
+        val header = rule.onNodeWithTag("task-details")
+        val reply = rule.onNodeWithText("Saved reply")
+        header.assertIsEnabled().assert(hasText("Experiment") and hasText("Computer"))
+        val position = reply.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        rule.runOnIdle { visible = state.copy(ticket = 0u, resuming = true, busy = true) }
+        rule.mainClock.advanceTimeBy(650)
+        header.assertIsNotEnabled().assert(hasText("Experiment") and hasText("Reconnecting…"))
+        check(reply.fetchSemanticsNode().boundsInRoot == position)
+        rule.runOnIdle { visible = state }
+        header.assertIsEnabled().assert(hasText("Experiment") and hasText("Computer"))
+        rule.onNodeWithText("Reconnecting…").assertDoesNotExist()
+        check(reply.fetchSemanticsNode().boundsInRoot == position)
+    }
+
     @Test fun aReaderCanFollowOrInspectDuringContinuedStreaming() {
         val live = chat.copy(run = "running")
         val view = state.copy(chat = live)

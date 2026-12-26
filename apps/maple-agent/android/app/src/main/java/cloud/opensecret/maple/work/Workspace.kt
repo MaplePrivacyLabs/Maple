@@ -68,13 +68,15 @@ internal fun Workspace(frame: Screen, state: WorkState) {
                     Stage.COMPUTERS -> Computers(current, bell, { settings = true }, { forget = it })
                     Stage.CONNECTING, Stage.DISCONNECTED -> Connecting(current, navigateBack) { forget = it }
                     Stage.PROJECTS -> Projects(current, navigateBack, bell) { forget = it }
-                    Stage.CONVERSATION -> current.chat?.let { Conversation(page, current, it, navigateBack, bell) }
+                    Stage.CONVERSATION -> current.chat?.let {
+                        Conversation(page, current, it, current.resuming && progress, navigateBack, bell)
+                    }
                     else -> Unit
                 }
             }
         }
         ActivityBanner(state, Modifier.align(Alignment.TopCenter).padding(top = 48.dp))
-        if (progress && state.resuming) {
+        if (progress && state.resuming && state.chat == null) {
             Surface(
                 Modifier.align(Alignment.TopCenter).padding(top = 54.dp), color = ink.surface,
                 shape = CircleShape, shadowElevation = 5.dp,

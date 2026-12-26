@@ -78,12 +78,13 @@ struct PrimaryAction: ButtonStyle {
 }
 
 struct PressSurface: ButtonStyle {
+  var dimWhenDisabled = true
   @Environment(\.isEnabled) private var enabled
   @Environment(\.accessibilityReduceMotion) private var still
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
       .contentShape(Rectangle())
-      .opacity(!enabled ? 0.5 : configuration.isPressed ? 0.64 : 1)
+      .opacity(!enabled && dimWhenDisabled ? 0.5 : configuration.isPressed ? 0.64 : 1)
       .animation(
         still || configuration.isPressed ? nil : .easeOut(duration: 0.14),
         value: configuration.isPressed)

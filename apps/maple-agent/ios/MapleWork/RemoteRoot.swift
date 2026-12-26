@@ -49,7 +49,7 @@ struct RemoteRoot: View {
     ) {
       computerList
         .navigationDestination(for: Page.self) { page in
-          Destination(page: page, departure: $departure, forget: $forget)
+          Destination(page: page, departure: $departure, forget: $forget, showResume: $showResume)
         }
     }
     // A pop can complete during a send or an authority refresh, when
@@ -70,7 +70,7 @@ struct RemoteRoot: View {
     }
     .overlay(alignment: state.chat == nil ? .bottom : .top) {
       if state.resuming {
-        if showResume {
+        if showResume && state.chat == nil {
           HStack(spacing: 8) {
             ProgressView().controlSize(.small)
             Text("Reconnecting…").font(.footnote.weight(.medium))
@@ -144,6 +144,7 @@ struct RemoteRoot: View {
     let page: Page
     @Binding var departure: Departure?
     @Binding var forget: Peer?
+    @Binding var showResume: Bool
     @Environment(WorkStore.self) private var store
 
     var body: some View {
@@ -156,7 +157,7 @@ struct RemoteRoot: View {
           }
         case .task(let endpoint, let id):
           if state.selected?.endpoint == endpoint, let chat = state.chat, chat.id == id {
-            ConversationView(state: state, chat: chat)
+            ConversationView(state: state, chat: chat, reconnecting: state.resuming && showResume)
           }
         }
       }

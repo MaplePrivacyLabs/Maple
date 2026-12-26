@@ -3,6 +3,7 @@ import SwiftUI
 struct ConversationView: View {
   let state: WorkState
   let chat: Chat
+  let reconnecting: Bool
   @Environment(WorkStore.self) private var store
   @State private var reviewID: String?
   @State private var voice = WorkVoice()
@@ -96,14 +97,29 @@ struct ConversationView: View {
               if chat.history == nil {
                 Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
                   .foregroundStyle(Color.quietInk)
+                  .opacity(state.resuming ? 0 : 1)
               }
             }
             if let peer = state.selected {
-              Text(verbatim: peer.name).font(.caption2).foregroundStyle(Color.quietInk).lineLimit(1)
+              // Use the subtitle's space while the task is unavailable. The
+              // toolbar and transcript keep their size and VoiceOver identity.
+              Group {
+                if reconnecting {
+                  Label("Reconnecting…", systemImage: "arrow.triangle.2.circlepath")
+                    .labelStyle(.titleAndIcon)
+                    .foregroundStyle(Color.workTint)
+                } else {
+                  Text(verbatim: peer.name).foregroundStyle(Color.quietInk)
+                }
+              }
+              .font(.caption2).lineLimit(1)
+              .accessibilityLabel(Text(verbatim: peer.name))
             }
           }.frame(minHeight: 44).contentShape(Rectangle())
         }
-        .buttonStyle(.plain).accessibilityIdentifier("task-details")
+        .buttonStyle(PressSurface(dimWhenDisabled: !state.resuming))
+        .accessibilityIdentifier("task-details")
+        .accessibilityValue(reconnecting ? Text("Reconnecting…") : Text(verbatim: ""))
         .accessibilityHint("Task details")
         .disabled(state.busy || chat.history != nil)
       }
