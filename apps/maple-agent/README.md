@@ -619,8 +619,9 @@ simulator password is copied into the bundle.
 ### Pair unpackaged builds over the hosted Dev relay
 
 For a separate test using the hosted Dev account service and relay, see
-[the Dev relay setup](docs/iphone-controller.md#hosted-dev-relay). The
-Local recipe stays on loopback.
+[iPhone relay setup](docs/iphone-controller.md#hosted-dev-relay) or
+[Android relay setup](docs/android-controller.md#verification).
+The Local recipes stay on loopback.
 
 ### Check host ownership
 

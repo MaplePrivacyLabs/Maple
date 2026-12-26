@@ -3,6 +3,7 @@ import plistlib
 import unittest
 
 import ios_dev as ios
+from mobile_dev import DEV
 
 
 SOURCE = "a" * 40
@@ -18,7 +19,7 @@ class WorkDevTests(unittest.TestCase):
             CFBundleSupportedPlatforms=["iPhoneOS"], UIDeviceFamily=[1],
             MapleWorkLane="dev", MapleWorkSource=SOURCE, TFInternalTestingOnly=True,
         )
-        self.rust = {k: ios.DEV[k] for k in (
+        self.rust = {k: DEV[k] for k in (
             "bundle_id", "api_url", "billing_api_url", "web_url", "client_id", "pcr_environment", "auth_origin",
         )}
         self.rust.update(lane="dev", source_sha=SOURCE, relay="https://relay-dev.maple.ai/")

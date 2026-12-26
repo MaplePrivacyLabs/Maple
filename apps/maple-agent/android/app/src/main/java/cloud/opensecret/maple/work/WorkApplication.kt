@@ -27,6 +27,7 @@ class WorkApplication : Application() {
     internal suspend fun connect(): WorkCore? = withContext(Dispatchers.IO) {
         val lane = when (packageName) {
             "cloud.opensecret.maple.agent.native_local" -> Deployment.LOCAL
+            "cloud.opensecret.maple.agent.native_dev_relay" -> Deployment.DEV_RELAY
             "cloud.opensecret.maple.agent.dev" -> Deployment.DEV
             else -> return@withContext null
         }

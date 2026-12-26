@@ -10,7 +10,9 @@ no agent runtime or background service on the phone.
 Use the Work directory in a managed Maple dev environment. Install the Android
 SDK with platform 36, build tools 35.0.0, platform tools, and NDK 27.2.12479018.
 Set `ANDROID_HOME` to the SDK directory. The Android dev shell supplies the
-Rust targets and JDK 21. Both APKs are debug signed. Neither is a Play build.
+Rust targets and JDK 21. The APKs use the developer’s local debug signing
+key. Keep that key to install updates over the same app. These builds are
+for private testing only.
 
 ```sh
 # From the workspace directory for Local
@@ -25,13 +27,25 @@ nix develop --no-update-lock-file .#android -c just android-dev
 Omit the Local ABI to build both arm64-v8a and x86_64. Android 9 (API 28)
 or newer is required. The Gradle wrapper builds from the JNI libraries, Kotlin
 bindings, verified platform TLS adapter, translations and fonts staged in
-`target/android/{local,dev}`. Rerun the recipe after any Rust or catalog
+`target/android/{local,relay,dev}`. Rerun the recipe after any Rust or catalog
 change. Each flavor checks its deployment against the embedded Rust profile.
-Use the APK under `android/app/build/outputs/apk/<flavor>/debug/`.
+The APKs are under `android/app/build/outputs/apk/`. Install
+`local/debug/app-local-debug.apk` for emulator work or
+`dev/internal/app-dev-internal.apk` for private Dev testing. The latter
+uses an optimized native library and R8, with debugging disabled. There
+is no production variant, distribution key or Play upload in this build.
+
+`just android-dev` checks the APK signature, application ID, Android
+versions, both ABIs, native library alignment and the Rust profile in
+each packaged library. It compares both copies with the build output
+and the current Git revision, then prints the APK path and SHA-256.
+Build from a clean commit for a handoff. To recheck a build from the
+same checkout, run `python3 scripts/android_dev.py` in the Android shell.
 
 | App | Application ID | Services | Computer |
 | --- | --- | --- | --- |
 | Work Local | `cloud.opensecret.maple.agent.native_local` | MDE loopback | Local unpackaged |
+| Work Relay Test | `cloud.opensecret.maple.agent.native_dev_relay` | Hosted Dev, relay only | Dev unpackaged |
 | Maple Work Dev | `cloud.opensecret.maple.agent.dev` | Compiled Dev | Packaged Maple Work Dev |
 
 For Local, reverse the two HTTP ports to the selected emulator. The host
@@ -59,8 +73,10 @@ The account needs an eligible plan before a computer can connect.
 
 Dev also offers Apple, Google and GitHub in the system browser. The Dev
 site may prompt for Cloudflare Access. Confirm the intended account in
-Maple Auth, then return to Work. Tap **Cancel** to stop waiting if you
-closed the browser early. Each attempt expires after 15 minutes and uses
+Maple Auth. When **Signed in** appears, close the browser tab with its
+close button to return to Work. Android’s Back gesture may take you to
+the previous website. Tap **Cancel** in Work if you closed the browser
+early. Each attempt expires after 15 minutes and uses
 the same [single-use desktop grant](../../maple-auth/README.md#agent-return-contract).
 Only the pending sign-in can continue while the browser is open.
 Local offers email only.
@@ -116,7 +132,9 @@ of the remote task protocol. Leaving the app stops recording and playback.
 
 * The application owns one Rust actor. Activity restarts resubscribe. A stop
   invalidates actions and tears down active connections. On return the current
-  view stays visible during revalidation. A process restart restores the
+  view stays visible during revalidation. Transient connection failures
+  retry for a short time without asking for another tap. If the account
+  cannot be verified, the previous screen clears. A process restart restores the
   paired computer and last task only after the account and store match.
 * Android Keystore holds the AES-GCM key. App-private, backup-excluded
   atomic files hold the encrypted records, with each record bound to its
@@ -132,6 +150,16 @@ of the remote task protocol. Leaving the app stops recording and playback.
   ten minutes or at next startup. A recipient can keep its own copy.
 
 ## Verification
+
+To test the hosted network path on a dedicated emulator, follow
+[hosted Dev relay](iphone-controller.md#hosted-dev-relay) for the isolated
+Mac profile. Without Local services exported, run
+`nix develop --no-update-lock-file .#android -c just android-relay arm64-v8a`
+for an ARM emulator. Install `relay/debug/app-relay-debug.apk`, sign in with
+the same Dev test account and pair with that profile. This separate debug
+app uses the unpackaged channel, ignores direct addresses and has its own
+Keystore. It needs no ADB port forwarding. Sign out on both sides, revoke
+the test controller and disable remote access on the test Mac after use.
 
 Use a dedicated emulator and a fresh Work Local install for the offline
 checks. Install the Local test APK alongside Work Local.

@@ -73,6 +73,7 @@ enum Route {
 }
 #[used]
 #[cfg_attr(target_os = "ios", unsafe(link_section = "__TEXT,__maple_info"))]
+#[cfg_attr(target_os = "android", unsafe(link_section = ".maple_info"))]
 static MOBILE_BUILD: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/work-mobile.json")).len()] =
     *include_bytes!(concat!(env!("OUT_DIR"), "/work-mobile.json"));
 

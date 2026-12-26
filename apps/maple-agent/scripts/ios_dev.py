@@ -3,7 +3,6 @@
 
 import argparse
 import hashlib
-import json
 import os
 from pathlib import Path
 import plistlib
@@ -13,21 +12,14 @@ import subprocess
 import sys
 import tempfile
 
+from mobile_dev import BUNDLE, WORK, check_runtime, require
 
-WORK = Path(__file__).resolve().parents[1]
 IOS = WORK / "ios"
-DEV = json.loads((WORK / "release-profiles.json").read_text())["dev"]
-BUNDLE = "cloud.opensecret.maple.agent.dev"
 VERSION = re.search(r"^MARKETING_VERSION = (\S+)$", (IOS / "Work.xcconfig").read_text(), re.M)[1]
 read_build_info = runpy.run_path(str(WORK / "scripts/macos-build-info.py"))["read_build_info"]
 canonical_hash = runpy.run_path(
     str(WORK.parents[1] / "scripts/ci/canonical-ios-app-hash.py")
 )["canonical_bundle_hash"]
-
-
-def require(ok, message):
-    if not ok:
-        raise ValueError(message)
 
 
 def source_revision():
@@ -58,12 +50,7 @@ def check_identity(info, metadata, build, source, *, exported):
     require("ITSAppUsesNonExemptEncryption" not in info, "Leave the export answer for App Store Connect")
     if exported:
         require(info.get("TFInternalTestingOnly") is True, "Missing internal-only TestFlight restriction")
-    require(DEV["bundle_id"] == BUNDLE and DEV["pcr_environment"] == "development", "Wrong Dev profile")
-    runtime = {k: DEV[k] for k in (
-        "bundle_id", "api_url", "billing_api_url", "web_url", "client_id", "pcr_environment", "auth_origin",
-    )}
-    runtime.update(lane="dev", source_sha=source, relay="https://relay-dev.maple.ai/")
-    require(metadata == runtime, "Unexpected Rust profile or source revision")
+    check_runtime(metadata, source)
 
 
 def check_signing(entitlements, profile, team):

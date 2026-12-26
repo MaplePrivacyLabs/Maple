@@ -2,7 +2,7 @@
 # Generate Kotlin and JNI libraries from the very same locked Rust build.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-lane="${1:?Choose local or dev}"
+lane="${1:?Choose local, relay or dev}"
 : "${ANDROID_HOME:?Set ANDROID_HOME to your Android SDK}"
 ndk="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/27.2.12479018}"
 case "$(uname -s)" in
@@ -16,6 +16,7 @@ unset WORK_SIMULATOR_API WORK_SIMULATOR_PROJECT WORK_SIMULATOR_BILLING WORK_SOUR
 export WORK_MOBILE_PROFILE="$lane"
 case "$lane" in
   local)
+    profile=debug
     : "${MAPLE_API_URL:?Source env/maple-agent.sh before entering the Android shell}"
     : "${MAPLE_CLIENT_ID:?Missing Local project}"
     for endpoint in "$MAPLE_API_URL" "${MAPLE_BILLING_API_URL:?Missing Local billing}"; do
@@ -26,11 +27,18 @@ case "$lane" in
     export WORK_SIMULATOR_API="$MAPLE_API_URL" WORK_SIMULATOR_PROJECT="$MAPLE_CLIENT_ID"
     export WORK_SIMULATOR_BILLING="$MAPLE_BILLING_API_URL"
     ;;
+  relay)
+    profile=debug
+    export WORK_MOBILE_PROFILE=dev-relay
+    ;;
   dev)
+    profile=release
+    # Generate bindings before stripping the native symbol table.
+    export CARGO_PROFILE_RELEASE_STRIP=none
     WORK_SOURCE_SHA="$(git rev-parse --verify HEAD)"
     export WORK_SOURCE_SHA
     ;;
-  *) echo "Choose local or dev." >&2; exit 2 ;;
+  *) echo "Choose local, relay or dev." >&2; exit 2 ;;
 esac
 
 out="$PWD/target/android/$lane"
@@ -39,6 +47,8 @@ stage="$(mktemp -d "$PWD/target/android.$lane.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 abis=("${@:2}")
 if [[ ${#abis[@]} -eq 0 ]]; then abis=(arm64-v8a x86_64); fi
+set --
+if [[ "$profile" == release ]]; then set -- --release; fi
 for abi in "${abis[@]}"; do
   case "$abi" in
     arm64-v8a) triple=aarch64-linux-android ;;
@@ -53,10 +63,10 @@ for abi in "${abis[@]}"; do
   env "CC_$name=$cc" "CXX_$name=$cc++" "AR_$name=$bin/llvm-ar" \
     "CARGO_TARGET_${key}_LINKER=$cc" \
     "CARGO_TARGET_${key}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384" \
-    cargo rustc --locked -p maple-work-mobile --lib --crate-type cdylib --target "$triple"
-  source="target/$triple/debug/libmaple_work_mobile.so"
+    cargo rustc --locked -p maple-work-mobile --lib --crate-type cdylib --target "$triple" "$@"
+  source="target/$triple/$profile/libmaple_work_mobile.so"
   mkdir -p "$stage/jniLibs/$abi"
-  "$bin/llvm-strip" --strip-debug "$source" -o "$stage/jniLibs/$abi/libmaple_work_mobile.so"
+  "$bin/llvm-strip" --strip-unneeded "$source" -o "$stage/jniLibs/$abi/libmaple_work_mobile.so"
   if [[ ! -d "$stage/kotlin" ]]; then
     cargo run --locked -p maple-work-mobile --example mobile-bindings -- \
       "$source" "$stage/kotlin" kotlin
