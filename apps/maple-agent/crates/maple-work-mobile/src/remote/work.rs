@@ -776,13 +776,7 @@ impl Link {
                 return Ok(Update::Models(models, saved));
             }
             Operation::NewTask { root, model } => {
-                if !self.groups.as_ref().is_some_and(|g| {
-                    g.groups
-                        .iter()
-                        .any(|item| item.project.root == root && !item.project.truncated)
-                }) {
-                    return Err(Problem::Changed.into());
-                }
+                let select = needs_workspace_selection(self.groups.as_ref(), &root)?;
                 let remember = model.is_some();
                 self.ensure_runtime().await?;
                 let model = match model {
@@ -802,6 +796,20 @@ impl Link {
                     .request(tasks::model_catalog_entry(&self.account, &model))
                     .await?
                     .ok_or(Problem::NoModel)?;
+                if select {
+                    // The Mac advertises Maple Workspace before its first
+                    // use. Desktop selects it to create the directory. This
+                    // never changes trust or retries CreateSession.
+                    self.check(store)?;
+                    let selected = self
+                        .client
+                        .request(tasks::tools::choose_folder(&self.account, &root))
+                        .await?;
+                    if selected.project_root != root {
+                        return Err(Problem::Changed.into());
+                    }
+                }
+                self.check(store)?;
                 let session = self
                     .client
                     .request(tasks::create_session(
@@ -821,6 +829,20 @@ impl Link {
         };
         Ok(Update::Viewed(snapshot))
     }
+}
+
+pub(super) fn needs_workspace_selection(
+    groups: Option<&tasks::GroupPage>,
+    root: &str,
+) -> Result<bool, Issue> {
+    let group = groups
+        .and_then(|page| {
+            page.groups
+                .iter()
+                .find(|item| !item.project.truncated && item.project.root == root)
+        })
+        .ok_or(Problem::Changed)?;
+    Ok(group.project.is_default_workspace && group.tasks.is_empty())
 }
 
 // The group query intentionally filters tasks without a first message. Keep

@@ -89,6 +89,8 @@ and manual order. Tap a folder to expand or collapse it.
   there is more than one. The Mac starts its runtime if needed and opens
   an empty task with its last available starting model or the computer’s
   default, normally DeepSeek. No message is sent until you submit the draft.
+  Choosing an empty **Maple Workspace** selects it as the computer’s
+  default folder and creates it if needed. Project trust stays unchanged.
   Changing the model before sending the first message remembers that
   choice for new tasks on the same computer once the message is accepted.
 - To choose a new default for a computer, use **Choose starting model**

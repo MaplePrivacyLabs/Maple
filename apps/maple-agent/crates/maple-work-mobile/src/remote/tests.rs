@@ -318,6 +318,18 @@ fn new_project_is_available_even_before_the_first_message() {
     assert_eq!(n, page.groups.len());
     assert_eq!(page.groups[0].project.root, nav.recent_projects[0].root);
     assert!(page.groups[0].tasks.is_empty());
+
+    // Only an explicit first use of the host's special workspace
+    // selects it. A similarly named regular project must not do so.
+    let root = page.groups[0].project.root.clone();
+    page.groups[0].project.display_name = Some("Maple Workspace".into());
+    page.groups[0].project.is_default_workspace = false;
+    assert!(!work::needs_workspace_selection(Some(&page), &root).unwrap());
+    page.groups[0].project.is_default_workspace = true;
+    assert!(work::needs_workspace_selection(Some(&page), &root).unwrap());
+    assert!(work::needs_workspace_selection(Some(&page), "unlisted").is_err());
+    page.groups[0].project.truncated = true;
+    assert!(work::needs_workspace_selection(Some(&page), &root).is_err());
 }
 
 #[test]

@@ -68,8 +68,10 @@ Local offers email only.
 ## Use a computer
 
 Select a paired computer, then open a task or choose **New task**. Use the
-project menus to search, reorder, pin, archive and reopen work. Choosing
-a folder shows the computer, the full path and the resources affected
+last model or pick a new one. Choosing an empty **Maple Workspace** selects
+it as the computer’s default folder and creates it if needed, preserving
+project trust. Use the project menus to search, reorder, pin, archive and
+reopen work. Choosing a folder shows the computer, the full path and the resources affected
 by trust. Task permission modes are independent of project trust.
 
 The computer menu shows its tools, integrations and update status. Provider
