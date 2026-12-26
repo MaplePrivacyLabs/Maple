@@ -195,7 +195,7 @@ struct ConversationView: View {
             state: state, chat: chat, first: first, height: height,
             compactAccessories: compactAccessories, fullAccessRevision: $fullAccessRevision
           )
-          .id(chat.editor)
+          .id(chat.draftScope)
         } else {
           if chat.review != nil {
             Button {

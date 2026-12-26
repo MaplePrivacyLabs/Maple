@@ -399,6 +399,9 @@ pub struct Chat {
     pub queued: Vec<WaitingMessage>,
     pub review: Option<Review>,
     pub editor: u64,
+    /// Presentation only. A native picker can survive a warm resume for
+    /// this draft, but delivery always requires a fresh ticket and editor.
+    pub draft_scope: u64,
     pub draft: String,
     pub attachments: Vec<crate::remote::files::DraftFile>,
     pub agents: Option<Vec<super::ActiveAgent>>,

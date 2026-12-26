@@ -63,6 +63,7 @@ pub(super) struct Model {
     pub reopen: Option<String>,
     restore_focus: bool,
     pub editor: u64,
+    pub resumed_draft: Option<(u64, u64)>,
     pub text: Zeroizing<String>,
     pub side: super::side::Thread,
     pub compaction: Option<crate::remote::controls::Compaction>,
@@ -98,6 +99,7 @@ impl Model {
             reopen: None,
             restore_focus: false,
             editor: 1,
+            resumed_draft: None,
             text: Zeroizing::default(),
             side: Default::default(),
             compaction: None,
@@ -163,6 +165,7 @@ impl Model {
                     .collect(),
                 review: Review::current(state),
                 editor: self.editor,
+                draft_scope: self.draft_scope(),
                 draft: self.text.to_string(),
                 agents: state
                     .children
@@ -266,6 +269,12 @@ impl Model {
             issue,
             ..Self::new(self.dev_relay)
         };
+    }
+
+    pub fn draft_scope(&self) -> u64 {
+        self.resumed_draft
+            .filter(|(editor, _)| *editor == self.editor)
+            .map_or(self.editor, |(_, scope)| scope)
     }
 
     pub fn edit(&mut self, editor: u64, text: Zeroizing<String>) -> bool {

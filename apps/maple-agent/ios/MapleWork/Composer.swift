@@ -1,7 +1,8 @@
 import SwiftUI
 
 /// One editor for the first prompt, replies, and requests that arrive
-/// mid-turn. Only a change to the Rust editor ID replaces its draft.
+/// mid-turn. Keep the field and system picker while the same draft gets
+/// a new editor after returning from the background.
 struct Composer: View {
   let state: WorkState
   let chat: Chat
@@ -133,6 +134,7 @@ struct Composer: View {
         }
       }
     }
+    .onChange(of: chat.editor) { draft = chat.draft }
     .onDisappear { if voice.dictating { voice.stop() } }
   }
 

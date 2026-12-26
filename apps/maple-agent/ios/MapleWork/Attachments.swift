@@ -183,14 +183,21 @@ struct AttachmentPicker: View {
   }
 
   private func attach(_ open: @escaping () async throws -> [PickedFile]) {
-    let editor = chat.editor
+    let target = chat.draftScope
     preparing = true
     Task {
       defer { preparing = false }
       do {
         let picked = try await open()
-        guard let current = store.state, current.chat?.editor == editor,
-          store.send(.attach(editor: editor, picked: picked), from: current)
+        // A system picker can finish before account and pairing verification.
+        // Only the same verified draft may receive this explicit selection.
+        let deadline = ContinuousClock.now + .seconds(30)
+        while store.state?.resuming == true, ContinuousClock.now < deadline {
+          try await Task.sleep(for: .milliseconds(100))
+        }
+        guard let current = store.state, !current.resuming, !current.busy,
+          let active = current.chat, active.draftScope == target, active.canSend,
+          store.send(.attach(editor: active.editor, picked: picked), from: current)
         else { throw SelectionError.unavailable }
       } catch { failed = true }
     }

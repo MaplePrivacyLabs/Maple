@@ -1,7 +1,7 @@
 //! Warm foreground transitions preserve the renderer's current navigation
 //! path and row identities, never the session or a command capability.
 use super::{Driver, Issue, Ordering, Publication, Reply, Request, Stage, stream};
-use crate::remote::History;
+use crate::remote::{Drafts, History};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -9,9 +9,25 @@ pub(super) struct Resume {
     owner: Uuid,
     endpoint: Option<String>,
     history: Option<Box<History>>,
+    draft: Option<PickerDraft>,
+}
+
+struct PickerDraft {
+    key: (String, String, String),
+    epoch: i64,
+    scope: u64,
 }
 
 impl Driver {
+    fn picker_draft(&self) -> Option<PickerDraft> {
+        let state = self.model.snapshot.as_ref()?;
+        Some(PickerDraft {
+            key: Drafts::key(&self.model.selected.as_ref()?.endpoint, state)?,
+            epoch: state.chat()?.rows_epoch,
+            scope: self.model.draft_scope(),
+        })
+    }
+
     pub(super) fn freeze_presentation(&mut self) {
         self.ticket.store(0, Ordering::Release);
         let Some(owner) = self.model.signed_in_as else {
@@ -46,22 +62,31 @@ impl Driver {
                 .as_ref()
                 .map(|host| host.endpoint.clone()),
             history: self.model.history.take(),
+            draft: self.picker_draft(),
         });
     }
 
     pub(super) fn hold_presentation(&mut self, busy: bool) -> bool {
-        let Some(resume) = &self.resume else {
+        let Some(resume) = self.resume.take() else {
             return false;
         };
         if self.model.signed_in_as == Some(resume.owner) {
             if busy || self.model.retry_at.is_some() {
+                self.resume = Some(resume);
                 return true;
+            }
+            if let Some(before) = resume.draft
+                && let Some(now) = self.picker_draft()
+                && now.key == before.key
+                && now.epoch == before.epoch
+            {
+                // Keep UIKit / Activity result handlers for the same draft.
+                // Never accept the prior editor as an action capability.
+                self.model.resumed_draft = Some((self.model.editor, before.scope));
             }
             // A history cursor is only good on the original host, store,
             // task and row epoch. Compaction returns us to the live page.
-            if let Some(resume) = self.resume.take()
-                && self.model.selected.as_ref().map(|host| &host.endpoint)
-                    == resume.endpoint.as_ref()
+            if self.model.selected.as_ref().map(|host| &host.endpoint) == resume.endpoint.as_ref()
                 && let Some(page) = resume.history
                 && self
                     .model
@@ -72,7 +97,6 @@ impl Driver {
                 self.model.history = Some(page);
             }
         }
-        self.resume = None;
         false
     }
 
