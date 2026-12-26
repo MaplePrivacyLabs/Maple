@@ -84,7 +84,10 @@ internal fun BrowserOptions(state: WorkState, browser: LoginBrowser, clear: () -
         if (page != null && activity != null) {
             browser.opened()
             try {
-                CustomTabsIntent.Builder().setShowTitle(true).build().launchUrl(activity, page)
+                CustomTabsIntent.Builder()
+                    .setShowTitle(true)
+                    .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
+                    .build().launchUrl(activity, page)
             } catch (_: ActivityNotFoundException) {
                 browser.unavailable()
             } catch (_: SecurityException) {

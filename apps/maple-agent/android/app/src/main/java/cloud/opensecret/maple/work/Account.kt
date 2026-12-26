@@ -6,6 +6,7 @@ import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.autofill.ContentType
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import kotlinx.coroutines.launch
@@ -84,13 +85,14 @@ internal fun PasswordView(service: AccountServices) {
         }
     }
     WorkField(previous, { previous = it; message = null }, s("Current password"),
-        Modifier.testTag("current-password"), enabled = !saving, secret = true)
+        Modifier.testTag("current-password").credential(ContentType.Password), enabled = !saving, secret = true)
     WorkField(password, { password = it; message = null }, s("New password"),
-        Modifier.testTag("new-password"), enabled = !saving, secret = true)
+        Modifier.testTag("new-password").credential(ContentType.NewPassword), enabled = !saving, secret = true)
     WorkField(confirmation, { confirmation = it; message = null }, s("Confirm new password"),
-        Modifier.testTag("confirm-password"), enabled = !saving, secret = true, submit = ::save)
+        Modifier.testTag("confirm-password").credential(ContentType.NewPassword),
+        enabled = !saving, secret = true, submit = { save() })
     problem?.let { Caption(s(it)) }
-    Primary(s("Save password"), Modifier.testTag("save-password"), enabled, saving, ::save)
+    Primary(s("Save password"), Modifier.testTag("save-password"), enabled, saving) { save() }
     message?.let { Caption(s(it)) }
 }
 

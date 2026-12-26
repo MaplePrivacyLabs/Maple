@@ -1,6 +1,8 @@
 package cloud.opensecret.maple.work
 
 import android.system.Os
+import androidx.compose.ui.autofill.ContentType
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.Lifecycle
@@ -64,7 +66,15 @@ class LocalControllerTest {
         assumeTrue(InstrumentationRegistry.getArguments().getString("workLocal") == "register")
         check(app.packageName == "cloud.opensecret.maple.agent.native_local")
         awaitStage(Stage.SIGNED_OUT)
+        fun credential(tag: String, type: ContentType) {
+            rule.onNodeWithTag(tag).assert(SemanticsMatcher.expectValue(SemanticsProperties.ContentType, type))
+        }
+        credential("email", signInEmail)
+        credential("password", ContentType.Password)
         rule.onNodeWithTag("switch-auth").performClick()
+        credential("email", registrationEmail)
+        credential("password", ContentType.NewPassword)
+        credential("confirmation", ContentType.NewPassword)
         rule.onNodeWithTag("oauth-google").assertDoesNotExist()
         rule.onNodeWithTag("oauth-apple").assertDoesNotExist()
         rule.onNodeWithTag("oauth-github").assertDoesNotExist()

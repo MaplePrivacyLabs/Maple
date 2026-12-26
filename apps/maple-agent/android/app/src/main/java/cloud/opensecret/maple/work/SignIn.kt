@@ -14,10 +14,13 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.autofill.ContentType
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentType
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -49,6 +52,12 @@ internal fun LanguageMenu() {
         }
     }
 }
+
+// Opt in only for account credentials. Pairing and verification codes
+// also use obscured text fields but must never be offered as passwords.
+internal fun Modifier.credential(type: ContentType) = semantics { contentType = type }
+internal val signInEmail = ContentType.Username + ContentType.EmailAddress
+internal val registrationEmail = ContentType.NewUsername + ContentType.EmailAddress
 
 @Composable
 internal fun WorkField(
@@ -85,12 +94,12 @@ internal fun SignIn(state: WorkState, browser: LoginBrowser) {
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     val blocked = state.stage == Stage.BLOCKED
-    fun clear() {
+    val clear: () -> Unit = {
         password = ""
         confirmation = ""
         focus.clearFocus()
     }
-    fun login() {
+    val login: () -> Unit = {
         val action = if (registering) Intent.Register(email.trim(), password, confirmation)
             else Intent.SignIn(email.trim(), password)
         if (work.dispatch(state, action)) clear()
@@ -117,33 +126,39 @@ internal fun SignIn(state: WorkState, browser: LoginBrowser) {
                     Text(s("Sign out"))
                 }
             } else {
-                WorkField(email, { email = it }, s("Email"), Modifier.testTag("email"), !state.busy,
-                    email = true, next = { passwordFocus.requestFocus() })
+                WorkField(email, { email = it }, s("Email"),
+                    Modifier.testTag("email").credential(if (registering) registrationEmail else signInEmail),
+                    !state.busy, email = true, next = { passwordFocus.requestFocus() })
                 WorkField(password, { password = it }, s("Password"), Modifier.focusRequester(passwordFocus)
-                    .testTag("password"), !state.busy, secret = true,
-                    next = if (registering) ({ confirmFocus.requestFocus() }) else null, submit = ::login)
+                    .testTag("password").credential(if (registering) ContentType.NewPassword else ContentType.Password),
+                    !state.busy, secret = true,
+                    next = if (registering) ({ confirmFocus.requestFocus() }) else null, submit = login)
                 if (registering) {
                     Caption(s("Use 8 to 64 characters."))
                     WorkField(confirmation, { confirmation = it }, s("Confirm password"),
-                        Modifier.focusRequester(confirmFocus).testTag("confirmation"), !state.busy,
-                        secret = true, submit = ::login)
+                        Modifier.focusRequester(confirmFocus).testTag("confirmation").credential(ContentType.NewPassword),
+                        !state.busy, secret = true, submit = login)
                 }
                 Status(state)
                 if (!browser.waiting) {
                     Column {
                         Primary(s(if (registering) "Create account" else "Sign in"),
-                            Modifier.testTag(if (registering) "register" else "sign-in"), busy = state.busy, press = ::login)
+                            Modifier.testTag(if (registering) "register" else "sign-in"), busy = state.busy, press = login)
                         TextButton({ clear(); registering = !registering },
                             Modifier.fillMaxWidth().testTag("switch-auth"), enabled = !state.busy) {
                             Text(s(if (registering) "I already have an account" else "Create an account"), color = ink.heading)
                         }
                     }
                 }
-                if (state.devRelay) BrowserOptions(state, browser, ::clear)
+                if (state.devRelay) BrowserOptions(state, browser, clear)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Outlined.Devices, null, Modifier.size(18.dp), tint = ink.quiet)
-                Caption(s(if (state.devRelay) "Maple Work Dev · Dev accounts only" else "Local server · Test account only"))
+                Caption(s(when (BuildConfig.FLAVOR) {
+                    "dev" -> "Maple Work Dev · Dev accounts only"
+                    "relay" -> "Dev relay · Test account only"
+                    else -> "Local server · Test account only"
+                }))
             }
         }
     }

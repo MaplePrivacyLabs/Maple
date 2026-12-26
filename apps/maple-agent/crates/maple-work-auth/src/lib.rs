@@ -317,7 +317,7 @@ mod tests {
         task.await.unwrap();
         assert!(response.contains("<html lang=\"es\">"));
         assert!(response.contains("Sesión iniciada"));
-        assert!(response.contains("Puedes cerrar esta pestaña."));
+        assert!(response.contains("Cierra esta pestaña y vuelve a Maple Work."));
         assert!(!response.contains(GRANT));
         assert!(completion_response(Ok(true), english.locale).contains("<html lang=\"en\">"));
         let (headers, body) = response.split_once("\r\n\r\n").unwrap();
