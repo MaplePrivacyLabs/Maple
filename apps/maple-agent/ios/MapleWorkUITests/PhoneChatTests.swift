@@ -27,6 +27,15 @@ final class PhoneChatTests: XCTestCase {
     XCTAssertFalse(app.buttons["new-phone-chat"].exists)
     XCTAssertFalse(app.buttons["task-details"].exists)
     XCTAssertFalse(copy.exists)
+    let addFile = app.buttons["phone-add-file"]
+    ready(addFile)
+    addFile.tap()
+    for title in ["Choose Files", "Photo Library", "Paste image"] {
+      XCTAssertTrue(app.buttons[title].firstMatch.waitForExistence(timeout: 5))
+    }
+    XCTAssertFalse(app.buttons["Skills and commands"].exists)
+    app.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.2)).tap()
+    ready(menu)
     menu.tap()
     ready(app.buttons["phone-file-menu"])
     app.buttons["phone-file-menu"].tap()

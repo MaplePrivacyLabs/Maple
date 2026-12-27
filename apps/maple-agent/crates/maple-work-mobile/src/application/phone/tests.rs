@@ -30,7 +30,7 @@ impl Sandbox {
         home.loaded(Some(Arc::new(
             serde_json::from_value(json!({
                 "object":"list",
-                "data":[{"id":"retired","enabled":false},{"id":"general"},{"id":"favorite"}],
+                "data":[{"id":"retired","enabled":false},{"id":"general"},{"id":"favorite","capabilities":{"vision":true,"chat":true}}],
                 "defaults":{"agent":"general"}
             }))
             .unwrap(),

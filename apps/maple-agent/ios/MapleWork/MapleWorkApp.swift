@@ -11,6 +11,7 @@ enum WorkBuild {
   #endif
 
   static func startClient() -> WorkCore? {
+    installPageReader(reader: DevicePageReader())
     let id = Bundle.main.bundleIdentifier
     #if WORK_DEV
       guard id == "cloud.opensecret.maple.agent.dev" else { return nil }

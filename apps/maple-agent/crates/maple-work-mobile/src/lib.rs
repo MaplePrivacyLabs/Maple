@@ -9,6 +9,7 @@ pub use auth::{BrowserSignIn, SignInProvider, browser_sign_in};
 mod discovery;
 pub mod documents;
 pub mod remote;
+pub mod scans;
 mod services;
 pub use maple_work_remote::{client::Change, tasks};
 pub type Feed = mpsc::Receiver<Change>;

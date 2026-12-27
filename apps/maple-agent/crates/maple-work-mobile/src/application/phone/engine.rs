@@ -1,5 +1,6 @@
 //! The phone supplies an account, a durable Pi store and a fixed set of tools.
 //! Work owns the model loop, inference, Exa tools and compaction.
+mod photos;
 mod python;
 use maple_sdk::{ModelCatalogResponse, OpenSecretClient};
 use maple_work_session::{
@@ -148,7 +149,11 @@ impl Host {
         options.builtin_tools = Some(vec![]);
         options.tools = ALL_TOOL_NAMES.into_iter().map(unavailable).collect();
         let expected: &'static [&'static str] = if let Some(workspace) = self.workspace.clone() {
-            let (prompt, tool) = python::tool(workspace, scope.clone(), model.clone());
+            if let Some(photos) = photos::attachments(&workspace, scope.clone(), registry.clone()) {
+                options.extensions.push(photos);
+            }
+            let (prompt, tool) =
+                python::tool(workspace, scope.clone(), model.clone(), registry.clone());
             options.custom_prompt = Some(prompt);
             options.tools.push(tool);
             &["python"]

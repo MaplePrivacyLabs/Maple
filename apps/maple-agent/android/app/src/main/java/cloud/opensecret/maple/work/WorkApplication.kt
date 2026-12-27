@@ -21,6 +21,7 @@ import uniffi.maple_work_mobile.Deployment
 import uniffi.maple_work_mobile.WorkCore
 import uniffi.maple_work_mobile.installWorkVault
 import uniffi.maple_work_mobile.startWork
+import uniffi.maple_work_mobile.installPageReader
 
 class WorkApplication : Application() {
     private val client = lazy { WorkClient(this) }
@@ -49,6 +50,7 @@ class WorkApplication : Application() {
         initializeTrust()
         val directory = noBackupFilesDir.canonicalPath
         if (!installWorkVault(DeviceVault(this@WorkApplication), directory)) return@withContext null
+        installPageReader(DevicePageReader(this@WorkApplication))
         startWork(lane)
     }
 }

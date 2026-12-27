@@ -1,15 +1,19 @@
+import CoreTransferable
+import ImageIO
 import PDFKit
+import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
 /// Import a snapshot. The security-scoped URL, provider and any credentials
-/// stay here. Only the bytes and an optional PDF text layer go to Work.
+/// stay here. Only the selected document or a normalized image goes to Work.
 enum PhoneFiles {
   enum Problem: Error { case unavailable }
 
-  static let types = ["pdf", "txt", "md", "json", "csv", "docx", "xlsx"].compactMap {
-    UTType(filenameExtension: $0)
-  }
+  static let types =
+    ["pdf", "txt", "md", "json", "csv", "docx", "xlsx"].compactMap {
+      UTType(filenameExtension: $0)
+    } + [.image]
 
   @concurrent static func read(_ urls: [URL]) async throws -> [PhoneSource] {
     guard (1...12).contains(urls.count) else { throw Problem.unavailable }
@@ -33,6 +37,11 @@ enum PhoneFiles {
     let fields = try url.resourceValues(forKeys: [
       .fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey,
     ])
+    if UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true {
+      let image = try photo(url, name: url.deletingPathExtension().lastPathComponent)
+      guard image.data.count <= remaining else { throw Problem.unavailable }
+      return image
+    }
     let limit = min(remaining, 6 * 1024 * 1024)
     guard fields.isRegularFile == true, fields.isSymbolicLink != true, let size = fields.fileSize,
       size > 0, size <= limit
@@ -42,28 +51,61 @@ enum PhoneFiles {
     guard let data = try handle.read(upToCount: limit + 1), data.count == size else {
       throw Problem.unavailable
     }
-    let pages =
-      url.pathExtension.lowercased() == "pdf"
-      ? try layer(data, limit: min(1024 * 1024, remaining - size)) : []
-    return PhoneSource(name: url.lastPathComponent, data: data, pages: pages)
+    if url.pathExtension.lowercased() == "pdf" {
+      guard let pdf = PDFDocument(data: data), !pdf.isLocked, (1...100).contains(pdf.pageCount)
+      else { throw Problem.unavailable }
+    }
+    return PhoneSource(name: url.lastPathComponent, data: data, pages: [])
   }
 
-  /// PDFKit is much faster for native text. If it doesn't recognize a text
-  /// layer, Python can still try pypdf on the bounded copy.
-  private static func layer(_ data: Data, limit: Int) throws -> [String] {
-    guard let pdf = PDFDocument(data: data), !pdf.isLocked,
-      (1...100).contains(pdf.pageCount)
+  /// Decode orientation once. A new bitmap and JPEG drop embedded location,
+  /// thumbnails and EXIF. The native picker is the only photo permission.
+  static func photo(_ url: URL, name: String) throws -> PhoneSource {
+    let fields = try url.resourceValues(forKeys: [
+      .fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey,
+    ])
+    let options =
+      [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: 2048,
+        kCGImageSourceShouldCacheImmediately: true,
+      ] as CFDictionary
+    let output = NSMutableData()
+    guard fields.isRegularFile == true, fields.isSymbolicLink != true,
+      let size = fields.fileSize, (1...30 * 1024 * 1024).contains(size),
+      let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+      let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options),
+      (1...2048).contains(thumb.width), (1...2048).contains(thumb.height),
+      let canvas = CGContext(
+        data: nil, width: thumb.width, height: thumb.height, bitsPerComponent: 8,
+        bytesPerRow: thumb.width * 4, space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+      let destination = CGImageDestinationCreateWithData(
+        output, UTType.jpeg.identifier as CFString, 1, nil)
     else { throw Problem.unavailable }
-    var pages = [String]()
-    var space = limit
-    for index in 0..<pdf.pageCount {
-      try Task.checkCancellation()
-      let text = autoreleasepool { pdf.page(at: index)?.string ?? "" }
-      space -= text.utf8.count
-      if space < 0 { return [] }
-      pages.append(text)
+    let rect = CGRect(x: 0, y: 0, width: thumb.width, height: thumb.height)
+    canvas.setFillColor(gray: 1, alpha: 1)
+    canvas.fill(rect)
+    canvas.draw(thumb, in: rect)
+    guard let image = canvas.makeImage() else { throw Problem.unavailable }
+    CGImageDestinationAddImage(
+      destination, image, [kCGImageDestinationLossyCompressionQuality: 0.91] as CFDictionary)
+    guard CGImageDestinationFinalize(destination), output.length <= 6 * 1024 * 1024 else {
+      throw Problem.unavailable
     }
-    return pages.allSatisfy { $0.isEmpty } ? [] : pages
+    return PhoneSource(name: name + ".jpg", data: output as Data, pages: [])
+  }
+}
+
+private struct PhonePhoto: Transferable {
+  let source: PhoneSource
+
+  static var transferRepresentation: some TransferRepresentation {
+    FileRepresentation(importedContentType: .image) { item in
+      PhonePhoto(
+        source: try PhoneFiles.photo(item.file, name: "Photo-" + UUID().uuidString.prefix(8)))
+    }
   }
 }
 
@@ -72,11 +114,26 @@ struct PhoneFilePicker: View {
   @Binding var preparing: Bool
   @Environment(WorkStore.self) private var store
   @State private var showing = false
+  @State private var photoPicker = false
+  @State private var pasteImage = false
+  @State private var photos: [PhotosPickerItem] = []
+  @State private var destination: UInt64?
   @State private var failed = false
 
   var body: some View {
-    Button {
-      showing = true
+    Menu {
+      Button("Photo Library", systemImage: "photo") {
+        destination = chat.draftScope
+        photoPicker = true
+      }
+      Button("Choose Files", systemImage: "folder") {
+        destination = chat.draftScope
+        showing = true
+      }
+      Button("Paste image", systemImage: "doc.on.clipboard") {
+        destination = chat.draftScope
+        pasteImage = true
+      }
     } label: {
       Group {
         if preparing {
@@ -86,13 +143,39 @@ struct PhoneFilePicker: View {
         }
       }.frame(width: 44, height: 44).contentShape(Rectangle())
     }
-    .accessibilityLabel("Choose Files").accessibilityIdentifier("phone-add-file")
+    .accessibilityLabel("Attachments and commands").accessibilityIdentifier("phone-add-file")
     .disabled(preparing || !chat.canSend || store.state?.busy != false)
+    .popover(isPresented: $pasteImage) {
+      PasteButton(payloadType: PhonePhoto.self) { selection in
+        pasteImage = false
+        add { selection.map(\.source) }
+      }.padding(24).presentationCompactAdaptation(.popover)
+    }
+    .photosPicker(
+      isPresented: $photoPicker, selection: $photos, maxSelectionCount: 10, matching: .images,
+      preferredItemEncoding: .current
+    )
+    .onChange(of: photos) { _, selection in
+      guard !selection.isEmpty else { return }
+      photos = []
+      add {
+        var files: [PhoneSource] = []
+        var remaining = 12 * 1024 * 1024
+        for item in selection {
+          guard let photo = try await item.loadTransferable(type: PhonePhoto.self),
+            photo.source.data.count <= remaining
+          else { throw PhoneFiles.Problem.unavailable }
+          remaining -= photo.source.data.count
+          files.append(photo.source)
+        }
+        return files
+      }
+    }
     .fileImporter(
       isPresented: $showing, allowedContentTypes: PhoneFiles.types, allowsMultipleSelection: true
     ) { result in
       switch result {
-      case .success(let urls) where !urls.isEmpty: add(urls)
+      case .success(let urls) where !urls.isEmpty: add { try await PhoneFiles.read(urls) }
       case .failure: failed = true
       default: break
       }
@@ -106,14 +189,18 @@ struct PhoneFilePicker: View {
     }
   }
 
-  private func add(_ urls: [URL]) {
-    let target = chat.draftScope
+  private func add(_ load: @escaping () async throws -> [PhoneSource]) {
+    guard let target = destination, target == chat.draftScope, !preparing else { return }
+    destination = nil
     let id = chat.id
     preparing = true
     Task {
       defer { preparing = false }
       do {
-        let files = try await PhoneFiles.read(urls)
+        let files = try await load()
+        guard (1...12).contains(files.count),
+          files.reduce(0, { $0 + $1.data.count }) <= 12 * 1024 * 1024
+        else { throw PhoneFiles.Problem.unavailable }
         let deadline = ContinuousClock.now + .seconds(30)
         while let state = store.state, ContinuousClock.now < deadline,
           state.resuming || state.busy
@@ -136,6 +223,7 @@ extension PhoneDocument {
     switch (name as NSString).pathExtension.lowercased() {
     case "xlsx", "csv": "tablecells"
     case "pdf": "doc.richtext"
+    case "jpg": "photo"
     default: "doc.text"
     }
   }

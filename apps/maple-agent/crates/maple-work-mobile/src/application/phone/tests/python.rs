@@ -686,3 +686,160 @@ async fn interrupting_a_later_cell_recovers_only_the_last_completed_step() {
     assert_eq!(ledger.posts.len(), 4);
     assert_eq!(ledger.searches.len(), 1);
 }
+
+fn photo(m: &mut Model) {
+    let current = chat(m);
+    act(
+        m,
+        Intent::PickPhoneFiles {
+            chat: current.id,
+            editor: current.editor,
+            files: vec![PhoneSource {
+                name: "private-camera.jpg".into(),
+                data: b"\xff\xd8\xffsynthetic pixels\xff\xd9".to_vec(),
+                pages: vec![],
+            }],
+        },
+    );
+}
+
+#[tokio::test]
+async fn photo_routing_follows_the_selected_model_once_and_does_not_replay_pixels() {
+    if !maple_work_python::Runtime::BUNDLED {
+        return;
+    }
+    for direct in [true, false] {
+        let dir = Sandbox::new();
+        let mut responses = vec![];
+        if !direct {
+            responses.push(Response::Answer);
+        }
+        responses.extend([run("print(1)"), Response::Answer, Response::Answer]);
+        let script = Script::new(responses);
+        let mut m = Model::new(false);
+        dir.open(&mut m, script.clone());
+        if direct {
+            act(&mut m, Intent::ChooseModel { project: None });
+            act(
+                &mut m,
+                Intent::PickModel {
+                    model: "favorite".into(),
+                },
+            );
+        }
+        photo(&mut m);
+        let id = chat(&m).id;
+        submit(&mut m, "Look at this photo.");
+        settle(&mut m).await;
+        assert!(m.state(false).phone.unwrap().notice.is_none());
+        drop(m);
+        let mut rest = Model::new(false);
+        dir.open(&mut rest, script.clone());
+        act(&mut rest, Intent::OpenTask { id });
+        assert_eq!(rest.state(false).phone.unwrap().documents.len(), 1);
+        submit(&mut rest, "A separate question.");
+        settle(&mut rest).await;
+        let ledger = script.ledger.lock().unwrap();
+        let posts = &ledger.posts;
+        let image = "data:image/jpeg;base64,";
+        assert_eq!(posts.len(), if direct { 3 } else { 4 });
+        assert!(
+            posts
+                .iter()
+                .all(|p| !p.to_string().contains("private-camera"))
+        );
+        assert!(posts[0].to_string().contains(image));
+        assert!(!posts.last().unwrap().to_string().contains(image));
+        assert!(
+            !posts
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("Maple vision description")
+        );
+        if direct {
+            assert_eq!(posts[0]["model"], "favorite");
+            assert!(posts[1].to_string().contains(image));
+            assert!(posts.iter().all(|p| p["model"] != "auto:vision"));
+        } else {
+            assert_eq!(posts[0]["model"], "auto:vision");
+            assert!(posts[0]["tools"].is_null());
+            assert_eq!(posts[0]["include_reasoning"], false);
+            for request in &posts[1..=2] {
+                assert_eq!(request["model"], "general");
+                assert!(!request.to_string().contains(image));
+                assert!(request.to_string().contains("Maple vision description"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_vision_request_does_not_leak_a_provider_error_and_removal_revokes_the_alias() {
+    if !maple_work_python::Runtime::BUNDLED {
+        return;
+    }
+    let dir = Sandbox::new();
+    let script = Script::new(vec![
+        Response::Status(401),
+        Response::Answer,
+        run("print(maple.describe_image(maple.files()[0], 'What colour?'))"),
+        Response::Answer,
+        Response::Answer,
+    ]);
+    let mut m = Model::new(false);
+    dir.open(&mut m, script.clone());
+    photo(&mut m);
+    let id = chat(&m).id;
+    submit(&mut m, "check");
+    settle(&mut m).await;
+    submit(&mut m, "recheck");
+    settle(&mut m).await;
+    let file = m.state(false).phone.unwrap().documents[0].clone();
+    assert!(file.handle.ends_with(".jpg"));
+    script.push(run(&format!("maple.describe_image({:?})", file.handle)));
+    script.push(Response::Answer);
+    act(
+        &mut m,
+        Intent::RemovePhoneFile {
+            chat: id,
+            id: file.id,
+        },
+    );
+    submit(&mut m, "try again");
+    settle(&mut m).await;
+    let ledger = script.ledger.lock().unwrap();
+    let posts = &ledger.posts;
+    assert_eq!(posts.len(), 7);
+    assert_eq!(posts[0]["model"], "auto:vision");
+    assert!(posts[1].to_string().contains("Image unavailable"));
+    assert_eq!(posts[3]["model"], "auto:vision");
+    assert!(posts[3].to_string().contains("What colour"));
+    assert!(posts[6].to_string().contains("Select a photo"));
+    assert!(
+        posts
+            .iter()
+            .all(|p| !p.to_string().contains("SYNTHETIC-DO-NOT-EXPOSE"))
+    );
+}
+
+#[tokio::test]
+async fn stop_during_a_vision_call_does_not_dispatch_the_main_model() {
+    if !maple_work_python::Runtime::BUNDLED {
+        return;
+    }
+    let dir = Sandbox::new();
+    let marker = dir.0.join("started");
+    let script = Script::new(vec![Response::Hold(marker.clone())]);
+    let mut m = Model::new(false);
+    dir.open(&mut m, script.clone());
+    photo(&mut m);
+    submit(&mut m, "check");
+    wait_for_search(&dir).await;
+    let run = chat(&m).run.unwrap();
+    act(&mut m, Intent::Stop { run });
+    settle(&mut m).await;
+    let ledger = script.ledger.lock().unwrap();
+    assert_eq!(ledger.posts.len(), 1);
+    assert_eq!(ledger.posts[0]["model"], "auto:vision");
+}

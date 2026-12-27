@@ -53,11 +53,12 @@ Maple runs inference and handles web requests using your signed-in account.
   after the app restarts. [Local recovery](phone-code-mode.md#pick-up-where-you-left-off)
   lasts up to three days after the last successful cell. Save important
   results to **Files**.
-- Tap **+** in the composer to [work with documents](phone-code-mode.md).
-  Select copies from Files and ask for an analysis. Tool results go to
-  the model automatically and can include file contents. Open a draft
-  and use **Share** to save it. The original stays in place.
-- For projects, terminals, image attachments or computer integrations,
+- Tap **+** to [work with photos and documents](phone-code-mode.md).
+  Choose from Files or Photo Library, or paste an image. Work reads PDF
+  scans on the phone. Photos go to Maple vision or your selected image
+  model. Tool results can include file contents. Open a draft and use
+  **Share** to save it. The original stays in place.
+- For projects, terminals or computer integrations,
   choose a [computer in Workspaces](#pair-and-switch-computers).
   Phone chats, computer tasks and their drafts stay with the place
   where you started them.

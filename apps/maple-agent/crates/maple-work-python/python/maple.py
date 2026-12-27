@@ -59,25 +59,124 @@ def open_url(url, purpose, **options):
     return open_urls([url], purpose, **options)
 
 
-def pdf(name):
-    """List page texts, with empty strings for pages without readable text."""
-    pages = _request("pages", name)
-    if pages:
-        return json.loads(pages)
+def describe_image(name, question=""):
+    """Ask Maple's vision model about a photo attached to this chat."""
+    if not isinstance(question, str) or len(question.encode()) > 4096:
+        raise ValueError("Use a short question about this image")
+    return _request("describe_image", name, question.encode()).decode()
+
+
+def _page_number(page):
+    if type(page) is not int or not 1 <= page <= 100:
+        raise ValueError("Select a PDF page from 1 to 100")
+    return page
+
+
+def _embedded(name, page):
     from pypdf import PdfReader
     doc = PdfReader(io.BytesIO(read(name)))
-    if len(doc.pages) > 100:
-        raise ValueError("Select a PDF up to 100 pages")
-    return [page.extract_text() or "" for page in doc.pages]
+    count = len(doc.pages)
+    if not 1 <= count <= 100 or (page is not None and page > count):
+        raise ValueError("Select a PDF up to 100 pages and a page in that document")
+    selected = [page] if page else range(1, count + 1)
+    result = {}
+    for number in selected:
+        try:
+            result[number] = doc.pages[number - 1].extract_text() or ""
+        except Exception:
+            result[number] = ""
+    return count, result
+
+
+def _best_page(item):
+    native, scan = (item["native"] or "").strip(), item["ocr"].strip()
+    # A selectable header, footer or watermark is not evidence that the rest
+    # of the page is searchable. Prefer exact embedded digits when coverage
+    # is comparable. Never append a second copy of the same page.
+    def size(text):
+        return sum(c.isalnum() for c in text)
+    if native and (not scan or size(native) * 1.15 >= size(scan)):
+        text, source = native, "native"
+    elif scan:
+        text, source = scan, "ocr"
+    else:
+        text, source = "", "none"
+    status = "unreadable" if not text else "ok" if item["complete"] else "incomplete"
+    return dict(page=item["page"], page_count=item["page_count"], text=text,
+                source=source, status=status, native_text=native, ocr_text=scan,
+                tables=item["tables"], table_source=item["table_source"])
+
+
+def _pdf_pages(name, page=None):
+    payload = b"" if page is None else str(_page_number(page)).encode()
+    raw = _request("pages", name, payload)
+    items = json.loads(raw) if raw else []
+    # Older phone copies may only have a list of embedded text strings.
+    if not items or isinstance(items[0], str):
+        if items:
+            count = len(items)
+            texts = dict(enumerate(items, 1))
+        else:
+            count, texts = _embedded(name, page)
+        if page and page not in texts:
+            raise ValueError("Page is outside the PDF")
+        items = [dict(page=n, page_count=count, native=texts[n], complete=False,
+                      ocr="", tables=[], table_source="none") for n in ([page] if page else texts)]
+    elif any(item["native"] is None for item in items):
+        # Android 9–14 has a renderer but no PDF text API. Keep the embedded
+        # layer if pypdf can read it and agrees with the OS on page numbering.
+        try:
+            count, texts = _embedded(name, page)
+            if count == items[0]["page_count"]:
+                for item in items:
+                    if item["native"] is None:
+                        item["native"] = texts.get(item["page"], "")
+        except Exception:
+            pass
+    return [_best_page(item) for item in items]
+
+
+def _warn_about_gaps(pages):
+    uncertain = [p["page"] for p in pages if p["status"] != "ok"]
+    if uncertain:
+        import sys
+        print(f"Scan incomplete on pages {uncertain}. Check maple.pdf_page for details.", file=sys.stderr)
+
+
+def pdf(name):
+    """List best page texts in order. An unreadable page keeps its empty slot."""
+    pages = _pdf_pages(name)
+    _warn_about_gaps(pages)
+    return [p["text"] for p in pages]
+
+
+def pdf_page(name, page):
+    """One-based page with text, source, status, native_text, ocr_text and tables."""
+    return _pdf_pages(name, _page_number(page))[0]
+
+
+def pdf_tables(name, page=None):
+    """Candidate tables as {page, source, rows} dictionaries. Cells are strings."""
+    pages = _pdf_pages(name, page)
+    _warn_about_gaps(pages)
+    return [dict(page=p["page"], source=p["table_source"], rows=rows)
+            for p in pages for rows in p["tables"]]
 
 
 def text(name):
     """Read a PDF with page labels, Word body or UTF-8 text."""
     if name.lower().endswith(".pdf"):
-        pages = pdf(name)
-        if not any(page.strip() for page in pages):
-            raise ValueError("No readable text layer. Scanned pages may need OCR.")
-        return "\n\n".join(f"[Page {i}]\n{page}" for i, page in enumerate(pages, 1))
+        pages = _pdf_pages(name)
+        if not any(p["text"] for p in pages):
+            raise ValueError("No readable text found. OCR may not recognize these pages.")
+        def labeled(p):
+            label = "[Page {}]".format(p["page"])
+            if p["status"] == "unreadable":
+                return label + "\n[No readable text on this page]"
+            if p["status"] == "incomplete":
+                return label + "\n" + p["text"] + "\n[Scan incomplete. Text may be missing.]"
+            return label + "\n" + p["text"]
+        return "\n\n".join(labeled(p) for p in pages)
     if name.lower().endswith(".docx"):
         from zipfile import ZipFile
         from xml.etree import ElementTree

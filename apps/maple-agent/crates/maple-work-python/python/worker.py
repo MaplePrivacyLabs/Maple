@@ -75,7 +75,14 @@ def run_cell():
         cell(source.decode())
         tag, data = b"R", output.getvalue().encode()
     except BaseException as exc:
-        tag, data = b"E", (type(exc).__name__ + ": " + str(exc)[:512]).encode(errors="replace")
+        message = type(exc).__name__ + ": " + str(exc)[:512]
+        # Spreadsheet writers can wrap the original path error. A different
+        # working directory won't help. Point the next cell at the chat.
+        if any(isinstance(e, OSError) and e.filename is not None for e in (exc, exc.__context__)):
+            message += ("\nPhone Python has no writable paths. Read chat files with maple.read(alias). "
+                        "Use maple.workbook('report.xlsx', {'Data': rows}) or write to io.BytesIO() "
+                        "and pass the buffer to maple.save(name, buffer).")
+        tag, data = b"E", message.encode(errors="replace")
     finally:
         sys.stdout, sys.stderr = sys.__stdout__, sys.__stderr__
     if len(data) > 16384:

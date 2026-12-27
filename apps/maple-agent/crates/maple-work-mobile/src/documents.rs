@@ -10,7 +10,7 @@ const MAX_FILE: usize = 6 * MB;
 const MAX_FILES: usize = 12;
 const MAX_TOTAL: usize = 12 * MB;
 pub(crate) const MAX_RECORD: usize = MAX_TOTAL + 64 * 1024;
-const FORMATS: [&str; 7] = ["txt", "md", "json", "csv", "docx", "xlsx", "pdf"];
+const FORMATS: [&str; 8] = ["txt", "md", "json", "csv", "docx", "xlsx", "pdf", "jpg"];
 
 // Reserve the alias namespace so an old reference to a removed copy can
 // never resolve to a new draft simply because the model reused its name.
@@ -26,7 +26,7 @@ fn looks_like_handle(name: &str) -> bool {
 pub struct PhoneSource {
     pub name: String,
     pub data: Vec<u8>,
-    /// Optional, bounded text layer extracted by the platform when importing a PDF.
+    /// Earlier iOS copies include a bounded text layer. New PDFs are read on demand.
     pub pages: Vec<String>,
 }
 
@@ -67,6 +67,15 @@ impl Documents {
 
     pub fn handles(&self) -> Vec<&str> {
         self.0.iter().map(|d| d.info.handle.as_str()).collect()
+    }
+
+    pub fn photos(&self, turn: u32) -> impl Iterator<Item = &Document> {
+        self.0
+            .iter()
+            .map(AsRef::as_ref)
+            .filter(move |doc: &&Document| {
+                doc.info.turn == turn && doc.info.handle.ends_with(".jpg")
+            })
     }
 
     pub fn by_id(&self, id: &str) -> Option<Arc<Document>> {
@@ -141,7 +150,7 @@ impl Documents {
             || size > MAX_FILE
             || pages.len() > 2 * MB
             || (ext != "pdf" && !pages.is_empty())
-            || (generated && ext == "pdf")
+            || (generated && matches!(ext.as_str(), "pdf" | "jpg"))
             || self.0.len() >= MAX_FILES
             || used + size + pages.len() > MAX_TOTAL
             || id.is_nil()
@@ -155,6 +164,9 @@ impl Documents {
         }
         match ext.as_str() {
             "docx" | "xlsx" if !data.starts_with(b"PK\x03\x04") => return Err(Issue::Storage),
+            "jpg" if !data.starts_with(b"\xff\xd8\xff") || !data.ends_with(b"\xff\xd9") => {
+                return Err(Issue::Storage);
+            }
             "pdf" if !data.starts_with(b"%PDF-") => return Err(Issue::Storage),
             "md" | "json" | "csv" | "txt"
                 if std::str::from_utf8(&data).is_err() || data.contains(&0) =>
@@ -253,6 +265,28 @@ impl Documents {
 mod tests {
     use super::*;
     #[test]
+    fn photos_are_picker_only_and_follow_their_original_turn() {
+        let mut files = Documents::default();
+        let photo = || PhoneSource {
+            name: "Location.JPG".into(),
+            data: b"\xff\xd8\xffimage\xff\xd9".to_vec(),
+            pages: vec![],
+        };
+        assert!(files.add(photo(), true, 1).is_err());
+        let id = files.add(photo(), false, 3).unwrap().id.clone();
+        let mut reopened = Documents::decode(&files.encode()).unwrap();
+        let handle = reopened.handles()[0].to_owned();
+        assert!(handle.ends_with(".jpg"));
+        assert!(reopened.by_handle("Location.JPG").is_none());
+        assert_eq!(reopened.photos(3).count(), 1);
+        assert_eq!(reopened.photos(4).count(), 0);
+        assert!(reopened.remove(&id));
+        reopened.add(photo(), false, 5).unwrap();
+        assert!(reopened.by_handle(&handle).is_none());
+        assert_eq!(reopened.photos(3).count(), 0);
+    }
+
+    #[test]
     fn reject_invalid_copies_and_corrupt_records() {
         let mut files = Documents::default();
         let source = |name: &str| PhoneSource {
@@ -265,6 +299,7 @@ mod tests {
             ".a.csv",
             "a/b.csv",
             "a.pdf",
+            "a.jpg",
             "a.xlsx",
             "a.docx",
             "app",

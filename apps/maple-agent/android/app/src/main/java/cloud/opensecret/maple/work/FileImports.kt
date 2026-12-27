@@ -52,17 +52,29 @@ private fun displayName(resolver: ContentResolver, uri: Uri, limit: Int): String
 
 // A phone chat gets an in-memory snapshot. Never retain a provider grant,
 // write a scratch file, or hand the URI to the model or the interpreter.
-internal suspend fun phoneSelection(resolver: ContentResolver, uris: List<Uri>): List<PhoneSource> {
+internal suspend fun phoneSelection(context: Context, uris: List<Uri>, photo: Boolean): List<PhoneSource> {
     require(uris.size in 1..12)
+    val resolver = context.contentResolver
     var remaining = 12 * 1024 * 1024
     return uris.map { uri ->
+        val name = displayName(resolver, uri, fileLimit)
+        val ext = name?.substringAfterLast('.', "")?.lowercase()
+        val image = photo || resolver.getType(uri)?.startsWith("image/") == true ||
+            (ext != null && MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.startsWith("image/") == true)
         val limit = minOf(6 * 1024 * 1024, remaining)
-        val name = checkNotNull(displayName(resolver, uri, limit))
         val out = ByteArrayOutputStream()
-        checkNotNull(resolver.openInputStream(uri)).use { copySelection(it, out, limit) }
+        checkNotNull(resolver.openInputStream(uri)).use { copySelection(it, out, if (image) fileLimit else limit) }
         require(out.size() > 0)
-        remaining -= out.size()
-        PhoneSource(name, out.toByteArray(), emptyList())
+        val copy = out.toByteArray()
+        val source = if (image) {
+            val base = if (photo || name.isNullOrBlank()) "Photo-" + java.util.UUID.randomUUID().toString().take(8)
+                else name.substringBeforeLast('.')
+            val bytes = try { checkNotNull(context.phoneImage(copy)) } finally { copy.fill(0) }
+            PhoneSource("$base.jpg", bytes, emptyList())
+        } else PhoneSource(checkNotNull(name), copy, emptyList())
+        require(source.data.size in 1..limit)
+        remaining -= source.data.size
+        source
     }
 }
 
@@ -146,7 +158,7 @@ internal class FileImports(
                 val sources = if (destination.phone != null) {
                     val local = checkNotNull(before.phone)
                     check(prior.id == destination.phone && uris.size <= 12 - local.documents.size)
-                    withContext(Dispatchers.IO) { phoneSelection(app.contentResolver, uris) }
+                    withContext(Dispatchers.IO) { phoneSelection(app, uris, photo) }
                 } else {
                     check(before.phone == null && uris.size <= 10 - prior.attachments.size)
                     cleanup.join()

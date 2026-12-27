@@ -108,11 +108,12 @@ and web tools use the signed-in Maple account and need a network connection.
   after the app restarts. [Local recovery](phone-code-mode.md#pick-up-where-you-left-off)
   lasts up to three days after the last successful cell. Save important
   results to **Files**.
-- Tap **+** in the composer to [work with documents](phone-code-mode.md).
-  Select copies and ask for an analysis. Tool results go to the model
-  automatically and can include file contents. Tap a draft, then
-  **Save a copy** or **Share**.
-- For project files, image attachments, commands or integrations, open a
+- Tap **+** to [work with photos and documents](phone-code-mode.md).
+  Choose photos or files, or paste an image. Work reads PDF scans on the
+  phone. Photos go to Maple vision or your selected image model. Tool
+  results can include file contents. Tap a draft, then **Save a copy**
+  or **Share**.
+- For project files, commands or integrations, open a
   task on a computer. Each conversation keeps its own draft. Switching workspaces
   leaves messages and history where you started them.
 
@@ -216,6 +217,31 @@ of the remote task protocol. Leaving the app stops recording and playback.
   descriptor and a bounded pixel buffer. **Share** gives Android's chooser
   a read grant for that file only. Its separate cache link is removed after
   ten minutes or at next startup. A recipient can keep its own copy.
+
+### Android OCR
+
+The local reader uses [bundled ML Kit Latin text
+recognition](https://developers.google.com/ml-kit/vision/text-recognition/v2/android).
+It can read a scan without a model download, Play Services or the Play
+Store. A chat request still needs Maple. The isolated renderer gets a
+read-only descriptor to the selected copy. A separate, private OCR service
+receives only a read-only page bitmap and its dimensions. Keep the
+decoder isolated. The OCR service is non-exported and runs under Work’s
+app UID. On Android 9, 12 and 16, using an isolated UID for ML Kit
+caused Android to reject its `getMyMemoryState` call and kill the worker.
+
+[Google’s ML Kit terms](https://developers.google.com/ml-kit/terms)
+describe on-device processing of inputs and recognition results. The SDK
+can also collect [diagnostics and usage
+metrics](https://developers.google.com/ml-kit/android-data-disclosure),
+including device, app, installation and timing information. Work removes
+ML Kit auto-initialization and the DataTransport upload components from
+the merged manifest. It starts ML Kit only in the OCR service. On Android
+11+ the [per-process Internet
+permission](https://developer.android.com/develop/connectivity/network-ops/managing)
+is denied for both workers. Android 9 and 10 lack this restriction.
+These controls limit the SDK’s ability to report metrics. They cannot
+guarantee zero telemetry across all OS and SDK versions.
 
 ## Verification
 

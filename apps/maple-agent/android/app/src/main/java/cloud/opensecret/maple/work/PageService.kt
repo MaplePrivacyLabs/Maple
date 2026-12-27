@@ -11,6 +11,9 @@ import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
 import android.graphics.pdf.PdfRenderer
 import android.os.IBinder
+import android.os.Build
+import android.system.OsConstants
+import kotlin.math.roundToInt
 import android.os.ParcelFileDescriptor
 import android.os.SharedMemory
 import java.io.File
@@ -20,20 +23,22 @@ import androidx.core.graphics.createBitmap
 import kotlin.math.max
 import kotlinx.coroutines.*
 
-private const val EDGE = 2048
-private const val BYTES = 4 * EDGE * EDGE
+internal const val EDGE = 2048
+private const val OCR_EDGE = 1584
+internal const val BYTES = 4 * EDGE * EDGE
 
 /** Runs under an isolated UID. No app files, credentials, Rust runtime
  * or network are needed to render a remote document. */
 class PageService : Service() {
     override fun onBind(intent: Intent): IBinder = object : IPageDecoder.Stub() {
         @Synchronized
-        override fun decode(input: ParcelFileDescriptor, pdf: Boolean, page: Int, pixels: SharedMemory): IntArray {
+        override fun decode(input: ParcelFileDescriptor, pdf: Boolean, page: Int, pixels: SharedMemory,
+            scan: Boolean, text: Array<String?>): IntArray {
             return input.use { descriptor ->
                 pixels.use { memory ->
                     try {
                         require(memory.size == BYTES && page >= 0)
-                        if (pdf) renderPdf(descriptor, page, memory) else renderImage(descriptor, memory)
+                        if (pdf) renderPdf(descriptor, page, memory, scan, text) else renderImage(descriptor, memory)
                     } catch (_: Exception) {
                         intArrayOf()
                     }
@@ -42,13 +47,26 @@ class PageService : Service() {
         }
     }
 
-    private fun renderPdf(input: ParcelFileDescriptor, index: Int, memory: SharedMemory): IntArray =
+    private fun renderPdf(input: ParcelFileDescriptor, index: Int, memory: SharedMemory, scan: Boolean,
+        text: Array<String?>): IntArray =
         PdfRenderer(input).use { renderer ->
+            if (scan) require(renderer.pageCount in 1..100)
             renderer.openPage(index).use { page ->
                 require(page.width > 0 && page.height > 0)
-                val scale = EDGE.toDouble() / max(page.width, page.height)
-                val image = createBitmap((page.width * scale).toInt().coerceAtLeast(1),
-                    (page.height * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+                if (scan && Build.VERSION.SDK_INT >= 35) {
+                    // Bound the Binder reply and keep rendering if the text layer fails.
+                    text[0] = runCatching {
+                        buildString {
+                            for (part in page.textContents) {
+                                require(part.text.length <= 48 * 1024 - length)
+                                appendLine(part.text)
+                            }
+                        }
+                    }.getOrNull()
+                }
+                val scale = (if (scan) OCR_EDGE else EDGE).toDouble() / max(page.width, page.height)
+                val image = createBitmap((page.width * scale).roundToInt().coerceAtLeast(1),
+                    (page.height * scale).roundToInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
                 try {
                     image.eraseColor(Color.WHITE)
                     page.render(image, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
@@ -88,39 +106,56 @@ class PageService : Service() {
 
 internal data class PageImage(val pages: Int, val image: Bitmap)
 
-internal suspend fun readPage(context: Context, file: File, pdf: Boolean, index: Int): PageImage? {
-    val ready = CompletableDeferred<IPageDecoder?>()
+internal suspend fun <T> Context.withWorker(
+    service: Class<out Service>, block: suspend (IBinder) -> T?,
+): T? {
+    val ready = CompletableDeferred<IBinder?>()
     val connection = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName, binder: IBinder) {
-            ready.complete(IPageDecoder.Stub.asInterface(binder))
-        }
+        override fun onServiceConnected(name: ComponentName, binder: IBinder) { ready.complete(binder) }
         override fun onServiceDisconnected(name: ComponentName) { ready.complete(null) }
         override fun onBindingDied(name: ComponentName) { ready.complete(null) }
         override fun onNullBinding(name: ComponentName) { ready.complete(null) }
     }
-    val app = context.applicationContext
+    val app = applicationContext
     var bound = false
     return try {
-        bound = app.bindService(Intent(app, PageService::class.java), connection, Context.BIND_AUTO_CREATE)
+        bound = app.bindService(Intent(app, service), connection, Context.BIND_AUTO_CREATE)
         if (!bound) return null
-        val decoder = withTimeoutOrNull(8_000) { ready.await() } ?: return null
-        withContext(Dispatchers.IO) {
-            SharedMemory.create("Maple page", BYTES).use { pixels ->
-                val result = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use {
-                    decoder.decode(it, pdf, index, pixels)
-                }
-                if (result == null || result.size != 3) return@withContext null
-                val (count, width, height) = result
-                if (count <= index || width !in 1..EDGE || height !in 1..EDGE) return@withContext null
-                val image = createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                val buffer = pixels.mapReadOnly()
-                try { image.copyPixelsFromBuffer(buffer) } finally { SharedMemory.unmap(buffer) }
-                PageImage(count, image)
-            }
-        }
+        val binder = withTimeoutOrNull(8_000) { ready.await() } ?: return null
+        withContext(Dispatchers.IO) { block(binder) }
     } catch (cancel: CancellationException) {
         throw cancel
     } catch (_: Exception) {
         null
     } finally { if (bound) app.unbindService(connection) }
 }
+
+internal fun pageBitmap(pixels: SharedMemory, width: Int, height: Int): Bitmap {
+    require(width in 1..EDGE && height in 1..EDGE && pixels.size == BYTES)
+    val image = createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    val buffer = pixels.mapReadOnly()
+    try { image.copyPixelsFromBuffer(buffer) } finally { SharedMemory.unmap(buffer) }
+    return image
+}
+
+internal inline fun <T> IPageDecoder.render(
+    file: ParcelFileDescriptor, pdf: Boolean, index: Int, scan: Boolean,
+    consume: (SharedMemory, Int, Int, Int, String?) -> T,
+): T? = SharedMemory.create("Maple page", BYTES).use { pixels ->
+    val text = arrayOfNulls<String>(1)
+    val result = decode(file, pdf, index, pixels, scan, text)
+    if (result == null || result.size != 3) return null
+    val (count, width, height) = result
+    if (count <= index || width !in 1..EDGE || height !in 1..EDGE) return null
+    check(pixels.setProtect(OsConstants.PROT_READ))
+    consume(pixels, width, height, count, text[0])
+}
+
+internal suspend fun readPage(context: Context, file: File, pdf: Boolean, index: Int): PageImage? =
+    context.withWorker(PageService::class.java) { binder ->
+        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
+            IPageDecoder.Stub.asInterface(binder).render(descriptor, pdf, index, false) { pixels, w, h, count, _ ->
+                PageImage(count, pageBitmap(pixels, w, h))
+            }
+        }
+    }

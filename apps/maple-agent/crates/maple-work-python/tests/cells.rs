@@ -115,6 +115,30 @@ fn private_stdio_and_no_ambient_files() {
 }
 
 #[test]
+fn path_errors_explain_how_to_save_without_a_filesystem() {
+    let mut vm = start();
+    for code in [
+        "open('report.csv', 'w')",
+        "import openpyxl; openpyxl.Workbook().save('report.xlsx')",
+        "import xlsxwriter; xlsxwriter.Workbook('report.xlsx', {'in_memory': True}).close()",
+    ] {
+        let Ok(Step::Done { text, error: true }) = vm.run(code, || true) else {
+            panic!("writing to a path must fail");
+        };
+        assert!(
+            text.contains("maple.workbook(") && text.contains("maple.save("),
+            "{text}"
+        );
+    }
+    let Ok(Step::Done { text, error: true }) =
+        vm.run("raise PermissionError('unknown alias')", || true)
+    else {
+        panic!("expected an unrelated error");
+    };
+    assert_eq!(text, "PermissionError: unknown alias");
+}
+
+#[test]
 fn document_helpers_round_trip_content_without_evaluating_cells() {
     let mut vm = start();
     let request = vm
@@ -187,6 +211,79 @@ fn native_pdf_pages_preserve_page_numbers_and_report_unreadable_scans() {
         } else {
             assert!(error && text.contains("OCR"));
         }
+    }
+}
+
+#[test]
+fn hybrid_pages_keep_exact_embedded_digits_or_select_the_more_complete_scan() {
+    let mut vm = start();
+    let pages = br#"+[
+        {"page":1,"page_count":3,"native":"Total $105.99","ocr":"Total $1O5.99",
+         "complete":true,"tables":[],"table_source":"document"},
+        {"page":2,"page_count":3,"native":"Statement","ocr":"Statement\nHotel -55.18\nHotel -55.18",
+         "complete":true,"tables":[[["Hotel","-55.18"],["Hotel","-55.18"]]],"table_source":"geometry"},
+        {"page":3,"page_count":3,"native":"","ocr":"","complete":false,"tables":[],"table_source":"none"}
+    ]"#;
+    for (code, expected) in [
+        (
+            "print('|'.join(maple.pdf('a.pdf')))",
+            "Total $105.99|Statement\nHotel -55.18\nHotel -55.18|",
+        ),
+        (
+            "print(maple.text('a.pdf'))",
+            "[Page 3]\n[No readable text on this page]",
+        ),
+        (
+            "t=maple.pdf_tables('a.pdf'); print(t[0]['page'], t[0]['source'], t[0]['rows'])",
+            "2 geometry [['Hotel', '-55.18'], ['Hotel', '-55.18']]",
+        ),
+    ] {
+        assert_eq!(
+            vm.run(code, || true),
+            Ok(Step::Request(b"pages\0a.pdf\0".to_vec()))
+        );
+        let Step::Done { text, error } = vm.reply(pages, || true).unwrap() else {
+            panic!()
+        };
+        assert!(!error && text.contains(expected), "{text}");
+        if code.contains("maple.pdf") {
+            assert!(text.contains("incomplete on pages [3]"));
+        }
+    }
+}
+
+#[test]
+fn individual_page_selection_is_one_based_and_reports_missing_ocr() {
+    let mut vm = start();
+    for p in ["0", "101", "True", "1.5"] {
+        assert!(matches!(
+            vm.run(&format!("maple.pdf_page('a.pdf', {p})"), || true),
+            Ok(Step::Done { error: true, .. })
+        ));
+    }
+    let code = "p=maple.pdf_page('a.pdf', 2)\nprint(p['page'],p['page_count'],p['source'],p['status'],p['text'])";
+    for (response, expected) in [
+        (
+            br#"+["one","two"]"#.as_slice(),
+            "2 2 native incomplete two\n",
+        ),
+        (
+            br#"+[{"page":2,"page_count":3,"native":"","ocr":"two","complete":true,
+            "tables":[],"table_source":"document"}]"#,
+            "2 3 ocr ok two\n",
+        ),
+    ] {
+        assert_eq!(
+            vm.run(code, || true),
+            Ok(Step::Request(b"pages\0a.pdf\x002".to_vec()))
+        );
+        assert_eq!(
+            vm.reply(response, || true),
+            Ok(Step::Done {
+                text: expected.into(),
+                error: false
+            })
+        );
     }
 }
 

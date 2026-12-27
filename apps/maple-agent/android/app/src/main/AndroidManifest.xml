@@ -1,4 +1,5 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -13,6 +14,27 @@
         android:networkSecurityConfig="@xml/network_security"
         android:supportsRtl="true"
         android:theme="@style/WorkTheme">
+        <!-- Never initialize ML Kit in Work or in the isolated file parser.
+             Only the OCR worker sees rendered pixels. Per-process Internet
+             denial is available from API 30. Remove DataTransport's upload
+             backend and entry points on *all* supported releases. -->
+        <processes>
+            <process />
+            <process android:process=":page">
+                <deny-permission android:name="android.permission.INTERNET" />
+            </process>
+            <process android:process=":ocr">
+                <deny-permission android:name="android.permission.INTERNET" />
+            </process>
+        </processes>
+        <provider android:name="com.google.mlkit.common.internal.MlKitInitProvider" tools:node="remove" />
+        <service android:name="com.google.android.datatransport.runtime.backends.TransportBackendDiscovery" tools:node="remove" />
+        <service android:name="com.google.android.datatransport.runtime.scheduling.jobscheduling.JobInfoSchedulerService" tools:node="remove" />
+        <receiver android:name="com.google.android.datatransport.runtime.scheduling.jobscheduling.AlarmManagerSchedulerBroadcastReceiver" tools:node="remove" />
+        <service
+            android:name=".TextService"
+            android:exported="false"
+            android:process=":ocr" />
         <service
             android:name=".PageService"
             android:exported="false"

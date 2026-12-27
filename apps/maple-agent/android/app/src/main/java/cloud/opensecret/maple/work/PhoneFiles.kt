@@ -1,7 +1,5 @@
 package cloud.opensecret.maple.work
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -19,37 +17,17 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import uniffi.maple_work_mobile.*
 
-private val acceptedTypes = arrayOf(
+internal val acceptedTypes = arrayOf(
+    "image/*",
     "application/pdf", "text/plain", "text/csv", "text/markdown", "application/json",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 )
 
-@Composable
-internal fun PhoneFilePicker(chat: Chat, ready: Boolean) {
-    val imports = LocalWork.current.imports
-    val draft = chat.draftScope
-    val documents = rememberLauncherForActivityResult(OpenMultipleDocuments()) {
-        imports.receive(it, photo = false, phone = true)
-    }
-    if (imports.preparing == draft) {
-        Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) { SmallSpinner() }
-    } else {
-        ToolButton(Icons.Outlined.Add, s("Choose Files"), Modifier.testTag("phone-add-file"),
-            enabled = ready && chat.canSend && imports.preparing == null) {
-            imports.pick(draft, chat.id) { documents.launch(acceptedTypes) }
-        }
-    }
-    if (imports.failed == draft) {
-        AlertDialog(onDismissRequest = imports::dismiss, title = { Text(s("Couldn’t add the selection")) },
-            text = { Text(s("Choose up to 12 distinct files, 6 MiB each and 12 MiB in total. PDFs can have up to 100 pages.")) },
-            confirmButton = { TextButton(imports::dismiss) { Text(s("OK")) } })
-    }
-}
-
 internal fun documentIcon(name: String) = when (name.substringAfterLast('.').lowercase()) {
     "csv", "xlsx" -> Icons.Outlined.TableChart
     "pdf" -> Icons.Outlined.PictureAsPdf
+    "jpg" -> Icons.Outlined.Photo
     else -> Icons.Outlined.Description
 }
 

@@ -21,38 +21,41 @@ import androidx.compose.ui.unit.dp
 import uniffi.maple_work_mobile.*
 
 @Composable
-internal fun AttachmentMenu(state: WorkState, chat: Chat, enabled: Boolean) {
+internal fun AttachmentMenu(state: WorkState, chat: Chat, enabled: Boolean, phone: Boolean = false) {
     val work = LocalWork.current
     val imports = work.imports
     val context = LocalContext.current
     val draft = chat.draftScope
-    val documents = rememberLauncherForActivityResult(OpenMultipleDocuments()) { imports.receive(it, false) }
-    val photos = rememberLauncherForActivityResult(PickMultipleVisualMedia(10)) { imports.receive(it, true) }
+    val localChat = if (phone) chat.id else null
+    val documents = rememberLauncherForActivityResult(OpenMultipleDocuments()) { imports.receive(it, false, phone) }
+    val photos = rememberLauncherForActivityResult(PickMultipleVisualMedia(10)) { imports.receive(it, true, phone) }
     var show by remember { mutableStateOf(false) }
-    val available = chat.attachments.size < 10 && imports.preparing == null
+    val available = imports.preparing == null && if (phone) (state.phone?.documents?.size ?: 12) < 12
+        else chat.attachments.size < 10
     Box {
         if (imports.preparing == draft) {
             Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) { SmallSpinner() }
         } else ToolButton(Icons.Outlined.Add, s("Attachments and commands"),
-            Modifier.testTag("add-file"), enabled) { show = true }
+            Modifier.testTag(if (phone) "phone-add-file" else "add-file"), enabled) { show = true }
         DropdownMenu(show, onDismissRequest = { show = false }) {
             Choice(s("Photo Library"), Icons.Outlined.PhotoLibrary, available) {
                 show = false
-                imports.pick(draft) { photos.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) }
+                imports.pick(draft, localChat) { photos.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) }
             }
             Choice(s("Choose Files"), Icons.Outlined.FolderOpen, available) {
                 show = false
-                imports.pick(draft) { documents.launch(arrayOf("*/*")) }
+                imports.pick(draft, localChat) { documents.launch(if (phone) acceptedTypes else arrayOf("*/*")) }
             }
             Choice(s("Paste image"), Icons.Outlined.ContentPaste, available) {
                 show = false
-                imports.pick(draft) {
+                imports.pick(draft, localChat) {
                     // Do not inspect the clipboard until this explicit tap.
                     val clip = checkNotNull(context.getSystemService(ClipboardManager::class.java)?.primaryClip)
                     require(clip.itemCount in 1..10)
-                    imports.receive(List(clip.itemCount) { checkNotNull(clip.getItemAt(it).uri) }, true)
+                    imports.receive(List(clip.itemCount) { checkNotNull(clip.getItemAt(it).uri) }, true, phone)
                 }
             }
+            if (phone) return@DropdownMenu
             HorizontalDivider()
             Choice(s("Ask a side question"), Icons.Outlined.Forum) {
                 show = false
@@ -66,7 +69,8 @@ internal fun AttachmentMenu(state: WorkState, chat: Chat, enabled: Boolean) {
     }
     if (imports.failed == draft) {
         AlertDialog(onDismissRequest = imports::dismiss, title = { Text(s("Couldn’t add the selection")) },
-            text = { Text(s("Choose up to 10 files. Each image can be up to 10 MiB and other files up to 30 MiB. Try again when the task is ready.")) },
+            text = { Text(if (phone) s("Choose up to 12 distinct files, 6 MiB each and 12 MiB in total. PDFs can have up to 100 pages.")
+                else s("Choose up to 10 files. Each image can be up to 10 MiB and other files up to 30 MiB. Try again when the task is ready.")) },
             confirmButton = { TextButton(imports::dismiss) { Text(s("OK")) } })
     }
 }

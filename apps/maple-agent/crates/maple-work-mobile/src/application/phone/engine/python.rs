@@ -26,7 +26,14 @@ const DESCRIPTION: &str = "Run a CPython cell on this phone. The last expression
     pages. Extract relevant passages locally before printing. maple.tools() \
     lists callable tool schemas for maple.call(name, **kwargs). No OS shell, pip, direct \
     filesystem or network. Use maple.files() to list this chat's file aliases. maple.read(alias) \
-    returns bytes. maple.pdf(alias) returns a list of page strings. maple.text(alias) reads Word, \
+    returns bytes. maple.pdf(alias) returns a list of page strings using on-device text and OCR. \
+    maple.pdf_page(alias, page) reads one page (1-based) with text, page_count, source, status, \
+    native_text, ocr_text and tables. maple.pdf_tables(alias, page=None) returns a list of candidate \
+    tables as dicts with page, source and rows (lists of cell strings). Check alignment, signed values \
+    and totals. OCR can err. Keep repeated rows. Flag unreadable pages or doubtful figures. \
+    New photos accompany this message as images or descriptions. For earlier photos or a missing \
+    detail use maple.describe_image(alias, question) on a .jpg, never on PDF files. \
+    maple.text(alias) reads Word, \
     text or labeled PDF pages. maple.table(alias, sheet=None) returns CSV or XLSX rows including \
     headings; formulas are NOT recalculated. For drafts: maple.save('name.txt', text_or_bytes), \
     maple.workbook('name.xlsx', {'Review': [['Column'], [123]]}), maple.report('name.docx', \
@@ -55,12 +62,14 @@ const PROMPT: &str = "You are Maple Work on the user's phone. Answer directly. F
 #[derive(Default)]
 pub(in crate::application::phone) struct Desk {
     docs: Mutex<Documents>,
+    pages: crate::scans::PageCache,
 }
 
 impl Desk {
     pub fn new(docs: Documents) -> Self {
         Self {
             docs: Mutex::new(docs),
+            pages: Default::default(),
         }
     }
     pub fn documents(&self) -> Documents {
@@ -97,12 +106,15 @@ struct Gate {
     model: Model,
     cells: AtomicUsize,
     web_calls: AtomicUsize,
+    image_calls: AtomicUsize,
+    registry: pi_coding_agent::ModelRegistry,
 }
 
 pub(super) fn tool(
     workspace: Workspace,
     scope: Arc<Scope>,
     model: Model,
+    registry: pi_coding_agent::ModelRegistry,
 ) -> (String, RegisteredTool) {
     let continuing = workspace.scratchpads.has(&workspace.instance)
         || workspace.chats.has_python(&workspace.instance);
@@ -119,6 +131,8 @@ pub(super) fn tool(
         model,
         cells: AtomicUsize::new(0),
         web_calls: AtomicUsize::new(0),
+        image_calls: AtomicUsize::new(0),
+        registry,
     });
     let schema = Tool::new(
         "python",
@@ -239,16 +253,69 @@ impl Gate {
                     serde_json::to_writer(&mut result, &schema)
                         .map_err(|_| Failure::Interrupted)?;
                 }
-                "read" | "pages" if payload.is_empty() => {
+                "read" if payload.is_empty() => {
                     if let Some(file) = docs.by_handle(key) {
                         calls.push(format!("maple.{method}({:?})", file.info.handle));
-                        result.extend_from_slice(if method == "read" {
-                            &file.data
-                        } else {
-                            &file.pages
-                        });
+                        result.extend_from_slice(&file.data);
                     } else {
                         result = b"-Unknown file. Use maple.files().".to_vec();
+                    }
+                }
+                "pages" if payload.len() <= 3 => {
+                    if let Some(file) = docs
+                        .by_handle(key)
+                        .filter(|f| f.info.handle.ends_with(".pdf"))
+                    {
+                        let page = (!payload.is_empty()).then(|| {
+                            std::str::from_utf8(payload)
+                                .ok()
+                                .and_then(|p| p.parse::<u32>().ok())
+                                .unwrap_or(0)
+                        });
+                        calls.push(format!("maple.pdf({:?})", file.info.handle));
+                        if let Some(reader) = crate::scans::reader() {
+                            invocation.updates.send(AgentToolResult::text("maple.pdf"));
+                            let scan = desk
+                                .pages
+                                .read(file, page, reader, || self.scope.running(stop));
+                            result = tokio::select! {
+                                biased;
+                                _ = stop.cancelled() => return Err(Failure::Cancelled),
+                                _ = self.scope.lifetime.cancelled() => return Err(Failure::Cancelled),
+                                reply = scan => reply.unwrap_or_else(|msg| msg.to_vec()),
+                            };
+                        } else {
+                            result.extend_from_slice(&file.pages);
+                        }
+                    } else {
+                        result = b"?Select a PDF from maple.files().".to_vec();
+                    }
+                }
+                "describe_image" if payload.len() <= 4096 => {
+                    if let Some(file) = docs
+                        .by_handle(key)
+                        .filter(|f| f.info.handle.ends_with(".jpg"))
+                    {
+                        if self.image_calls.fetch_add(1, Ordering::Relaxed) >= 6 {
+                            result = b"!Image question limit for this turn reached.".to_vec();
+                        } else {
+                            calls.push(format!("maple.describe_image({:?})", file.info.handle));
+                            invocation
+                                .updates
+                                .send(AgentToolResult::text("maple.describe_image"));
+                            let question =
+                                std::str::from_utf8(payload).map_err(|_| Failure::Interrupted)?;
+                            if let Some(answer) =
+                                photos::describe(file, question, &self.scope, &self.registry, stop)
+                                    .await
+                            {
+                                result.extend_from_slice(answer.as_bytes());
+                            } else {
+                                result = b"!Image description unavailable.".to_vec();
+                            }
+                        }
+                    } else {
+                        result = b"?Select a photo from maple.files().".to_vec();
                     }
                 }
                 "link" if payload.is_empty() => {

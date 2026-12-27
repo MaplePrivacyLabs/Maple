@@ -6,8 +6,8 @@ requests still use your Maple account and a network connection.
 
 ## Try it
 
-1. Tap **+** in the composer. Choose a few sample documents from Files or
-   Android’s document picker. A cloud provider may need to download them.
+1. Tap **+** in the composer. Use **Choose Files**, **Photo Library** or
+   **Paste image**. A cloud provider may need to download your selection.
    Work takes a copy of each selection. It does not watch a folder or
    update the original.
 2. Ask a question about the copies. For example, “Compare the monthly
@@ -30,18 +30,34 @@ requests still use your Maple account and a network connection.
    **Save a copy** or **Share**. The recipient app or storage provider then
    controls that copy. Only you can initiate the export.
 
-Text-based PDFs, DOCX, XLSX, CSV, UTF-8 text, Markdown and JSON are
-supported. For a cloud-native document, export a supported format from
-its editor first. Work can create the same formats except PDF. The usual
-PDF reader extracts text. Scanned pages may have no text. There is no OCR,
-and layout, tables, headers and charts can lose detail. Work's spreadsheet
-helper reads formulas as written and does not recalculate them. The Word
-helper reads body paragraphs and writes simple documents.
+Work reads photos, PDFs (including scans), DOCX, XLSX, CSV, UTF-8 text,
+Markdown and JSON. Export cloud-native documents from their editor first.
+Work can create drafts in these formats except photos and PDFs. Its
+spreadsheet helper reads formulas as written without recalculating them.
+The Word helper reads body paragraphs and writes simple documents.
 
 Each chat holds at most 12 different files including drafts, up to 6 MiB
-each and 12 MiB in total including cached PDF text. PDF text extraction is
-limited to 100 pages. Keep a little space for results. If you hit a limit,
-remove unneeded copies or start another chat with smaller files.
+each and 12 MiB in total including older copies’ saved PDF text. PDF reads
+are limited to 100 pages. Keep a little space for results. If you hit a
+limit, remove unneeded copies or start another chat with smaller files.
+
+## Photos and scans
+
+For a receipt photo, ask “Which items have discounts?” Work takes a still
+image, applies orientation, flattens transparency on white and creates a
+JPEG with a long edge of at most 2,048 pixels. This removes embedded camera
+metadata. Visible details in the image remain. The source can be up to
+30 MiB. The file limits above apply to the new JPEG.
+
+For a scanned statement, try “List the refunds by date, keep repeated
+entries and check the balance.” Work looks at the page even when there is
+selectable text. A heading can sit above a scanned table. Python chooses
+one text representation per page so the same numbers don't appear twice.
+The agent can compare both versions and inspect candidate rows. Check
+signs, column alignment, handwriting and totals against the original.
+A blank or unreadable page keeps its place in the result. Headers, charts
+and small print can lose detail. Android's bundled reader targets Latin
+script.
 
 ## What stays where
 
@@ -54,6 +70,17 @@ remove unneeded copies or start another chat with smaller files.
   agent sees aliases and extensions in its prompt. Picker names, provider
   URLs, grants and file paths are not included. Documents can of course
   contain identifying information themselves.
+- New photos go to the selected Maple model if it accepts images.
+  Otherwise Work asks the same Maple vision helper as desktop to describe
+  them with your question. Later messages can request another look through
+  Python. The chat stores the photo in **Files**, without a second image
+  in the message log. An answer or printed result can include details
+  from a photo after the original copy is removed.
+- PDF text extraction and OCR run on the phone. Reading a PDF does not
+  automatically send page images to a model. The model can still see
+  excerpts or other data the Python step returns. See the
+  [Android OCR notes](android-controller.md#android-ocr) for information
+  about ML Kit and diagnostics.
 - Work returns an opaque link for each saved draft in creation order.
   A Markdown destination such as `file:///maple/<document UUID>` resolves
   only inside this chat. It never goes to the OS as a file URL. Removing
@@ -121,7 +148,10 @@ The bundled `maple` module can call these operations.
 | `maple.files()` | Aliases of the chat's copies and drafts |
 | `maple.read(alias)` | Bytes of one copy |
 | `maple.link(alias)` | The Markdown destination of a copy or draft |
-| `maple.pdf(alias)`, `maple.text(alias)` | Page strings, or document text. On iPhone PDFKit can supply a bounded text layer. Otherwise Python can use pypdf. |
+| `maple.describe_image(alias, question)` | Ask Maple vision a focused question about one of this chat's imported JPEGs |
+| `maple.pdf(alias)`, `maple.text(alias)` | Ordered page strings with empty slots, or document text with page labels and scan warnings |
+| `maple.pdf_page(alias, page)` | One-based page, page count, preferred text, source, status, native text, OCR text and tables |
+| `maple.pdf_tables(alias, page=None)` | Candidate tables with a one-based page number, source and rows of strings, preserving duplicate rows |
 | `maple.table(alias, sheet=None)` | Rows including the header from CSV or XLSX |
 | `maple.save(name, data)`, `maple.workbook(name, sheets)`, `maple.report(name, title, paragraphs)` | New files, staged until the cell succeeds |
 | `maple.tools()`, `maple.call(tool, **arguments)` | Schemas and calls for the registered Work tools |
@@ -134,6 +164,21 @@ older cells, `limit=` maps to `num_results=` and `maple.open_url(url, purpose)`
 opens a batch of one. Both use Exa. Phone chats never use the legacy
 provider or the desktop Auto classifier. Each request still requires a
 live turn and account. Python has no network transport of its own.
+
+The [phone reader](../crates/maple-work-mobile/src/scans.rs) works on
+chat copies, on demand. It requests at most four pages at a time, checks
+for cancellation and bounds the open chat’s in-memory page cache to 4 MiB.
+A page request can target one page in a large document. PDFKit and Android
+15+ can supply embedded text. On older Android or if a native reader is
+unavailable, Python tries pypdf. iOS 26+ can return structured Vision tables.
+Older iOS versions, the Vision fallback and Android use line positions to
+suggest rows. Page status distinguishes `ok`, `incomplete` and `unreadable`.
+Even `ok` means processing finished, without a guarantee of accuracy.
+
+Photos are added only at the [current turn's context
+boundary](../crates/maple-work-mobile/src/application/phone/engine/photos.rs).
+Text-only models reuse the same description for subsequent steps in the
+turn. Explicit image questions have a separate six-call limit per reply.
 
 The guest has an 80 MiB linear memory limit. Each cell has an instruction
 budget, up to 18 seconds of active runtime, 64 host requests and 24 MiB
@@ -197,7 +242,13 @@ No host directory is mounted. The builder caches these artifacts under
 `target/phone-python`. Use a supported build host with the pinned Python
 3.14 shell. No guest code or package installation is needed at first launch.
 
-For a device check, use synthetic documents. Verify that a file analysis
+For a device check, use synthetic documents. Include a bitmap statement
+with two equal refunds on different days and a selectable heading. Check
+that the answer counts both refunds once, then ask about a specific page.
+Try a receipt photo with both a vision and a text-only model. Remove it
+and verify that the old alias no longer resolves.
+
+Verify that a file analysis
 and a search with those documents attached finish without a review prompt.
 Try a failing cell followed by a successful one. Expand the steps to
 inspect the failure. Stop a running tool and reopen the chat. Confirm

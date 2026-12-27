@@ -71,6 +71,16 @@ class PhoneUiTest {
         assertNull(Outgoing.create(remote, emptyList(), "/help"))
     }
 
+    @Test fun localAttachmentMenuOffersPhotosAndFilesWithoutComputerCommands() {
+        display(language = { "en" }) { Workspace(Screen(state = local), local) }
+        rule.onNodeWithTag("phone-add-file").performClick()
+        for (title in listOf("Choose Files", "Photo Library", "Paste image")) {
+            rule.onNodeWithText(title).assertIsDisplayed()
+        }
+        rule.onNodeWithText("Skills and commands").assertDoesNotExist()
+        rule.onNodeWithText("Ask a side question").assertDoesNotExist()
+    }
+
     @Test fun localizedComposersKeepTheirActivityResultOwner() {
         // Start with a saved language, then switch with a live composer.
         // Both Dictate and the remote attachment picker register launchers.
