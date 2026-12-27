@@ -194,6 +194,10 @@ internal class WorkClient(private val app: WorkApplication) {
         if (prior?.first != editor || prior.second.text != value.text) core?.editDraft(editor, value.text)
     }
 
+    fun memoryPressure() {
+        core?.memoryPressure()
+    }
+
     fun foreground(on: Boolean) {
         active = on
         if (!on) mutable.update { it.copy(outgoing = null) }

@@ -425,3 +425,56 @@ fn document_copies_are_private_to_one_account_chat_and_generation() {
         .unwrap();
     assert!(!path.exists());
 }
+
+#[test]
+fn scratch_data_is_private_versioned_and_disposable() {
+    let dir = Sandbox::new();
+    let chats = dir.chats();
+    let first = create(&chats);
+    let second = create(&chats);
+    let a = chats.instance(first.id()).unwrap();
+    let b = chats.instance(second.id()).unwrap();
+    let path = |k: &ChatInstance| chats.0.path(&stem(&k.id).unwrap(), "python");
+    let plain = b"private workbook data";
+    assert!(chats.python_data(&a).unwrap().is_none());
+    chats.save_python(&a, plain).unwrap();
+    chats.save_python(&b, b"other").unwrap();
+    let encrypted = fs::read(path(&a)).unwrap();
+    assert!(!encrypted.windows(plain.len()).any(|w| w == plain));
+    assert_eq!(&dir.chats().python_data(&a).unwrap().unwrap()[..], plain);
+    fs::write(path(&b), &encrypted).unwrap();
+    assert!(chats.python_data(&b).is_err());
+    assert!(chats.open(&b.id).is_ok());
+
+    chats.save_python(&a, b"new version").unwrap();
+    fs::write(path(&a), &encrypted).unwrap();
+    assert!(chats.python_data(&a).is_err());
+    let oversized = vec![0; maple_work_python::CHECKPOINT_LIMIT + 100];
+    assert!(chats.save_python(&a, &oversized).is_err());
+    fs::write(path(&a), &oversized).unwrap();
+    assert!(chats.python_data(&a).is_err());
+    assert!(chats.open(&a.id).is_ok());
+    let key = FakeItem::default();
+    key.add(&[42; 32]).unwrap();
+    let other = Chats::load(&dir.0, "test", Uuid::from_u128(1), Uuid::from_u128(3), &key).unwrap();
+    other.create(&a.id, "other", "general").unwrap();
+    assert!(other.save_python(&a, plain).is_err());
+    assert!(other.python_data(&a).is_err());
+
+    chats.reset_python(&a.id).unwrap();
+    assert!(!path(&a).exists());
+    assert!(chats.save_python(&a, plain).is_err());
+    let reset = chats.instance(&a.id).unwrap();
+    assert!(chats.python_data(&reset).unwrap().is_none());
+    chats.save_python(&reset, plain).unwrap();
+    chats.delete(&a.id).unwrap();
+    assert!(!path(&a).exists());
+    chats.create(&a.id, "reused", "general").unwrap();
+    assert!(chats.save_python(&reset, plain).is_err());
+    assert!(
+        chats
+            .python_data(&chats.instance(&a.id).unwrap())
+            .unwrap()
+            .is_none()
+    );
+}

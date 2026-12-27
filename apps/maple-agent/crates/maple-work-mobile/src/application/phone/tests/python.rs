@@ -320,3 +320,321 @@ async fn invalid_nested_calls_and_provider_failures_are_bounded_and_recoverable(
     assert!(last.contains("PermissionError: Unavailable operation"));
     assert!(!last.contains("unexpected fixture call"));
 }
+
+#[tokio::test]
+async fn a_late_file_save_gets_advance_notice_and_a_fresh_budget_on_the_next_reply() {
+    if !maple_work_python::Runtime::BUNDLED {
+        return;
+    }
+    let dir = Sandbox::new();
+    let mut steps = (1..=64)
+        .map(|n| match n {
+            1 => run("total = 42"),
+            17 => run("maple.save('after-sixteen.txt', str(total))"),
+            56 => run("raise ValueError('recoverable')"),
+            64 => run("maple.save('final.txt', str(total))"),
+            _ => run("pass"),
+        })
+        .collect::<Vec<_>>();
+    steps.extend([
+        run("maple.save('over.txt', str(total))"),
+        Response::Answer,
+        run("maple.save('next.txt', str(total))"),
+        Response::Answer,
+    ]);
+    let script = Script::new(steps);
+    let mut m = Model::new(false);
+    dir.open(&mut m, script.clone());
+    submit(&mut m, "make files");
+    settle(&mut m).await;
+    let files = m.state(false).phone.unwrap().documents;
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].name, "after-sixteen.txt");
+    assert_eq!(files[1].name, "final.txt");
+    {
+        let ledger = script.ledger.lock().unwrap();
+        assert_eq!(ledger.posts.len(), 66);
+        let result = |cell: usize| {
+            ledger.posts[cell]["messages"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .to_string()
+        };
+        assert!(result(56).contains("ValueError"));
+        assert!(result(56).contains("8 Python cells left"));
+        assert!(result(63).contains("One Python cell left"));
+        assert!(result(64).contains(&files[1].link()));
+        assert!(result(64).contains("No Python cells left"));
+        assert!(result(65).contains("did not run"));
+    }
+    submit(&mut m, "next");
+    settle(&mut m).await;
+    let files = m.state(false).phone.unwrap().documents;
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[2].name, "next.txt");
+    assert_eq!(files[2].turn, 2);
+}
+
+#[tokio::test]
+async fn the_exact_interpreter_follows_its_chat_across_suspension_and_navigation() {
+    if !maple_work_python::Runtime::BUNDLED {
+        return;
+    }
+    let dir = Sandbox::new();
+    let script = Script::new(vec![
+        run("import io; buf = io.BytesIO(b'abc'); state = iter([11, 22]); print(next(state))"),
+        Response::Answer,
+        run("assert 'buf' not in globals(); state = iter([33])"),
+        Response::Answer,
+        run("maple.save('result.txt', buf.getvalue() + str(next(state)).encode())"),
+        Response::Answer,
+        run("print(next(state))"),
+        Response::Answer,
+        run("print('buf' in globals(), 'state' in globals())"),
+        Response::Answer,
+    ]);
+    let mut m = Model::new(false);
+    dir.open(&mut m, script.clone());
+    let one = chat(&m).id;
+    submit(&mut m, "prepare");
+    settle(&mut m).await;
+    m.phone.drain().await;
+    m.suspend();
+    assert!(m.phone.mounted.is_none());
+    dir.open(&mut m, script.clone());
+    assert_eq!(chat(&m).id, one);
+    assert_eq!(script.ledger.lock().unwrap().posts.len(), 2);
+    act(&mut m, Intent::NewPhoneChat);
+    let two = chat(&m).id;
+    submit(&mut m, "other");
+    settle(&mut m).await;
+    act(&mut m, Intent::OpenTask { id: one.clone() });
+    attach(&mut m);
+    submit(&mut m, "save");
+    settle(&mut m).await;
+    let chats = Chats::temporary(&dir.0);
+    let files = chats.documents(&one).unwrap();
+    assert_eq!(&files.by_handle("result.txt").unwrap().data[..], b"abc22");
+    assert!(chats.documents(&two).unwrap().is_empty());
+    let first = chats.instance(&one).unwrap();
+    assert!(m.phone.scratchpads.has(&first));
+    act(
+        &mut m,
+        Intent::RemovePhoneFile {
+            chat: one.clone(),
+            id: files.list()[0].id.clone(),
+        },
+    );
+    assert!(!m.phone.scratchpads.has(&first));
+    act(&mut m, Intent::OpenTask { id: two.clone() });
+    submit(&mut m, "other next");
+    settle(&mut m).await;
+    act(&mut m, Intent::OpenTask { id: one.clone() });
+    submit(&mut m, "check removed state");
+    settle(&mut m).await;
+    let result = |n: usize| {
+        script.ledger.lock().unwrap().posts[n]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .to_string()
+    };
+    assert!(result(3).contains("Cell completed"));
+    assert!(result(7).contains("33"));
+    assert!(result(9).contains("False False"));
+    act(&mut m, Intent::Projects);
+    act(
+        &mut m,
+        Intent::DeletePhoneChat {
+            id: one,
+            confirmed: true,
+        },
+    );
+    assert!(!m.phone.scratchpads.has(&first));
+    let second = chats.instance(&two).unwrap();
+    assert!(m.phone.scratchpads.has(&second));
+    m.clear_session(Stage::SignedOut, None);
+    assert!(!m.phone.scratchpads.has(&second));
+}
+
+#[tokio::test]
+async fn a_chat_cache_is_bounded_and_never_bound_to_a_reused_id() {
+    if !maple_work_python::Runtime::BUNDLED {
+        return;
+    }
+    let dir = Sandbox::new();
+    let script = Script::new(
+        (0..4)
+            .flat_map(|_| [run("n=1"), Response::Answer])
+            .collect(),
+    );
+    let mut m = Model::new(false);
+    dir.open(&mut m, script);
+    let chats = Chats::temporary(&dir.0);
+    let mut keys = Vec::new();
+    for _ in 0..4 {
+        act(&mut m, Intent::NewPhoneChat);
+        submit(&mut m, "session");
+        settle(&mut m).await;
+        keys.push(chats.instance(&chat(&m).id).unwrap());
+    }
+    assert!(!m.phone.scratchpads.has(&keys[0]));
+    assert!(m.phone.scratchpads.has(&keys[3]));
+    chats.delete(&keys[3].id).unwrap();
+    chats.create(&keys[3].id, "new", "general").unwrap();
+    assert!(
+        !m.phone
+            .scratchpads
+            .has(&chats.instance(&keys[3].id).unwrap())
+    );
+    m.phone.trim_idle();
+    assert!(keys.iter().all(|key| !m.phone.scratchpads.has(key)));
+}
+
+#[tokio::test]
+async fn reopen_with_only_encrypted_state_and_finish_an_unsaved_workbook() {
+    if !maple_work_python::Runtime::BUNDLED {
+        return;
+    }
+    // This test includes cold imports of both spreadsheet libraries on a
+    // fresh guest. Allow startup plus the existing 18 second cell budget.
+    let timeout = Duration::from_secs(30);
+    let dir = Sandbox::new();
+    let script = Script::new(vec![
+        run(r#"import io, xlsxwriter
+rows = [["Invoice", "Amount"]] + [[n, n * 2] for n in range(1, 51)]
+pending = io.BytesIO()
+with xlsxwriter.Workbook(pending, {"in_memory": True}) as book:
+    sheet = book.add_worksheet()
+    for i, row in enumerate(rows):
+        sheet.write_row(i, 0, row)
+marker = "private" + str(123456 * 7)
+print("ready")"#),
+        Response::Answer,
+        run(
+            r#"assert 'book' not in globals() and 'xlsxwriter' not in globals()
+assert marker == 'private' + str(123456 * 7)
+assert sum(r[1] for r in rows[1:]) == 2550
+maple.save('v2.xlsx', pending)
+del pending"#,
+        ),
+        Response::Answer,
+        run(
+            "assert 'pending' not in globals(); print(sum(row[1] for row in maple.table('v2.xlsx')[1:]))",
+        ),
+        Response::Answer,
+    ]);
+    let mut m = Model::new(false);
+    dir.open(&mut m, script.clone());
+    let id = chat(&m).id;
+    submit(&mut m, "prepare");
+    settle_within(&mut m, timeout).await;
+    assert!(m.state(false).phone.unwrap().documents.is_empty());
+    drop(m);
+
+    // No Model, interpreter, previous prompt or UI restoration token is carried
+    // across this boundary. Only the encrypted store and the test account key.
+    let mut m = Model::new(false);
+    dir.open(&mut m, script.clone());
+    act(&mut m, Intent::OpenTask { id: id.clone() });
+    assert_eq!(script.ledger.lock().unwrap().posts.len(), 2);
+    submit(&mut m, "save it");
+    settle_within(&mut m, timeout).await;
+    let chats = Chats::temporary(&dir.0);
+    let docs = chats.documents(&id).unwrap();
+    let draft = docs.by_handle("v2.xlsx").unwrap();
+    assert!(draft.data.starts_with(b"PK"));
+    assert_eq!(draft.info.turn, 2);
+
+    m.phone.trim_idle();
+    submit(&mut m, "check it");
+    settle_within(&mut m, timeout).await;
+    let ledger = script.ledger.lock().unwrap();
+    assert_eq!(ledger.posts.len(), 6);
+    let last = ledger.posts[5]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert!(last.to_string().contains("2550"));
+    assert!(
+        !ledger
+            .posts
+            .iter()
+            .any(|post| post.to_string().contains("private864192"))
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_checkpoint_does_not_block_a_chat_or_replay_its_cells() {
+    if !maple_work_python::Runtime::BUNDLED {
+        return;
+    }
+    let dir = Sandbox::new();
+    let script = Script::new(vec![
+        run("x = 3; maple.save('old.txt', b'ok')"),
+        Response::Answer,
+        run("assert 'x' not in globals(); maple.save('new.txt', maple.read('old.txt'))"),
+        Response::Answer,
+    ]);
+    let mut m = Model::new(false);
+    dir.open(&mut m, script.clone());
+    let id = chat(&m).id;
+    submit(&mut m, "first");
+    settle(&mut m).await;
+    m.phone.trim_idle();
+    let chats = Chats::temporary(&dir.0);
+    let key = chats.instance(&id).unwrap();
+    chats
+        .save_python(&key, b"maple.save('never.txt', 'unexpected')")
+        .unwrap();
+    submit(&mut m, "next");
+    settle(&mut m).await;
+    assert_eq!(script.ledger.lock().unwrap().posts.len(), 4);
+    let docs = chats.documents(&id).unwrap();
+    assert_eq!(docs.list().len(), 2);
+    assert_eq!(&docs.by_handle("new.txt").unwrap().data[..], b"ok");
+    assert!(chats.python_data(&key).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn interrupting_a_later_cell_recovers_only_the_last_completed_step() {
+    if !maple_work_python::Runtime::BUNDLED {
+        return;
+    }
+    let dir = Sandbox::new();
+    let script = Script::new(vec![
+        run("import io; progress = io.BytesIO(b'complete')"),
+        run(
+            "progress.write(b'changed'); maple.save('partial.txt', progress); maple.web_search('weather')",
+        ),
+        run("maple.save('saved.txt', progress)"),
+        Response::Answer,
+    ]);
+    *script.stall_tool.lock().unwrap() = Some(dir.0.join("started"));
+    let mut m = Model::new(false);
+    dir.open(&mut m, script.clone());
+    let id = chat(&m).id;
+    submit(&mut m, "start");
+    wait_for_search(&dir).await;
+    m.phone.drain().await;
+    m.suspend();
+    dir.open(&mut m, script.clone());
+    assert_eq!(chat(&m).id, id);
+    assert_eq!(
+        m.state(false).phone.unwrap().notice,
+        Some(PhoneNotice::Interrupted)
+    );
+    assert_eq!(script.ledger.lock().unwrap().posts.len(), 2);
+    act(&mut m, Intent::ContinuePhone);
+    settle(&mut m).await;
+    let files = Chats::temporary(&dir.0).documents(&id).unwrap();
+    assert_eq!(files.list().len(), 1);
+    assert_eq!(&files.by_handle("saved.txt").unwrap().data[..], b"complete");
+    let ledger = script.ledger.lock().unwrap();
+    assert_eq!(ledger.posts.len(), 4);
+    assert_eq!(ledger.searches.len(), 1);
+}

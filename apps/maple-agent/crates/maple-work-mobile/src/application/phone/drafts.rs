@@ -67,7 +67,7 @@ impl Model {
 /// Android's document picker backgrounds Work. Preserve only the unsubmitted
 /// copies and the picker identity in memory until this account is revalidated.
 /// An existing chat reloads its encrypted copies. Neither path carries a
-/// session, permission, provider URL, or interpreter across suspension.
+/// session, permission or provider URL. Idle Python state belongs to the chat.
 pub(in crate::application) struct PhoneDraft {
     id: String,
     scope: u64,

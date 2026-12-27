@@ -6,6 +6,7 @@ mod drafts;
 pub(super) use drafts::PhoneDraft;
 mod engine;
 mod presentation;
+mod scratchpads;
 #[cfg(test)]
 mod tests;
 mod turn;
@@ -38,6 +39,9 @@ const CHANGED: Issue = Issue::Remote(Problem::Changed);
 #[derive(Default)]
 pub(super) struct Device {
     mounted: Option<Box<Home>>,
+    // The device survives suspension, but is replaced on sign-out/account
+    // change. Only a verified mount can obtain a matching chat instance.
+    scratchpads: scratchpads::Scratchpads,
     away: bool,
     all_chats: bool,
     directory: workspaces::Discovery,
@@ -49,7 +53,7 @@ struct Home {
     history: Vec<Summary>,
     selection: Selection,
     // Exactly one local turn, retained when browsing older conversations or
-    // attached to a remote machine. No idle runtime or worker per saved chat.
+    // attached to a remote machine. Parked interpreters have no worker.
     active: Option<Active>,
     client: Arc<dyn engine::Client>,
     authorized: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -355,6 +359,10 @@ impl Device {
             // interrupt even this grace period; never wait on the network.
             let _ = tokio::time::timeout(Duration::from_millis(800), home.drain()).await;
         }
+    }
+
+    pub fn trim_idle(&self) {
+        self.scratchpads.trim();
     }
 
     pub fn suspend(&mut self) {

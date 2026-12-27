@@ -1,4 +1,4 @@
-use super::{Cursor, Files, Issue, Manifest, SessionEntry, stem};
+use super::{ChatInstance, Cursor, Files, Issue, Manifest, SessionEntry, stem};
 use chacha20poly1305::{
     XNonce,
     aead::{Aead, Payload},
@@ -273,6 +273,84 @@ impl super::Chats {
             }
             self.0.replace(&name, "docs", &bytes)?;
         }
+        self.0.sync()
+    }
+}
+
+impl super::Chats {
+    fn checked_chat(&self, chat: &ChatInstance) -> Result<(String, Manifest), Issue> {
+        let name = stem(&chat.id)?;
+        let manifest = self.0.manifest(&name)?;
+        if self.0.scope != chat.scope
+            || manifest.cursor.generation != chat.generation
+            || manifest.python_reset != chat.reset
+        {
+            return Err(Issue::Identity);
+        }
+        Ok((name, manifest))
+    }
+
+    /// The snapshot is a disposable cache, independent of chat history and
+    /// saved files. Its random version binds it to the current manifest.
+    pub(crate) fn python_data(
+        &self,
+        chat: &ChatInstance,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, Issue> {
+        let _guard = super::lock()?;
+        let (name, manifest) = self.checked_chat(chat)?;
+        let Some(version) = manifest.python_record else {
+            return Ok(None);
+        };
+        let file = regular(OpenOptions::new().read(true), &self.0.path(&name, "python"))?;
+        let limit = maple_work_python::CHECKPOINT_LIMIT + NONCE + 16;
+        let mut bytes = Vec::new();
+        file.take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Issue::Storage)?;
+        if bytes.len() > limit {
+            return Err(Issue::Storage);
+        }
+        let aad = format!(
+            "{}/{name}/python-v1/{}/{version}",
+            chat.scope, chat.generation
+        );
+        self.0.unseal_bytes(&aad, &bytes).map(Some)
+    }
+
+    pub(crate) fn save_python(&self, chat: &ChatInstance, data: &[u8]) -> Result<(), Issue> {
+        let _guard = super::lock()?;
+        let (name, mut manifest) = self.checked_chat(chat)?;
+        if data.is_empty() {
+            if manifest.python_record.take().is_none() {
+                return Ok(());
+            }
+            self.0.remove_if_present(&name, "python")?;
+        } else {
+            if data.len() > maple_work_python::CHECKPOINT_LIMIT {
+                return Err(Issue::Storage);
+            }
+            let version = uuid::Uuid::new_v4();
+            let aad = format!(
+                "{}/{name}/python-v1/{}/{version}",
+                chat.scope, chat.generation
+            );
+            let bytes = self.0.seal(&aad, data)?;
+            self.0.replace(&name, "python", &bytes)?;
+            manifest.python_record = Some(version);
+        }
+        self.0.publish(&name, &manifest)?;
+        self.0.sync()
+    }
+
+    /// Invalidate derived values before committing a document removal.
+    pub(crate) fn reset_python(&self, id: &str) -> Result<(), Issue> {
+        let _guard = super::lock()?;
+        let name = stem(id)?;
+        let mut manifest = self.0.manifest(&name)?;
+        manifest.python_reset = Some(uuid::Uuid::new_v4());
+        manifest.python_record = None;
+        self.0.publish(&name, &manifest)?;
+        self.0.remove_if_present(&name, "python")?;
         self.0.sync()
     }
 }

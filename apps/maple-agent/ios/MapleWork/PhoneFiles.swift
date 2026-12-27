@@ -158,53 +158,45 @@ struct PhoneFileTray: View {
   @Environment(WorkStore.self) private var store
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 5) {
-      ScrollViewReader { reader in
-        ScrollView(.horizontal) {
-          HStack(spacing: 7) {
-            ForEach(files, id: \.id) { file in
-              HStack(spacing: 0) {
-                Button {
-                  store.send(.openPhoneFile(chat: chat.id, id: file.id), from: state)
-                } label: {
-                  HStack(spacing: 7) {
-                    Image(systemName: file.symbol).foregroundStyle(Color.quietInk)
-                    VStack(alignment: .leading, spacing: 2) {
-                      Text(verbatim: file.name).font(.subheadline.weight(.medium)).lineLimit(1)
-                        .truncationMode(.middle).frame(maxWidth: 180, alignment: .leading)
-                      file.byteCount.font(.caption2).foregroundStyle(Color.quietInk)
-                    }.fixedSize(horizontal: true, vertical: false)
-                  }.padding(.leading, 10).frame(minHeight: 44).contentShape(Rectangle())
-                }.accessibilityIdentifier("phone-file")
-                Button {
-                  store.send(.removePhoneFile(chat: chat.id, id: file.id), from: state)
-                } label: {
-                  Image(systemName: "xmark").font(.caption.weight(.medium))
-                    .foregroundStyle(Color.quietInk).frame(width: 44, height: 44).contentShape(
-                      Rectangle())
-                }.accessibilityLabel("Remove \(file.name)").accessibilityIdentifier("phone-remove")
-                  .disabled(!chat.canSend || state.busy)
-              }
-              .buttonStyle(.plain).foregroundStyle(Color.ink)
-              .background(Color.paper, in: RoundedRectangle(cornerRadius: 12))
-              .overlay {
-                RoundedRectangle(cornerRadius: 12).strokeBorder(Color.workBorder, lineWidth: 0.6)
-              }
-              .id(file.id)
+    ScrollViewReader { reader in
+      ScrollView(.horizontal) {
+        HStack(spacing: 7) {
+          ForEach(files, id: \.id) { file in
+            HStack(spacing: 0) {
+              Button {
+                store.send(.openPhoneFile(chat: chat.id, id: file.id), from: state)
+              } label: {
+                HStack(spacing: 7) {
+                  Image(systemName: file.symbol).foregroundStyle(Color.quietInk)
+                  VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: file.name).font(.subheadline.weight(.medium)).lineLimit(1)
+                      .truncationMode(.middle).frame(maxWidth: 180, alignment: .leading)
+                    file.byteCount.font(.caption2).foregroundStyle(Color.quietInk)
+                  }.fixedSize(horizontal: true, vertical: false)
+                }.padding(.leading, 10).frame(minHeight: 44).contentShape(Rectangle())
+              }.accessibilityIdentifier("phone-file")
+              Button {
+                store.send(.removePhoneFile(chat: chat.id, id: file.id), from: state)
+              } label: {
+                Image(systemName: "xmark").font(.caption.weight(.medium))
+                  .foregroundStyle(Color.quietInk).frame(width: 44, height: 44).contentShape(
+                    Rectangle())
+              }.accessibilityLabel("Remove \(file.name)").accessibilityIdentifier("phone-remove")
+                .disabled(!chat.canSend || state.busy)
             }
-          }.padding(.horizontal, 10)
-        }
-        .scrollIndicators(.hidden)
-        .onChange(of: files.last?.id) { _, id in
-          if let id { reader.scrollTo(id, anchor: .trailing) }
-        }
+            .buttonStyle(.plain).foregroundStyle(Color.ink)
+            .background(Color.paper, in: RoundedRectangle(cornerRadius: 12))
+            .overlay {
+              RoundedRectangle(cornerRadius: 12).strokeBorder(Color.workBorder, lineWidth: 0.6)
+            }
+            .id(file.id)
+          }
+        }.padding(.horizontal, 10)
       }
-      Label(
-        "Tool results go to the model automatically and can include file contents.",
-        systemImage: "info.circle"
-      )
-      .font(.caption).foregroundStyle(Color.quietInk)
-      .padding(.horizontal, 14).fixedSize(horizontal: false, vertical: true)
+      .scrollIndicators(.hidden)
+      .onChange(of: files.last?.id) { _, id in
+        if let id { reader.scrollTo(id, anchor: .trailing) }
+      }
     }
     .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
   }

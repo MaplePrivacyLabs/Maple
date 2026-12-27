@@ -677,7 +677,6 @@
 "· %lld unread" = "· Ungelesen (%lld)";
 "한국어" = "한국어";
 "Choose up to 12 distinct files, 6 MiB each and 12 MiB in total. PDFs can have up to 100 pages." = "Wähle bis zu 12 verschiedene Dateien mit höchstens 6 MiB pro Datei und 12 MiB insgesamt. PDFs dürfen bis zu 100 Seiten haben.";
-"Tool results go to the model automatically and can include file contents." = "Ergebnisse werden automatisch an das Modell gesendet und können Dateiinhalte enthalten.";
 "Couldn’t add the selection. Check the format, names and sizes." = "Auswahl konnte nicht hinzugefügt werden. Prüfe Format, Namen und Größe.";
 "Remove from chat" = "Aus Chat entfernen";
 "Run Python" = "Python ausführen";

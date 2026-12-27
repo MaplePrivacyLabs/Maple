@@ -123,15 +123,11 @@ impl Turn {
         manager: SessionManager,
         page: &Page,
         text: Option<Zeroizing<String>>,
+        workspace: Option<engine::Workspace>,
     ) -> Self {
         let bridge = Arc::new(Bridge::default());
         let host = engine::Host {
-            workspace: maple_work_python::Runtime::BUNDLED.then(|| engine::Workspace {
-                desk: page.desk.clone(),
-                turn: page.users() as u32 + u32::from(text.is_some()),
-                chats: home.chats.clone(),
-                id: page.id.clone(),
-            }),
+            workspace,
             client: home.client.clone(),
             catalog,
             lifetime: home.lifetime.clone(),

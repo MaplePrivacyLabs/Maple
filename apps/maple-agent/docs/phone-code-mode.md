@@ -72,10 +72,27 @@ remove unneeded copies or start another chat with smaller files.
   Earlier messages, tool outputs, other files and exports remain.
   Delete the chat to remove its saved copies from Work. Native previews
   and sharing may use temporary unencrypted copies in private app storage.
-- Variables are temporary. Reopening a chat, switching chats, changing
-  the file set, stopping code or leaving the app may reset the interpreter.
-  Completed files remain available. There is no background Python service,
-  folder access or cross-device document sync.
+
+## Pick up where you left off
+
+After a step finishes, you can switch chats, add another file or lock the
+phone. When you come back, ask Maple to keep working in the same chat.
+For example, if a workbook was ready in memory, ask “Save that workbook
+now.” Work keeps recent idle interpreters in memory. An active step can
+still be interrupted. Reopening the app never reruns code or sends a
+message. Use **Continue** for an interrupted reply.
+
+Work also saves a small, encrypted recovery record on this device. If the
+app restarts or needs memory, the next Python cell in that chat can recover
+simple values, rows and finished file buffers. Imports, functions, iterators
+and live workbook objects need to be recreated. Large values may be omitted.
+Ask Maple to save important results to **Files** as soon as they're ready.
+
+Removing a file clears the live interpreter and the recovery record for
+that chat. Deleting the chat deletes both along with the chat's files.
+Signing out drops the live interpreters. Saved data remains tied to the
+same account on this installation. There is no background Python service,
+folder access or cross-device sync.
 
 ## Implementation
 
@@ -116,9 +133,34 @@ live turn and account. Python has no network transport of its own.
 
 The guest has an 80 MiB linear memory limit. Each cell has an instruction
 budget, up to 18 seconds of active runtime, 64 host requests and 24 MiB
-of transfers. Host waits don't consume execution time. Each
-reply allows up to 16 cells and eight web calls. These limits apply to
-the interpreter and its tools, not to total app memory or model charges.
+of transfers. Host waits don't consume execution time. Each reply allows
+up to 64 cells, including failed attempts, and eight web calls. With eight
+cells left the host starts reminding the model to finish and save. A new
+user message provides a fresh allowance.
+
+### Python state
+
+The [idle cache](../crates/maple-work-mobile/src/application/phone/scratchpads.rs)
+keeps up to two interpreters with at most 96 MiB of combined guest linear
+memory. The app evicts the least recently used interpreter first and drops
+idle interpreters on memory pressure. The cache holds no host tools or account
+sessions. Every cell still needs a live, authorized turn.
+
+At cell boundaries the [guest codec](../crates/maple-work-python/python/variables.py)
+copies eligible globals by value. It prioritizes buffers, then recent names.
+It can store finite numbers, strings, booleans, None, lists, tuples, string-keyed
+dictionaries, bytes, bytearrays and BytesIO buffers with their cursor positions.
+A binding that exceeds a limit or contains an unsupported value is omitted as
+a whole. Shared object identity is lost on recovery. The record is bounded
+to 2 MiB. Capture and restore are metered, accept no host tool calls and
+never replay source or deserialize executable objects.
+
+The chat store seals the record separately using the account's existing chat
+key. The encrypted manifest selects the current version for this installation,
+account and chat generation. The store invalidates earlier writers on file
+removal. A missing or unreadable record leaves the transcript and saved files
+available. The host restores values only when Python next runs. It never
+includes the recovery record in the model request.
 
 ## Verify a build
 

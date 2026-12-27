@@ -49,6 +49,9 @@ Maple runs inference and handles web requests using your signed-in account.
   steps and offers **Continue** when it can resume. Returning to the app
   never starts a model request on its own. Continuing makes a new request
   from saved context. An unfinished step may run again.
+- Return to a recent chat to reuse its Python variables. After a restart,
+  [local recovery](phone-code-mode.md#pick-up-where-you-left-off) can restore
+  small values and file buffers. Save important results to **Files**.
 - Tap **+** in the composer to [work with documents](phone-code-mode.md).
   Select copies from Files and ask for an analysis. Tool results go to
   the model automatically and can include file contents. Open a draft
@@ -71,7 +74,8 @@ daemon, shell or project directory. The phone limits a single message to 96 KiB 
 encrypted journal to 64 MiB.
 
 The [chat store](../crates/maple-work-mobile/src/storage/chats.rs)
-encrypts the index, Pi entries and documents with XChaCha20-Poly1305. Each account
+encrypts the index, Pi entries, documents and Python recovery records
+with XChaCha20-Poly1305. Each account
 and installation has its own key in the device-only Keychain, available
 while unlocked. The store excludes its directory from device backups.
 Signing out clears unsent text and the saved destination. Signing back in to

@@ -63,13 +63,21 @@ fn submit(model: &mut Model, message: &str) {
 }
 
 async fn update(model: &mut Model) {
-    let change = tokio::time::timeout(Duration::from_secs(6), model.phone.changed())
+    update_within(model, Duration::from_secs(6)).await;
+}
+
+async fn update_within(model: &mut Model, timeout: Duration) {
+    let change = tokio::time::timeout(timeout, model.phone.changed())
         .await
         .unwrap();
     assert!(model.phone_changed(change).is_none());
 }
 
 async fn settle(model: &mut Model) {
+    settle_within(model, Duration::from_secs(6)).await;
+}
+
+async fn settle_within(model: &mut Model, step_timeout: Duration) {
     while model
         .phone
         .mounted
@@ -80,7 +88,7 @@ async fn settle(model: &mut Model) {
         .is_some_and(|w| w.turn.is_some())
     {
         assert!(chat(model).review.is_none());
-        update(model).await;
+        update_within(model, step_timeout).await;
     }
 }
 

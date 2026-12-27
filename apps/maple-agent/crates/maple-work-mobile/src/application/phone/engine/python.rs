@@ -1,12 +1,13 @@
 //! Python is the phone model's only tool. No SDK client or device path enters
 //! the guest. A suspended cell owns its interpreter while the host asynchronously
 //! handles each request. Stop or account loss discards it.
+use super::super::scratchpads::{Scratchpad, Scratchpads};
 use super::*;
 use crate::{
     documents::{Documents, PhoneSource},
-    storage::chats::Chats,
+    storage::chats::{ChatInstance, Chats},
 };
-use maple_work_python::{Failure, Runtime, Session, Step};
+use maple_work_python::{Failure, Step};
 use pi_agent_core::{
     AgentContext, AgentHooks, AgentTool, AgentToolResult, BeforeToolCall, RunToolCall, ToolError,
     ToolInvocation, ToolUpdates, run_tool_call,
@@ -14,10 +15,13 @@ use pi_agent_core::{
 use pi_ai::{AssistantMessage, Model};
 use serde_json::{Value, json};
 use std::sync::atomic::AtomicUsize;
+use zeroize::Zeroizing;
+
+const CELLS_PER_TURN: usize = 64;
+const SAVE_REMINDER: usize = 8;
 
 const DESCRIPTION: &str = "Run a CPython cell on this phone. The last expression and print output return to you (16 KiB \
-    max). Use at most 16 cells per user message. Variables persist between cells while this chat \
-    stays open. The preloaded maple module is your only way to use tools. maple.web_search(query, num_results=5, \
+    max). Use up to {cells} cells per user message, including failed attempts. Combine related work. The preloaded maple module is your only way to use tools. maple.web_search(query, num_results=5, \
     **options) returns ranked public links and highlights as JSON text. Use the default lite search \
     for routine lookups. Use maple.open_urls([url, ...], purpose) for text from 1-10 public HTTPS \
     pages. Extract relevant passages locally before printing. maple.tools() \
@@ -29,14 +33,16 @@ const DESCRIPTION: &str = "Run a CPython cell on this phone. The last expression
     maple.workbook('name.xlsx', {'Review': [['Column'], [123]]}), maple.report('name.docx', \
     'Title', ['Paragraph']). Use new names. Reopen a draft by the name you used to save it. \
     Available: Python standard library, openpyxl, xlsxwriter (in_memory=True), pypdf. Use BytesIO. \
-    Test in memory. Only save files useful to the user. \
+    For requested files, build, verify and save the finished bytes in the same cell when possible. \
+    Reopen the saved draft for further checks. Only save files useful to the user. \
     Use maple.link(alias) for a file's Markdown destination. Successful writes return ready-to-use links. Files stay in \
     the chat until the user exports them.";
 
 const PROMPT: &str = "You are Maple Work on the user's phone. Answer directly. For work requiring tools call python \
     with plain Python source. Use the built-in maple module for the web and for user-selected \
     files. Combine related operations. Cell output and errors are sent to the model automatically. \
-    Aim for two or three cells per message. \
+    Save a requested deliverable as soon as it is ready. Recovery of unsaved data is best effort. \
+    Never claim a file exists until the tool returns its link. \
     Inspect file structure and rules together, then compute locally. Never dump records or print \
     sample rows unless requested. Print a concise, human-readable summary with source references. \
     Drafts are separate files. Reopen a saved file if you need to check it. Avoid printing aliases. \
@@ -50,27 +56,26 @@ const PROMPT: &str = "You are Maple Work on the user's phone. Answer directly. F
 #[derive(Default)]
 pub(in crate::application::phone) struct Desk {
     docs: Mutex<Documents>,
-    interpreter: Mutex<Option<Session>>,
 }
 
 impl Desk {
     pub fn new(docs: Documents) -> Self {
         Self {
             docs: Mutex::new(docs),
-            ..Self::default()
         }
     }
     pub fn documents(&self) -> Documents {
         self.docs.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    fn prompt(&self) -> String {
+    fn prompt(&self, warm: bool) -> String {
         let docs = self.documents();
         let names = docs.handles();
-        let state = if self.interpreter.lock().is_ok_and(|i| i.is_some()) {
-            "Earlier variables are available."
+        let state = if warm {
+            "This chat's Python session is still open."
         } else {
-            "Fresh interpreter. Recreate earlier variables as needed."
+            "After a restart, simple variables and BytesIO buffers may have been restored by value. \
+             Check for names in globals() before recreating them. Reimport modules and recreate functions."
         };
         format!("{PROMPT}\n{state} Attached copies in order: {names:?}.")
     }
@@ -81,7 +86,8 @@ pub(in crate::application::phone) struct Workspace {
     pub desk: Arc<Desk>,
     pub turn: u32,
     pub chats: Chats,
-    pub id: String,
+    pub instance: ChatInstance,
+    pub scratchpads: Scratchpads,
 }
 
 struct Gate {
@@ -98,7 +104,9 @@ pub(super) fn tool(
     scope: Arc<Scope>,
     model: Model,
 ) -> (String, RegisteredTool) {
-    let prompt = workspace.desk.prompt();
+    let prompt = workspace
+        .desk
+        .prompt(workspace.scratchpads.has(&workspace.instance));
     let tools = web::web_tools_v2(scope.clone())
         .into_iter()
         .filter(|entry| WEB.contains(&entry.tool.name()))
@@ -114,7 +122,7 @@ pub(super) fn tool(
     });
     let schema = Tool::new(
         "python",
-        DESCRIPTION,
+        DESCRIPTION.replace("{cells}", &CELLS_PER_TURN.to_string()),
         json!({
             "type":"object","properties":{"code":{"type":"string","minLength":1,"maxLength":maple_work_python::CODE_LIMIT}},
             "required":["code"],"additionalProperties":false
@@ -122,20 +130,9 @@ pub(super) fn tool(
     );
     let runner = FnTool::new(schema, move |request| {
         let gate = gate.clone();
-        async move {
-            match gate.execute(request).await {
-                Ok(result) => Ok(result),
-                Err(failure) => {
-                    let message = match failure {
-                        Failure::Cancelled => "Stopped. Python variables were cleared.",
-                        Failure::Limit => "Resource limit reached. Python variables were cleared. Try a smaller step.",
-                        Failure::Interrupted => "Python stopped. Recreate variables and check maple.files() before retrying.",
-                    };
-                    Ok(AgentToolResult::error(message))
-                }
-            }
-        }
-    }).sequential();
+        async move { Ok(gate.execute(request).await) }
+    })
+    .sequential();
     (
         prompt,
         RegisteredTool {
@@ -148,52 +145,84 @@ pub(super) fn tool(
 }
 
 impl Gate {
-    async fn execute(
+    async fn execute(self: &Arc<Self>, invocation: ToolInvocation) -> AgentToolResult {
+        if !self.scope.running(&invocation.cancel) {
+            return AgentToolResult::error("Stopped.");
+        }
+        let used = self.cells.fetch_add(1, Ordering::Relaxed);
+        if used >= CELLS_PER_TURN {
+            return AgentToolResult::error(
+                "No Python cells left for this reply. This call did not run. Answer now using the available results and saved links.",
+            );
+        }
+        let mut result = self.cell(invocation).await.unwrap_or_else(|failure| {
+            AgentToolResult::error(match failure {
+                Failure::Cancelled => "Stopped. Check globals() and maple.files() before retrying.",
+                Failure::Limit => "Resource limit reached. Check globals() for recovered data and try a smaller step.",
+                Failure::Interrupted => "Python stopped. Check globals() and maple.files() before retrying.",
+            })
+        });
+        let left = CELLS_PER_TURN - used - 1;
+        if left <= SAVE_REMINDER {
+            let notice = match left {
+                0 => "No Python cells left for this reply. Answer using the available results and saved links.".into(),
+                1 => "One Python cell left for this reply. Finish and save any requested files now.".into(),
+                _ => format!("{left} Python cells left for this reply. Prioritize finishing and saving requested files."),
+            };
+            result.content.push(Content::text(notice));
+        }
+        result
+    }
+
+    async fn cell(
         self: &Arc<Self>,
         invocation: ToolInvocation,
     ) -> Result<AgentToolResult, Failure> {
         let stop = &invocation.cancel;
-        if !self.scope.running(stop) {
-            return Err(Failure::Cancelled);
-        }
-        if self.cells.fetch_add(1, Ordering::Relaxed) >= 16 {
-            return Ok(AgentToolResult::error(
-                "This turn has used all its cells. Finish with the results available.",
-            ));
-        }
         let source = invocation.args["code"]
             .as_str()
             .ok_or(Failure::Interrupted)?
             .to_owned();
         let desk = &self.workspace.desk;
-        let mut vm = desk
-            .interpreter
-            .lock()
-            .map_err(|_| Failure::Interrupted)?
-            .take();
+        let mut vm = self.workspace.scratchpads.take(&self.workspace.instance);
         let mut docs = desk.documents();
         let mut drafts = Vec::new();
         let mut calls = vec![];
         let mut part = Input::Code(source);
-        let (text, error) = loop {
+        let (text, error, data) = loop {
             if !self.scope.running(stop) {
                 return Err(Failure::Cancelled);
             }
             let scope = self.scope.clone();
             let cancel = stop.clone();
-            let (next, step) = tokio::task::spawn_blocking(move || {
+            let workspace = self.workspace.clone();
+            let (next, step, data) = tokio::task::spawn_blocking(move || {
                 // The frequent fuel checks only observe atomics. Recheck
                 // credentials on both sides of each boundary, outside Wasm.
                 let run = || !cancel.is_cancelled() && !scope.lifetime.is_cancelled();
-                let session = match vm.as_mut() {
-                    Some(session) => session,
-                    None => vm.insert(Runtime::bundled()?.start(run)?),
+                let pad = match vm.as_mut() {
+                    Some(pad) => pad,
+                    None => vm.insert(Scratchpad::open(
+                        &workspace.chats,
+                        &workspace.instance,
+                        run,
+                    )?),
                 };
+                let session = &mut pad.session;
                 let step = match part {
                     Input::Code(code) => session.run(&code, run)?,
                     Input::Reply(bytes) => session.reply(&bytes, run)?,
                 };
-                Ok::<_, Failure>((vm, step))
+                // Checkpoint only at a cell boundary, inside the metered
+                // sandbox. A cache failure cannot undo a successful cell.
+                let mut data = Zeroizing::new(Vec::new());
+                if matches!(step, Step::Done { .. }) {
+                    match session.checkpoint(run) {
+                        Ok(bytes) => data = Zeroizing::new(bytes),
+                        Err(_) => vm = None,
+                    }
+                }
+                Ok::<_, Failure>((vm, step, data))
             })
             .await
             .map_err(|_| Failure::Interrupted)??;
@@ -202,7 +231,7 @@ impl Gate {
                 return Err(Failure::Cancelled);
             }
             let frame = match step {
-                Step::Done { text, error } => break (text, error),
+                Step::Done { text, error } => break (text, error, data),
                 Step::Request(data) => data,
             };
             let mut fields = frame.splitn(3, |b| *b == 0);
@@ -286,11 +315,21 @@ impl Gate {
         if !error && !drafts.is_empty() {
             self.workspace
                 .chats
-                .save_documents(&self.workspace.id, &docs)
+                .save_documents(&self.workspace.instance.id, &docs)
                 .map_err(|_| Failure::Interrupted)?;
             *desk.docs.lock().map_err(|_| Failure::Interrupted)? = docs;
         }
-        *desk.interpreter.lock().map_err(|_| Failure::Interrupted)? = vm;
+        if self.scope.running(stop) {
+            let workspace = &self.workspace;
+            if let Some(mut pad) = vm {
+                pad.save(&workspace.chats, &workspace.instance, &data);
+                if self.scope.running(stop) {
+                    workspace.scratchpads.park(&workspace.instance, pad);
+                }
+            } else {
+                let _ = workspace.chats.save_python(&workspace.instance, &[]);
+            }
+        }
         let mut result = if error {
             AgentToolResult::error(format!("{text}\nNo new files saved."))
         } else if !drafts.is_empty() {

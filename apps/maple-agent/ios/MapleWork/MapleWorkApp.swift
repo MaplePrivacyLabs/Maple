@@ -123,6 +123,10 @@ final class WorkStore {
     core?.setSummaryGeneration(enabled: enabled)
   }
 
+  func memoryPressure() {
+    core?.memoryPressure()
+  }
+
   func foreground(_ active: Bool) {
     if !active { outgoing = nil }
     core?.foreground(active: active)
@@ -169,6 +173,9 @@ struct MapleWorkApp: App {
         .task { await store.run(generateSummaries: summaries) }
         .onChange(of: summaries) { _, enabled in store.setSummaryGeneration(enabled) }
       #endif
+      .onReceive(
+        NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)
+      ) { _ in store.memoryPressure() }
       .onChange(of: phase) { _, next in
         if next == .background { store.foreground(false) }
         if next == .active { store.foreground(true) }

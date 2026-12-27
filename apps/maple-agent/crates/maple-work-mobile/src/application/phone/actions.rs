@@ -70,6 +70,7 @@ impl Model {
                 && !home.active.as_ref().is_some_and(|a| a.page.id == id) =>
             {
                 home.chats.delete(&id)?;
+                self.phone.scratchpads.forget(&id);
                 home.history.retain(|s| s.id != id);
                 self.library.draft(HERE, LIBRARY, &id, "");
             }
@@ -100,6 +101,7 @@ impl Model {
                 home.change_files(&chat, |docs, _| {
                     docs.remove(&id).then_some(()).ok_or(CHANGED)
                 })?;
+                self.phone.scratchpads.forget(&chat);
             }
             Intent::ChooseModel { project: None }
                 if home.active.is_none() && !home.models.is_empty() =>
@@ -134,7 +136,7 @@ impl Model {
                 }
                 let key = home.page().ok_or(CHANGED)?.draft_key().to_owned();
                 let keep = !self.text.is_empty() && *self.text != text;
-                home.start(Some(Zeroizing::new(text.clone())))?;
+                home.start(Some(Zeroizing::new(text.clone())), &self.phone.scratchpads)?;
                 home.save_submit(&mut self.library, &key, text);
                 home.remember(&mut self.library);
                 self.editor += 1;
@@ -152,7 +154,7 @@ impl Model {
                     ) && page.users() > 0
                 }) =>
             {
-                home.start(None)?
+                home.start(None, &self.phone.scratchpads)?
             }
             Intent::RetryPhoneSave if matches!(home.selection, Selection::Active) => {
                 let active = home
@@ -200,6 +202,7 @@ impl Home {
             return Err(CHANGED);
         }
         let mut docs = page.desk.documents();
+        let previous = docs.handles().len();
         if let Err(err) = change(&mut docs, page.users() as u32 + 1) {
             if err == Issue::Storage {
                 page.notice = Some(PhoneNotice::Files);
@@ -208,9 +211,11 @@ impl Home {
             return Err(err);
         }
         if !page.title.is_empty() {
+            if docs.handles().len() < previous {
+                self.chats.reset_python(&page.id)?;
+            }
             self.chats.save_documents(&page.id, &docs)?;
         }
-        // A previous variable may contain a copy of a removed file.
         page.desk = Arc::new(engine::Desk::new(docs));
         if page.notice == Some(PhoneNotice::Files) {
             page.notice = None;
@@ -218,7 +223,11 @@ impl Home {
         Ok(())
     }
 
-    fn start(&mut self, text: Option<Zeroizing<String>>) -> Result<(), Issue> {
+    fn start(
+        &mut self,
+        text: Option<Zeroizing<String>>,
+        scratchpads: &super::scratchpads::Scratchpads,
+    ) -> Result<(), Issue> {
         let Selection::Chat(page) = &mut self.selection else {
             return Err(CHANGED);
         };
@@ -266,6 +275,17 @@ impl Home {
                 .update(&page.id, &page.model, saved.interrupted)?;
             store
         };
+        let workspace = if maple_work_python::Runtime::BUNDLED {
+            Some(engine::Workspace {
+                desk: page.desk.clone(),
+                turn: page.users() as u32 + u32::from(text.is_some()),
+                chats: self.chats.clone(),
+                instance: self.chats.instance(&page.id)?,
+                scratchpads: scratchpads.clone(),
+            })
+        } else {
+            None
+        };
         // The journal marks admission atomically with the user entry.
         page.notice = None;
         let id = page.id.clone();
@@ -274,7 +294,7 @@ impl Home {
         else {
             return Err(CHANGED);
         };
-        let turn = Turn::start(self, catalog, manager, &page, text);
+        let turn = Turn::start(self, catalog, manager, &page, text, workspace);
         self.active = Some(Active {
             page,
             turn: Some(turn),

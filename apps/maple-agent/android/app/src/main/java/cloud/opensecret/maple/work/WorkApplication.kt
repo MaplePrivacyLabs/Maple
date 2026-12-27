@@ -23,7 +23,18 @@ import uniffi.maple_work_mobile.installWorkVault
 import uniffi.maple_work_mobile.startWork
 
 class WorkApplication : Application() {
-    internal val work by lazy { WorkClient(this) }
+    private val client = lazy { WorkClient(this) }
+    internal val work by client
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // A routine app switch (UI_HIDDEN) should keep warm chats intact.
+        if (!client.isInitialized()) return
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+            level in android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW until
+                android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+        ) work.memoryPressure()
+    }
 
     private external fun initializeTrust()
 
