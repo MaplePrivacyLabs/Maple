@@ -390,6 +390,7 @@ impl Device {
 
 impl Model {
     pub(super) fn launch_phone(&mut self) -> bool {
+        self.phone.scratchpads.expire();
         if self.restore_focus && self.library.focus().is_some_and(|f| f.host != HERE) {
             self.phone.away = true;
         }

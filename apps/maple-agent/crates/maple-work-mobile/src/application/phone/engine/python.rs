@@ -1,13 +1,13 @@
 //! Python is the phone model's only tool. No SDK client or device path enters
 //! the guest. A suspended cell owns its interpreter while the host asynchronously
 //! handles each request. Stop or account loss discards it.
-use super::super::scratchpads::{Scratchpad, Scratchpads};
+use super::super::scratchpads::Scratchpads;
 use super::*;
 use crate::{
     documents::{Documents, PhoneSource},
     storage::chats::{ChatInstance, Chats},
 };
-use maple_work_python::{Failure, Step};
+use maple_work_python::{Failure, Session, Step};
 use pi_agent_core::{
     AgentContext, AgentHooks, AgentTool, AgentToolResult, BeforeToolCall, RunToolCall, ToolError,
     ToolInvocation, ToolUpdates, run_tool_call,
@@ -15,7 +15,6 @@ use pi_agent_core::{
 use pi_ai::{AssistantMessage, Model};
 use serde_json::{Value, json};
 use std::sync::atomic::AtomicUsize;
-use zeroize::Zeroizing;
 
 const CELLS_PER_TURN: usize = 64;
 const SAVE_REMINDER: usize = 8;
@@ -68,14 +67,15 @@ impl Desk {
         self.docs.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    fn prompt(&self, warm: bool) -> String {
+    fn prompt(&self, continuing: bool) -> String {
         let docs = self.documents();
         let names = docs.handles();
-        let state = if warm {
-            "This chat's Python session is still open."
+        let state = if continuing {
+            "Python continues from this chat's last successful cell, including imports, functions and open objects. \
+             Use them directly. Do not repeat earlier tool calls to restore state."
         } else {
-            "After a restart, simple variables and BytesIO buffers may have been restored by value. \
-             Check for names in globals() before recreating them. Reimport modules and recreate functions."
+            "Python starts empty at the beginning of this turn. Reuse objects across cells. \
+             Work from this chat's saved files if needed."
         };
         format!("{PROMPT}\n{state} Attached copies in order: {names:?}.")
     }
@@ -104,9 +104,9 @@ pub(super) fn tool(
     scope: Arc<Scope>,
     model: Model,
 ) -> (String, RegisteredTool) {
-    let prompt = workspace
-        .desk
-        .prompt(workspace.scratchpads.has(&workspace.instance));
+    let continuing = workspace.scratchpads.has(&workspace.instance)
+        || workspace.chats.has_python(&workspace.instance);
+    let prompt = workspace.desk.prompt(continuing);
     let tools = web::web_tools_v2(scope.clone())
         .into_iter()
         .filter(|entry| WEB.contains(&entry.tool.name()))
@@ -189,40 +189,30 @@ impl Gate {
         let mut drafts = Vec::new();
         let mut calls = vec![];
         let mut part = Input::Code(source);
-        let (text, error, data) = loop {
+        let (text, error) = loop {
             if !self.scope.running(stop) {
                 return Err(Failure::Cancelled);
             }
             let scope = self.scope.clone();
             let cancel = stop.clone();
             let workspace = self.workspace.clone();
-            let (next, step, data) = tokio::task::spawn_blocking(move || {
+            let (next, step) = tokio::task::spawn_blocking(move || {
                 // The frequent fuel checks only observe atomics. Recheck
                 // credentials on both sides of each boundary, outside Wasm.
                 let run = || !cancel.is_cancelled() && !scope.lifetime.is_cancelled();
-                let pad = match vm.as_mut() {
-                    Some(pad) => pad,
-                    None => vm.insert(Scratchpad::open(
+                let session = match vm.as_mut() {
+                    Some(session) => session,
+                    None => vm.insert(Scratchpads::open(
                         &workspace.chats,
                         &workspace.instance,
                         run,
                     )?),
                 };
-                let session = &mut pad.session;
                 let step = match part {
                     Input::Code(code) => session.run(&code, run)?,
                     Input::Reply(bytes) => session.reply(&bytes, run)?,
                 };
-                // Checkpoint only at a cell boundary, inside the metered
-                // sandbox. A cache failure cannot undo a successful cell.
-                let mut data = Zeroizing::new(Vec::new());
-                if matches!(step, Step::Done { .. }) {
-                    match session.checkpoint(run) {
-                        Ok(bytes) => data = Zeroizing::new(bytes),
-                        Err(_) => vm = None,
-                    }
-                }
-                Ok::<_, Failure>((vm, step, data))
+                Ok::<_, Failure>((vm, step))
             })
             .await
             .map_err(|_| Failure::Interrupted)??;
@@ -231,7 +221,7 @@ impl Gate {
                 return Err(Failure::Cancelled);
             }
             let frame = match step {
-                Step::Done { text, error } => break (text, error, data),
+                Step::Done { text, error } => break (text, error),
                 Step::Request(data) => data,
             };
             let mut fields = frame.splitn(3, |b| *b == 0);
@@ -319,19 +309,16 @@ impl Gate {
                 .map_err(|_| Failure::Interrupted)?;
             *desk.docs.lock().map_err(|_| Failure::Interrupted)? = docs;
         }
-        if self.scope.running(stop) {
-            let workspace = &self.workspace;
-            if let Some(mut pad) = vm {
-                pad.save(&workspace.chats, &workspace.instance, &data);
-                if self.scope.running(stop) {
-                    workspace.scratchpads.park(&workspace.instance, pad);
-                }
-            } else {
-                let _ = workspace.chats.save_python(&workspace.instance, &[]);
-            }
+        if !error
+            && let Some(session) = vm
+            && self.scope.running(stop)
+        {
+            self.keep(session, stop).await;
         }
         let mut result = if error {
-            AgentToolResult::error(format!("{text}\nNo new files saved."))
+            AgentToolResult::error(format!(
+                "{text}\nNo new files saved. Changes to Python in this cell were discarded. Check globals() before retrying."
+            ))
         } else if !drafts.is_empty() {
             AgentToolResult::text(format!(
                 "{text}\nCreated {} file(s) in this chat. Use these exact Markdown targets in save order. Replace the labels with descriptive names.\n{}",
@@ -345,6 +332,36 @@ impl Gate {
         };
         result.details = Some(json!({"phoneCalls":calls}));
         Ok(result)
+    }
+
+    // Never block the presentation loop on compression, encryption or disk
+    // sync. A dropped tool future cancels even a queued blocking task.
+    async fn keep(&self, session: Session, stop: &CancellationToken) {
+        let cancel = stop.child_token();
+        let _guard = cancel.clone().drop_guard();
+        let lifetime = self.scope.lifetime.clone();
+        let chats = self.workspace.chats.clone();
+        let chat = self.workspace.instance.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            let running = || !cancel.is_cancelled() && !lifetime.is_cancelled();
+            let data = session.checkpoint(running);
+            if running()
+                && !data.is_ok_and(|data| chats.save_python_if(&chat, data, running).is_ok())
+            {
+                // A later restart must never silently roll back a successful
+                // cell to an older image if its replacement failed to save.
+                let _ = chats.discard_python_if(&chat, running);
+            }
+            session
+        })
+        .await;
+        if let Ok(session) = saved
+            && self.scope.running(stop)
+        {
+            self.workspace
+                .scratchpads
+                .park(&self.workspace.instance, session);
+        }
     }
 }
 

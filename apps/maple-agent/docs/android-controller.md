@@ -104,9 +104,10 @@ and web tools use the signed-in Maple account and need a network connection.
   interrupt a reply. Work saves completed steps. **Continue** makes a
   new request from the saved context and can repeat an unfinished step.
   Reopening the app alone never restarts inference.
-- Return to a recent chat to reuse its Python variables. After a restart,
-  [local recovery](phone-code-mode.md#pick-up-where-you-left-off) can restore
-  small values and file buffers. Save important results to **Files**.
+- A recent chat can resume its Python session, including an open workbook,
+  after the app restarts. [Local recovery](phone-code-mode.md#pick-up-where-you-left-off)
+  lasts up to three days after the last successful cell. Save important
+  results to **Files**.
 - Tap **+** in the composer to [work with documents](phone-code-mode.md).
   Select copies and ask for an analysis. Tool results go to the model
   automatically and can include file contents. Tap a draft, then

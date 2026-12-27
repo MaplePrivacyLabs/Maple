@@ -23,6 +23,10 @@ use std::{
 use uuid::Uuid;
 
 mod files;
+mod python;
+pub(crate) use python::PYTHON_TTL;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(super) use python::prune_python;
 #[cfg(test)]
 mod tests;
 
@@ -160,6 +164,7 @@ impl Chats {
             }
         };
         let cipher = XChaCha20Poly1305::new_from_slice(&key).map_err(|_| Issue::Storage)?;
+        python::prune(&root, python::BUDGET);
         Ok(Self(Arc::new(Files {
             root,
             scope,

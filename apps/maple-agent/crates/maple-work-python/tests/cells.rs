@@ -208,105 +208,144 @@ fn host_budget_and_private_stdio_are_bound_to_each_cell() {
 }
 
 #[test]
-fn a_fresh_interpreter_recovers_only_bounded_data_by_value() {
+fn cold_recovery_preserves_python_identity_and_open_workbooks_without_replay() {
     let mut vm = start();
     eval(
         &mut vm,
-        r#"import io
-rows = [{"name": "tête", "value": (-4.25, True, None)}]
-empty = []
-buf = io.BytesIO(b"saved")
-buf.seek(2)
-raw = b"\x00\xff"
-data = bytearray(b"b")
-class Custom(list):
-    def __reduce__(self):
-        maple.save("never.txt", "never")
-discard = [Custom()]
+        r#"import io, openpyxl, time
+book = openpyxl.Workbook()
+sheet = book.active
+sheet.append(["amount", 10])
+rows = [[10], [20]]
+selection = rows[0]
+def total():
+    return sum(row[0] for row in rows)
+def invoices():
+    yield "a"
+    yield "b"
+remaining = invoices()
 cyclic = {}
 cyclic["me"] = cyclic
-bad = float("nan")
-f = lambda: None
-big = b"x" * 2200000
-overflow = 1 << 1024
-print("ok")"#,
-        "ok",
+class Custom:
+    def __reduce__(self):
+        maple.save("never.txt", "never")
+item = Custom()
+buf = io.BytesIO(b"saved")
+buf.seek(2)
+when = time.monotonic()
+f = open("/lib/python314.zip", "rb", buffering=0)
+assert f.read(1) == b"P"
+print(next(remaining))"#,
+        "a",
     );
-    let checkpoint = vm.checkpoint(|| true).unwrap();
-    assert!(!checkpoint.is_empty());
-    eval(&mut vm, "print(f(), buf.tell())", "None 2");
+    let Step::Request(q) = vm.run("maple.save('once.txt', 'once')", || true).unwrap() else {
+        panic!("missing host call")
+    };
+    assert!(q.starts_with(b"save\0once.txt\0"));
+    assert!(matches!(
+        vm.reply(b"+ok", || true),
+        Ok(Step::Done { error: false, .. })
+    ));
+    let image = vm.checkpoint(|| true).unwrap();
     drop(vm);
-    let mut new = start();
-    new.restore(&checkpoint, || true).unwrap();
+    let mut new = Runtime::bundled()
+        .unwrap()
+        .restore(&image, || true)
+        .unwrap();
     eval(
         &mut new,
-        r#"assert not {"io", "Custom", "discard", "cyclic", "bad", "f", "big", "overflow"}.intersection(globals())
-assert rows == [{"name": "tête", "value": (-4.25, True, None)}]
-assert empty == [] and raw == b"\x00\xff" and type(data) is bytearray
-print(buf.read(), data.decode())"#,
-        "b'ved' b",
+        r#"assert sheet is book.active
+assert isinstance(item, Custom) and cyclic["me"] is cyclic
+assert time.monotonic() >= when and f.read(1) == b"K"
+selection[0] += 5
+sheet["B1"] = total()
+final = io.BytesIO()
+book.save(final)
+assert openpyxl.load_workbook(final).active["B1"].value == 35
+print(next(remaining), buf.read(), selection is rows[0], total())"#,
+        "b b'ved' True 35",
+    );
+    assert_eq!(
+        new.run("print(maple.read('current.txt').decode())", || true),
+        Ok(Step::Request(b"read\0current.txt\0".to_vec()))
+    );
+    assert_eq!(
+        new.reply(b"+fresh", || true),
+        Ok(Step::Done {
+            text: "fresh\n".into(),
+            error: false
+        })
     );
 }
 
 #[test]
-fn recovery_cannot_dispatch_tools_or_load_source() {
+fn only_complete_cells_can_be_cached_and_incompatible_images_are_rejected() {
     let mut vm = start();
-    assert!(vm.checkpoint(|| true).unwrap().is_empty());
+    eval(&mut vm, "x=42\nx", "42");
+    let runtime = Runtime::bundled().unwrap();
+    let mut bytes = vm.checkpoint(|| true).unwrap();
     for bad in [
-        "maple.save('never.txt', 'oops')",
-        r#"[["ok",1],["__builtins__",false]]"#,
-        r#"[["maple", "no"]]"#,
-        r#"[["bad",["exec","print(1)"]]]"#,
-        r#"[["bad",["buffer",[-2,0]]]]"#,
-        r#"[["bad",["bytes",1]]]"#,
-        r#"[["bad",["tuple",[["bytearray",-1]]]]]"#,
-        r#"[["a",42],["a",43]]"#,
+        b"maple.save('never.txt', 'oops')".as_slice(),
+        b"[]",
+        &bytes[..bytes.len() - 1],
+        &bytes[..32],
     ] {
-        let mut fresh = start();
-        assert_eq!(
-            fresh.restore(format!("{bad}\n").as_bytes(), || true),
+        assert!(matches!(
+            runtime.restore(bad, || true),
             Err(Failure::Interrupted)
-        );
+        ));
     }
-    assert_eq!(
-        vm.restore(&vec![0; maple_work_python::CHECKPOINT_LIMIT + 1], || true),
+    assert!(matches!(
+        runtime.restore(&bytes, || false),
+        Err(Failure::Cancelled)
+    ));
+    bytes[0] ^= 1;
+    assert!(matches!(
+        runtime.restore(&bytes, || true),
+        Err(Failure::Interrupted)
+    ));
+    bytes[0] ^= 1;
+    let size = maple_work_python::IMAGE_ID.len();
+    bytes[size..size + 8].fill(0xff);
+    assert!(matches!(
+        runtime.restore(&bytes, || true),
         Err(Failure::Limit)
-    );
-    let mut vm = start();
+    ));
+    assert_eq!(vm.checkpoint(|| false), Err(Failure::Cancelled));
     assert!(matches!(
         vm.run("maple.files()", || true),
         Ok(Step::Request(_))
     ));
     assert_eq!(vm.checkpoint(|| true), Err(Failure::Interrupted));
+    assert_eq!(vm.reply(b"+[]", || false), Err(Failure::Cancelled));
+    assert_eq!(vm.checkpoint(|| true), Err(Failure::Interrupted));
 }
 
 #[test]
-fn snapshots_prefer_finished_buffers_and_skip_whole_oversized_bindings() {
+fn grown_memory_restores_exactly_and_capture_is_cancellable() {
     let mut vm = start();
+    let initial = vm.linear_bytes();
     eval(
         &mut vm,
-        r#"import io
-report = io.BytesIO(b"PK" + b"\x00\n" * 750000)
-nested = (bytearray(b"x\n"), {"value": b"\n\xff", "empty": io.BytesIO()})
-partial = [b"not kept", object()]
-too_many = list(range(30000))
-too_large = b"x" * 1500000
-lookup = iter([11, 42])
-print(next(lookup))"#,
-        "11",
+        "big=bytearray(28*1024**2)\nbig[-1]=42\nbig[0]",
+        "0",
     );
-    let data = vm.checkpoint(|| true).unwrap();
-    assert!((1_500_000..1_501_000).contains(&data.len()));
-    eval(&mut vm, "print(next(lookup), len(too_many))", "42 30000");
-    let mut restored = start();
-    restored.restore(&data, || true).unwrap();
-    eval(
-        &mut restored,
-        r#"assert not {"lookup", "partial", "too_many", "too_large"} & globals().keys()
-assert nested[0] == b"x\n" and nested[1]["empty"].getvalue() == b""
-assert nested[1]["value"] == b"\n\xff"
-print(report.read(4), len(report.getvalue()))"#,
-        r"b'PK\x00\n' 1500002",
+    let size = vm.linear_bytes();
+    assert!(size > initial);
+    let count = std::cell::Cell::new(0);
+    assert_eq!(
+        vm.checkpoint(|| {
+            count.set(count.get() + 1);
+            count.get() < 4
+        }),
+        Err(Failure::Cancelled)
     );
-    assert_eq!(restored.checkpoint(|| false), Err(Failure::Cancelled));
+    let bytes = vm.checkpoint(|| true).unwrap();
+    drop(vm);
+    let mut new = Runtime::bundled()
+        .unwrap()
+        .restore(&bytes, || true)
+        .unwrap();
+    assert_eq!(new.linear_bytes(), size);
+    eval(&mut new, "print(len(big), big[-1])", "29360128 42");
 }

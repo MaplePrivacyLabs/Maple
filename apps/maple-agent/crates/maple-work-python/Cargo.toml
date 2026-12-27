@@ -12,3 +12,9 @@ workspace = true
 [dependencies]
 rand = "0.8.6"
 wasmi = { version = "=2.0.6", default-features = false, features = ["stable", "std", "validate", "portable-dispatch", "simd"] }
+zstd = { version = "0.13", default-features = false }
+zeroize.workspace = true
+
+[build-dependencies]
+sha2 = "0.10"
+wasmparser = { version = "0.228", default-features = false, features = ["std", "simd"] }

@@ -1,4 +1,4 @@
-"""Build a WASI command and a read-only library for Work's mobile Python tool.
+"""Build a WASI reactor and a read-only library for Work's mobile Python tool.
 
 Run in the pinned Work shell. No package install or guest execution. Only the
 build machine needs a compiler. The phone embeds the two outputs at link time.
@@ -19,6 +19,7 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 MANIFEST = HERE / "phone-python.json"
+REACTOR = HERE.parent / "crates/maple-work-python/python/reactor.c"
 PINS = json.loads(MANIFEST.read_bytes())
 ROOT = HERE.parent / "target" / "phone-python"
 
@@ -85,7 +86,11 @@ def interpreter(root, python, zlib):
     for module in ("ZLIB", "PYEXPAT", "_DECIMAL"):
         if f"MODULE_{module}_STATE=yes" not in makefile:
             raise SystemExit("Missing Python module " + module)
-    run(["make", "-j", str(min(14, os.cpu_count() or 1)), "python.wasm"], build, env)
+    # Use the normal CPython target, replacing only its CLI entry point
+    # in the temporary source tree. No native Python code ships on the host.
+    shutil.copyfile(REACTOR, python / "Programs/python.c")
+    run(["make", "-j", str(min(14, os.cpu_count() or 1)),
+         "LINKCC=$(CC) -mexec-model=reactor -Wl,--export=__stack_pointer", "python.wasm"], build, env)
     run([tools / "llvm-strip", "python.wasm"], build, env)
     return build / "python.wasm"
 
@@ -152,6 +157,7 @@ def prepare():
     identity = {
         "sources": digest(MANIFEST),
         "builder": digest(Path(__file__)),
+        "reactor": digest(REACTOR),
         "common": digest(PREPARE),
         "bytecode": sys.implementation.cache_tag,
         "host": [sys.platform, platform.machine(), list(sys.version_info[:3])],

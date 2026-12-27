@@ -75,18 +75,22 @@ remove unneeded copies or start another chat with smaller files.
 
 ## Pick up where you left off
 
-After a step finishes, you can switch chats, add another file or lock the
-phone. When you come back, ask Maple to keep working in the same chat.
-For example, if a workbook was ready in memory, ask “Save that workbook
-now.” Work keeps recent idle interpreters in memory. An active step can
-still be interrupted. Reopening the app never reruns code or sends a
-message. Use **Continue** for an interrupted reply.
+When Maple finishes a Python step, you can lock the phone, switch chats
+or close the app. Return to the same chat and ask Maple to keep working.
+For example, ask it to change a value in an open workbook and save it.
+The next Python call can pick up the workbook, its sheets, any functions,
+and even a partly consumed iterator.
 
-Work also saves a small, encrypted recovery record on this device. If the
-app restarts or needs memory, the next Python cell in that chat can recover
-simple values, rows and finished file buffers. Imports, functions, iterators
-and live workbook objects need to be recreated. Large values may be omitted.
-Ask Maple to save important results to **Files** as soon as they're ready.
+Work keeps recent sessions in memory and saves an encrypted copy on this
+phone after each successful cell. A failed or interrupted cell doesn't
+replace that copy. Reopening the app never reruns code or sends a message.
+Use **Continue** for an interrupted reply. If a cell had already contacted
+a web service, stopping it can't undo that request.
+
+Recovery is temporary. After three days without a successful cell, Work
+starts Python fresh. It can also start fresh sooner if the runtime changes,
+a cache write fails or the phone reaches the cache limit. Save important
+results to **Files**. Chat history and saved files survive cache eviction.
 
 Removing a file clears the live interpreter and the recovery record for
 that chat. Deleting the chat deletes both along with the chat's files.
@@ -146,21 +150,36 @@ memory. The app evicts the least recently used interpreter first and drops
 idle interpreters on memory pressure. The cache holds no host tools or account
 sessions. Every cell still needs a live, authorized turn.
 
-At cell boundaries the [guest codec](../crates/maple-work-python/python/variables.py)
-copies eligible globals by value. It prioritizes buffers, then recent names.
-It can store finite numbers, strings, booleans, None, lists, tuples, string-keyed
-dictionaries, bytes, bytearrays and BytesIO buffers with their cursor positions.
-A binding that exceeds a limit or contains an unsupported value is omitted as
-a whole. Shared object identity is lost on recovery. The record is bounded
-to 2 MiB. Capture and restore are metered, accept no host tool calls and
-never replay source or deserialize executable objects.
+The [WASI reactor](../crates/maple-work-python/python/reactor.c) returns to
+Rust after each cell. The host can pause an active cell for a tool reply
+but never snapshots a suspended call. The build checks that the C stack
+pointer is the only mutable global and that the function table is fixed.
+The host verifies that the stack has unwound and the request channel is
+empty before accepting a result.
 
-The chat store seals the record separately using the account's existing chat
-key. The encrypted manifest selects the current version for this installation,
-account and chat generation. The store invalidates earlier writers on file
-removal. A missing or unreadable record leaves the transcript and saved files
-available. The host restores values only when Python next runs. It never
-includes the recovery record in the model request.
+The [snapshot](../crates/maple-work-python/src/snapshot.rs) contains the
+guest's full linear memory, read positions in the bundled library and the
+guest's elapsed monotonic time. This preserves shared references and Python
+objects without calling object serialization hooks. Memory can include
+earlier file contents and discarded Python data. Treat it as private,
+executable state. The host compresses it with Zstandard and
+[seals it](../crates/maple-work-mobile/src/storage/chats/python.rs) with
+the existing per-account chat key. The public header contains the runtime
+fingerprint and save time. Authentication binds both to the installation,
+account, chat generation and record ID in the encrypted manifest.
+
+Only a new call to Python can restore an image. The host checks the
+fingerprint, age, authenticated record and size limits, then decompresses
+directly into a fresh Wasm instance. Restoration runs no guest code.
+The next cell uses current host permissions, tools and fresh execution
+limits. No credentials, network clients, host file descriptors or active
+requests are part of the snapshot. The model never receives the snapshot.
+
+Work removes expired, incompatible and orphaned records at startup, when
+opening the phone library and after writes. The newest records across
+accounts share a 256 MiB budget. The age check also runs on access. File
+removal invalidates older writers. Older variable-only records are
+discarded on upgrade. Work never reads a snapshot from a user document.
 
 ## Verify a build
 
@@ -170,7 +189,7 @@ and application tests. Ordinary host tests can run without a WASI build.
 A mobile target fails to build without the bundle.
 
 [The builder](../scripts/prepare-phone-python.py) checks each source
-against [the manifest](../scripts/phone-python.json), builds the command
+against [the manifest](../scripts/phone-python.json), builds the reactor
 and packages the library and notices. A checked adaptation of the pinned
 openpyxl writer uses its in-memory worksheet stream in place of a temporary
 file. Use `BytesIO` for the workbook and `in_memory=True` with XlsxWriter.
@@ -186,3 +205,10 @@ that it waits for an explicit **Continue**. Export a draft, compare it
 with the expected data and verify the original files are unchanged.
 Repeat on another account to check that the chat is absent. Verify that
 a remote task still honors its computer’s permission mode.
+
+To check recovery, make a workbook and keep a Python reference to one
+of its cells. Leave it unsaved. Lock and unlock the phone, then ask Maple
+to modify that cell through the reference. After the reply, terminate
+the app. Reopen the same chat and ask Maple to save the existing workbook.
+Check the exported values independently. Remove the file and confirm that
+the next cell starts fresh and another chat remains unaffected.

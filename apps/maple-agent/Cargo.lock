@@ -6061,7 +6061,11 @@ name = "maple-work-python"
 version = "0.0.35"
 dependencies = [
  "rand 0.8.7",
+ "sha2 0.10.9",
  "wasmi",
+ "wasmparser",
+ "zeroize",
+ "zstd",
 ]
 
 [[package]]

@@ -515,7 +515,7 @@ marker = "private" + str(123456 * 7)
 print("ready")"#),
         Response::Answer,
         run(
-            r#"assert 'book' not in globals() and 'xlsxwriter' not in globals()
+            r#"assert isinstance(book, xlsxwriter.Workbook) and book.fileclosed
 assert marker == 'private' + str(123456 * 7)
 assert sum(r[1] for r in rows[1:]) == 2550
 maple.save('v2.xlsx', pending)
@@ -577,7 +577,11 @@ async fn an_unreadable_checkpoint_does_not_block_a_chat_or_replay_its_cells() {
     let script = Script::new(vec![
         run("x = 3; maple.save('old.txt', b'ok')"),
         Response::Answer,
-        run("assert 'x' not in globals(); maple.save('new.txt', maple.read('old.txt'))"),
+        run(
+            "assert 'x' not in globals(); marker = 42; maple.save('new.txt', maple.read('old.txt'))",
+        ),
+        Response::Answer,
+        run("assert 'x' not in globals(); maple.save('recovered.txt', str(marker))"),
         Response::Answer,
     ]);
     let mut m = Model::new(false);
@@ -589,7 +593,10 @@ async fn an_unreadable_checkpoint_does_not_block_a_chat_or_replay_its_cells() {
     let chats = Chats::temporary(&dir.0);
     let key = chats.instance(&id).unwrap();
     chats
-        .save_python(&key, b"maple.save('never.txt', 'unexpected')")
+        .save_python(
+            &key,
+            zeroize::Zeroizing::new(b"maple.save('never.txt', 'unexpected')".to_vec()),
+        )
         .unwrap();
     submit(&mut m, "next");
     settle(&mut m).await;
@@ -597,7 +604,48 @@ async fn an_unreadable_checkpoint_does_not_block_a_chat_or_replay_its_cells() {
     let docs = chats.documents(&id).unwrap();
     assert_eq!(docs.list().len(), 2);
     assert_eq!(&docs.by_handle("new.txt").unwrap().data[..], b"ok");
-    assert!(chats.python_data(&key).unwrap().is_none());
+    assert!(chats.has_python(&key));
+    m.phone.trim_idle();
+    submit(&mut m, "check the replacement");
+    settle(&mut m).await;
+    let docs = chats.documents(&id).unwrap();
+    assert_eq!(&docs.by_handle("recovered.txt").unwrap().data[..], b"42");
+}
+
+#[tokio::test]
+async fn a_failed_cell_does_not_replace_the_last_good_object_graph() {
+    if !maple_work_python::Runtime::BUNDLED {
+        return;
+    }
+    let dir = Sandbox::new();
+    let script = Script::new(vec![
+        run("items = [[42]]; chosen = items[0]; pending = iter([7, 9])"),
+        run("chosen.append(next(pending)); maple.save('partial.txt', 'wrong'); raise ValueError()"),
+        Response::Answer,
+        run(
+            "assert chosen is items[0]; chosen.append(next(pending)); maple.save('result.txt', str(items))",
+        ),
+        Response::Answer,
+    ]);
+    let mut m = Model::new(false);
+    dir.open(&mut m, script.clone());
+    let id = chat(&m).id;
+    submit(&mut m, "work");
+    settle(&mut m).await;
+    m.phone.trim_idle();
+    m.suspend();
+    dir.open(&mut m, script.clone());
+    submit(&mut m, "finish");
+    settle(&mut m).await;
+    let docs = Chats::temporary(&dir.0).documents(&id).unwrap();
+    assert_eq!(docs.list().len(), 1);
+    assert_eq!(
+        &docs.by_handle("result.txt").unwrap().data[..],
+        b"[[42, 7]]"
+    );
+    let ledger = script.ledger.lock().unwrap();
+    assert_eq!(ledger.posts.len(), 5);
+    assert!(ledger.posts[2].to_string().contains("ValueError"));
 }
 
 #[tokio::test]

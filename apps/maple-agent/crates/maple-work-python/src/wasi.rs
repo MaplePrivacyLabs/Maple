@@ -1,4 +1,4 @@
-//! A WASI Preview 1 adapter for our single build-time CPython command.
+//! A WASI Preview 1 adapter for our single build-time CPython reactor.
 //! Only /lib/python314.zip exists. Guest stdio is a bounded request channel,
 //! never process stdio. Unknown operations have no authority.
 use std::{collections::VecDeque, time::Instant};
@@ -15,7 +15,6 @@ const ARGS: &[&str] = &[
     "-c",
     PROGRAM,
     include_str!("../python/maple.py"),
-    include_str!("../python/variables.py"),
 ];
 const ENV: &[&str] = &[
     "PWD=/",
@@ -24,7 +23,7 @@ const ENV: &[&str] = &[
     "PYTHONDONTWRITEBYTECODE=1",
     "PYTHONUTF8=1",
 ];
-const CAP: usize = 80 * 1024 * 1024;
+pub const CAP: usize = 80 * 1024 * 1024;
 pub const FRAME: usize = 6 * 1024 * 1024 + 1024;
 const MAX_IO: usize = FRAME + 4;
 const BADF: i32 = 8;
@@ -35,11 +34,12 @@ const NO: i32 = 76;
 pub struct State {
     pub limits: StoreLimits,
     epoch: Instant,
+    pub elapsed: u64,
     library: &'static [u8],
-    cursors: [Option<u64>; 32],
+    pub cursors: [Option<u64>; 32],
     pending: Option<(usize, usize, usize)>,
     input: VecDeque<u8>,
-    pub out: Vec<u8>,
+    out: Vec<u8>,
 }
 impl State {
     pub fn new(library: &'static [u8]) -> Self {
@@ -52,12 +52,36 @@ impl State {
                 .table_elements(8192)
                 .build(),
             epoch: Instant::now(),
+            elapsed: 0,
             library,
             cursors: [None; 32],
             input: VecDeque::new(),
             pending: None,
             out: vec![],
         }
+    }
+    pub fn queue(&mut self, msg: &[u8]) -> Result<(), Error> {
+        if msg.is_empty() || msg.len() > FRAME || !self.input.is_empty() {
+            return Err(err());
+        }
+        self.input.extend((msg.len() as u32).to_le_bytes());
+        self.input.extend(msg);
+        Ok(())
+    }
+    pub fn nanos(&self) -> u64 {
+        self.elapsed
+            .saturating_add(self.epoch.elapsed().as_nanos() as u64)
+    }
+    pub fn frame(&mut self) -> super::Result<Vec<u8>> {
+        let mut frame = std::mem::take(&mut self.out);
+        if !self.input.is_empty()
+            || !(5..=MAX_IO).contains(&frame.len())
+            || u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize != frame.len() - 4
+        {
+            return Err(super::Interrupted);
+        }
+        frame.drain(..4);
+        Ok(frame)
     }
     pub fn paused(&self) -> bool {
         self.pending.is_some()
@@ -67,13 +91,9 @@ fn err() -> Error {
     Error::new("unsupported WASI operation or frame")
 }
 pub fn respond(store: &mut Store<State>, m: Memory, msg: &[u8]) -> Result<(), Error> {
-    if msg.is_empty() || msg.len() > FRAME || !store.data().input.is_empty() {
-        return Err(err());
-    }
+    store.data_mut().queue(msg)?;
     let (dst, len, rd) = store.data_mut().pending.take().ok_or_else(err)?;
     let input = &mut store.data_mut().input;
-    input.extend((msg.len() as u32).to_le_bytes());
-    input.extend(msg);
     let n = input.len().min(len);
     let data: Vec<u8> = input.drain(..n).collect();
     m.write(&mut *store, dst, &data)?;
@@ -180,10 +200,10 @@ fn call(c: &mut Caller<'_, State>, m: Memory, f: &str, a: [usize; 9]) -> Result<
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_err(|_| err())?
+                    .as_nanos() as u64
             } else {
-                c.data().epoch.elapsed()
-            }
-            .as_nanos() as u64;
+                c.data().nanos()
+            };
             put!(a[2], &t.to_le_bytes())
         }
         "clock_res_get" => put!(a[1], &1_000u64.to_le_bytes()),

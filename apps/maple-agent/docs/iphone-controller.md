@@ -49,9 +49,10 @@ Maple runs inference and handles web requests using your signed-in account.
   steps and offers **Continue** when it can resume. Returning to the app
   never starts a model request on its own. Continuing makes a new request
   from saved context. An unfinished step may run again.
-- Return to a recent chat to reuse its Python variables. After a restart,
-  [local recovery](phone-code-mode.md#pick-up-where-you-left-off) can restore
-  small values and file buffers. Save important results to **Files**.
+- A recent chat can resume its Python session, including an open workbook,
+  after the app restarts. [Local recovery](phone-code-mode.md#pick-up-where-you-left-off)
+  lasts up to three days after the last successful cell. Save important
+  results to **Files**.
 - Tap **+** in the composer to [work with documents](phone-code-mode.md).
   Select copies from Files and ask for an analysis. Tool results go to
   the model automatically and can include file contents. Open a draft
