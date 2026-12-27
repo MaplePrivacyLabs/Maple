@@ -16,29 +16,7 @@ impl Model {
         } else {
             page.and_then(|p| p.notice)
         };
-        let drafts = self.library.layout(HERE, LIBRARY);
-        list.rows = home
-            .history
-            .iter()
-            .map(|entry| {
-                let live = home.active.as_ref().filter(|t| t.page.id == entry.id);
-                let waiting = live.is_some_and(|t| t.turn.is_none());
-                TaskSummary {
-                    id: entry.id.clone(),
-                    title: entry.title.clone(),
-                    model: Some(entry.model.clone()),
-                    project: String::new(),
-                    updated_ms: entry.updated_ms,
-                    working: live.is_some() && !waiting,
-                    waiting,
-                    draft: drafts.is_some_and(|l| l.drafts.contains_key(&entry.id)),
-                    settled: false,
-                    archived: false,
-                    reopen: None,
-                    pinned: false,
-                }
-            })
-            .collect();
+        list.rows = home.summaries(&self.library, usize::MAX);
         let chat = page.map(|page| {
             let can_send = home.active.is_none() && home.models.contains(&page.model);
             Chat {
@@ -88,5 +66,33 @@ impl Model {
             chat,
             list,
         )
+    }
+}
+
+impl Home {
+    pub(super) fn summaries(&self, library: &Library, limit: usize) -> Vec<TaskSummary> {
+        let drafts = library.layout(HERE, LIBRARY);
+        self.history
+            .iter()
+            .take(limit)
+            .map(|entry| {
+                let live = self.active.as_ref().filter(|t| t.page.id == entry.id);
+                let waiting = live.is_some_and(|t| t.turn.is_none());
+                TaskSummary {
+                    id: entry.id.clone(),
+                    title: entry.title.clone(),
+                    model: Some(entry.model.clone()),
+                    project: String::new(),
+                    updated_ms: entry.updated_ms,
+                    working: live.is_some() && !waiting,
+                    waiting,
+                    draft: drafts.is_some_and(|l| l.drafts.contains_key(&entry.id)),
+                    settled: false,
+                    archived: false,
+                    reopen: None,
+                    pinned: false,
+                }
+            })
+            .collect()
     }
 }

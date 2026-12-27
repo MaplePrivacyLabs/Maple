@@ -45,7 +45,7 @@ android-relay abi="":
 ios-dev $udid:
     ./scripts/ios-simulator.sh "$udid" --dev
 
-# Prepare an unsigned iPhone archive from a clean commit in the ios shell.
+# Prepare an unsigned iPhone and iPad archive from a clean commit in the ios shell.
 ios-dev-archive $build:
     python3 scripts/ios_dev.py archive "$build"
 

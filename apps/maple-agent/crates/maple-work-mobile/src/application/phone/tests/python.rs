@@ -262,6 +262,34 @@ async fn failed_cells_publish_no_drafts_and_stale_pickers_are_rejected() {
     assert_eq!(m.state(false).phone.unwrap().documents.len(), 1);
 }
 
+#[tokio::test]
+async fn sidebar_keeps_unsent_files_with_the_composition_only() {
+    if !maple_work_python::Runtime::BUNDLED {
+        return;
+    }
+    let dir = Sandbox::new();
+    let mut m = Model::new(false);
+    dir.open(&mut m, Script::new(vec![Response::Answer]));
+    let saved = chat(&m).id;
+    submit(&mut m, "first");
+    settle(&mut m).await;
+    let draft = || Intent::OpenPhoneChat { id: None };
+    act(&mut m, draft());
+    attach(&mut m);
+    let prior = chat(&m);
+    act(&mut m, Intent::OpenPhoneChat { id: Some(saved) });
+    assert!(m.state(false).phone.unwrap().documents.is_empty());
+    assert!(m.state(false).workspace.compose_draft);
+    act(&mut m, Intent::AllPhoneChats);
+    act(&mut m, draft());
+    assert_eq!(chat(&m).id, prior.id);
+    assert_ne!(chat(&m).editor, prior.editor);
+    assert_eq!(m.state(false).phone.unwrap().documents.len(), 1);
+    act(&mut m, Intent::NewPhoneChat);
+    assert!(m.state(false).phone.unwrap().documents.is_empty());
+    assert!(!m.state(false).workspace.compose_draft);
+}
+
 #[test]
 fn picker_restores_only_the_same_draft_with_a_fresh_editor() {
     let dir = Sandbox::new();

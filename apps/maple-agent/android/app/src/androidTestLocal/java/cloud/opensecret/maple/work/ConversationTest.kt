@@ -24,7 +24,7 @@ internal fun conversation(): WorkState {
     )
     val peer = Peer("desktop", "Computer", "12345678", PairState.PAIRED, true)
     return WorkState(
-        workspace = WorkspaceState(emptyList(), false, false), phone = null,
+        workspace = WorkspaceState(emptyList(), false, false, emptyList()), phone = null,
         ticket = 1u, sessionScope = 3u, stage = Stage.CONVERSATION, devRelay = false, busy = false,
         resuming = false, account = null, computers = listOf(peer), connected = listOf(peer.endpoint),
         matches = null, activity = emptyList(), selected = peer, retrying = false, projects = emptyList(),

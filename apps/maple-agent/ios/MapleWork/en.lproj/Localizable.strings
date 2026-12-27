@@ -62,7 +62,8 @@
 "Change model" = "Change model";
 "Change password" = "Change password";
 "Changes apply to this task. Set up providers, sign-ins and computer permissions on the computer." = "Changes apply to this task. Set up providers, sign-ins and computer permissions on the computer.";
-"Changes to drafts and preferences couldn’t be saved on this iPhone." = "Changes to drafts and preferences couldn’t be saved on this iPhone.";
+"Changes to drafts and preferences couldn’t be saved on this device." = "Changes to drafts and preferences couldn’t be saved on this device.";
+"Chat history stays on this iPad." = "Chat history stays on this iPad.";
 "Chat history stays on this iPhone." = "Chat history stays on this iPhone.";
 "Chats remaining" = "Chats remaining";
 "Check again" = "Check again";
@@ -123,8 +124,8 @@
 "Copy code" = "Copy code";
 "Copy message" = "Copy message";
 "Copy reply" = "Copy reply";
-"Couldn’t access chat history on this iPhone." = "Couldn’t access chat history on this iPhone.";
-"Couldn’t access the Keychain on this iPhone." = "Couldn’t access the Keychain on this iPhone.";
+"Couldn’t access chat history on this device." = "Couldn’t access chat history on this device.";
+"Couldn’t access the Keychain on this device." = "Couldn’t access the Keychain on this device.";
 "Couldn’t add the selection" = "Couldn’t add the selection";
 "Couldn’t confirm compaction. The task may be too short or still working." = "Couldn’t confirm compaction. The task may be too short or still working.";
 "Couldn’t connect" = "Couldn’t connect";
@@ -142,7 +143,7 @@
 "Couldn’t reach Maple for voice. Try again." = "Couldn’t reach Maple for voice. Try again.";
 "Couldn’t reach Maple. Try again." = "Couldn’t reach Maple. Try again.";
 "Couldn’t read the response from this computer." = "Couldn’t read the response from this computer.";
-"Couldn’t remove your account. Unlock this iPhone and retry sign-out." = "Couldn’t remove your account. Unlock this iPhone and retry sign-out.";
+"Couldn’t remove your account. Unlock this device and retry sign-out." = "Couldn’t remove your account. Unlock this device and retry sign-out.";
 "Couldn’t resume playback." = "Couldn’t resume playback.";
 "Couldn’t save the session. Sign in again." = "Couldn’t save the session. Sign in again.";
 "Couldn’t start recording." = "Couldn’t start recording.";
@@ -273,7 +274,7 @@
 "Maple is working" = "Maple is working";
 "Maple is writing" = "Maple is writing";
 "Maple isn’t sure this is safe to run." = "Maple isn’t sure this is safe to run.";
-"Maple reads replies aloud using this voice and speed on your iPhone. Code blocks are skipped." = "Maple reads replies aloud using this voice and speed on your iPhone. Code blocks are skipped.";
+"Maple reads replies aloud using this voice and speed on your device. Code blocks are skipped." = "Maple reads replies aloud using this voice and speed on your device. Code blocks are skipped.";
 "Maple session" = "Maple session";
 "Maple subagents" = "Maple subagents";
 "Maple Work" = "Maple Work";
@@ -341,11 +342,11 @@
 "Older" = "Older";
 "On by default" = "On by default";
 "On this computer, open Remote computers and choose Show pairing code. Each code works once." = "On this computer, open Remote computers and choose Show pairing code. Each code works once.";
-"One chat can run at a time on this iPhone." = "One chat can run at a time on this iPhone.";
+"One chat can run at a time on this device." = "One chat can run at a time on this device.";
 "Online" = "Online";
 "Only clear this after verifying on the computer that installation has finished or never started. Clearing cannot stop an update." = "Only clear this after verifying on the computer that installation has finished or never started. Clearing cannot stop an update.";
-"Only this iPhone will stay signed in. Work on managed hosts may stop." = "Only this iPhone will stay signed in. Work on managed hosts may stop.";
-"Only this iPhone will use this nickname. Leave it blank to use the computer’s name." = "Only this iPhone will use this nickname. Leave it blank to use the computer’s name.";
+"Only this device will stay signed in. Work on managed hosts may stop." = "Only this device will stay signed in. Work on managed hosts may stop.";
+"Only this device will use this nickname. Leave it blank to use the computer’s name." = "Only this device will use this nickname. Leave it blank to use the computer’s name.";
 "Open" = "Open";
 "Open a project on this computer to get started." = "Open a project on this computer to get started.";
 "Open billing portal" = "Open billing portal";
@@ -360,6 +361,7 @@
 "Or continue with" = "Or continue with";
 "Output tokens" = "Output tokens";
 "Pair" = "Pair";
+"Pair this iPad" = "Pair this iPad";
 "Pair this iPhone" = "Pair this iPhone";
 "Pairing code" = "Pairing code";
 "Parent folder" = "Parent folder";
@@ -373,7 +375,7 @@
 "Pending" = "Pending";
 "Period" = "Period";
 "Period ends" = "Period ends";
-"Permanently delete “%@” from this iPhone?" = "Permanently delete “%@” from this iPhone?";
+"Permanently delete “%@” from this device?" = "Permanently delete “%@” from this device?";
 "Permanently delete “%@” on %@? This removes its conversation for every connected device." = "Permanently delete “%@” on %@? This removes its conversation for every connected device.";
 "Permission requested" = "Permission requested";
 "Photo Library" = "Photo Library";
@@ -427,7 +429,7 @@
 "Remove" = "Remove";
 "Remove %@" = "Remove %@";
 "Remove attachments before using a slash command." = "Remove attachments before using a slash command.";
-"Remove the pairing and unresolved receipt for %@ from this iPhone. Tasks keep running. Revoke this iPhone on the computer to remove its access." = "Remove the pairing and unresolved receipt for %@ from this iPhone. Tasks keep running. Revoke this iPhone on the computer to remove its access.";
+"Remove the pairing and unresolved receipt for %@ from this device. Tasks keep running. Revoke this device on the computer to remove its access." = "Remove the pairing and unresolved receipt for %@ from this device. Tasks keep running. Revoke this device on the computer to remove its access.";
 "Rename project" = "Rename project";
 "Rename task" = "Rename task";
 "Reopen" = "Reopen";
@@ -542,7 +544,7 @@
 "Task integrations" = "Task integrations";
 "Tasks" = "Tasks";
 "The computer accepted the request. Waiting for the result." = "The computer accepted the request. Waiting for the result.";
-"The computer and this iPhone run different versions of Maple Work." = "The computer and this iPhone run different versions of Maple Work.";
+"The computer and this device run different versions of Maple Work." = "The computer and this device run different versions of Maple Work.";
 "The computer confirmed this update succeeded." = "The computer confirmed this update succeeded.";
 "The computer declined the request. Check again before trying another update." = "The computer declined the request. Check again before trying another update.";
 "The computer declined this action." = "The computer declined this action.";
@@ -579,13 +581,14 @@
 "This could destroy data that can’t be recovered." = "This could destroy data that can’t be recovered.";
 "This could send secrets off this computer." = "This could send secrets off this computer.";
 "This installation doesn’t support remote updates." = "This installation doesn’t support remote updates.";
+"This iPad" = "This iPad";
 "This iPhone" = "This iPhone";
-"This iPhone and your managed hosts will stay signed in. All other devices will need to sign in again." = "This iPhone and your managed hosts will stay signed in. All other devices will need to sign in again.";
+"This device and your managed hosts will stay signed in. All other devices will need to sign in again." = "This device and your managed hosts will stay signed in. All other devices will need to sign in again.";
 "This is an earlier status. Check again before updating." = "This is an earlier status. Check again before updating.";
 "This is the action summary from the computer. A file path doesn’t show the contents being written." = "This is the action summary from the computer. A file path doesn’t show the contents being written.";
 "This message is too long. Shorten it and try again." = "This message is too long. Shorten it and try again.";
 "This month" = "This month";
-"This order applies only on this iPhone." = "This order applies only on this iPhone.";
+"This order applies only on this device." = "This order applies only on this device.";
 "This pairing is no longer valid. Forget the computer here and pair again." = "This pairing is no longer valid. Forget the computer here and pair again.";
 "This reads secrets or credentials." = "This reads secrets or credentials.";
 "This rewrites shared version-control history." = "This rewrites shared version-control history.";
@@ -615,8 +618,8 @@
 "Unavailable on this computer" = "Unavailable on this computer";
 "Uncached input tokens" = "Uncached input tokens";
 "Unknown model" = "Unknown model";
-"Unlock this iPhone and try again." = "Unlock this iPhone and try again.";
-"Unlock this iPhone to check for pending update requests." = "Unlock this iPhone to check for pending update requests.";
+"Unlock this device and try again." = "Unlock this device and try again.";
+"Unlock this device to check for pending update requests." = "Unlock this device to check for pending update requests.";
 "Unpaid" = "Unpaid";
 "Unpin" = "Unpin";
 "Unread" = "Unread";
@@ -635,7 +638,7 @@
 "Update to %@…" = "Update to %@…";
 "Updates are disabled on this computer." = "Updates are disabled on this computer.";
 "Updates disabled" = "Updates disabled";
-"Updating %@ to %@ (build %@) stops work and remote access. This iPhone will stay on %@. Different versions may affect compatibility with your computers. This feature is experimental. Continue only if you can reach the computer directly for repair." = "Updating %@ to %@ (build %@) stops work and remote access. This iPhone will stay on %@. Different versions may affect compatibility with your computers. This feature is experimental. Continue only if you can reach the computer directly for repair.";
+"Updating %@ to %@ (build %@) stops work and remote access. This device will stay on %@. Different versions may affect compatibility with your computers. This feature is experimental. Continue only if you can reach the computer directly for repair." = "Updating %@ to %@ (build %@) stops work and remote access. This device will stay on %@. Different versions may affect compatibility with your computers. This feature is experimental. Continue only if you can reach the computer directly for repair.";
 "Upload failed. Remove and retry." = "Upload failed. Remove and retry.";
 "Uploading…" = "Uploading…";
 "Usage and billing" = "Usage and billing";

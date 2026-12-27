@@ -20,12 +20,12 @@ struct ComputerUpdates: View {
         if let build = info.build { LabeledContent("Build", value: build) }
         LabeledContent("Platform", value: info.platform)
         LabeledContent("Source", value: String(info.source.prefix(12))).monospacedDigit()
-        LabeledContent("This iPhone", value: info.controller)
+        LabeledContent(LocalDevice.label, value: info.controller)
       } footer: {
         if info.version != "unknown" && info.version != info.controller
           && info.offered != info.controller
         {
-          Text("The computer and this iPhone run different versions of Maple Work.")
+          Text("The computer and this device run different versions of Maple Work.")
         }
       }
       Section {
@@ -98,7 +98,7 @@ struct ComputerUpdates: View {
       }
     } message: { _ in
       Text(
-        "Updating \(state.selected?.name ?? "") to \(info.offered ?? "") (build \(info.offeredBuild ?? "")) stops work and remote access. This iPhone will stay on \(info.controller). Different versions may affect compatibility with your computers. This feature is experimental. Continue only if you can reach the computer directly for repair."
+        "Updating \(state.selected?.name ?? "") to \(info.offered ?? "") (build \(info.offeredBuild ?? "")) stops work and remote access. This device will stay on \(info.controller). Different versions may affect compatibility with your computers. This feature is experimental. Continue only if you can reach the computer directly for repair."
       )
     }
     .alert(
@@ -178,7 +178,7 @@ extension InstallOutcome {
     case .refused: "The computer declined the request. Check again before trying another update."
     case .needsDownload: "Download this update on the computer first."
     case .offerChanged: "The update changed. Check again to review the current offer."
-    case .storageUnavailable: "Unlock this iPhone to check for pending update requests."
+    case .storageUnavailable: "Unlock this device to check for pending update requests."
     }
   }
 }

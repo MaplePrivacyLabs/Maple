@@ -27,13 +27,7 @@ impl Model {
             self.stage = Stage::Computers;
             return Ok(Some(Request::Discover));
         }
-        if matches!(
-            intent,
-            Intent::Connect { .. }
-                | Intent::OpenWorkspaceTask { .. }
-                | Intent::NewWorkspaceTask { .. }
-                | Intent::OpenActivity { .. }
-        ) {
+        if matches!(intent, Intent::OpenActivity { .. }) {
             return self.open_workspace(intent);
         }
         if matches!(intent, Intent::ToolDetail { .. }) {
@@ -43,37 +37,13 @@ impl Model {
             intent,
             Intent::Projects | Intent::OpenTask { .. } | Intent::NewPhoneChat
         ) {
-            self.persist_editor();
+            return self.show_phone(intent);
         }
         let home = self.phone.mounted.as_mut().ok_or(CHANGED)?;
         if !(home.authorized)() {
             return Ok(Some(Request::Restore));
         }
         match intent {
-            Intent::AllPhoneChats if matches!(home.selection, Selection::History) => {
-                self.phone.all_chats = true;
-            }
-            Intent::Projects | Intent::OpenTask { .. } | Intent::NewPhoneChat => {
-                home.selection = match intent {
-                    Intent::OpenTask { id } => home.read(&id)?,
-                    Intent::NewPhoneChat => Selection::Chat(Page::fresh(SessionManager::new_id())),
-                    _ => Selection::History,
-                };
-                home.select_default();
-                self.move_editor();
-            }
-            Intent::DeletePhoneChat {
-                id,
-                confirmed: true,
-            } if matches!(home.selection, Selection::History)
-                && home.history.iter().any(|s| s.id == id)
-                && !home.active.as_ref().is_some_and(|a| a.page.id == id) =>
-            {
-                home.chats.delete(&id)?;
-                self.phone.scratchpads.forget(&id);
-                home.history.retain(|s| s.id != id);
-                self.library.draft(HERE, LIBRARY, &id, "");
-            }
             Intent::DismissPanel => self.panel = None,
             Intent::PhoneFiles { chat } if home.page().is_some_and(|page| page.id == chat) => {
                 self.panel = Some(PanelState::PhoneFiles);

@@ -11,6 +11,8 @@ final class PhoneChatTests: XCTestCase {
     let composer = app.descendants(matching: .any).matching(identifier: "composer").firstMatch
     let menu = app.buttons["phone-menu"]
     let copy = app.buttons["copy-reply"].firstMatch
+    let local = app.buttons["this-phone"].firstMatch
+    let saved = app.buttons["open-phone-chat"].firstMatch
     let draft = "Keep this follow-up"
 
     func ready(_ item: XCUIElement) {
@@ -24,7 +26,13 @@ final class PhoneChatTests: XCTestCase {
     ready(menu)
     ready(composer)
     // Never send to an existing conversation, a computer, or over a draft.
-    XCTAssertFalse(app.buttons["new-phone-chat"].exists)
+    let split = local.exists && local.isHittable
+    if split {
+      XCTAssertTrue(app.buttons["compose-phone"].firstMatch.isSelected)
+      XCTAssertFalse(saved.exists)
+    } else {
+      XCTAssertFalse(app.buttons["new-phone-chat"].exists)
+    }
     XCTAssertFalse(app.buttons["task-details"].exists)
     XCTAssertFalse(copy.exists)
     let addFile = app.buttons["phone-add-file"]
@@ -73,10 +81,24 @@ final class PhoneChatTests: XCTestCase {
 
     // The navigation root must always offer the phone first, even when a
     // discovery reply arrives between dismissal and the next tap.
-    app.navigationBars.buttons.firstMatch.tap()
-    ready(app.buttons["this-phone"])
+    if split {
+      // Hiding the sidebar must not navigate away or replace the editor.
+      ready(saved)
+      XCTAssertTrue(saved.isSelected)
+      app.buttons["Hide Sidebar"].firstMatch.tap()
+      ready(app.buttons["Show Sidebar"].firstMatch)
+      XCTAssertTrue(composer.value as? String == draft)
+      app.terminate()
+      app.launch()
+      ready(app.buttons["Show Sidebar"].firstMatch)
+      ready(composer)
+      XCTAssertTrue(composer.value as? String == draft)
+      app.buttons["Show Sidebar"].firstMatch.tap()
+    } else {
+      app.buttons["BackButton"].firstMatch.tap()
+    }
+    ready(local)
     ready(app.buttons["new-phone-chat"])
-    let saved = app.buttons["open-phone-chat"].firstMatch
     ready(saved)
 
     // A swipe only asks for confirmation. Cancelling must leave the row
@@ -95,7 +117,7 @@ final class PhoneChatTests: XCTestCase {
 
     // A plus tap on a folded phone section must never open the remote
     // picker or leave the chat list hidden on the way back.
-    app.buttons["this-phone"].tap()
+    local.tap()
     XCTAssertTrue(saved.waitForNonExistence(timeout: 5))
     app.buttons["new-phone-chat"].tap()
     ready(menu)
@@ -104,12 +126,22 @@ final class PhoneChatTests: XCTestCase {
     XCTAssertTrue(
       (composer.value as? String ?? "").isEmpty
         || composer.value as? String == composer.placeholderValue)
-    app.navigationBars.buttons.firstMatch.tap()
+    if !split { app.buttons["BackButton"].firstMatch.tap() }
     ready(saved)
     saved.tap()
     ready(menu)
     ready(composer)
     XCTAssertTrue(composer.value as? String == draft)
     XCTAssertTrue(copy.exists)
+    if split {
+      XCTAssertTrue(saved.isSelected)
+      app.buttons["remote-computers"].firstMatch.tap()
+      ready(app.buttons["discover"].firstMatch)
+      ready(saved)
+      saved.tap()
+      ready(composer)
+      XCTAssertTrue(composer.value as? String == draft)
+      XCTAssertTrue(copy.exists)
+    }
   }
 }

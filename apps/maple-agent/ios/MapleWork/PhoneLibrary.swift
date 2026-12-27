@@ -5,6 +5,7 @@ import SwiftUI
 struct PhoneLibrary: View {
   let state: WorkState
   @State private var query = ""
+  @Environment(\.workSidebarVisible) private var sidebar
 
   private var chats: [TaskSummary] {
     guard state.phone != nil else { return [] }
@@ -33,7 +34,9 @@ struct PhoneLibrary: View {
       if results.isEmpty && !query.isEmpty { ContentUnavailableView.search(text: query) }
     }
     .navigationTitle("All chats").navigationBarTitleDisplayMode(.inline)
-    .toolbar { ToolbarItem(placement: .topBarTrailing) { NewChatButton(state: state) } }
+    .toolbar {
+      if !sidebar { ToolbarItem(placement: .topBarTrailing) { NewChatButton(state: state) } }
+    }
     .allowsHitTesting(state.phone != nil && state.stage == .projects && !state.busy)
   }
 }
@@ -42,12 +45,13 @@ struct PhoneChatRow: View {
   let state: WorkState
   let item: TaskSummary
   let selected: Bool
+  var inLibrary = true
   @Environment(WorkStore.self) private var store
   @State private var removing = false
 
   var body: some View {
     Button {
-      store.send(.openTask(id: item.id), from: state)
+      store.send(inLibrary ? .openTask(id: item.id) : .openPhoneChat(id: item.id), from: state)
     } label: {
       WorkspaceRow(
         title: item.title.isEmpty ? Text("New chat") : Text(verbatim: item.title),
@@ -66,7 +70,7 @@ struct PhoneChatRow: View {
         store.send(.deletePhoneChat(id: item.id, confirmed: true), from: state)
       }.accessibilityIdentifier("confirm-delete-phone-chat")
     } message: {
-      Text("Permanently delete “\(item.title)” from this iPhone?")
+      Text("Permanently delete “\(item.title)” from this device?")
     }
   }
 

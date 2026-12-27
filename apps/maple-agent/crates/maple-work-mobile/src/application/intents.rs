@@ -27,8 +27,23 @@ impl Model {
     }
 
     pub(super) fn command(&mut self, intent: Intent) -> Result<Option<Request>, Issue> {
-        if matches!(intent, Intent::Workspaces) {
-            return self.show_workspaces();
+        // Sidebar actions are destination-specific. A local ID must never
+        // be interpreted by the remote browser (or the reverse).
+        match intent {
+            Intent::Workspaces | Intent::OpenPhoneChat { .. } | Intent::AllPhoneChats => {
+                return self.show_phone(intent);
+            }
+            Intent::DeletePhoneChat {
+                id,
+                confirmed: true,
+            } => return self.delete_phone_chat(id),
+            Intent::OpenWorkspaceTask { .. } | Intent::NewWorkspaceTask { .. } => {
+                return self.open_workspace(intent);
+            }
+            Intent::Connect { .. } if self.stage != Stage::Computers => {
+                return self.open_workspace(intent);
+            }
+            _ => {}
         }
         if !matches!(intent, Intent::SignOut)
             && (self.phone.visible() || matches!(intent, Intent::ThisPhone))

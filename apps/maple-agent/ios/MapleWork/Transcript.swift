@@ -114,6 +114,8 @@ struct Transcript: View {
           Color.clear.frame(height: 6).id(Anchor.end)
         }
         .padding(.horizontal, 18)
+        .frame(maxWidth: WorkLayout.conversationWidth)
+        .frame(maxWidth: .infinity)
         .foregroundStyle(Color.ink)
       }
       .scrollDismissesKeyboard(.interactively)

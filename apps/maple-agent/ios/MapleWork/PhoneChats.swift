@@ -5,7 +5,7 @@ struct PhonePrivacy: View {
     VStack(spacing: 4) {
       HStack(alignment: .firstTextBaseline, spacing: 5) {
         Image(systemName: "lock").accessibilityHidden(true)
-        Text("Chat history stays on this iPhone.")
+        Text(LocalDevice.privacy)
       }
       Text("Models run through Maple. Web lookups use Exa.")
     }

@@ -14,6 +14,9 @@ struct RemoteRoot: View {
 
   @State private var navigation = WorkNavigation()
   @State private var departure: Departure?
+  @Environment(\.horizontalSizeClass) private var width
+  @AppStorage("work.ui.sidebarHidden") private var savedSidebarHidden = false
+  @State private var pendingSidebarHidden: Bool?
   private typealias Page = WorkNavigation.Page
 
   private var hostPath: [Page] {
@@ -39,27 +42,101 @@ struct RemoteRoot: View {
     }
   }
 
+  private var path: [Page] { navigation.visible(hostPath) }
+
+  private func pop(to next: [Page]) {
+    // Reflect a native pop immediately, including when a ticket is in flight.
+    let current = path
+    navigation.pop(to: next, from: hostPath)
+    if let page = current.last, path != current {
+      departure = Departure(page: page, snapshot: store.transitionSnapshot())
+    }
+    reconcile()
+  }
+
+  // SwiftUI can write .detailOnly just before a fold or resize, while
+  // the size class is still regular. Show the change immediately, but
+  // only save a preference if the window stays at the same width.
+  private var sidebarHidden: Binding<Bool> {
+    Binding(
+      get: { pendingSidebarHidden ?? savedSidebarHidden },
+      set: { pendingSidebarHidden = $0 == savedSidebarHidden ? nil : $0 })
+  }
+
+  private var columns: Binding<NavigationSplitViewVisibility> {
+    Binding(
+      get: { sidebarHidden.wrappedValue ? .detailOnly : .all },
+      set: { value in
+        // Compact navigation and a regular-width sidebar are independent.
+        if width == .regular { sidebarHidden.wrappedValue = value == .detailOnly }
+      })
+  }
+
+  private var compactColumn: Binding<NavigationSplitViewColumn> {
+    Binding(
+      get: { path.isEmpty ? .sidebar : .detail },
+      set: { column in
+        if width == .compact && column == .sidebar { pop(to: []) }
+      })
+  }
+
+  private func destination(_ page: Page) -> some View {
+    Destination(
+      page: page, departure: $departure, forget: $forget, showResume: $showResume,
+      settings: $settings, pairing: $pairing, nickname: $nickname)
+  }
+
   var body: some View {
-    NavigationStack(
-      path: Binding(
-        get: { navigation.visible(hostPath) },
-        set: { next in
-          // NavigationStack must see the pop in this same transaction.
-          // Let the existing backdrop stay onscreen as its live list loads.
-          let current = navigation.visible(hostPath)
-          navigation.pop(to: next, from: hostPath)
-          if let page = current.last, navigation.visible(hostPath) != current {
-            departure = Departure(page: page, snapshot: store.transitionSnapshot())
-          }
-          reconcile()
-        })
-    ) {
+    NavigationSplitView(columnVisibility: columns, preferredCompactColumn: compactColumn) {
       Workspaces(state: state, settings: $settings)
-        .navigationDestination(for: Page.self) { page in
-          Destination(
-            page: page, departure: $departure, forget: $forget, showResume: $showResume,
-            settings: $settings, pairing: $pairing, nickname: $nickname)
+        .navigationSplitViewColumnWidth(min: 248, ideal: 300)
+    } detail: {
+      // The first page is the detail root. Opening a task via All tasks
+      // or All chats pushes one more page within that same column.
+      NavigationStack(
+        path: Binding(
+          get: { Array(path.dropFirst()) },
+          set: { next in pop(to: Array(path.prefix(1)) + next) })
+      ) {
+        Group {
+          if let page = path.first ?? departure?.page {
+            destination(page).id(page)
+          } else if state.busy {
+            ProgressView("Connecting…")
+              .frame(maxWidth: .infinity, maxHeight: .infinity)
+              .background(Color.paper.ignoresSafeArea())
+          } else {
+            // The window widened while Workspaces was on top. Let the
+            // user choose a destination without silently opening a chat.
+            VStack(spacing: 24) {
+              Text("Ask Maple anything…")
+                .font(.display(33)).foregroundStyle(Color.displayInk)
+                .multilineTextAlignment(.center).accessibilityAddTraits(.isHeader)
+              Button("New chat", systemImage: "square.and.pencil") {
+                store.send(.openPhoneChat(id: nil), from: state)
+              }
+              .buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.large)
+              .accessibilityIdentifier("start-chat")
+            }
+            .padding(18)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.paper.ignoresSafeArea())
+          }
         }
+        .navigationDestination(for: Page.self) { page in destination(page) }
+      }
+      .navigationSplitViewColumnWidth(min: 320, ideal: 640)
+    }
+    .navigationSplitViewStyle(.balanced)
+    .environment(\.workSidebarHidden, width == .regular ? sidebarHidden : nil)
+    .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { _, _ in pendingSidebarHidden = nil }
+    .onChange(of: width) { pendingSidebarHidden = nil }
+    .task(id: pendingSidebarHidden) {
+      guard let hidden = pendingSidebarHidden else { return }
+      do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+      guard width == .regular, pendingSidebarHidden == hidden else { return }
+      savedSidebarHidden = hidden
+      pendingSidebarHidden = nil
     }
     // A pop can complete during a send or an authority refresh, when
     // there isn't an available command ticket yet.
@@ -129,7 +206,7 @@ struct RemoteRoot: View {
       }.accessibilityIdentifier("confirm-forget")
     } message: { host in
       Text(
-        "Remove the pairing and unresolved receipt for \(host.suffix) from this iPhone. Tasks keep running. Revoke this iPhone on the computer to remove its access."
+        "Remove the pairing and unresolved receipt for \(host.suffix) from this device. Tasks keep running. Revoke this device on the computer to remove its access."
       )
     }
     .sheet(isPresented: $settings) {
@@ -168,7 +245,8 @@ struct RemoteRoot: View {
           PhoneLibrary(state: state)
         case .directory:
           ComputerDirectory(
-            state: state, settings: $settings, pairing: $pairing, forget: $forget, nickname: $nickname)
+            state: state, settings: $settings, pairing: $pairing, forget: $forget,
+            nickname: $nickname)
         case .computer(let endpoint):
           if let peer = state.selected, peer.endpoint == endpoint {
             ComputerView(state: state, peer: peer, forget: $forget)
@@ -189,6 +267,13 @@ struct RemoteRoot: View {
 
 }
 
+extension EnvironmentValues {
+  /// Only a regular window has a collapsible sidebar. Compact back
+  /// navigation never writes the user's wide-window preference.
+  @Entry var workSidebarHidden: Binding<Bool>?
+  var workSidebarVisible: Bool { workSidebarHidden?.wrappedValue == false }
+}
+
 private struct ComputerDirectory: View {
   let state: WorkState
   @Binding var settings: Bool
@@ -196,6 +281,8 @@ private struct ComputerDirectory: View {
   @Binding var forget: Peer?
   @Binding var nickname: NameChange?
   @Environment(WorkStore.self) private var store
+
+  @Environment(\.workSidebarVisible) private var sidebar
 
   var body: some View {
     let paired = state.computers.contains(where: { $0.pairing == .paired })
@@ -252,10 +339,15 @@ private struct ComputerDirectory: View {
     .navigationTitle("Computers")
     .navigationBarTitleDisplayMode(.inline)
     .toolbar {
-      ToolbarItem(placement: .principal) { Wordmark() }
-      ToolbarItem(placement: .topBarTrailing) {
-        if paired { ActivityButton(state: state) }
-        else { PhoneSettingsButton(state: state, settings: $settings) }
+      if !sidebar {
+        ToolbarItem(placement: .principal) { Wordmark() }
+        ToolbarItem(placement: .topBarTrailing) {
+          if paired {
+            ActivityButton(state: state)
+          } else {
+            PhoneSettingsButton(state: state, settings: $settings)
+          }
+        }
       }
     }
   }
@@ -379,7 +471,7 @@ private struct PairComputer: View {
         }.padding(22)
       }
       .background(Color.paper)
-      .navigationTitle("Pair this iPhone").navigationBarTitleDisplayMode(.inline)
+      .navigationTitle(LocalDevice.pair).navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
       }

@@ -16,9 +16,14 @@ class WorkDevTests(unittest.TestCase):
             CFBundleIdentifier="cloud.opensecret.maple.agent.dev",
             CFBundleDisplayName="Maple Work Dev", CFBundleExecutable="MapleWork",
             CFBundleShortVersionString=ios.VERSION, CFBundleVersion="1.1",
-            CFBundleSupportedPlatforms=["iPhoneOS"], UIDeviceFamily=[1],
+            CFBundleSupportedPlatforms=["iPhoneOS"], UIDeviceFamily=[1, 2],
             MapleWorkLane="dev", MapleWorkSource=SOURCE, TFInternalTestingOnly=True,
         )
+        self.info["UISupportedInterfaceOrientations~ipad"] = [
+            "UIInterfaceOrientationPortrait", "UIInterfaceOrientationPortraitUpsideDown",
+            "UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight",
+        ]
+        self.info["UIApplicationSceneManifest"] = {"UIApplicationSupportsMultipleScenes": False}
         self.rust = {k: DEV[k] for k in (
             "bundle_id", "api_url", "billing_api_url", "web_url", "client_id", "pcr_environment", "auth_origin",
         )}
@@ -52,6 +57,10 @@ class WorkDevTests(unittest.TestCase):
             ("CFBundleIdentifier", "cloud.opensecret.maple.dev"),
             ("CFBundleIdentifier", "cloud.opensecret.maple.agent"),
             ("CFBundleSupportedPlatforms", ["iPhoneSimulator"]),
+            ("UIDeviceFamily", [1]), ("UIDeviceFamily", [2]), ("UIDeviceFamily", [1, 2, 3]),
+            ("UIRequiresFullScreen", True),
+            ("UISupportedInterfaceOrientations~ipad", ["UIInterfaceOrientationPortrait"]),
+            ("UIApplicationSceneManifest", {"UIApplicationSupportsMultipleScenes": True}),
             ("CFBundleVersion", "1.2"), ("MapleWorkSource", "b" * 40),
             ("MapleWorkLane", "dev-relay"), ("ITSAppUsesNonExemptEncryption", False),
         ]:

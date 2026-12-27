@@ -57,6 +57,11 @@ pub enum Intent {
     Computers,
     ThisPhone,
     AllPhoneChats,
+    /// Select a local sidebar row, even when the detail is on a host.
+    /// None selects the local compose draft. Never resolve this on a host.
+    OpenPhoneChat {
+        id: Option<String>,
+    },
     Workspaces,
     OpenWorkspaceTask {
         workspace: u64,
@@ -289,6 +294,9 @@ pub struct WorkspaceState {
     pub hosts: Vec<WorkspaceHost>,
     pub compose_draft: bool,
     pub direct: bool,
+    /// While away, only the summaries needed by the local sidebar. The
+    /// full library and transcript remain off the remote connection.
+    pub phone_recents: Vec<TaskSummary>,
 }
 
 #[derive(Clone, uniffi::Record)]

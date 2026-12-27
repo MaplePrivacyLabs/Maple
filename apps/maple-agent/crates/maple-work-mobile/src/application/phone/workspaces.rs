@@ -53,6 +53,34 @@ impl Device {
     }
 }
 
+impl Home {
+    fn has_draft_files(&self) -> bool {
+        self.composition.is_some()
+            || self
+                .page()
+                .is_some_and(|page| page.title.is_empty() && !page.desk.documents().is_empty())
+    }
+
+    fn switch_page(&mut self, next: Selection) {
+        // A saved chat reloads its documents from its journal. There is
+        // only one unsent composition, and no file may follow another chat.
+        let previous = std::mem::replace(&mut self.selection, next);
+        if let Selection::Chat(page) = &mut self.selection
+            && page.title.is_empty()
+        {
+            if let Some(composition) = self.composition.take() {
+                *page = composition;
+            }
+        } else if let Selection::Chat(page) = previous
+            && page.title.is_empty()
+            && !page.desk.documents().is_empty()
+        {
+            self.composition = Some(page);
+        }
+        self.select_default();
+    }
+}
+
 impl Model {
     pub(super) fn found_computers(&mut self, reply: Reply) -> Option<Request> {
         self.phone.directory = Discovery {
@@ -88,6 +116,11 @@ impl Model {
     }
 
     pub(in crate::application) fn workspaces(&self) -> WorkspaceState {
+        let home = self
+            .phone
+            .mounted
+            .as_deref()
+            .filter(|home| (home.authorized)());
         WorkspaceState {
             hosts: self
                 .activity
@@ -114,37 +147,121 @@ impl Model {
             compose_draft: self
                 .library
                 .layout(HERE, LIBRARY)
-                .is_some_and(|l| l.drafts.contains_key(NEW)),
+                .is_some_and(|l| l.drafts.contains_key(NEW))
+                || home.is_some_and(Home::has_draft_files),
             direct: self.phone.shortcut.is_some(),
+            // Three visible recent chats plus one to indicate more.
+            phone_recents: home
+                .filter(|_| self.phone.away)
+                .map(|home| home.summaries(&self.library, 4))
+                .unwrap_or_default(),
         }
     }
 
-    pub(in crate::application) fn show_workspaces(&mut self) -> Result<Option<Request>, Issue> {
-        if self.phone.visible() {
-            self.phone.all_chats = false;
-            return self.on_phone(Intent::Projects);
-        }
-        if self.account.is_none() {
+    pub(in crate::application) fn show_phone(
+        &mut self,
+        intent: Intent,
+    ) -> Result<Option<Request>, Issue> {
+        let local = self.phone.visible();
+        if !local && self.account.is_none() {
             return Err(CHANGED);
         }
         if let Err(issue) = self.mount_phone(false) {
             // A locked local library should still allow switching computers.
-            if self.selected.is_some() {
+            if matches!(intent, Intent::Workspaces) && self.selected.is_some() {
                 return self.command(Intent::Computers);
             }
-            return Err(issue);
+            return if issue == Issue::Expired {
+                Ok(Some(Request::Restore))
+            } else {
+                Err(issue)
+            };
         }
+        // Validate and read before detaching. A stale sidebar row must
+        // leave the current conversation, editor and link intact.
+        let home = self.phone.mounted.as_ref().ok_or(CHANGED)?;
+        let selection = match &intent {
+            Intent::OpenPhoneChat { id: Some(id) } | Intent::OpenTask { id } => {
+                if local && home.page().is_some_and(|page| page.id == *id) {
+                    return Ok(None);
+                }
+                Some(home.read(id)?)
+            }
+            // Opening a computer leaves the composition mounted. Reuse
+            // the page on return, but issue a new editor ticket below.
+            Intent::OpenPhoneChat { id: None }
+                if home.page().is_some_and(|page| page.title.is_empty()) =>
+            {
+                None
+            }
+            Intent::OpenPhoneChat { id: None } | Intent::NewPhoneChat => {
+                Some(Selection::Chat(Page::fresh(SessionManager::new_id())))
+            }
+            Intent::Projects | Intent::Workspaces | Intent::AllPhoneChats => {
+                Some(Selection::History)
+            }
+            _ => return Err(CHANGED),
+        };
         let link = self.link;
-        self.detach();
-        self.selected = None;
-        self.reopen = None;
-        self.matches = None;
-        self.attempts = 0;
-        self.restore_focus = false;
-        self.phone.away = false;
-        self.phone.mounted.as_mut().ok_or(CHANGED)?.selection = Selection::History;
+        if local {
+            if selection.is_none() {
+                return Ok(None);
+            }
+            self.persist_editor();
+        } else {
+            self.detach();
+            self.selected = None;
+            self.reopen = None;
+            self.matches = None;
+            self.attempts = 0;
+            self.restore_focus = false;
+            self.phone.away = false;
+        }
+        self.phone.all_chats = match intent {
+            Intent::Workspaces | Intent::OpenPhoneChat { .. } => false,
+            Intent::AllPhoneChats => true,
+            _ => self.phone.all_chats,
+        };
+        if let Some(selection) = selection {
+            self.phone
+                .mounted
+                .as_mut()
+                .ok_or(CHANGED)?
+                .switch_page(selection);
+        }
         self.move_editor();
         Ok(link.map(|id| Request::Remote(Action::Leave(id))))
+    }
+
+    pub(in crate::application) fn delete_phone_chat(
+        &mut self,
+        id: String,
+    ) -> Result<Option<Request>, Issue> {
+        let local = self.phone.visible();
+        let home = self.phone.mounted.as_mut().ok_or(CHANGED)?;
+        if !(home.authorized)()
+            || !home.history.iter().any(|s| s.id == id)
+            || home.active.as_ref().is_some_and(|a| a.page.id == id)
+        {
+            return Err(CHANGED);
+        }
+        home.chats.delete(&id)?;
+        self.phone.scratchpads.forget(&id);
+        home.history.retain(|s| s.id != id);
+        self.library.change(HERE, LIBRARY, |layout| {
+            layout.drafts.remove(&id);
+            layout.tasks.retain(|task| task != &id);
+        });
+        if home.page().is_some_and(|page| page.id == id) {
+            home.selection = Selection::History;
+            if local {
+                home.switch_page(Selection::Chat(Page::fresh(SessionManager::new_id())));
+                self.phone.all_chats = false;
+                // Never save the deleted chat's editor as the compose draft.
+                self.move_editor();
+            }
+        }
+        Ok(None)
     }
 
     pub(super) fn leave_phone(&mut self) {
@@ -155,8 +272,20 @@ impl Model {
         self.library.leave_phone();
     }
 
-    pub(super) fn open_workspace(&mut self, intent: Intent) -> Result<Option<Request>, Issue> {
-        if !self.phone.view().is_some_and(|h| (h.authorized)()) {
+    pub(in crate::application) fn open_workspace(
+        &mut self,
+        intent: Intent,
+    ) -> Result<Option<Request>, Issue> {
+        if self.phone.visible() {
+            if !self.phone.view().is_some_and(|h| (h.authorized)()) {
+                return Err(CHANGED);
+            }
+        } else if self.account.is_none()
+            || !matches!(
+                self.stage,
+                Stage::Projects | Stage::Conversation | Stage::Computers | Stage::Disconnected
+            )
+        {
             return Err(CHANGED);
         }
         if let Intent::OpenActivity { id } = intent {
@@ -164,9 +293,6 @@ impl Model {
             self.leave_phone();
             self.phone.shortcut = Some(Shortcut::default());
             return Ok(request);
-        }
-        if self.stage != Stage::Projects {
-            return Err(CHANGED);
         }
         let (endpoint, task, shortcut) = match intent {
             Intent::Connect { endpoint } => (endpoint, None, None),

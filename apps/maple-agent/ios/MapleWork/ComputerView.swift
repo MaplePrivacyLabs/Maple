@@ -5,12 +5,15 @@ struct ComputerView: View {
   let peer: Peer
   @Binding var forget: Peer?
   @Environment(WorkStore.self) private var store
+  @Environment(\.workSidebarVisible) private var sidebar
 
   var body: some View {
     Group {
       switch state.stage {
       case .connecting:
         ProgressView("Connecting…")
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .background(Color.paper.ignoresSafeArea())
       case .disconnected:
         ContentUnavailableView {
           Label("Couldn’t connect", systemImage: "desktopcomputer.trianglebadge.exclamationmark")
@@ -36,8 +39,10 @@ struct ComputerView: View {
     .navigationBarTitleDisplayMode(.inline)
     .tint(Color.ink)
     .toolbar {
-      ToolbarItem(placement: .principal) { Wordmark(width: 80) }
-      ToolbarItem(placement: .topBarTrailing) { ActivityButton(state: state) }
+      if !sidebar {
+        ToolbarItem(placement: .principal) { Wordmark(width: 80) }
+        ToolbarItem(placement: .topBarTrailing) { ActivityButton(state: state) }
+      }
       if peer.pairing != .new {
         ToolbarItem(placement: .topBarTrailing) {
           Menu {

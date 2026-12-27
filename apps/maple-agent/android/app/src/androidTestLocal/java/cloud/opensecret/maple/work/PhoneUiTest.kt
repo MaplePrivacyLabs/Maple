@@ -169,7 +169,7 @@ class PhoneUiTest {
         val state = local.copy(
             stage = Stage.PROJECTS, chat = null, activity = listOf(pending),
             list = local.list.copy(rows = listOf(summary("one", "Look up Mars").copy(waiting = true))),
-            workspace = WorkspaceState(listOf(host), false, false),
+            workspace = WorkspaceState(listOf(host), false, false, emptyList()),
         )
         display { Workspace(Screen(state = state), state) }
         rule.onNodeWithText("Plot orbit").assertIsDisplayed()

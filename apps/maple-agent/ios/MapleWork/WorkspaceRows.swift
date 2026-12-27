@@ -12,7 +12,7 @@ struct WorkspaceDisclosure: View {
       HStack(spacing: 9) {
         Image(systemName: icon)
           .font(.system(size: project ? 16 : 19, weight: .medium))
-          .foregroundStyle(icon == "iphone" ? Color.workTint : Color.quietInk)
+          .foregroundStyle(icon == LocalDevice.symbol ? Color.workTint : Color.quietInk)
           .frame(width: 23).accessibilityHidden(true)
         title.font(.chrome(project ? 15 : 17, emphasis: true))
           .foregroundStyle(Color.heading).multilineTextAlignment(.leading).lineLimit(2)
@@ -60,16 +60,19 @@ struct WorkspaceRow: View {
 
   var body: some View {
     HStack(spacing: 9) {
-      Image(systemName: icon).font(.system(size: 14)).foregroundStyle(Color.quietInk)
+      Image(systemName: icon).font(.system(size: 14))
+        .foregroundStyle(selected ? Color.workTint : Color.quietInk)
         .frame(width: 23).accessibilityHidden(true)
       let content =
         size.isAccessibilitySize
         ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
         : AnyLayout(HStackLayout(spacing: 9))
       content {
-        title.font(.chrome(15, emphasis: selected)).foregroundStyle(Color.ink)
-          .lineLimit(size.isAccessibilitySize ? 3 : 1).multilineTextAlignment(.leading)
-          .frame(maxWidth: .infinity, alignment: .leading)
+        title.font(.chrome(15, emphasis: selected)).foregroundStyle(
+          selected ? Color.heading : Color.ink
+        )
+        .lineLimit(size.isAccessibilitySize ? 3 : 1).multilineTextAlignment(.leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
         if pending {
           ProgressView().controlSize(.small)
         } else if let kind {
@@ -89,6 +92,7 @@ struct WorkspaceRow: View {
 
 struct WorkspaceMore: View {
   let title: LocalizedStringKey
+  var selected = false
 
   var body: some View {
     HStack(spacing: 6) {
@@ -96,8 +100,9 @@ struct WorkspaceMore: View {
       Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
         .accessibilityHidden(true)
     }
-    .foregroundStyle(Color.quietInk).padding(.leading, 50)
+    .foregroundStyle(selected ? Color.workTint : Color.quietInk).padding(.leading, 50)
     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+    .accessibilityAddTraits(selected ? .isSelected : [])
   }
 }
 

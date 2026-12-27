@@ -7,7 +7,7 @@ enum WorkBuild {
   #elseif targetEnvironment(simulator)
     static let packagedDev = false
   #else
-    #error("Use the MapleWorkDev scheme for iPhone builds.")
+    #error("Use the MapleWorkDev scheme for iOS device builds.")
   #endif
 
   static func startClient() -> WorkCore? {

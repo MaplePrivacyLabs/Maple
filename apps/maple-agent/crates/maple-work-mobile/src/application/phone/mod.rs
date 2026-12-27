@@ -52,6 +52,9 @@ struct Home {
     chats: Chats,
     history: Vec<Summary>,
     selection: Selection,
+    // The new-chat editor has no journal yet. Keep its picked files in
+    // this account's memory while another workspace is in front.
+    composition: Option<Page>,
     // Exactly one local turn, retained when browsing older conversations or
     // attached to a remote machine. Parked interpreters have no worker.
     active: Option<Active>,
@@ -130,6 +133,7 @@ impl Home {
             client,
             authorized,
             selection: Selection::History,
+            composition: None,
             active: None,
             lifetime: CancellationToken::new(),
             catalog: None,
@@ -394,12 +398,17 @@ impl Model {
         if self.restore_focus && self.library.focus().is_some_and(|f| f.host != HERE) {
             self.phone.away = true;
         }
-        if self.selected.is_some()
-            || self.phone.away
-            || self
-                .account
-                .as_ref()
-                .is_none_or(|info| info.services.is_none())
+        if self.selected.is_some() || self.phone.away {
+            // A restored remote detail can have a visible local sidebar.
+            // Read the local index only. A locked library cannot block a host.
+            self.phone.away = true;
+            let _ = self.mount_index();
+            return false;
+        }
+        if self
+            .account
+            .as_ref()
+            .is_none_or(|info| info.services.is_none())
         {
             return false;
         }
@@ -419,20 +428,33 @@ impl Model {
         Ok(())
     }
 
-    fn mount_phone(&mut self, restore: bool) -> Result<(), Issue> {
+    fn mount_index(&mut self) -> Result<(), Issue> {
         if self.phone.mounted.is_none() {
             let service = self
                 .account
                 .as_ref()
-                .and_then(|user| user.services.clone())
+                .and_then(|user| user.services.as_ref())
                 .ok_or(CHANGED)?;
-            let mut home = Home::mount(&service)?;
+            let home = Home::mount(service)?;
             home.reconcile(&mut self.library);
-            if restore {
-                home.restore(&self.library)?;
-            }
-            home.load(service);
             self.phone.mounted = Some(home);
+        }
+        Ok(())
+    }
+
+    fn mount_phone(&mut self, restore: bool) -> Result<(), Issue> {
+        self.mount_index()?;
+        let home = self.phone.mounted.as_mut().ok_or(CHANGED)?;
+        if !(home.authorized)() {
+            return Err(Issue::Expired);
+        }
+        if restore && matches!(home.selection, Selection::History) {
+            home.restore(&self.library)?;
+        }
+        if home.catalog.is_none()
+            && let Some(service) = self.account.as_ref().and_then(|user| user.services.clone())
+        {
+            home.load(service);
         }
         Ok(())
     }

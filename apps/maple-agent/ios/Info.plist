@@ -6,6 +6,12 @@
     <string>$(WORK_LANE)</string>
     <key>MapleWorkSource</key>
     <string>$(WORK_SOURCE_SHA)</string>
+    <!-- One resizable workspace owns the foreground WorkCore and editor. -->
+    <key>UIApplicationSceneManifest</key>
+    <dict>
+        <key>UIApplicationSupportsMultipleScenes</key>
+        <false/>
+    </dict>
     <key>UILaunchStoryboardName</key>
     <string>LaunchScreen</string>
     <key>UIAppFonts</key>

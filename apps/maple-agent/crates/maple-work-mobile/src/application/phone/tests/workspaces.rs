@@ -276,3 +276,103 @@ fn unavailable_phone_library_keeps_the_computer_directory_reachable() {
     assert!(m.selected.is_none());
     assert!(!m.phone.visible());
 }
+
+#[tokio::test]
+async fn sidebar_switches_directly_without_retargeting_an_editor_or_a_running_turn() {
+    let (dir, mut m) = phone();
+    let script = Script::new(vec![Response::Answer]);
+    dir.open(&mut m, script.clone());
+    let id = chat(&m).id;
+    let row = || Intent::OpenPhoneChat {
+        id: Some(id.clone()),
+    };
+    let delete = || Intent::DeletePhoneChat {
+        id: id.clone(),
+        confirmed: true,
+    };
+    submit(&mut m, "Please summarize");
+    let editor = m.editor;
+    assert!(m.edit(editor, Zeroizing::new("local follow-up".into())));
+    act(&mut m, row());
+    assert_eq!(m.editor, editor);
+    act(&mut m, Intent::OpenPhoneChat { id: None });
+    assert!(!m.edit(editor, Zeroizing::new("late".into())));
+    assert_eq!(chat(&m).draft, "");
+    assert!(m.edit(m.editor, Zeroizing::new("unsent".into())));
+    let workspace = m.state(false).workspace.hosts[0].id;
+    assert!(matches!(
+        m.accept(Intent::OpenWorkspaceTask {
+            workspace,
+            task: "task".into()
+        }),
+        Some(Request::Remote(Action::Join {
+            reopen: Some(_),
+            ..
+        }))
+    ));
+    let link = LinkId(Uuid::new_v4());
+    m.link = Some(link);
+    m.install(detail(), false);
+    assert!(m.state(false).workspace.phone_recents[0].working);
+    assert!(m.command(delete()).is_err());
+    assert!(m.edit(m.editor, Zeroizing::new("remote follow-up".into())));
+    assert!(
+        m.command(Intent::OpenPhoneChat {
+            id: Some("task".into())
+        })
+        .is_err()
+    );
+    assert!(m.link == Some(link));
+    assert_eq!(m.text.as_str(), "remote follow-up");
+    while m.state(false).workspace.phone_recents[0].working {
+        update(&mut m).await;
+    }
+    let recent = m.state(false).workspace.phone_recents;
+    assert_eq!(recent[0].id, id);
+    assert!(recent[0].draft && !recent[0].working);
+    assert!(matches!(m.accept(row()), Some(Request::Remote(Action::Leave(l))) if l == link));
+    assert_eq!(chat(&m).draft, "local follow-up");
+    assert_eq!(script.ledger.lock().unwrap().posts.len(), 1);
+    assert!(m.state(false).workspace.phone_recents.is_empty());
+    act(&mut m, Intent::AllPhoneChats);
+    assert!(m.state(false).phone.unwrap().all_chats);
+    act(&mut m, row());
+    assert!(!m.state(false).phone.unwrap().all_chats);
+    act(&mut m, delete());
+    assert_eq!(chat(&m).draft, "unsent");
+    assert!(m.command(row()).is_err());
+    assert!(m.state(false).list.rows.is_empty());
+}
+
+#[tokio::test]
+async fn deleting_a_local_sidebar_row_never_replaces_a_remote_detail() {
+    let (dir, mut m) = phone();
+    dir.open(&mut m, Script::new(vec![Response::Answer]));
+    let id = chat(&m).id;
+    submit(&mut m, "Please summarize");
+    settle(&mut m).await;
+    for target in [0, 1] {
+        let workspace = m.state(false).workspace.hosts[target].id;
+        assert!(matches!(
+            m.accept(Intent::OpenWorkspaceTask { workspace, task: "task".into() }),
+            Some(Request::Remote(Action::Join { host, .. })) if host == m.peers[target].endpoint()
+        ));
+        m.link = Some(LinkId(Uuid::new_v4()));
+        m.install(detail(), false);
+    }
+    let link = m.link;
+    let editor = m.editor;
+    assert!(m.edit(editor, Zeroizing::new("still remote".into())));
+    act(
+        &mut m,
+        Intent::DeletePhoneChat {
+            id,
+            confirmed: true,
+        },
+    );
+    assert!(m.link == link);
+    assert_eq!(m.editor, editor);
+    assert_eq!(m.text.as_str(), "still remote");
+    assert!(m.state(false).workspace.phone_recents.is_empty());
+    assert!(!m.phone.visible());
+}
