@@ -49,6 +49,7 @@ internal data class TurnEntry(val key: String, val first: Int, val end: Int, val
 internal val TranscriptRow.foldable: Boolean
     get() = files.isEmpty() && (kind == RowKind.TOOL || kind == RowKind.THINKING) && when (status) {
         null, "completed", "running", "in_progress" -> true
+        "failed" -> kind == RowKind.TOOL
         else -> false
     }
 
