@@ -73,6 +73,9 @@ struct Composer: View {
       ? AnyLayout(HStackLayout(spacing: 0))
       : AnyLayout(VStackLayout(spacing: 0))
     VStack(spacing: 0) {
+      if let files = state.phone?.documents, !files.isEmpty, !compactAccessories {
+        PhoneFileTray(state: state, chat: chat, files: files).padding(.top, 9)
+      }
       if store.outgoing == nil && !chat.attachments.isEmpty && !compactAccessories {
         AttachmentTray(chat: chat, state: state)
           .padding(.horizontal, 8).padding(.top, 6)
@@ -123,6 +126,20 @@ struct Composer: View {
     .toolbar {
       if modeInBar && chat.settingsRevision != nil {
         ToolbarItem(placement: .topBarLeading) { accessButton }
+      }
+      if compactAccessories, let files = state.phone?.documents, !files.isEmpty {
+        ToolbarItem(placement: .topBarTrailing) {
+          Button {
+            focus = false
+          } label: {
+            HStack(spacing: 3) {
+              Image(systemName: "paperclip")
+              Text(files.count, format: .number)
+            }
+          }.tint(Color.ink).accessibilityLabel("Includes attachments")
+            .accessibilityValue(Text(files.count, format: .number))
+            .accessibilityHint("Dismiss keyboard")
+        }
       }
       if store.outgoing == nil && compactAccessories && !chat.attachments.isEmpty {
         ToolbarItem(placement: .topBarTrailing) { attachmentSummary }
@@ -214,8 +231,12 @@ struct Composer: View {
         }.padding(.horizontal, 11)
       }
       HStack(spacing: 0) {
-        if state.phone == nil { AttachmentPicker(chat: chat, preparing: $preparing) }
-        if !modelAbove { modelButton.padding(.leading, state.phone == nil ? 0 : 10) }
+        if state.phone == nil {
+          AttachmentPicker(chat: chat, preparing: $preparing)
+        } else {
+          PhoneFilePicker(chat: chat, preparing: $preparing)
+        }
+        if !modelAbove { modelButton }
         if !modeAbove && !modeInBar { accessButton }
         if !narrowHeight { Spacer(minLength: 0) }
         if !voice.dictating, voice.availability?.transcription == true {

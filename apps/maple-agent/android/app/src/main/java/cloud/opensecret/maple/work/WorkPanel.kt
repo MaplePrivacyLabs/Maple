@@ -45,7 +45,7 @@ internal fun WorkPanel(state: WorkState, panel: Panel, hasMessages: Boolean, pre
             is Panel.Side -> SideQuestion(state, panel.turns)
             is Panel.Commands -> CommandList(state, panel.choices)
             is Panel.Folders -> FolderBrowser(state, panel.page)
-            is Panel.Preview -> FilePreview(preview)
+            is Panel.Preview -> FilePreview(preview, state.phone != null)
             is Panel.FullOutput -> FullOutput(preview)
             is Panel.PreviewTool -> ToolDetails(panel.report)
             else -> key(panel.title) {

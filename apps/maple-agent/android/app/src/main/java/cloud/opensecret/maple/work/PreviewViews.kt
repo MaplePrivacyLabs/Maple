@@ -44,7 +44,7 @@ internal fun LazyListScope.textParts(text: String, heading: String? = null) {
 }
 
 @Composable
-internal fun FilePreview(id: ULong) {
+internal fun FilePreview(id: ULong, local: Boolean) {
     val service = LocalWork.current.previews
     val current by service.current.collectAsStateWithLifecycle()
     val view = current
@@ -55,11 +55,11 @@ internal fun FilePreview(id: ULong) {
         id != view.sequence -> SmallSpinner()
         view.failed -> Centered {
             Text(s("Couldn’t open this file"), style = label)
-            Caption(s("Check that it’s still available on the computer and hasn’t changed."))
+            if (!local) Caption(s("Check that it’s still available on the computer and hasn’t changed."))
         }
         file == null -> Centered {
             LinearProgressIndicator(progress = { view.progress })
-            Caption(s("Reading from computer…"))
+            if (!local) Caption(s("Reading from computer…"))
         }
         else -> Column(Modifier.fillMaxSize().padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -192,6 +192,7 @@ internal fun ToolDetails(report: ToolReport?) {
                 entries("Checklist", child.todos)
                 entries("Tools", child.tools)
             }
+            entries("Tools", report.operations)
             report.input?.let { textParts(it, strings.text("Input")) }
             val result = report.result
             if (result != null) textParts(result, strings.text(if (report.thinking) "Thinking" else "Result"))

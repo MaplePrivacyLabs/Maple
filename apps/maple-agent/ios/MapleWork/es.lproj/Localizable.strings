@@ -678,3 +678,14 @@
 "Your session expired. Sign in again." = "Tu sesión venció. Vuelve a iniciar sesión.";
 "· %lld unread" = "· Sin leer (%lld)";
 "한국어" = "한국어";
+"Choose up to 12 distinct files, 6 MiB each and 12 MiB in total. PDFs can have up to 100 pages." = "Elige hasta 12 archivos distintos, de 6 MiB cada uno y 12 MiB en total como máximo. Los PDF pueden tener hasta 100 páginas.";
+"Copies stay in this chat. Review results before sending them to the model." = "Las copias se guardan en este chat. Revisa los resultados antes de enviarlos al modelo.";
+"Couldn’t add the selection. Check the format, names and sizes." = "No se pudo añadir la selección. Comprueba el formato, los nombres y los tamaños.";
+"Remove from chat" = "Quitar del chat";
+"Run Python" = "Ejecutar Python";
+"Send this result to the model?" = "¿Enviar este resultado al modelo?";
+"This removes the copy and clears Python variables. Existing messages and other files stay in the chat." = "Se quitará la copia y se borrarán las variables de Python. Los mensajes y demás archivos seguirán en el chat.";
+"Allow more results for this reply" = "Permitir más resultados para esta respuesta";
+"Allow for this reply" = "Permitir para esta respuesta";
+"Up to 8 KiB of additional results may include file contents. Web requests still need approval." = "Se podrán enviar hasta 8 KiB más de resultados, incluido el contenido de archivos. Las solicitudes web aún requerirán permiso.";
+"Python ran on this iPhone. Allowing adds the text above to this conversation and sends it to Maple." = "Python se ejecutó en este iPhone. Si lo permites, el texto de arriba se añadirá a la conversación y se enviará a Maple.";

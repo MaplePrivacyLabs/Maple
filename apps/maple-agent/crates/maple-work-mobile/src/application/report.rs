@@ -10,7 +10,8 @@ pub struct ToolReport {
     pub input: Option<String>,
     pub result: Option<String>,
     pub omitted_images: u32,
-    pub delegation: Option<Delegation>,
+    pub delegation: Option<Box<Delegation>>,
+    pub operations: Vec<String>,
     pub shortened: bool,
     pub thinking: bool,
 }
@@ -93,13 +94,38 @@ impl From<&TimelineItem> for ToolReport {
     fn from(item: &TimelineItem) -> Self {
         let output = item.output.as_ref().unwrap_or(&Value::Null);
         let contents = output["content"].as_array().into_iter().flatten();
-        Self {
-            title: tool_title(item).unwrap_or_default().to_owned(),
-            status: item.status.clone(),
-            input: item
+        let python = item.label.as_ref().and_then(|label| label["name"].as_str()) == Some("python")
+            && item
                 .input
                 .as_ref()
-                .and_then(|v| serde_json::to_string_pretty(v).ok()),
+                .is_some_and(|obj| obj.get("code").is_some());
+        let operations = output["structuredContent"]["phoneCalls"]
+            .as_array()
+            .filter(|_| python)
+            .into_iter()
+            .flatten()
+            .take(64)
+            .filter_map(|v| {
+                v.as_str()
+                    .filter(|s| s.len() < 80 && s.starts_with("maple."))
+                    .map(str::to_owned)
+            })
+            .collect();
+        Self {
+            title: if python {
+                "Python".into()
+            } else {
+                tool_title(item).unwrap_or_default().to_owned()
+            },
+            operations,
+            status: item.status.clone(),
+            input: item.input.as_ref().and_then(|v| {
+                if python {
+                    v["code"].as_str().map(str::to_owned)
+                } else {
+                    serde_json::to_string_pretty(v).ok()
+                }
+            }),
             result: output["text"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
@@ -117,7 +143,8 @@ impl From<&TimelineItem> for ToolReport {
             omitted_images: contents
                 .filter(|it| it["type"] == "image" && it["dataOmitted"] == true)
                 .count() as u32,
-            delegation: Delegation::from_value(&output["structuredContent"]["mapleExternalAgent"]),
+            delegation: Delegation::from_value(&output["structuredContent"]["mapleExternalAgent"])
+                .map(Box::new),
             shortened: item.truncated.is_some(),
             thinking: matches!(item.item_type.as_str(), "thinking" | "reasoning"),
         }

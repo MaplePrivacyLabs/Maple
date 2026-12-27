@@ -15,6 +15,7 @@ struct ReviewSheet: View {
   @Environment(\.dynamicTypeSize) private var textSize
   @Environment(\.verticalSizeClass) private var height
   @State private var responses = QuestionResponses()
+  @State private var allowFurther = false
   @FocusState private var custom: Int?
 
   // Keep the choice and its action visible together on small phones. Leave
@@ -52,6 +53,19 @@ struct ReviewSheet: View {
               switch review.kind {
               case .permission(let prompt):
                 ApprovalView(prompt: prompt, phone: state.phone != nil)
+                if state.phone != nil, prompt.reason == "shareResult", prompt.tool == "python" {
+                  Toggle(isOn: $allowFurther) {
+                    Text("Allow more results for this reply").font(.subheadline.weight(.medium))
+                  }
+                  .accessibilityIdentifier("allow-more-results")
+                  .tint(.workTint)
+                  if allowFurther {
+                    Text(
+                      "Up to 8 KiB of additional results may include file contents. Web requests still need approval."
+                    )
+                    .font(.footnote).foregroundStyle(Color.quietInk)
+                  }
+                }
                 let actions =
                   textSize.isAccessibilitySize
                   ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 12))
@@ -60,9 +74,17 @@ struct ReviewSheet: View {
                     .buttonStyle(.bordered).controlSize(.large)
                     .accessibilityIdentifier("deny")
                   if prompt.canAllow {
-                    Button("Allow once") { decide(true) }
-                      .buttonStyle(PrimaryAction())
-                      .accessibilityIdentifier("allow-once")
+                    Button {
+                      if allowFurther {
+                        store.send(.allowPhoneResults(request: review.id), from: state)
+                      } else {
+                        decide(true)
+                      }
+                    } label: {
+                      if allowFurther { Text("Allow for this reply") } else { Text("Allow once") }
+                    }
+                    .buttonStyle(PrimaryAction())
+                    .accessibilityIdentifier("allow-once")
                   }
                 }.disabled(state.busy)
               case .questions(let cards):
@@ -134,6 +156,7 @@ private struct ApprovalView: View {
     VStack(alignment: .leading, spacing: 9) {
       LabeledContent("Tool") {
         switch (phone, prompt.tool) {
+        case (true, "python"): Text(verbatim: "Python")
         case (true, "web_search"): Text("Web search")
         case (true, "open_url"): Text("Open web link")
         default: Text(verbatim: prompt.tool)
@@ -147,7 +170,12 @@ private struct ApprovalView: View {
     }
     .padding(14).background(
       Color.sidebar, in: RoundedRectangle(cornerRadius: 15))
-    if let source = prompt.proposedWrite {
+    if phone && prompt.reason == "shareResult" {
+      Text(
+        "Python ran on this iPhone. Allowing adds the text above to this conversation and sends it to Maple."
+      )
+      .font(.subheadline).foregroundStyle(Color.quietInk)
+    } else if let source = prompt.proposedWrite {
       Text("Proposed file contents").font(.chrome(17, emphasis: true))
       if source.isEmpty {
         Text("This would write an empty file.")
@@ -175,6 +203,7 @@ private struct ApprovalView: View {
     case "secretsLeaving":
       phone
         ? "This could send secrets off this iPhone." : "This could send secrets off this computer."
+    case "shareResult" where phone: "Send this result to the model?"
     case "sendsOut":
       phone
         ? "Maple will send this request to the web."

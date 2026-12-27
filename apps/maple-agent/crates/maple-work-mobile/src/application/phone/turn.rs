@@ -54,12 +54,21 @@ struct Live {
     rows: Vec<AgentTimelineItem>,
     dirty: Option<usize>,
     prompts: VecDeque<(Review, oneshot::Sender<bool>)>,
+    // Never persisted. A new message, Continue or reconnect starts with
+    // zero credit. This only covers returning text to the current model.
+    remaining_result_bytes: usize,
 }
 
 #[derive(Default)]
 struct Bridge {
     state: Mutex<Live>,
     wake: Notify,
+}
+
+impl Approval {
+    fn is_phone_result(&self) -> bool {
+        self.tool == "python" && self.reason == "shareResult" && self.can_allow
+    }
 }
 
 impl Bridge {
@@ -88,6 +97,14 @@ impl Bridge {
     fn review(&self, prompt: Approval) -> oneshot::Receiver<bool> {
         let (reply, receive) = oneshot::channel();
         let mut live = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if prompt.is_phone_result()
+            && !prompt.action.is_empty()
+            && prompt.action.len() <= live.remaining_result_bytes
+        {
+            live.remaining_result_bytes -= prompt.action.len();
+            let _ = reply.send(true);
+            return receive;
+        }
         // Pi may request permission for more than one action in a batch.
         if live.prompts.len() < 16 {
             let review = Review {
@@ -147,6 +164,11 @@ impl Turn {
         let bridge = Arc::new(Bridge::default());
         let approvals = bridge.clone();
         let host = engine::Host {
+            workspace: maple_work_python::Runtime::BUNDLED.then(|| engine::Workspace {
+                desk: page.desk.clone(),
+                chats: home.chats.clone(),
+                id: page.id.clone(),
+            }),
             client: home.client.clone(),
             catalog,
             lifetime: home.lifetime.clone(),
@@ -205,22 +227,29 @@ impl Turn {
             .map(|(card, _)| card.clone())
     }
 
-    pub fn decide(&self, id: &str, allow: bool) -> bool {
+    pub fn decide(&self, id: &str, allow: bool, for_reply: bool) -> bool {
         let Ok(mut live) = self.bridge.state.lock() else {
             return false;
         };
         live.prompts.retain(|(_, tx)| !tx.is_closed());
-        if self.stop.is_cancelled()
-            || !live
-                .prompts
-                .front()
-                .is_some_and(|(review, _)| review.id == id)
-        {
+        let Some((review, _)) = live.prompts.front() else {
+            return false;
+        };
+        let result =
+            matches!(&review.kind, ReviewKind::Permission { prompt } if prompt.is_phone_result());
+        if self.stop.is_cancelled() || review.id != id || (for_reply && !(allow && result)) {
             return false;
         }
-        live.prompts
-            .pop_front()
-            .is_some_and(|(_, reply)| reply.send(allow).is_ok())
+        let Some((_, reply)) = live.prompts.pop_front() else {
+            return false;
+        };
+        if reply.send(allow).is_err() {
+            return false;
+        }
+        if result {
+            live.remaining_result_bytes = if for_reply { 8 * 1024 } else { 0 };
+        }
+        true
     }
 
     pub fn paint(&mut self, page: &mut Page) {

@@ -73,6 +73,7 @@ struct PhoneNoticeBar: View {
     case .failed: "Maple couldn’t finish the reply."
     case .unsaved: "This chat couldn’t be saved."
     case .offline: "Couldn’t load models."
+    case .files: "Couldn’t add the selection. Check the format, names and sizes."
     case .limit: "This message is too long. Shorten it and try again."
     }
   }
@@ -103,7 +104,7 @@ struct PhoneNoticeBar: View {
         case .offline:
           Button("Try again") { store.send(.refresh, from: state) }
             .accessibilityIdentifier("retry-phone-models")
-        case .limit: EmptyView()
+        case .files, .limit: EmptyView()
         }
       }
       .buttonStyle(.bordered).buttonBorderShape(.capsule)

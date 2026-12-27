@@ -7,6 +7,7 @@ pub mod application;
 mod auth;
 pub use auth::{BrowserSignIn, SignInProvider, browser_sign_in};
 mod discovery;
+pub mod documents;
 pub mod remote;
 mod services;
 pub use maple_work_remote::{client::Change, tasks};

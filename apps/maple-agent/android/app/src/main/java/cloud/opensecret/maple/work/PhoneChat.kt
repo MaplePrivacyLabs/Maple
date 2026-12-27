@@ -119,6 +119,7 @@ internal fun PhoneStatus(state: WorkState, chat: Chat? = null, compact: Boolean 
         PhoneNotice.FAILED -> "Maple couldn’t finish the reply." to Intent.ContinuePhone
         PhoneNotice.UNSAVED -> "This chat couldn’t be saved." to Intent.RetryPhoneSave
         PhoneNotice.OFFLINE -> "Couldn’t load models." to Intent.Refresh
+        PhoneNotice.FILES -> "Couldn’t add the selection. Check the format, names and sizes." to null
         PhoneNotice.LIMIT -> "This message is too long. Shorten it and try again." to null
     }
     val retry: @Composable () -> Unit = {

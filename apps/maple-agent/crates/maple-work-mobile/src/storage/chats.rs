@@ -203,6 +203,7 @@ impl Chats {
         {
             return Err(Issue::Storage);
         }
+        self.0.remove_if_present(&name, "docs")?;
         let cursor = Cursor {
             generation: Uuid::new_v4(),
             bytes: 0,
@@ -265,6 +266,7 @@ impl Chats {
         // Make the deletion durable before discarding its backing log.
         self.0.sync()?;
         self.0.remove_if_present(&name, "log")?;
+        self.0.remove_if_present(&name, "docs")?;
         self.0.remove_if_present(&name, "new")?;
         self.0.sync()
     }

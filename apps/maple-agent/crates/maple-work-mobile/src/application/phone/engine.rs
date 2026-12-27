@@ -1,5 +1,6 @@
 //! The phone supplies an account, a durable Pi store and a narrow tool policy.
 //! Work owns the model loop, inference, web tools, Auto review and compaction.
+mod python;
 use super::super::Access;
 pub(super) use super::super::Approval;
 use maple_sdk::{ModelCatalogResponse, OpenSecretClient};
@@ -25,6 +26,7 @@ use pi_coding_agent::{
     session::{EntryKind, SessionManager},
     tools::ALL_TOOL_NAMES,
 };
+pub(super) use python::{Desk, Workspace};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -66,6 +68,7 @@ impl Client for maple_work_session::session_fixture::Script {
 
 #[derive(Clone)]
 pub(super) struct Host {
+    pub workspace: Option<Workspace>,
     pub client: Arc<dyn Client>,
     pub catalog: Arc<ModelCatalogResponse>,
     pub lifetime: CancellationToken,
@@ -147,17 +150,30 @@ impl Host {
         let models =
             task_model_registry(&registry, move || admission.ready(), std::convert::identity);
         let mut options = driver::options(PLACE, manager, models, initial);
-        options.custom_prompt = Some(PROMPT.into());
         // Pi registers inactive built-ins too. Override all of them so a
         // future activation cannot grant filesystem or command execution.
         options.builtin_tools = Some(vec![]);
         options.tools = ALL_TOOL_NAMES.into_iter().map(unavailable).collect();
-        options.tools.extend(web::web_tools(scope.clone()));
-        options.extensions.push(permission(
-            registry.clone(),
-            scope.clone(),
-            self.approve.clone(),
-        ));
+        let policy = Arc::new(ToolPolicy {
+            scope: scope.clone(),
+            registry: registry.clone(),
+            approve: self.approve.clone(),
+        });
+        let expected: &[&str] = if let Some(workspace) = self.workspace.clone() {
+            let (prompt, tool) = python::tool(workspace, policy.clone(), model.clone());
+            options.custom_prompt = Some(prompt);
+            options.tools.push(tool);
+            &["python"]
+        } else {
+            // Host-side session tests can still exercise Work's tools without
+            // compiling the guest. Both phone targets require the image.
+            options.custom_prompt = Some(PROMPT.into());
+            options.tools.extend(web::web_tools(scope.clone()));
+            &WEB
+        };
+        options
+            .extensions
+            .push(permission(policy, self.workspace.is_some()));
         let session = driver::open(
             options,
             Some(Arc::new(move |id| {
@@ -168,9 +184,9 @@ impl Host {
         )
         .await
         .map_err(|_| Error::Session)?;
-        if session.active_tools() != WEB
+        if session.active_tools() != expected
             || session.all_tools().iter().any(|t| {
-                !WEB.contains(&t.name.as_str())
+                !expected.contains(&t.name.as_str())
                     && (!ALL_TOOL_NAMES.contains(&t.name.as_str()) || t.description != UNAVAILABLE)
             })
         {
@@ -251,6 +267,13 @@ fn unavailable(name: &'static str) -> RegisteredTool {
     }
 }
 
+// Bidi overrides and invisible control characters can obscure the value
+// being reviewed. Decline ambiguous web requests. Escape them in cell output.
+fn hidden(c: char) -> bool {
+    (c.is_control() && !matches!(c, '\n' | '\t'))
+        || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
+
 fn approval(call: &ToolCall, reason: AgentPermissionReason) -> Option<Approval> {
     // Show the complete request, including any extra search filters. Never
     // approve on the strength of a truncated title or a model-written purpose.
@@ -264,7 +287,7 @@ fn approval(call: &ToolCall, reason: AgentPermissionReason) -> Option<Approval> 
         web::WEB_SEARCH_TOOL_NAME => call.input.to_string(),
         _ => return None,
     };
-    if action.len() > 8192 {
+    if action.len() > 8192 || action.chars().any(hidden) {
         return None;
     }
     Some(Approval {
@@ -278,19 +301,83 @@ fn approval(call: &ToolCall, reason: AgentPermissionReason) -> Option<Approval> 
     })
 }
 
-fn permission(registry: ModelRegistry, scope: Arc<Scope>, approve: Approve) -> Arc<dyn Extension> {
+/// One policy for a Work session, including calls initiated inside Python.
+/// An interpreter is not evidence of permission to use a nested tool.
+struct ToolPolicy {
+    scope: Arc<Scope>,
+    registry: ModelRegistry,
+    approve: Approve,
+}
+
+impl ToolPolicy {
+    fn ready(&self, stop: &CancellationToken) -> bool {
+        !stop.is_cancelled() && self.scope.ready()
+    }
+
+    async fn decide(&self, card: Approval, stop: &CancellationToken) -> bool {
+        if !self.ready(stop) {
+            return false;
+        }
+        let ok = tokio::select! {
+            biased;
+            _ = stop.cancelled() => false,
+            _ = self.scope.lifetime.cancelled() => false,
+            result = (self.approve)(card) => result.unwrap_or(false),
+        };
+        ok && self.ready(stop)
+    }
+
+    async fn allow_web(
+        &self,
+        call: &ToolCall,
+        description: Option<&str>,
+        files: bool,
+        stop: &CancellationToken,
+    ) -> bool {
+        if !self.ready(stop) || !WEB.contains(&call.tool_name.as_str()) {
+            return false;
+        }
+        // Never send a file-derived query to the classifier for permission.
+        // The user must see and approve the request before it leaves the app.
+        let verdict = if files {
+            Verdict::Ask(AgentPermissionReason::SendsOut)
+        } else {
+            permissions::review(
+                &self.registry,
+                AgentPermissionMode::Auto,
+                Review {
+                    tool: &call.tool_name,
+                    description,
+                    input: &call.input,
+                    cwd: PLACE,
+                },
+                false,
+                stop,
+            )
+            .await
+        };
+        match verdict {
+            Verdict::Allow => self.ready(stop),
+            Verdict::Ask(reason) => match approval(call, reason) {
+                Some(card) => self.decide(card, stop).await,
+                None => false,
+            },
+        }
+    }
+}
+
+fn permission(policy: Arc<ToolPolicy>, python: bool) -> Arc<dyn Extension> {
     extension("work-phone", move |api| {
-        let registry = registry.clone();
-        let scope = scope.clone();
-        let approve = approve.clone();
+        let policy = policy.clone();
         api.on(move |call: ToolCall, context: ExtensionContext| {
-            let models = registry.clone();
-            let scope = scope.clone();
-            let approve = approve.clone();
+            let policy = policy.clone();
             async move {
                 let cancel = context.signal().unwrap_or_default();
-                let ready = || !cancel.is_cancelled() && scope.ready();
-                if !WEB.contains(&call.tool_name.as_str()) || !ready() {
+                if python {
+                    return Ok((call.tool_name != "python" || !policy.ready(&cancel))
+                        .then(|| BeforeToolCallResult::block(UNAVAILABLE.to_owned())));
+                }
+                if !WEB.contains(&call.tool_name.as_str()) || !policy.ready(&cancel) {
                     return Ok(Some(BeforeToolCallResult::block(UNAVAILABLE.to_owned())));
                 }
                 let desc = context
@@ -298,40 +385,12 @@ fn permission(registry: ModelRegistry, scope: Arc<Scope>, approve: Approve) -> A
                     .into_iter()
                     .find(|tool| tool.name == call.tool_name)
                     .map(|tool| tool.description);
-                let review = Review {
-                    tool: &call.tool_name,
-                    description: desc.as_deref(),
-                    input: &call.input,
-                    cwd: PLACE,
-                };
-                let allowed = match permissions::review(
-                    &models,
-                    AgentPermissionMode::Auto,
-                    review,
-                    false,
-                    &cancel,
-                )
-                .await
-                {
-                    Verdict::Allow => true,
-                    Verdict::Ask(reason) if ready() => match approval(&call, reason) {
-                        Some(card) => tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => false,
-                            _ = scope.lifetime.cancelled() => false,
-                            result = approve(card) => result.unwrap_or(false),
-                        },
-                        None => false,
-                    },
-                    Verdict::Ask(_) => false,
-                };
-                if allowed && ready() {
-                    Ok(None)
-                } else {
-                    Ok(Some(BeforeToolCallResult::block(
-                        "This action was not approved.".to_owned(),
-                    )))
-                }
+                let allowed = policy
+                    .allow_web(&call, desc.as_deref(), false, &cancel)
+                    .await;
+                Ok((!allowed).then(|| {
+                    BeforeToolCallResult::block("This action was not approved.".to_owned())
+                }))
             }
         });
     })
@@ -441,7 +500,13 @@ impl Chat {
 /// Both projections use application-localized failures. Never publish a
 /// provider error or an SDK error embedded in a failed tool's result.
 pub(super) fn sanitize(row: &mut AgentTimelineItem) -> bool {
-    if row.item_type == "tool" && row.status.as_deref() == Some("failed") {
+    // The phone host includes this marker only for completed, reviewed
+    // cells. Their error text can be shown with the code in action details.
+    let cell = row
+        .output
+        .as_ref()
+        .is_some_and(|output| output["structuredContent"]["phoneCalls"].is_array());
+    if !cell && row.item_type == "tool" && row.status.as_deref() == Some("failed") {
         row.output = None;
         row.text = None;
     }

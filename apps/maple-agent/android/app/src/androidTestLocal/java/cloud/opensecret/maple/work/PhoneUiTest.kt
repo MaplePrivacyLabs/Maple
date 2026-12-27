@@ -21,7 +21,7 @@ class PhoneUiTest {
     @get:Rule val rule = createComposeRule()
     private val remote = conversation()
     private val local = remote.copy(
-        selected = null, phone = PhoneState(false, null),
+        selected = null, phone = PhoneState(emptyList(), false, null),
         chat = remote.chat!!.copy(title = "", project = "", settingsRevision = null),
     )
     private fun summary(id: String, title: String = id) = TaskSummary(
@@ -55,7 +55,7 @@ class PhoneUiTest {
         assertNotEquals(local.place, direct.place)
         assertNotEquals(remote.place, remote.copy(selected = remote.selected!!.copy(endpoint = "laptop")).place)
         assertEquals(Intent.Workspaces, joining.copy(stage = Stage.DISCONNECTED, busy = false).place.back)
-        val all = local.copy(chat = null, stage = Stage.PROJECTS, phone = PhoneState(true, null))
+        val all = local.copy(chat = null, stage = Stage.PROJECTS, phone = PhoneState(emptyList(), true, null))
         assertEquals(Place.Library, all.place)
         assertEquals(Intent.Workspaces, all.place.back)
     }
@@ -159,7 +159,7 @@ class PhoneUiTest {
         assertEquals(listOf("four", "three", "one"), rows.recentChats(place).map { it.id })
         assertEquals(rows.take(3), rows.recentChats(remote.place))
         val state = local.copy(stage = Stage.PROJECTS, chat = null,
-            phone = PhoneState(true, null), list = local.list.copy(rows = rows))
+            phone = PhoneState(emptyList(), true, null), list = local.list.copy(rows = rows))
         display { Workspace(Screen(state = state), state) }
         rule.onNode(hasSetTextAction()).performTextInput("OnE")
         rule.onNodeWithText("one").assertIsDisplayed()
@@ -173,7 +173,7 @@ class PhoneUiTest {
     @Test fun savingAndResumingAreDifferentActionsAtLargeFontSizes() {
         var notice by mutableStateOf(PhoneNotice.INTERRUPTED)
         display(2f) {
-            val state = local.copy(phone = PhoneState(false, notice))
+            val state = local.copy(phone = PhoneState(emptyList(), false, notice))
             PhoneStatus(state, state.chat)
         }
         rule.onNodeWithTag("continue-phone").assertIsEnabled().assertIsDisplayed()

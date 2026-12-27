@@ -239,6 +239,31 @@ impl Drop for Download {
 }
 
 impl Download {
+    /// Use the same backpressure, cancellation and native export UI for a
+    /// copy in encrypted phone storage. No remote client is involved.
+    pub(crate) fn local(document: Arc<crate::documents::Document>) -> Self {
+        let (sender, receiver) = mpsc::channel(1);
+        let worker = tokio::spawn(async move {
+            let chunks = document.data.chunks(64 * 1024);
+            let count = chunks.len();
+            for (idx, chunk) in chunks.enumerate() {
+                let Ok(slot) = sender.reserve().await else {
+                    break;
+                };
+                slot.send(FilePart {
+                    name: document.info.name.clone(),
+                    total: document.info.size,
+                    bytes: chunk.to_vec(),
+                    done: idx + 1 == count,
+                });
+            }
+        });
+        Self {
+            stream: Arc::new(FileStream(tokio::sync::Mutex::new(receiver))),
+            worker,
+        }
+    }
+
     pub(super) fn start(
         client: Arc<Client>,
         user: String,

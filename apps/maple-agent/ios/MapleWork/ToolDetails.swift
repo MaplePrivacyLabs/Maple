@@ -68,6 +68,7 @@ struct ToolDetails: View {
           entries("Checklist", child.todos)
           entries("Tools", child.tools)
         }
+        entries("Tools", report.operations)
         if let input = report.input { entries("Input", [input]) }
         if let result = report.result {
           if report.thinking {

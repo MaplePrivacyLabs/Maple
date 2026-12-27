@@ -26,7 +26,7 @@ struct WorkPanel: ViewModifier {
             case .previewTool(let report): ToolDetails(report: report)
             case .folders(let page): ProjectFolders(state: current, page: page)
             case .trust(let info): ProjectTrustView(state: current, info: info)
-            case .preview(let stream): FilePreview(stream: stream)
+            case .preview(let stream): FilePreview(stream: stream, local: current.phone != nil)
             case .models(let project, let choices, let saved):
               ModelPicker(state: current, project: project, choices: choices, saved: saved)
             case .details(let info):

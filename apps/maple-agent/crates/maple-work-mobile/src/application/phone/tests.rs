@@ -1,7 +1,18 @@
 //! Exercise typed native commands through the same SessionManager, tool
 //! policy and encrypted journal as the app. Only the SDK endpoints are fake.
 use super::*;
-use maple_work_session::session_fixture::{Response, Script, search};
+use maple_work_session::session_fixture::{Response, Script};
+
+fn search(n: usize) -> Response {
+    if maple_work_python::Runtime::BUNDLED {
+        Response::Tool(
+            "python",
+            json!({"code":format!("print(maple.web_search('{}'))","q".repeat(n))}),
+        )
+    } else {
+        maple_work_session::session_fixture::search(n)
+    }
+}
 use serde_json::json;
 use std::{path::PathBuf, sync::atomic::Ordering};
 use uuid::Uuid;
@@ -220,7 +231,12 @@ async fn a_review_belongs_to_one_chat_and_one_decision_even_after_switching_dest
             .unwrap()
             .insert
             .iter()
-            .any(|row| row.title.as_deref() == Some("web_search"))
+            .any(|row| row.title.as_deref()
+                == Some(if maple_work_python::Runtime::BUNDLED {
+                    "python"
+                } else {
+                    "web_search"
+                }))
     );
     act(&mut m, Intent::Projects);
     assert!(m.state(false).list.rows[0].waiting);
@@ -398,3 +414,5 @@ async fn sign_out_revokes_a_pending_web_question_and_clears_the_view() {
 }
 
 mod workspaces;
+
+mod python;

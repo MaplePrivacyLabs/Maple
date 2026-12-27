@@ -678,3 +678,14 @@
 "Your session expired. Sign in again." = "세션이 만료됐어요. 다시 로그인하세요.";
 "· %lld unread" = "· 읽지 않음 %lld개";
 "한국어" = "한국어";
+"Choose up to 12 distinct files, 6 MiB each and 12 MiB in total. PDFs can have up to 100 pages." = "서로 다른 파일을 최대 12개 선택하세요. 파일당 최대 6MiB, 총 12MiB까지 가능합니다. PDF는 최대 100페이지까지 지원합니다.";
+"Copies stay in this chat. Review results before sending them to the model." = "사본은 이 채팅에 보관됩니다. 모델에 보내기 전에 결과를 검토하세요.";
+"Couldn’t add the selection. Check the format, names and sizes." = "선택한 파일을 추가하지 못했습니다. 형식, 이름, 크기를 확인하세요.";
+"Remove from chat" = "채팅에서 삭제";
+"Run Python" = "Python 실행";
+"Send this result to the model?" = "이 결과를 모델에 보낼까요?";
+"This removes the copy and clears Python variables. Existing messages and other files stay in the chat." = "사본과 Python 변수가 삭제됩니다. 기존 메시지와 다른 파일은 채팅에 남습니다.";
+"Allow more results for this reply" = "이 답변에 한해 추가 결과 허용";
+"Allow for this reply" = "이 답변에만 허용";
+"Up to 8 KiB of additional results may include file contents. Web requests still need approval." = "파일 내용이 포함될 수 있는 추가 결과를 최대 8KiB까지 전송합니다. 웹 요청은 여전히 승인이 필요합니다.";
+"Python ran on this iPhone. Allowing adds the text above to this conversation and sends it to Maple." = "이 iPhone에서 Python을 실행했습니다. 허용하면 위 텍스트가 이 대화에 추가되고 Maple로 전송됩니다.";

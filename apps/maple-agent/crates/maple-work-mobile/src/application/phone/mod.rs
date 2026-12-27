@@ -3,6 +3,7 @@
 //! transcripts and sends typed actions to the same application driver.
 mod actions;
 mod drafts;
+pub(super) use drafts::PhoneDraft;
 mod engine;
 mod presentation;
 #[cfg(test)]
@@ -65,6 +66,7 @@ enum Selection {
 }
 
 struct Page {
+    desk: Arc<engine::Desk>,
     id: String,
     title: String,
     model: String,
@@ -84,6 +86,7 @@ impl Page {
     fn fresh(id: String) -> Self {
         Self {
             id,
+            desk: Arc::default(),
             title: String::new(),
             model: String::new(),
             rows: vec![],
@@ -177,6 +180,7 @@ impl Home {
         let manager = self.chats.open(id)?;
         let rows = engine::rows(&manager).into_iter().map(turn::item).collect();
         let mut page = Page {
+            desk: Arc::new(engine::Desk::new(self.chats.documents(id)?)),
             id: saved.id.clone(),
             title: saved.title.clone(),
             model: saved.model.clone(),

@@ -74,6 +74,28 @@ impl Model {
                 self.library.draft(HERE, LIBRARY, &id, "");
             }
             Intent::DismissPanel => self.panel = None,
+            Intent::OpenPhoneFile { chat, id } => {
+                let page = home.page().filter(|p| p.id == chat).ok_or(CHANGED)?;
+                let document = page.desk.documents().by_id(&id).ok_or(CHANGED)?;
+                self.panel = Some(PanelState::Preview(crate::remote::files::Download::local(
+                    document,
+                )));
+            }
+            Intent::PickPhoneFiles {
+                chat,
+                editor,
+                files,
+            } if editor == self.editor && !files.is_empty() => {
+                home.change_files(&chat, |docs| {
+                    for file in files {
+                        docs.add(file, false)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            Intent::RemovePhoneFile { chat, id } => {
+                home.change_files(&chat, |docs| docs.remove(&id).then_some(()).ok_or(CHANGED))?;
+            }
             Intent::ChooseModel { project: None }
                 if home.active.is_none() && !home.models.is_empty() =>
             {
@@ -150,7 +172,11 @@ impl Model {
                 home.load(service);
             }
             Intent::Decide { request, allow }
-                if home.turn().is_some_and(|t| t.decide(&request, allow)) => {}
+                if home
+                    .turn()
+                    .is_some_and(|t| t.decide(&request, allow, false)) => {}
+            Intent::AllowPhoneResults { request }
+                if home.turn().is_some_and(|t| t.decide(&request, true, true)) => {}
             Intent::Stop { run } => {
                 let turn = home.turn().filter(|t| t.id == run).ok_or(CHANGED)?;
                 turn.stop.cancel();
@@ -163,6 +189,36 @@ impl Model {
 }
 
 impl Home {
+    fn change_files(
+        &mut self,
+        chat: &str,
+        change: impl FnOnce(&mut crate::documents::Documents) -> Result<(), Issue>,
+    ) -> Result<(), Issue> {
+        let Selection::Chat(page) = &mut self.selection else {
+            return Err(CHANGED);
+        };
+        if !maple_work_python::Runtime::BUNDLED || page.id != chat || self.active.is_some() {
+            return Err(CHANGED);
+        }
+        let mut docs = page.desk.documents();
+        if let Err(err) = change(&mut docs) {
+            if err == Issue::Storage {
+                page.notice = Some(PhoneNotice::Files);
+                return Ok(());
+            }
+            return Err(err);
+        }
+        if !page.title.is_empty() {
+            self.chats.save_documents(&page.id, &docs)?;
+        }
+        // A previous variable may contain a copy of a removed file.
+        page.desk = Arc::new(engine::Desk::new(docs));
+        if page.notice == Some(PhoneNotice::Files) {
+            page.notice = None;
+        }
+        Ok(())
+    }
+
     fn start(&mut self, text: Option<Zeroizing<String>>) -> Result<(), Issue> {
         let Selection::Chat(page) = &mut self.selection else {
             return Err(CHANGED);
@@ -182,6 +238,13 @@ impl Home {
                 .collect::<Vec<_>>()
                 .join(" ");
             let store = self.chats.create(&page.id, &title, &page.model)?;
+            let docs = page.desk.documents();
+            if !docs.is_empty()
+                && let Err(issue) = self.chats.save_documents(&page.id, &docs)
+            {
+                self.chats.delete(&page.id)?;
+                return Err(issue);
+            }
             page.title = title;
             store
         } else {

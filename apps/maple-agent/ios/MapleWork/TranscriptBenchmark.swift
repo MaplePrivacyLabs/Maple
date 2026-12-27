@@ -165,7 +165,7 @@
       // Neither optimistic bubble may follow a switch to the other one.
       var local = screen
       local.selected = nil
-      local.phone = PhoneState(allChats: false, notice: nil)
+      local.phone = PhoneState(documents: [], allChats: false, notice: nil)
       guard !pending.isPending(in: local, rows: before),
         let preview = OutgoingMessage(text: "/plain text", from: local, rows: before),
         preview.isPending(in: local, rows: before), !preview.isPending(in: screen, rows: before),

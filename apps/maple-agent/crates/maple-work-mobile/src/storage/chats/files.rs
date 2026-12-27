@@ -85,6 +85,11 @@ impl Files {
     }
 
     fn unseal<T: DeserializeOwned>(&self, aad: &str, bytes: &[u8]) -> Result<T, Issue> {
+        let bytes = self.unseal_bytes(aad, bytes)?;
+        serde_json::from_slice(&bytes).map_err(|_| Issue::Storage)
+    }
+
+    fn unseal_bytes(&self, aad: &str, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, Issue> {
         let (nonce, body) = bytes.split_first_chunk::<NONCE>().ok_or(Issue::Storage)?;
         let plaintext = Zeroizing::new(
             self.cipher
@@ -97,7 +102,7 @@ impl Files {
                 )
                 .map_err(|_| Issue::Storage)?,
         );
-        serde_json::from_slice(&plaintext).map_err(|_| Issue::Storage)
+        Ok(plaintext)
     }
 
     pub(super) fn manifest(&self, name: &str) -> Result<Manifest, Issue> {
@@ -132,13 +137,17 @@ impl Files {
         if bytes.len() as u64 > MAX_MANIFEST || manifest.summary.model.is_empty() {
             return Err(Issue::Storage);
         }
+        self.replace(name, "chat", &bytes)
+    }
+
+    fn replace(&self, name: &str, extension: &str, bytes: &[u8]) -> Result<(), Issue> {
         let temp = self.path(name, "new");
         self.remove_if_present(name, "new")?;
         let mut file = regular(OpenOptions::new().create_new(true).write(true), &temp)?;
-        file.write_all(&bytes)
+        file.write_all(bytes)
             .and_then(|()| file.sync_all())
             .map_err(|_| Issue::Storage)?;
-        fs::rename(temp, self.path(name, "chat")).map_err(|_| Issue::Storage)
+        fs::rename(temp, self.path(name, extension)).map_err(|_| Issue::Storage)
     }
 
     fn frame_aad(&self, name: &str, cursor: Cursor, offset: u64) -> String {
@@ -219,5 +228,51 @@ impl Files {
         cursor.bytes = end;
         cursor.entries += entries.len();
         Ok(())
+    }
+}
+
+impl super::Chats {
+    /// This is a different authenticated record from Pi's transcript. Bind
+    /// it to the specific chat generation, even when a chat ID is reused.
+    pub(crate) fn documents(&self, id: &str) -> Result<crate::documents::Documents, Issue> {
+        use crate::documents::{Documents, MAX_RECORD};
+        let _guard = super::lock()?;
+        let name = stem(id)?;
+        let generation = self.0.manifest(&name)?.cursor.generation;
+        let path = self.0.path(&name, "docs");
+        if !path.try_exists().map_err(|_| Issue::Storage)? {
+            return Ok(Documents::default());
+        }
+        let file = regular(OpenOptions::new().read(true), &path)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_RECORD as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Issue::Storage)?;
+        if bytes.len() > MAX_RECORD {
+            return Err(Issue::Storage);
+        }
+        let aad = format!("{}/{name}/docs-v1/{generation}", self.0.scope);
+        Documents::decode(&self.0.unseal_bytes(&aad, &bytes)?)
+    }
+
+    pub(crate) fn save_documents(
+        &self,
+        id: &str,
+        docs: &crate::documents::Documents,
+    ) -> Result<(), Issue> {
+        let _guard = super::lock()?;
+        let name = stem(id)?;
+        let generation = self.0.manifest(&name)?.cursor.generation;
+        if docs.is_empty() {
+            self.0.remove_if_present(&name, "docs")?;
+        } else {
+            let aad = format!("{}/{name}/docs-v1/{generation}", self.0.scope);
+            let bytes = self.0.seal(&aad, &docs.encode())?;
+            if bytes.len() > crate::documents::MAX_RECORD {
+                return Err(Issue::Storage);
+            }
+            self.0.replace(&name, "docs", &bytes)?;
+        }
+        self.0.sync()
     }
 }

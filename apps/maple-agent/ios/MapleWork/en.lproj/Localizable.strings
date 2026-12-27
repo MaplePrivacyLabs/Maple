@@ -678,3 +678,14 @@
 "Your session expired. Sign in again." = "Your session expired. Sign in again.";
 "· %lld unread" = "· %lld unread";
 "한국어" = "한국어";
+"Choose up to 12 distinct files, 6 MiB each and 12 MiB in total. PDFs can have up to 100 pages." = "Choose up to 12 distinct files, 6 MiB each and 12 MiB in total. PDFs can have up to 100 pages.";
+"Copies stay in this chat. Review results before sending them to the model." = "Copies stay in this chat. Review results before sending them to the model.";
+"Couldn’t add the selection. Check the format, names and sizes." = "Couldn’t add the selection. Check the format, names and sizes.";
+"Remove from chat" = "Remove from chat";
+"Run Python" = "Run Python";
+"Send this result to the model?" = "Send this result to the model?";
+"This removes the copy and clears Python variables. Existing messages and other files stay in the chat." = "This removes the copy and clears Python variables. Existing messages and other files stay in the chat.";
+"Allow more results for this reply" = "Allow more results for this reply";
+"Allow for this reply" = "Allow for this reply";
+"Up to 8 KiB of additional results may include file contents. Web requests still need approval." = "Up to 8 KiB of additional results may include file contents. Web requests still need approval.";
+"Python ran on this iPhone. Allowing adds the text above to this conversation and sends it to Maple." = "Python ran on this iPhone. Allowing adds the text above to this conversation and sends it to Maple.";

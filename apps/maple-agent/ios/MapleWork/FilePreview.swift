@@ -1,5 +1,6 @@
 import ImageIO
 import PDFKit
+import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -119,6 +120,7 @@ private final class PreviewFile: Sendable {
 
 struct FilePreview: View {
   let stream: FileStream
+  let local: Bool
   @State private var file: PreviewFile?
   @State private var progress = 0.0
   @State private var failed = false
@@ -147,6 +149,10 @@ struct FilePreview: View {
           CodePreview(text: text)
         } else if file.url.pathExtension.lowercased() == "pdf" {
           PDFPreview(url: file.url)
+        } else if local, ["xlsx", "docx"].contains(file.url.pathExtension.lowercased()),
+          QLPreviewController.canPreview(file.url as NSURL)
+        {
+          OfficePreview(url: file.url)
         } else {
           ContentUnavailableView(
             "File ready", systemImage: "doc",
@@ -155,9 +161,14 @@ struct FilePreview: View {
       } else if failed {
         ContentUnavailableView(
           "Couldn’t open this file", systemImage: "doc.badge.ellipsis",
-          description: Text("Check that it’s still available on the computer and hasn’t changed."))
+          description: local
+            ? nil : Text("Check that it’s still available on the computer and hasn’t changed."))
       } else {
-        ProgressView("Reading from computer…", value: progress, total: 1).padding(30)
+        if local {
+          ProgressView().padding(30)
+        } else {
+          ProgressView("Reading from computer…", value: progress, total: 1).padding(30)
+        }
       }
     }
     .background(Color.paper)
@@ -178,6 +189,34 @@ struct FilePreview: View {
     }
     .onDisappear { file = nil }
   }
+}
+
+/// Quick Look receives only the selected, complete preview. Work's existing
+/// protected temporary file is released when the panel goes away.
+private struct OfficePreview: UIViewControllerRepresentable {
+  let url: URL
+
+  final class Source: NSObject, QLPreviewControllerDataSource {
+    let url: URL
+    init(_ url: URL) { self.url = url }
+    func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
+    func previewController(_ controller: QLPreviewController, previewItemAt index: Int)
+      -> any QLPreviewItem
+    {
+      url as NSURL
+    }
+  }
+
+  func makeCoordinator() -> Source { Source(url) }
+
+  func makeUIViewController(context: Context) -> QLPreviewController {
+    let preview = QLPreviewController()
+    preview.dataSource = context.coordinator
+    preview.view.accessibilityIdentifier = "office-preview"
+    return preview
+  }
+
+  func updateUIViewController(_ controller: QLPreviewController, context: Context) {}
 }
 
 private struct PDFPreview: UIViewRepresentable {

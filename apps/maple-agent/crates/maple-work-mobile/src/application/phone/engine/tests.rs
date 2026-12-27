@@ -17,6 +17,7 @@ const QUESTION: &str = "Synthetic device turn 74";
 
 fn host(script: &Arc<Script>) -> Host {
     Host {
+        workspace:None,
         client: script.clone(),
         catalog: Arc::new(serde_json::from_value(json!({
             "object":"list","data":[

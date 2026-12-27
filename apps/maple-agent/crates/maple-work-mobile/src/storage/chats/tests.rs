@@ -362,3 +362,64 @@ fn unreadable_tool_details_do_not_poison_a_readable_session() {
     assert!(session.flush().is_err());
     assert_eq!(chats.open(session.id()).unwrap().entries().len(), 1);
 }
+
+#[test]
+fn document_copies_are_private_to_one_account_chat_and_generation() {
+    use crate::documents::{Documents, PhoneSource};
+    let sandbox = Sandbox::new();
+    let chats = sandbox.chats();
+    let first = create(&chats);
+    let second = create(&chats);
+    let mut docs = Documents::default();
+    assert!(chats.documents(first.id()).unwrap().is_empty());
+    docs.add(
+        PhoneSource {
+            name: "private.pdf".into(),
+            data: b"%PDF-very-secret".to_vec(),
+            pages: vec!["private layer".into()],
+        },
+        false,
+    )
+    .unwrap();
+    docs.add(
+        PhoneSource {
+            name: "new.txt".into(),
+            data: b"draft123".to_vec(),
+            pages: vec![],
+        },
+        true,
+    )
+    .unwrap();
+    chats.save_documents(first.id(), &docs).unwrap();
+    let restored = chats.documents(first.id()).unwrap();
+    assert_eq!(restored.handles(), docs.handles());
+    assert_eq!(restored.encode(), docs.encode());
+    assert!(restored.list()[1].generated);
+    let file = |id| chats.0.path(&stem(id).unwrap(), "docs");
+    let path = file(first.id());
+    let bytes = fs::read(&path).unwrap();
+    let raw = String::from_utf8_lossy(&bytes);
+    for text in [
+        "private.pdf",
+        "very-secret",
+        "private layer",
+        "new.txt",
+        "draft123",
+    ] {
+        assert!(!raw.contains(text));
+    }
+    fs::write(file(second.id()), &bytes).unwrap();
+    assert!(chats.documents(second.id()).is_err());
+    fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+    assert!(chats.documents(first.id()).is_err());
+    assert!(chats.open(first.id()).is_ok());
+    chats.delete(first.id()).unwrap();
+    assert!(!path.exists());
+    chats.create(first.id(), "recreated", "general").unwrap();
+    fs::write(&path, &bytes).unwrap();
+    assert!(chats.documents(first.id()).is_err());
+    chats
+        .save_documents(first.id(), &Documents::default())
+        .unwrap();
+    assert!(!path.exists());
+}

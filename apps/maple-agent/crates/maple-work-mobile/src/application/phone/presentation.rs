@@ -76,6 +76,7 @@ impl Model {
         });
         (
             Some(PhoneState {
+                documents: page.map(|p| p.desk.documents().list()).unwrap_or_default(),
                 all_chats: self.phone.all_chats,
                 notice,
             }),

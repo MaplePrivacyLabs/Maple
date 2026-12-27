@@ -78,6 +78,7 @@ internal fun QueuePage(state: WorkState, chat: Chat, dismiss: () -> Unit) {
 private fun Approval.explanation(phone: Boolean) = when (reason) {
     "secrets" -> "This reads secrets or credentials."
     "secretsLeaving" -> if (phone) "This could send secrets off this phone." else "This could send secrets off this computer."
+    "shareResult" -> if (phone) "Send this result to the model?" else "Tool"
     "sendsOut" -> if (phone) "Maple will send this request to the web." else "This sends or publishes something outside this computer."
     "remoteCode" -> "This runs code from the network."
     "rewritesHistory" -> "This rewrites shared version-control history."
@@ -98,6 +99,7 @@ private fun LazyListScope.approval(state: WorkState, id: String, prompt: Approva
             SectionTitle(s(prompt.explanation(phone)))
             Caption(s("Tool"))
             Text(when {
+                phone && prompt.tool == "python" -> "Python"
                 phone && prompt.tool == "web_search" -> s("Web search")
                 phone && prompt.tool == "open_url" -> s("Open web link")
                 else -> prompt.tool
@@ -124,14 +126,28 @@ private fun LazyListScope.approval(state: WorkState, id: String, prompt: Approva
     }
     item {
         val work = LocalWork.current
+        val result = state.phone != null && prompt.reason == "shareResult" && prompt.tool == "python"
+        var more by remember(id) { mutableStateOf(false) }
+        if (result) {
+            Caption(s("Python ran on this phone. Allowing adds the text above to this conversation and sends it to Maple."))
+            if (prompt.canAllow) {
+                Row(Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(s("Allow more results for this reply"), Modifier.weight(1f), style = label)
+                    Switch(more, { more = it }, Modifier.testTag("allow-more-results"), enabled = !state.busy)
+                }
+                Caption(s("Up to 8 KiB of additional results may include file contents. Web requests still need approval."))
+            }
+        }
         Row(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             OutlinedButton({ work.dispatch(state, Intent.Decide(id, false)) },
                 Modifier.weight(1f).heightIn(min = 52.dp).testTag("deny"), enabled = !state.busy,
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
                 Text(s("Deny"))
             }
-            if (prompt.canAllow) Primary(s("Allow once"), Modifier.weight(1f).testTag("allow-once"),
-                enabled = !state.busy) { work.dispatch(state, Intent.Decide(id, true)) }
+            if (prompt.canAllow) Primary(if (more) s("Allow for this reply") else s("Allow once"),
+                Modifier.weight(1f).testTag("allow-once"), enabled = !state.busy) {
+                work.dispatch(state, if (result && more) Intent.AllowPhoneResults(id) else Intent.Decide(id, true))
+            }
         }
     }
 }

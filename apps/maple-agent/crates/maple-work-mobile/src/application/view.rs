@@ -67,7 +67,23 @@ pub enum Intent {
         project: String,
     },
     NewPhoneChat,
+    PickPhoneFiles {
+        chat: String,
+        editor: u64,
+        files: Vec<crate::documents::PhoneSource>,
+    },
+    OpenPhoneFile {
+        chat: String,
+        id: String,
+    },
+    RemovePhoneFile {
+        chat: String,
+        id: String,
+    },
     ContinuePhone,
+    AllowPhoneResults {
+        request: String,
+    },
     RetryPhoneSave,
     DeletePhoneChat {
         id: String,
@@ -248,11 +264,13 @@ pub enum PhoneNotice {
     Failed,
     Unsaved,
     Offline,
+    Files,
     Limit,
 }
 
 #[derive(Clone, uniffi::Record)]
 pub struct PhoneState {
+    pub documents: Vec<crate::documents::PhoneDocument>,
     pub all_chats: bool,
     pub notice: Option<PhoneNotice>,
 }
