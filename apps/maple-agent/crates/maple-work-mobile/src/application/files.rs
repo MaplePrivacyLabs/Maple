@@ -135,3 +135,66 @@ pub(super) fn references(item: &TimelineItem) -> Vec<FileReference> {
     }
     files
 }
+
+/// Attach selections to the question. If the assistant chose deliverables
+/// with file links, keep other versions in Files. Fall back to cards for
+/// replies with no file links. Derive this before folding the timeline.
+/// Never use model-supplied paths as attachments on the phone.
+pub(super) fn attach_phone_copies(
+    rows: &mut [super::TranscriptRow],
+    files: &[crate::documents::PhoneDocument],
+    live: bool,
+) {
+    use super::RowKind;
+    let active_turn = if live {
+        rows.iter()
+            .filter(|r| r.kind == RowKind::User && r.offset == 0)
+            .count() as u32
+    } else {
+        0
+    };
+    let mut turn = 0;
+    for group in rows.chunk_by_mut(|_, row| row.kind != RowKind::User || row.offset != 0) {
+        if group[0].kind != RowKind::User {
+            continue;
+        }
+        turn += 1;
+        let mut copies = files
+            .iter()
+            .filter(|f| f.turn == turn && !f.pending)
+            .peekable();
+        if copies.peek().is_none() {
+            continue;
+        }
+        let has_links = group
+            .iter()
+            .filter(|r| r.kind == RowKind::Assistant)
+            .filter_map(|r| r.blocks.as_ref())
+            .flatten()
+            .flat_map(|b| &b.spans)
+            .filter_map(|s| s.link.as_deref())
+            .any(|link| link.starts_with("maple-file://chat/"));
+        for file in copies {
+            let row = if !file.generated {
+                group
+                    .iter_mut()
+                    .find(|r| r.kind == RowKind::User && !r.more)
+            } else {
+                if has_links || turn == active_turn {
+                    continue;
+                }
+                group
+                    .iter_mut()
+                    .rfind(|r| r.kind == RowKind::Assistant && !r.more)
+            };
+            if let Some(row) = row {
+                row.files.push(FileReference {
+                    key: file.id.clone(),
+                    name: file.name.clone(),
+                    size: Some(file.size),
+                    mime: None,
+                });
+            }
+        }
+    }
+}

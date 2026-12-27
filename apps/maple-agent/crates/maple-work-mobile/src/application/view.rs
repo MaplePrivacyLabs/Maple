@@ -72,6 +72,9 @@ pub enum Intent {
         editor: u64,
         files: Vec<crate::documents::PhoneSource>,
     },
+    PhoneFiles {
+        chat: String,
+    },
     OpenPhoneFile {
         chat: String,
         id: String,
@@ -494,6 +497,7 @@ pub struct WaitingMessage {
 
 #[derive(Clone, uniffi::Enum)]
 pub enum Panel {
+    PhoneFiles,
     Features {
         info: crate::remote::features::ComputerFeatures,
     },

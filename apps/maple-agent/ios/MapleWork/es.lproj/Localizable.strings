@@ -689,3 +689,8 @@
 "Allow for this reply" = "Permitir para esta respuesta";
 "Up to 8 KiB of additional results may include file contents. Web requests still need approval." = "Se podrán enviar hasta 8 KiB más de resultados, incluido el contenido de archivos. Las solicitudes web aún requerirán permiso.";
 "Python ran on this iPhone. Allowing adds the text above to this conversation and sends it to Maple." = "Python se ejecutó en este iPhone. Si lo permites, el texto de arriba se añadirá a la conversación y se enviará a Maple.";
+"Created by Maple" = "Creados por Maple";
+"Added by you" = "Agregados por ti";
+"No files yet" = "Aún no hay archivos";
+"Tap + in the chat to add copies from your files." = "Toca + en el chat para añadir copias de tus archivos.";
+"This file is no longer in this chat." = "Este archivo ya no está en este chat.";

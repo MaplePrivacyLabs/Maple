@@ -74,6 +74,9 @@ impl Model {
                 self.library.draft(HERE, LIBRARY, &id, "");
             }
             Intent::DismissPanel => self.panel = None,
+            Intent::PhoneFiles { chat } if home.page().is_some_and(|page| page.id == chat) => {
+                self.panel = Some(PanelState::PhoneFiles);
+            }
             Intent::OpenPhoneFile { chat, id } => {
                 let page = home.page().filter(|p| p.id == chat).ok_or(CHANGED)?;
                 let document = page.desk.documents().by_id(&id).ok_or(CHANGED)?;
@@ -86,15 +89,17 @@ impl Model {
                 editor,
                 files,
             } if editor == self.editor && !files.is_empty() => {
-                home.change_files(&chat, |docs| {
+                home.change_files(&chat, |docs, turn| {
                     for file in files {
-                        docs.add(file, false)?;
+                        docs.add(file, false, turn)?;
                     }
                     Ok(())
                 })?;
             }
             Intent::RemovePhoneFile { chat, id } => {
-                home.change_files(&chat, |docs| docs.remove(&id).then_some(()).ok_or(CHANGED))?;
+                home.change_files(&chat, |docs, _| {
+                    docs.remove(&id).then_some(()).ok_or(CHANGED)
+                })?;
             }
             Intent::ChooseModel { project: None }
                 if home.active.is_none() && !home.models.is_empty() =>
@@ -192,7 +197,7 @@ impl Home {
     fn change_files(
         &mut self,
         chat: &str,
-        change: impl FnOnce(&mut crate::documents::Documents) -> Result<(), Issue>,
+        change: impl FnOnce(&mut crate::documents::Documents, u32) -> Result<(), Issue>,
     ) -> Result<(), Issue> {
         let Selection::Chat(page) = &mut self.selection else {
             return Err(CHANGED);
@@ -201,7 +206,7 @@ impl Home {
             return Err(CHANGED);
         }
         let mut docs = page.desk.documents();
-        if let Err(err) = change(&mut docs) {
+        if let Err(err) = change(&mut docs, page.users() as u32 + 1) {
             if err == Issue::Storage {
                 page.notice = Some(PhoneNotice::Files);
                 return Ok(());
@@ -249,6 +254,15 @@ impl Home {
             store
         } else {
             let store = self.chats.open(&page.id)?;
+            if text.is_none() {
+                // Continue has no new user row. A new selection follows the
+                // turn being resumed, never a future unrelated question.
+                let mut docs = page.desk.documents();
+                if docs.include_pending(page.users() as u32) {
+                    self.chats.save_documents(&page.id, &docs)?;
+                    page.desk = Arc::new(engine::Desk::new(docs));
+                }
+            }
             let saved = self
                 .history
                 .iter()

@@ -76,7 +76,18 @@ impl Model {
         });
         (
             Some(PhoneState {
-                documents: page.map(|p| p.desk.documents().list()).unwrap_or_default(),
+                documents: page
+                    .map(|page| {
+                        let mut files = page.desk.documents().list();
+                        if !files.is_empty() && home.active.is_none() {
+                            let sent = page.users() as u32;
+                            for file in &mut files {
+                                file.pending = !file.generated && file.turn > sent;
+                            }
+                        }
+                        files
+                    })
+                    .unwrap_or_default(),
                 all_chats: self.phone.all_chats,
                 notice,
             }),

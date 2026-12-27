@@ -96,6 +96,48 @@ class PhoneUiTest {
         rule.onNodeWithText("이 휴대전화").assertIsDisplayed()
     }
 
+    @Test fun theComposerOnlyShowsNewCopiesAndTheMenuKeepsBothKinds() {
+        val input = PhoneDocument("a", "Ledger.xlsx", "f12345678.xlsx", 12uL, false, 1u, true)
+        val saved = input.copy(pending = false)
+        val draft = PhoneDocument("b", "Review.docx", "f87654321.docx", 11uL, true, 1u, false)
+        val archived = local.copy(phone = PhoneState(listOf(saved, draft), false, null))
+        var current by mutableStateOf(local.copy(phone = PhoneState(listOf(input), false, null)))
+        display { Workspace(Screen(state = current), current) }
+        rule.onNodeWithTag("phone-file").assertIsDisplayed()
+        rule.runOnIdle { current = archived }
+        rule.onNodeWithTag("phone-file").assertDoesNotExist()
+        rule.onNodeWithTag("phone-draft").assertDoesNotExist()
+        rule.onNodeWithTag("phone-menu").performClick()
+        rule.onNodeWithTag("phone-file-menu").assertIsDisplayed()
+    }
+
+    @Test fun onlyStandaloneFilenamesFromThisChatGetLargeTapTargets() {
+        val file = PhoneDocument("a", "Review.docx", "f87654321.docx", 11uL, true, 1u, false)
+        val state = local.copy(phone = PhoneState(listOf(file), false, null))
+        fun link(text: String, id: String) = RichSpan(text, false, false, false, false, "maple-file://chat/$id", 0u)
+        fun line(span: RichSpan) = RichBlock(BlockStyle.Paragraph, 0u, null, false, listOf(span))
+        val row = message("files").copy(blocks = listOf(
+            line(link(file.name, file.id)), line(link("Open the memo", file.id)), line(link("Old.docx", "gone"))
+        ))
+        display { RichReply(row, listOf(row), state) }
+        rule.onNodeWithTag("open-file").assertHasClickAction().assertIsDisplayed()
+        rule.onNodeWithText("Open the memo").assertIsDisplayed()
+        rule.onNodeWithText("Old.docx").assertIsDisplayed()
+    }
+
+    @Test fun conversationFilesDistinguishDraftsAndOriginals() {
+        val docs = listOf(
+            PhoneDocument("a", "Ledger.xlsx", "f12345678.xlsx", 12uL, false, 1u, false),
+            PhoneDocument("b", "Review.docx", "f87654321.docx", 11uL, true, 1u, false),
+        )
+        val state = local.copy(phone = PhoneState(docs, false, null))
+        display { PhoneFileList(state, state.chat!!) }
+        rule.onNodeWithTag("phone-draft").assertIsDisplayed()
+        rule.onNodeWithTag("phone-copy").assertIsDisplayed()
+        rule.onNodeWithContentDescription("Ledger.xlsx").assertIsDisplayed()
+        rule.onNodeWithContentDescription("Review.docx").assertIsDisplayed()
+    }
+
     @Test fun freshPhoneChatDoesNotExposeDesktopActionsWhileLoading() {
         val screen = local.copy(chat = local.chat!!.copy(model = null, canSend = false, canChooseModel = false))
         display { Workspace(Screen(state = screen), screen) }

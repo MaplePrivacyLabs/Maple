@@ -17,6 +17,7 @@ use crate::{
 };
 
 pub(super) enum PanelState {
+    PhoneFiles,
     Features(crate::remote::features::ComputerFeatures),
     Maintenance(Box<crate::remote::maintenance::Screen>),
     Agents,
@@ -211,6 +212,7 @@ impl Model {
             chat,
             panel: self.panel.as_ref().and_then(|panel| match panel {
                 PanelState::Choosing(_) => None,
+                PanelState::PhoneFiles => Some(Panel::PhoneFiles),
                 PanelState::Maintenance(s) => Some(Panel::Maintenance {
                     snapshot: s.snapshot.clone(),
                 }),

@@ -13,6 +13,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import uniffi.maple_work_mobile.*
@@ -54,67 +56,102 @@ internal fun documentIcon(name: String) = when (name.substringAfterLast('.').low
 @Composable
 internal fun PhoneFileTray(state: WorkState, chat: Chat, files: List<PhoneDocument>) {
     val work = LocalWork.current
-    var removing by remember(chat.id) { mutableStateOf<PhoneDocument?>(null) }
-    var menu by remember { mutableStateOf(false) }
-    val ordered = remember(files) { files.asReversed().filter { it.generated } + files.filterNot { it.generated } }
-    fun open(file: PhoneDocument) { work.dispatch(state, Intent.OpenPhoneFile(chat.id, file.id)) }
-    fun remove(file: PhoneDocument) { work.dispatch(state, Intent.RemovePhoneFile(chat.id, file.id)) }
     val scroll = rememberLazyListState()
-    if (files.isEmpty()) return
     var last by remember(chat.id) { mutableStateOf(files.last().id) }
     LaunchedEffect(files.last().id) {
         if (last != files.last().id) {
             last = files.last().id
-            scroll.scrollToItem(if (files.last().generated) 0 else files.lastIndex)
+            scroll.scrollToItem(files.lastIndex)
         }
     }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        if (files.size > 2) Box {
-            ToolButton(Icons.Outlined.FileCopy, s("Files"), Modifier.testTag("phone-file-menu")) { menu = true }
-            DropdownMenu(menu, onDismissRequest = { menu = false }) {
-                ordered.forEach { file ->
-                    DropdownMenuItem(
-                        text = { Text(file.name, maxLines = 3, overflow = TextOverflow.MiddleEllipsis) },
-                        leadingIcon = { Icon(documentIcon(file.name), null,
-                            tint = if (file.generated) ink.accent else ink.quiet) },
-                        onClick = { menu = false; open(file) })
+    LazyRow(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 5.dp), state = scroll,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        items(files, key = { it.id }) { file ->
+            Surface(shape = RoundedCornerShape(13.dp), color = ink.sidebar) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.testTag("phone-file")
+                        .clickable(enabled = !state.busy) { work.dispatch(state, Intent.OpenPhoneFile(chat.id, file.id)) }
+                        .heightIn(min = 48.dp).padding(start = 11.dp, end = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Icon(documentIcon(file.name), null, Modifier.size(20.dp), tint = ink.quiet)
+                        Column(Modifier.widthIn(max = 185.dp).padding(start = 7.dp)) {
+                            Text(file.name, style = label, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
+                                color = ink.heading)
+                            Caption(LocalStrings.current.fileSize(file.size.toLong()))
+                        }
+                    }
+                    ToolButton(Icons.Outlined.Close, s("Remove %@", file.name),
+                        Modifier.testTag("phone-remove"), enabled = !state.busy && chat.canSend) {
+                        work.dispatch(state, Intent.RemovePhoneFile(chat.id, file.id))
+                    }
                 }
             }
         }
-        LazyRow(Modifier.weight(1f).padding(horizontal = 8.dp, vertical = 5.dp), state = scroll,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(ordered, key = { it.id }) { file ->
-                Surface(shape = RoundedCornerShape(13.dp),
-                    color = if (file.generated) ink.accent.copy(alpha = .10f) else ink.sidebar) {
+    }
+    Caption(s("Copies stay in this chat. Review results before sending them to the model."),
+        Modifier.padding(horizontal = 14.dp, vertical = 3.dp))
+}
+
+@Composable
+internal fun PhoneFileList(state: WorkState, chat: Chat) {
+    val work = LocalWork.current
+    val files = state.phone?.documents ?: return
+    var removing by remember(chat.id) { mutableStateOf<PhoneDocument?>(null) }
+    if (files.isEmpty()) {
+        Column(Modifier.fillMaxSize().padding(32.dp), verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(Icons.Outlined.Folder, null, Modifier.size(48.dp), tint = ink.quiet)
+            Text(s("No files yet"), Modifier.padding(vertical = 12.dp), style = MaterialTheme.typography.titleMedium)
+            Caption(s("Tap + in the chat to add copies from your files."))
+        }
+        return
+    }
+    LazyColumn(Modifier.fillMaxSize().testTag("phone-files"), contentPadding = PaddingValues(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        for (generated in listOf(true, false)) {
+            val group = files.asReversed().filter { it.generated == generated }
+            if (group.isEmpty()) continue
+            item { Caption(s(if (generated) "Created by Maple" else "Added by you"), Modifier.padding(top = 12.dp)) }
+            items(group, key = { it.id }) { file ->
+                Surface(shape = RoundedCornerShape(14.dp), color = ink.sidebar) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Row(Modifier.testTag(if (file.generated) "phone-draft" else "phone-file")
-                            .clickable(enabled = !state.busy) { open(file) }
-                            .heightIn(min = 48.dp).padding(start = 11.dp, end = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            Icon(documentIcon(file.name), null, Modifier.size(20.dp), tint = if (file.generated) ink.accent else ink.quiet)
-                            Column(Modifier.widthIn(max = 185.dp).padding(start = 7.dp)) {
-                                Text(file.name, style = label, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
-                                    color = ink.heading)
-                                Caption(if (file.generated) s("Draft") else LocalStrings.current.fileSize(file.size.toLong()))
+                        Row(Modifier.weight(1f).testTag(if (file.generated) "phone-draft" else "phone-copy")
+                            .semantics { contentDescription = file.name }
+                            .clickable(enabled = !state.busy) { work.dispatch(state, Intent.OpenPhoneFile(chat.id, file.id)) }
+                            .heightIn(min = 68.dp).padding(vertical = 11.dp, horizontal = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(13.dp)) {
+                            Icon(documentIcon(file.name), null, Modifier.size(24.dp), tint = if (generated) ink.accent else ink.quiet)
+                            Column {
+                                Text(file.name.substringBeforeLast('.').replace("_", "_\u200B"), style = label, color = ink.heading)
+                                Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                    Caption(file.name.substringAfterLast('.').uppercase() + " · " + LocalStrings.current.fileSize(file.size.toLong()))
+                                    if (file.pending) Caption(s("Selected"))
+                                }
                             }
                         }
-                        if (chat.canSend) ToolButton(Icons.Outlined.Close, s("Remove %@", file.name),
-                            Modifier.testTag("phone-remove"), enabled = !state.busy) {
-                            if (chat.title.isEmpty()) remove(file) else removing = file
+                        if (chat.canSend) Box {
+                            var actions by remember { mutableStateOf(false) }
+                            ToolButton(Icons.Outlined.MoreHoriz, s("More"), Modifier.testTag("phone-file-actions"),
+                                enabled = !state.busy) { actions = true }
+                            DropdownMenu(actions, onDismissRequest = { actions = false }) {
+                                DropdownMenuItem(text = { Text(s("Remove from chat")) },
+                                    leadingIcon = { Icon(Icons.Outlined.DeleteOutline, null) },
+                                    onClick = { actions = false; removing = file })
+                            }
                         }
                     }
                 }
             }
         }
     }
-    if (chat.title.isEmpty()) Box(Modifier.padding(horizontal = 14.dp, vertical = 3.dp)) {
-        Caption(s("Copies stay in this chat. Review results before sending them to the model."))
-    }
     removing?.let { file ->
         AlertDialog(onDismissRequest = { removing = null },
             title = { Text(s("Remove from chat")) },
             text = { Text(s("This removes the copy and clears Python variables. Existing messages and other files stay in the chat.")) },
-            confirmButton = { TextButton({ removing = null; remove(file) }) { Text(s("Remove from chat")) } },
+            confirmButton = { TextButton({
+                removing = null
+                work.dispatch(state, Intent.RemovePhoneFile(chat.id, file.id))
+            }) { Text(s("Remove from chat")) } },
             dismissButton = { TextButton({ removing = null }) { Text(s("Cancel")) } })
     }
 }

@@ -37,8 +37,20 @@ pub struct PhoneDocument {
     pub handle: String,
     pub size: u64,
     pub generated: bool,
+    /// Ordinal in the full visible conversation, independent of folded steps
+    /// or the model's current context. Zero means there is no known owner.
+    pub turn: u32,
+    /// Only a selection for an upcoming message belongs in the composer.
+    pub pending: bool,
 }
 
+impl PhoneDocument {
+    pub fn link(&self) -> String {
+        format!("file:///maple/{}", self.id)
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct Document {
     pub info: PhoneDocument,
     pub data: Zeroizing<Vec<u8>>,
@@ -80,7 +92,23 @@ impl Documents {
         self.0.is_empty()
     }
 
-    pub fn add(&mut self, source: PhoneSource, generated: bool) -> Result<(), Issue> {
+    pub fn include_pending(&mut self, current: u32) -> bool {
+        let mut changed = false;
+        for doc in &mut self.0 {
+            if !doc.info.generated && doc.info.turn > current {
+                Arc::make_mut(doc).info.turn = current;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn add(
+        &mut self,
+        source: PhoneSource,
+        generated: bool,
+        turn: u32,
+    ) -> Result<&PhoneDocument, Issue> {
         let PhoneSource { name, data, pages } = source;
         let layer = if pages.is_empty() {
             vec![]
@@ -90,7 +118,7 @@ impl Documents {
             }
             serde_json::to_vec(&pages).map_err(|_| Issue::Storage)?
         };
-        self.insert(Uuid::new_v4(), name, generated, data, layer)
+        self.insert(Uuid::new_v4(), name, generated, turn, data, layer)
     }
 
     fn insert(
@@ -98,9 +126,10 @@ impl Documents {
         id: Uuid,
         name: String,
         generated: bool,
+        turn: u32,
         data: Vec<u8>,
         pages: Vec<u8>,
-    ) -> Result<(), Issue> {
+    ) -> Result<&PhoneDocument, Issue> {
         let (_, ext) = name.rsplit_once('.').ok_or(Issue::Storage)?;
         let ext = ext.to_ascii_lowercase();
         let size = data.len();
@@ -148,13 +177,15 @@ impl Documents {
             name,
             size: size as u64,
             generated,
+            turn,
+            pending: false,
         };
         self.0.push(Arc::new(Document {
             info,
             data: Zeroizing::new(data),
             pages: Zeroizing::new(pages),
         }));
-        Ok(())
+        Ok(&self.0.last().expect("just inserted").info)
     }
 
     // Length-prefixed byte slices avoid a JSON array or a base64 copy of
@@ -163,7 +194,10 @@ impl Documents {
         let mut bytes = Zeroizing::new(Vec::new());
         for file in &self.0 {
             bytes.extend(file.info.id.as_bytes());
-            bytes.push(u8::from(file.info.generated));
+            // Bit 1 adds an ordinal. Earlier copies (0/1) remain browsable
+            // in Files without guessing which message they belonged to.
+            bytes.push(2 | u8::from(file.info.generated));
+            bytes.extend(file.info.turn.to_le_bytes());
             for part in [file.info.name.as_bytes(), &file.data, &file.pages] {
                 bytes.extend((part.len() as u32).to_le_bytes());
                 bytes.extend(part);
@@ -188,13 +222,28 @@ impl Documents {
         while !bytes.is_empty() {
             let key = bytes.split_off(..36).ok_or(Issue::Storage)?;
             let id = Uuid::try_parse_ascii(key).map_err(|_| Issue::Storage)?;
-            let generated = match bytes.split_off_first() {
-                Some(0) => false,
-                Some(1) => true,
+            let flags = *bytes.split_off_first().ok_or(Issue::Storage)?;
+            let generated = flags & 1 != 0;
+            let turn = match flags {
+                0 | 1 => 0,
+                2 | 3 => u32::from_le_bytes(
+                    bytes
+                        .split_off(..4)
+                        .ok_or(Issue::Storage)?
+                        .try_into()
+                        .map_err(|_| Issue::Storage)?,
+                ),
                 _ => return Err(Issue::Storage),
             };
             let name = String::from_utf8(part(&mut bytes)?).map_err(|_| Issue::Storage)?;
-            docs.insert(id, name, generated, part(&mut bytes)?, part(&mut bytes)?)?;
+            docs.insert(
+                id,
+                name,
+                generated,
+                turn,
+                part(&mut bytes)?,
+                part(&mut bytes)?,
+            )?;
         }
         Ok(docs)
     }
@@ -222,21 +271,30 @@ mod tests {
             "a.sh",
             "a.csv\u{200b}",
         ] {
-            assert!(files.add(source(name), false).is_err());
+            assert!(files.add(source(name), false, 1).is_err());
         }
-        files.add(source("one.csv"), false).unwrap();
-        assert!(files.add(source("ONE.csv"), true).is_err());
+        files.add(source("one.csv"), false, 1).unwrap();
+        assert!(files.add(source("ONE.csv"), true, 1).is_err());
         let frame = files.encode();
         for n in 1..frame.len() {
             assert!(Documents::decode(&frame[..n]).is_err());
         }
         let copy = Documents::decode(&frame).unwrap();
         assert_eq!(copy.handles(), files.handles());
+        assert_eq!(copy.list()[0].turn, 1);
+        let mut old = frame.to_vec();
+        old[36] = 0;
+        old.drain(37..41);
+        assert_eq!(Documents::decode(&old).unwrap().list()[0].turn, 0);
+        let mut continued = copy.clone();
+        assert!(continued.include_pending(0));
+        assert_eq!(continued.list()[0].turn, 0);
+        assert_eq!(copy.list()[0].turn, 1);
         assert!(copy.handles()[0].ends_with(".csv"));
         assert!(!copy.handles()[0].contains("one"));
         assert!(copy.by_handle("one.csv").is_none());
-        assert!(files.add(source("f12345678.csv"), true).is_err());
-        files.add(source("edited.csv"), true).unwrap();
+        assert!(files.add(source("f12345678.csv"), true, 1).is_err());
+        files.add(source("edited.csv"), true, 2).unwrap();
         assert_eq!(
             files.by_handle("edited.csv").unwrap().info.handle,
             files.handles()[1]

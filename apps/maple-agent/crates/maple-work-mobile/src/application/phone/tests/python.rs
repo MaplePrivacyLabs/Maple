@@ -62,12 +62,19 @@ async fn code_is_the_only_declaration_and_unshared_results_never_enter_the_ledge
     dir.open(&mut m, script.clone());
     attach(&mut m);
     let chat_id = chat(&m).id;
+    assert!(m.state(false).phone.unwrap().documents[0].pending);
     submit(&mut m, "check the length");
     decide(&mut m, "shareResult", "14\n", true).await;
     settle(&mut m).await;
     let files = m.state(false).phone.unwrap().documents;
     assert_eq!(files.len(), 2);
     assert!(files[1].generated);
+    assert!(files.iter().all(|f| f.turn == 1 && !f.pending));
+    assert!(
+        script.ledger.lock().unwrap().posts[1]
+            .to_string()
+            .contains(&files[1].link())
+    );
     submit(&mut m, "show preview");
     decide(&mut m, "shareResult", "ValueError: private marker", false).await;
     settle(&mut m).await;
@@ -93,6 +100,23 @@ async fn code_is_the_only_declaration_and_unshared_results_never_enter_the_ledge
     let saved = m.state(false).phone.unwrap().documents;
     assert_eq!(saved.len(), 2);
     assert_eq!(saved[1].id, files[1].id);
+    assert_eq!(saved[1].turn, 1);
+    assert!(
+        m.command(Intent::PhoneFiles {
+            chat: "stale".into()
+        })
+        .is_err()
+    );
+    act(
+        &mut m,
+        Intent::PhoneFiles {
+            chat: chat_id.clone(),
+        },
+    );
+    assert!(matches!(
+        m.state(false).panel,
+        Some(crate::application::Panel::PhoneFiles)
+    ));
     act(
         &mut m,
         Intent::OpenPhoneFile {
@@ -110,11 +134,23 @@ async fn code_is_the_only_declaration_and_unshared_results_never_enter_the_ledge
     act(
         &mut m,
         Intent::RemovePhoneFile {
-            chat: chat_id,
+            chat: chat_id.clone(),
             id: files[0].id.clone(),
         },
     );
     assert_eq!(m.state(false).phone.unwrap().documents.len(), 1);
+    attach(&mut m);
+    let readded = m.state(false).phone.unwrap().documents;
+    assert!(readded[1].pending && !readded[0].pending);
+    assert_eq!(readded[1].turn, 4);
+    assert_ne!(files[0].link(), readded[1].link());
+    assert!(
+        m.command(Intent::OpenPhoneFile {
+            chat: chat_id,
+            id: files[0].id.clone()
+        })
+        .is_err()
+    );
 }
 
 #[tokio::test]

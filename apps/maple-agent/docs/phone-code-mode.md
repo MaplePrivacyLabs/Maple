@@ -22,10 +22,14 @@ requests still use your Maple account and a network connection.
    ends with this reply. Web requests in chats with files still need their
    own approval.
 4. Ask for a follow-up. Try “Change the threshold to $20. Make an Excel
-   workbook with a breakdown by team and a short Word memo.” Look for
-   **Draft** above the composer. Tap a file to review it or open the files
-   menu to see longer names. Verify calculations, formulas and supporting
-   evidence before using the results.
+   workbook with a breakdown by team and a short Word memo.” Tap a file
+   link in the reply to review it. A linked filename on its own line
+   gets a larger tap target. If the reply has no file links,
+   drafts appear as cards below the answer. Other versions stay in
+   **Files**. Check the figures and sources before use.
+   Tap the chat title → **Files** to see **Created by Maple** and
+   **Added by you**, reopen a file or remove a copy. Only new selections
+   appear in the composer.
 5. On iPhone use **Share** and choose **Save to Files**. On Android choose
    **Save a copy** or **Share**. The recipient app or storage provider then
    controls that copy. Only you can initiate the export.
@@ -54,6 +58,10 @@ remove unneeded copies or start another chat with smaller files.
   agent sees aliases and extensions in its prompt. Picker names, provider
   URLs, grants and file paths are not included. Documents can of course
   contain identifying information themselves.
+- Work returns an opaque link for each saved draft in creation order.
+  A Markdown destination such as `file:///maple/<document UUID>` resolves
+  only inside this chat. It never goes to the OS as a file URL. Removing
+  a copy retires its link, even if a new file uses the same name.
 - The model sees your messages, generated code, tool status and approved
   results. The host treats Python output and exceptions as private once a
   cell has read a copy. Variables can outlive a cell, so this also applies
@@ -97,6 +105,7 @@ The bundled `maple` module can call these operations.
 | --- | --- |
 | `maple.files()` | Aliases of the chat's copies and drafts |
 | `maple.read(alias)` | Bytes of one copy |
+| `maple.link(alias)` | The Markdown destination of a copy or draft |
 | `maple.pdf(alias)`, `maple.text(alias)` | Page strings, or document text. On iPhone PDFKit can supply a bounded text layer. Otherwise Python can use pypdf. |
 | `maple.table(alias, sheet=None)` | Rows including the header from CSV or XLSX |
 | `maple.save(name, data)`, `maple.workbook(name, sheets)`, `maple.report(name, title, paragraphs)` | New files, staged until the cell succeeds and any required review completes |
@@ -124,7 +133,10 @@ A mobile target fails to build without the bundle.
 
 [The builder](../scripts/prepare-phone-python.py) checks each source
 against [the manifest](../scripts/phone-python.json), builds the command
-and packages the library and notices. It caches these artifacts under
+and packages the library and notices. A checked adaptation of the pinned
+openpyxl writer uses its in-memory worksheet stream in place of a temporary
+file. Use `BytesIO` for the workbook and `in_memory=True` with XlsxWriter.
+No host directory is mounted. The builder caches these artifacts under
 `target/phone-python`. Use a supported build host with the pinned Python
 3.14 shell. No guest code or package installation is needed at first launch.
 

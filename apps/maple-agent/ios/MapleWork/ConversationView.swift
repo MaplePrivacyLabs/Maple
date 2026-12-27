@@ -127,6 +127,13 @@ struct ConversationView: View {
       if state.phone != nil {
         ToolbarItem(placement: .principal) {
           Menu {
+            Button("Files", systemImage: "folder") {
+              store.send(.phoneFiles(chat: chat.id), from: state)
+            }
+            .badge(state.phone?.documents.count ?? 0)
+            .disabled(state.busy)
+            .accessibilityIdentifier("phone-file-menu")
+            Divider()
             workspaceButton
             RemoteComputersButton(state: state)
             PhoneSettingsButton(state: state, settings: $settings)

@@ -19,7 +19,12 @@ struct FileChip: View {
 
   var body: some View {
     Button {
-      if let state = store.state { store.send(.openFile(row: row, file: file), from: state) }
+      guard let state = store.state else { return }
+      if state.phone != nil, let chat = state.chat {
+        store.send(.openPhoneFile(chat: chat.id, id: file.key), from: state)
+      } else {
+        store.send(.openFile(row: row, file: file), from: state)
+      }
     } label: {
       HStack(spacing: 10) {
         Image(systemName: icon).font(.title3).foregroundStyle(.workTint).frame(width: 27)
@@ -39,7 +44,8 @@ struct FileChip: View {
           }.font(.caption).foregroundStyle(.secondary)
         }
         Spacer(minLength: 0)
-        Image(systemName: "arrow.down.circle").foregroundStyle(.secondary)
+        Image(systemName: store.state?.phone == nil ? "arrow.down.circle" : "chevron.right")
+          .foregroundStyle(.secondary)
       }.padding(12)
         .background(.quaternary, in: RoundedRectangle(cornerRadius: 14))
     }.buttonStyle(.plain)

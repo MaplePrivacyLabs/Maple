@@ -26,6 +26,12 @@ final class PhoneChatTests: XCTestCase {
     XCTAssertFalse(app.buttons["new-phone-chat"].exists)
     XCTAssertFalse(app.buttons["task-details"].exists)
     XCTAssertFalse(copy.exists)
+    menu.tap()
+    ready(app.buttons["phone-file-menu"])
+    app.buttons["phone-file-menu"].tap()
+    XCTAssertTrue(app.staticTexts["No files yet"].waitForExistence(timeout: 10))
+    app.buttons["Done"].tap()
+    ready(composer)
     XCTAssertTrue(
       (composer.value as? String ?? "").isEmpty || composer.value as? String == composer.placeholderValue)
     composer.tap()

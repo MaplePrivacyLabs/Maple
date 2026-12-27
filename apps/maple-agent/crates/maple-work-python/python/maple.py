@@ -8,6 +8,11 @@ def files():
     return json.loads(_request("files"))
 
 
+def link(name):
+    """Get the chat-only Markdown destination for a copy or saved draft."""
+    return _request("link", name).decode()
+
+
 def read(name):
     """Get the selected copy as bytes, never a path or a provider credential."""
     return _request("read", name)

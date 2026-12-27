@@ -166,6 +166,7 @@ impl Turn {
         let host = engine::Host {
             workspace: maple_work_python::Runtime::BUNDLED.then(|| engine::Workspace {
                 desk: page.desk.clone(),
+                turn: page.users() as u32 + u32::from(text.is_some()),
                 chats: home.chats.clone(),
                 id: page.id.clone(),
             }),

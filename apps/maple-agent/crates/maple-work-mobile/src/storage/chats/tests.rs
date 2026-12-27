@@ -379,6 +379,7 @@ fn document_copies_are_private_to_one_account_chat_and_generation() {
             pages: vec!["private layer".into()],
         },
         false,
+        1,
     )
     .unwrap();
     docs.add(
@@ -388,6 +389,7 @@ fn document_copies_are_private_to_one_account_chat_and_generation() {
             pages: vec![],
         },
         true,
+        1,
     )
     .unwrap();
     chats.save_documents(first.id(), &docs).unwrap();

@@ -53,8 +53,17 @@ fn web(destination: &str) -> Option<String> {
     .then(|| destination.into())
 }
 
+/// Never put a file URL into a platform text control. Recognize only
+/// canonical chat IDs. The app still checks membership on every tap.
+fn phone_link(target: &str) -> Option<String> {
+    let id = target.strip_prefix("file:///maple/")?;
+    let uuid = uuid::Uuid::try_parse_ascii(id.as_bytes()).ok()?;
+    (!uuid.is_nil() && uuid.to_string() == id).then(|| format!("maple-file://chat/{id}"))
+}
+
 #[derive(Default)]
 struct Builder {
+    phone: bool,
     style: BlockStyle,
     lists: Vec<Option<u64>>,
     marker: Option<String>,
@@ -236,7 +245,15 @@ impl Builder {
                     Tag::Strong => self.strong += 1,
                     Tag::Emphasis => self.emphasis += 1,
                     Tag::Strikethrough => self.strike += 1,
-                    Tag::Link { dest_url, .. } => self.link = web(&dest_url),
+                    Tag::Link { dest_url, .. } => {
+                        self.link = web(&dest_url).or_else(|| {
+                            if self.phone {
+                                phone_link(&dest_url)
+                            } else {
+                                None
+                            }
+                        });
+                    }
                     Tag::Table(align) => {
                         if align.len() > 32 {
                             return None;
@@ -284,7 +301,7 @@ impl Builder {
     }
 }
 
-pub(super) fn project(source: &str, rows: &mut [TranscriptRow]) {
+pub(super) fn project(source: &str, rows: &mut [TranscriptRow], phone: bool) {
     // Avoid doubling plain messages, including long unformatted streams.
     if source.is_empty()
         || source.len() > 2_097_152
@@ -295,7 +312,13 @@ pub(super) fn project(source: &str, rows: &mut [TranscriptRow]) {
     {
         return;
     }
-    if Builder::default().parse(source, rows).is_none() {
+    if (Builder {
+        phone,
+        ..Default::default()
+    })
+    .parse(source, rows)
+    .is_none()
+    {
         for row in rows {
             row.blocks = None;
         }

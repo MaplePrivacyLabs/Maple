@@ -73,7 +73,9 @@ struct Composer: View {
       ? AnyLayout(HStackLayout(spacing: 0))
       : AnyLayout(VStackLayout(spacing: 0))
     VStack(spacing: 0) {
-      if let files = state.phone?.documents, !files.isEmpty, !compactAccessories {
+      if store.outgoing == nil, !compactAccessories,
+        let files = state.phone?.documents.filter(\.pending), !files.isEmpty
+      {
         PhoneFileTray(state: state, chat: chat, files: files).padding(.top, 9)
       }
       if store.outgoing == nil && !chat.attachments.isEmpty && !compactAccessories {

@@ -191,7 +191,9 @@ internal fun Composer(
             }
             Column(Modifier.fillMaxWidth()) {
                 if (!pending && chat.attachments.isNotEmpty()) AttachmentTray(chat, state)
-                if (!pending) state.phone?.documents?.takeIf { it.isNotEmpty() }?.let { PhoneFileTray(state, chat, it) }
+                if (!pending) state.phone?.documents?.filter { it.pending }?.takeIf { it.isNotEmpty() }?.let {
+                    PhoneFileTray(state, chat, it)
+                }
                 if (voice.dictating) DictationBar(voice) { inserted ->
                     if (work.frames.value.state?.chat?.editor == chat.editor) {
                         val value = draft.text + (if (draft.text.lastOrNull()?.isWhitespace() == false) " " else "") + inserted

@@ -62,7 +62,7 @@ impl TranscriptRow {
             format!("legacy:{index}:{}", item.id)
         }
     }
-    fn project(rows: &mut Vec<Self>, index: usize, item: &TimelineItem) {
+    fn project(rows: &mut Vec<Self>, index: usize, item: &TimelineItem, phone: bool) {
         let id = Self::key(index, item);
         let kind = RowKind::identify(item);
         let source = match kind {
@@ -115,7 +115,7 @@ impl TranscriptRow {
                 title: title.take().map(str::to_owned),
                 status: status.take().map(str::to_owned),
                 shortened: !more && item.truncated.is_some(),
-                files: if more {
+                files: if more || phone {
                     Vec::new()
                 } else {
                     super::files::references(item)
@@ -126,7 +126,7 @@ impl TranscriptRow {
             }
         }
         if kind == RowKind::Assistant {
-            super::markdown::project(source, &mut rows[start..]);
+            super::markdown::project(source, &mut rows[start..], phone);
         }
     }
 }
@@ -176,6 +176,11 @@ impl Publication {
     }
 
     pub fn publish(tx: &Publisher, state: Option<WorkState>, items: &[TimelineItem]) {
+        let last = tx.borrow().clone();
+        let view = state
+            .as_ref()
+            .or_else(|| last.as_ref().map(|p| p.state.as_ref()));
+        let phone = view.and_then(|v| v.phone.as_ref());
         let mut rows = Vec::with_capacity(items.len());
         for (index, item) in items
             .iter()
@@ -188,9 +193,14 @@ impl Publication {
                     || items.get(i + 1).map(RowKind::identify) != Some(RowKind::Stopped)
             })
         {
-            TranscriptRow::project(&mut rows, index, item);
+            TranscriptRow::project(&mut rows, index, item, phone.is_some());
         }
-        let last = tx.borrow().clone();
+        if let Some(phone) = phone.filter(|p| !p.documents.is_empty()) {
+            let live = view
+                .and_then(|v| v.chat.as_ref())
+                .is_some_and(|c| c.run.is_some());
+            super::files::attach_phone_copies(&mut rows, &phone.documents, live);
+        }
         let previous = last.as_ref().map(|p| &p.rows[..]).unwrap_or_default();
         let start = previous
             .iter()
