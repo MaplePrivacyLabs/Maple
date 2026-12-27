@@ -37,7 +37,8 @@ esac
 
 out="$PWD/target/ios/$lane"
 mkdir -p "$out"
-cargo --config "paths=['$MAPLE_IOS_DNS']" rustc --locked -p maple-work-mobile \
+phone_python="$(PYTHONHASHSEED=0 python3 scripts/prepare-phone-python.py)"
+WORK_PHONE_PYTHON_DIR="$phone_python" cargo --config "paths=['$MAPLE_IOS_DNS']" rustc --locked -p maple-work-mobile \
     --lib --crate-type staticlib --target "$target" "$@"
 lib="$out/libmaple_work_mobile.a"
 cp "target/$target/$profile/libmaple_work_mobile.a" "$lib"

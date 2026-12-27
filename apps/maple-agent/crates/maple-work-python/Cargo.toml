@@ -1,0 +1,14 @@
+[package]
+name = "maple-work-python"
+description = "Metered CPython cells for Maple Work's phone host"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+rand = "0.8.6"
+wasmi = { version = "=2.0.6", default-features = false, features = ["stable", "std", "validate", "portable-dispatch", "simd"] }

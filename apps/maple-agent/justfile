@@ -16,6 +16,11 @@ headless := "--no-default-features --features acp,proxy"
 default:
     @just --list --unsorted
 
+# Execute the same WASI guest the two phone targets link.
+phone-python-test:
+    image="$(PYTHONHASHSEED=0 python3 scripts/prepare-phone-python.py)"; \
+      WORK_PHONE_PYTHON_DIR="$image" cargo test --locked -p maple-work-python -p maple-work-mobile
+
 # Sign in to a Local account in a separate simulator app.
 ios-local $udid:
     ./scripts/ios-simulator.sh "$udid" --local

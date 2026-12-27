@@ -39,6 +39,7 @@ pi-coding-agent = { path = "../pi-coding-agent" }
 pi-agent-core = { path = "../pi-agent-core" }
 tokio-util.workspace = true
 maple-work-session = { path = "../maple-work-session" }
+maple-work-python = { path = "../maple-work-python" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.22.4"

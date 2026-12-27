@@ -49,6 +49,7 @@ abis=("${@:2}")
 if [[ ${#abis[@]} -eq 0 ]]; then abis=(arm64-v8a x86_64); fi
 set --
 if [[ "$profile" == release ]]; then set -- --release; fi
+phone_python="$(PYTHONHASHSEED=0 python3 scripts/prepare-phone-python.py)"
 for abi in "${abis[@]}"; do
   case "$abi" in
     arm64-v8a) triple=aarch64-linux-android ;;
@@ -60,7 +61,7 @@ for abi in "${abis[@]}"; do
   cc="$bin/${triple}28-clang"
   # Scope cross-compilation settings to the target. The proc macros and
   # UniFFI generator still run natively in the pinned host shell.
-  env "CC_$name=$cc" "CXX_$name=$cc++" "AR_$name=$bin/llvm-ar" \
+  env WORK_PHONE_PYTHON_DIR="$phone_python" "CC_$name=$cc" "CXX_$name=$cc++" "AR_$name=$bin/llvm-ar" \
     "CARGO_TARGET_${key}_LINKER=$cc" \
     "CARGO_TARGET_${key}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384" \
     cargo rustc --locked -p maple-work-mobile --lib --crate-type cdylib --target "$triple" "$@"
