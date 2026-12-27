@@ -88,7 +88,7 @@ internal fun PhoneFileTray(state: WorkState, chat: Chat, files: List<PhoneDocume
             }
         }
     }
-    Caption(s("Copies stay in this chat. Review results before sending them to the model."),
+    Caption(s("Tool results go to the model automatically and can include file contents."),
         Modifier.padding(horizontal = 14.dp, vertical = 3.dp))
 }
 

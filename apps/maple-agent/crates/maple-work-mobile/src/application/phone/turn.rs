@@ -1,22 +1,18 @@
 //! One foreground Pi turn. The observer folds tokens into Work rows on the
 //! producer side. A slow native renderer can miss paints, never a text delta.
 use super::{Change, Page, engine};
-use crate::{
-    application::{Approval, PhoneNotice, Review, ReviewKind},
-    tasks::TimelineItem,
-};
+use crate::{application::PhoneNotice, tasks::TimelineItem};
 use maple_work_session::{
     AgentRunTerminal, AgentTimelineItem,
     timeline::{LiveTimeline, merge_into},
 };
 use pi_coding_agent::{AgentSessionEvent, session::SessionManager};
 use std::{
-    collections::VecDeque,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
-    sync::{Notify, oneshot},
+    sync::Notify,
     task::JoinHandle,
     time::{Instant, sleep_until},
 };
@@ -53,22 +49,12 @@ struct Live {
     // Only the current turn. Never merge by a provider's call ID across turns.
     rows: Vec<AgentTimelineItem>,
     dirty: Option<usize>,
-    prompts: VecDeque<(Review, oneshot::Sender<bool>)>,
-    // Never persisted. A new message, Continue or reconnect starts with
-    // zero credit. This only covers returning text to the current model.
-    remaining_result_bytes: usize,
 }
 
 #[derive(Default)]
 struct Bridge {
     state: Mutex<Live>,
     wake: Notify,
-}
-
-impl Approval {
-    fn is_phone_result(&self) -> bool {
-        self.tool == "python" && self.reason == "shareResult" && self.can_allow
-    }
 }
 
 impl Bridge {
@@ -92,29 +78,6 @@ impl Bridge {
         if live.dirty.is_some() {
             self.wake.notify_one();
         }
-    }
-
-    fn review(&self, prompt: Approval) -> oneshot::Receiver<bool> {
-        let (reply, receive) = oneshot::channel();
-        let mut live = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if prompt.is_phone_result()
-            && !prompt.action.is_empty()
-            && prompt.action.len() <= live.remaining_result_bytes
-        {
-            live.remaining_result_bytes -= prompt.action.len();
-            let _ = reply.send(true);
-            return receive;
-        }
-        // Pi may request permission for more than one action in a batch.
-        if live.prompts.len() < 16 {
-            let review = Review {
-                id: uuid::Uuid::new_v4().to_string(),
-                kind: ReviewKind::Permission { prompt },
-            };
-            live.prompts.push_back((review, reply));
-            self.wake.notify_one();
-        }
-        receive
     }
 }
 
@@ -162,7 +125,6 @@ impl Turn {
         text: Option<Zeroizing<String>>,
     ) -> Self {
         let bridge = Arc::new(Bridge::default());
-        let approvals = bridge.clone();
         let host = engine::Host {
             workspace: maple_work_python::Runtime::BUNDLED.then(|| engine::Workspace {
                 desk: page.desk.clone(),
@@ -174,7 +136,6 @@ impl Turn {
             catalog,
             lifetime: home.lifetime.clone(),
             authorized: home.authorized.clone(),
-            approve: Arc::new(move |prompt| approvals.review(prompt)),
         };
         let events = bridge.clone();
         let stop = CancellationToken::new();
@@ -217,42 +178,6 @@ impl Turn {
         }
     }
 
-    pub fn review(&self) -> Option<Review> {
-        let live = self.bridge.state.lock().ok()?;
-        if self.stop.is_cancelled() {
-            return None;
-        }
-        live.prompts
-            .iter()
-            .find(|(_, tx)| !tx.is_closed())
-            .map(|(card, _)| card.clone())
-    }
-
-    pub fn decide(&self, id: &str, allow: bool, for_reply: bool) -> bool {
-        let Ok(mut live) = self.bridge.state.lock() else {
-            return false;
-        };
-        live.prompts.retain(|(_, tx)| !tx.is_closed());
-        let Some((review, _)) = live.prompts.front() else {
-            return false;
-        };
-        let result =
-            matches!(&review.kind, ReviewKind::Permission { prompt } if prompt.is_phone_result());
-        if self.stop.is_cancelled() || review.id != id || (for_reply && !(allow && result)) {
-            return false;
-        }
-        let Some((_, reply)) = live.prompts.pop_front() else {
-            return false;
-        };
-        if reply.send(allow).is_err() {
-            return false;
-        }
-        if result {
-            live.remaining_result_bytes = if for_reply { 8 * 1024 } else { 0 };
-        }
-        true
-    }
-
     pub fn paint(&mut self, page: &mut Page) {
         let mut live = self.bridge.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(index) = live.dirty.take() {
@@ -264,8 +189,7 @@ impl Turn {
     }
 
     /// Both waits are cancel-safe when the driver receives a tap or the
-    /// app leaves the foreground. While a review is queued, publish the
-    /// control state as well as the rows. A decision publishes its own state.
+    /// app leaves the foreground.
     pub async fn change(&mut self) -> Change {
         tokio::select! {
             biased;
@@ -273,10 +197,7 @@ impl Turn {
             _ = async {
                 sleep_until(self.due).await;
                 self.bridge.wake.notified().await;
-            } => {
-                let live = self.bridge.state.lock().unwrap_or_else(|e| e.into_inner());
-                Change::Paint { review: !live.prompts.is_empty() }
-            }
+            } => Change::Paint,
         }
     }
 

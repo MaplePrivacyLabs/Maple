@@ -1,6 +1,6 @@
 //! Exercise exactly the same Code Mode host the native builds supply.
 use super::*;
-use crate::{application::ReviewKind, documents::PhoneSource};
+use crate::documents::PhoneSource;
 
 fn run(code: &str) -> Response {
     Response::Tool("python", json!({"code":code}))
@@ -22,28 +22,8 @@ fn attach(m: &mut Model) {
     );
 }
 
-async fn decide(m: &mut Model, reason: &str, action: &str, allow: bool) {
-    while chat(m).review.is_none() {
-        assert!(chat(m).run.is_some(), "expected an approval");
-        update(m).await;
-    }
-    let review = chat(m).review.unwrap();
-    let ReviewKind::Permission { prompt } = review.kind else {
-        panic!("expected permission")
-    };
-    assert_eq!(prompt.reason, reason);
-    assert_eq!(prompt.action, action);
-    act(
-        m,
-        Intent::Decide {
-            request: review.id,
-            allow,
-        },
-    );
-}
-
 #[tokio::test]
-async fn code_is_the_only_declaration_and_unshared_results_never_enter_the_ledger() {
+async fn python_alone_is_exposed_and_cell_results_and_errors_return_automatically() {
     if !maple_work_python::Runtime::BUNDLED {
         return;
     }
@@ -55,7 +35,7 @@ async fn code_is_the_only_declaration_and_unshared_results_never_enter_the_ledge
         Response::Answer,
         run("maple.save('discarded.txt', s);raise ValueError(s)"),
         Response::Answer,
-        run("print('clean' if 's' not in globals() else 'uncleared')"),
+        run("print(s.upper())"),
         Response::Answer,
     ]);
     let mut m = Model::new(true);
@@ -64,7 +44,6 @@ async fn code_is_the_only_declaration_and_unshared_results_never_enter_the_ledge
     let chat_id = chat(&m).id;
     assert!(m.state(false).phone.unwrap().documents[0].pending);
     submit(&mut m, "check the length");
-    decide(&mut m, "shareResult", "14\n", true).await;
     settle(&mut m).await;
     let files = m.state(false).phone.unwrap().documents;
     assert_eq!(files.len(), 2);
@@ -76,7 +55,6 @@ async fn code_is_the_only_declaration_and_unshared_results_never_enter_the_ledge
             .contains(&files[1].link())
     );
     submit(&mut m, "show preview");
-    decide(&mut m, "shareResult", "ValueError: private marker", false).await;
     settle(&mut m).await;
     submit(&mut m, "continue");
     settle(&mut m).await;
@@ -86,10 +64,13 @@ async fn code_is_the_only_declaration_and_unshared_results_never_enter_the_ledge
         let tools = req["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["function"]["name"], "python");
-        let serialized = req.to_string();
-        assert!(!serialized.contains("private marker") && !serialized.contains("confidential-jan"));
+        assert!(!req.to_string().contains("confidential-jan"));
     }
-    assert!(posts.last().unwrap().to_string().contains("clean"));
+    // The source only reaches the model when the cell outputs it. A failed
+    // cell drops its new drafts but can be followed by another cell.
+    assert!(!posts[1].to_string().contains("private marker"));
+    assert!(posts[3].to_string().contains("ValueError: private marker"));
+    assert!(posts[5].to_string().contains("PRIVATE MARKER"));
     act(&mut m, Intent::Projects);
     act(
         &mut m,
@@ -154,79 +135,91 @@ async fn code_is_the_only_declaration_and_unshared_results_never_enter_the_ledge
 }
 
 #[tokio::test]
-async fn a_web_call_in_a_file_chat_cannot_send_the_query_even_to_auto_without_permission() {
+async fn a_file_chat_uses_only_the_exa_tools_and_can_open_a_mixed_batch() {
     if !maple_work_python::Runtime::BUNDLED {
         return;
     }
     let dir = Sandbox::new();
     let script = Script::new(vec![
-        run("maple.call('web_search', query=maple.text(maple.files()[0]))"),
+        run("s = maple.text(maple.files()[0]); print(len(s))"),
+        run("print([t['name'] for t in maple.tools()])"),
+        run("print(maple.web_search('weather', num_results=3, objective='forecast'))"),
+        run(
+            "print(maple.open_urls(['https://example.com/test','https://example.com/error'], 'read', freshness_hours=0))",
+        ),
+        Response::Answer,
+        // Reusing older helper signatures must not bring back V1.
+        run("print(maple.web_search('weather', limit=4))"),
+        run("print(maple.open_url('https://example.com/test', 'read'))"),
         Response::Answer,
     ]);
+    script.deny.store(true, Ordering::Release);
     let mut m = Model::new(false);
     dir.open(&mut m, script.clone());
     attach(&mut m);
-    submit(&mut m, "search");
-    decide(&mut m, "sendsOut", "private marker", false).await;
-    decide(
-        &mut m,
-        "shareResult",
-        "PermissionError: Web request not approved. Do not retry.",
-        false,
-    )
-    .await;
+    submit(&mut m, "check and search");
+    settle(&mut m).await;
+    submit(&mut m, "again");
     settle(&mut m).await;
     let ledger = script.ledger.lock().unwrap();
     assert_eq!(ledger.classifications, 0);
-    assert!(ledger.searches.is_empty());
-    assert!(
-        !serde_json::to_string(&ledger.posts)
-            .unwrap()
-            .contains("private marker")
+    assert_eq!(ledger.searches, [2, 2]);
+    assert!(!ledger.wrong_route);
+    let [first, second] = ledger.v2_searches.as_slice() else {
+        panic!("two searches")
+    };
+    assert_eq!(first.search_type, Some(maple_sdk::WebSearchV2Type::Lite));
+    assert_eq!(first.num_results, Some(3));
+    assert_eq!(first.objective.as_deref(), Some("forecast"));
+    assert_eq!(second.num_results, Some(4));
+    assert_eq!(first.query, "weather");
+    let [batch, single] = ledger.v2_contents.as_slice() else {
+        panic!("two page calls")
+    };
+    assert_eq!(
+        batch.urls,
+        ["https://example.com/test", "https://example.com/error"]
     );
+    assert_eq!(batch.freshness_hours, Some(0));
+    assert_eq!(single.urls, ["https://example.com/test"]);
+    let last = ledger.posts.last().unwrap()["messages"].to_string();
+    assert!(last.contains("['web_search', 'open_urls']"));
+    assert!(last.contains("SHARED-WEB-EVIDENCE") && last.contains("SHARED-PAGE-EVIDENCE"));
+    assert!(last.contains("Page unavailable"));
+    assert!(!last.contains("PRIVATE-ERROR-CODE") && !last.contains("SYNTHETIC-DO-NOT-EXPOSE"));
+    assert!(!last.contains("private marker"));
 }
 
 #[tokio::test]
-async fn a_grant_covers_only_python_text_in_this_turn_not_web_or_the_next_message() {
+async fn automatic_execution_still_bounds_tool_calls_and_cell_output() {
     if !maple_work_python::Runtime::BUNDLED {
         return;
     }
     let dir = Sandbox::new();
     let script = Script::new(vec![
-        run("x = maple.text(maple.files()[0]);print(len(x))"),
-        run("print('confirmed')"),
-        run("s = maple.web_search('q'*7)"),
+        run("s = maple.text(maple.files()[0]); print('x'*5000 + 'WITHIN-LIMIT')"),
+        run("for _ in range(9):\n    _ = maple.web_search('weather')"),
+        run("print('recovered')"),
         Response::Answer,
-        run("print(len(x))"),
+        run("print(maple.web_search('weather'))"),
         Response::Answer,
     ]);
     let mut m = Model::new(false);
     dir.open(&mut m, script.clone());
     attach(&mut m);
-    submit(&mut m, "read");
-    while chat(&m).review.is_none() {
-        update(&mut m).await;
-    }
-    let request = chat(&m).review.unwrap().id;
-    act(
-        &mut m,
-        Intent::AllowPhoneResults {
-            request: request.clone(),
-        },
-    );
-    assert!(m.command(Intent::AllowPhoneResults { request }).is_err());
-    while chat(&m).review.is_none() {
-        update(&mut m).await;
-    }
-    let request = chat(&m).review.unwrap().id;
-    assert!(m.command(Intent::AllowPhoneResults { request }).is_err());
-    assert!(script.ledger.lock().unwrap().searches.is_empty());
-    decide(&mut m, "sendsOut", "qqqqqqq", true).await;
+    submit(&mut m, "many");
     settle(&mut m).await;
-    assert_eq!(script.ledger.lock().unwrap().searches, [1]);
-    submit(&mut m, "again");
-    decide(&mut m, "shareResult", "14\n", false).await;
+    {
+        let ledger = script.ledger.lock().unwrap();
+        assert_eq!(ledger.searches, [2; 8]);
+        let last = ledger.posts.last().unwrap()["messages"].to_string();
+        assert!(last.contains(&format!("{}WITHIN-LIMIT", "x".repeat(5000))));
+        assert!(last.contains("Web call limit for this turn reached"));
+        assert!(last.contains("recovered"));
+    }
+    submit(&mut m, "new budget");
     settle(&mut m).await;
+    assert_eq!(script.ledger.lock().unwrap().searches, [2; 9]);
 }
 
 #[tokio::test]
@@ -298,27 +291,32 @@ fn picker_restores_only_the_same_draft_with_a_fresh_editor() {
 }
 
 #[tokio::test]
-async fn nested_web_validation_and_provider_errors_are_distinct_from_denial() {
+async fn invalid_nested_calls_and_provider_failures_are_bounded_and_recoverable() {
     if !maple_work_python::Runtime::BUNDLED {
         return;
     }
     let dir = Sandbox::new();
     let script = Script::new(vec![
         run("maple.web_search('weather', max_results=5)"),
+        run("maple.open_urls(['https://127.0.0.1/'], 'read')"),
+        run("maple.call('open_url', url='https://example.com/', purpose='read')"),
         run("maple.open_url('https://example.com/test', 'read')"),
         Response::Answer,
     ]);
     let mut m = Model::new(false);
     dir.open(&mut m, script.clone());
     attach(&mut m);
+    script.unavailable.store(true, Ordering::Release);
     submit(&mut m, "fetch");
-    decide(&mut m, "sendsOut", "https://example.com/test", true).await;
     settle(&mut m).await;
     let ledger = script.ledger.lock().unwrap();
     assert!(ledger.searches.is_empty());
-    assert!(ledger.wrong_route); // The fixture's extract endpoint returns an error.
+    assert!(!ledger.wrong_route);
+    assert_eq!(ledger.v2_contents.len(), 1);
+    assert_eq!(ledger.v2_contents[0].urls, ["https://example.com/test"]);
     let last = ledger.posts.last().unwrap().to_string();
     assert!(last.contains("ValueError: Invalid tool arguments"));
     assert!(last.contains("RuntimeError: The web tool"));
-    assert!(!last.contains("PermissionError") && !last.contains("SYNTHETIC-DO-NOT-EXPOSE"));
+    assert!(last.contains("PermissionError: Unavailable operation"));
+    assert!(!last.contains("unexpected fixture call"));
 }

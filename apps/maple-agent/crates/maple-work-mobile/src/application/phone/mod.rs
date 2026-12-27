@@ -324,7 +324,7 @@ impl Drop for Home {
 pub(super) enum Change {
     Directory(Box<crate::Reply>),
     Catalog(Option<Arc<ModelCatalogResponse>>),
-    Paint { review: bool },
+    Paint,
     Finished(End),
 }
 
@@ -455,7 +455,7 @@ impl Model {
         match change {
             Change::Directory(reply) => return self.found_computers(*reply),
             Change::Catalog(value) => home.loaded(value),
-            Change::Paint { .. } => {
+            Change::Paint => {
                 if let Some(work) = &mut home.active
                     && let Some(turn) = &mut work.turn
                 {

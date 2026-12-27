@@ -111,7 +111,7 @@ private fun TranscriptRow.step(): Pair<ImageVector, String> {
         "find", "grep", "ls", "search" -> Icons.Outlined.Search to "Find files"
         "python" -> Icons.Outlined.Code to "Run Python"
         "web_search", "web_fetch" -> Icons.Outlined.Language to "Web search"
-        "open_url" -> Icons.Outlined.Language to "Open web link"
+        "open_url", "open_urls" -> Icons.Outlined.Language to "Open web link"
         "subagent", "agent" -> Icons.Outlined.People to "Agent"
         else -> Icons.Outlined.Build to "Tool"
     }

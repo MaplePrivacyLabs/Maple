@@ -280,7 +280,6 @@
 "Maple Work couldn’t start" = "Maple Work konnte nicht starten";
 "Maple Work Dev" = "Maple Work Dev";
 "Maple Work Dev · Dev accounts only" = "Maple Work Dev · Nur Dev-Konten";
-"Maple will send this request to the web." = "Maple sendet diese Anfrage ins Web.";
 "Mark active" = "Als aktiv markieren";
 "Mark settled" = "Als abgeschlossen markieren";
 "Maximum" = "Maximum";
@@ -290,7 +289,7 @@
 "Message wasn’t sent." = "Nachricht nicht gesendet.";
 "Minimal" = "Minimal";
 "Model" = "Modell";
-"Models and web search run through Maple." = "Modelle und Websuche laufen über Maple.";
+"Models run through Maple. Web lookups use Exa." = "Die Modelle laufen über Maple. Webanfragen nutzen Exa.";
 "More active tasks" = "Weitere aktive Aufgaben";
 "More completed tasks" = "Weitere abgeschlossene Aufgaben";
 "More folders" = "Weitere Ordner";
@@ -579,7 +578,6 @@
 "This computer didn’t return results." = "Dieser Computer hat keine Ergebnisse geliefert.";
 "This could destroy data that can’t be recovered." = "Dabei könnten Daten unwiederbringlich verloren gehen.";
 "This could send secrets off this computer." = "Dies könnte Geheimnisse von diesem Computer nach außen senden.";
-"This could send secrets off this iPhone." = "Dies könnte Geheimnisse von diesem iPhone nach außen senden.";
 "This installation doesn’t support remote updates." = "Diese Installation unterstützt keine Fernupdates.";
 "This iPhone" = "Dieses iPhone";
 "This iPhone and your managed hosts will stay signed in. All other devices will need to sign in again." = "Dieses iPhone und deine verwalteten Hosts bleiben angemeldet. Auf allen anderen Geräten musst du dich erneut anmelden.";
@@ -679,16 +677,11 @@
 "· %lld unread" = "· Ungelesen (%lld)";
 "한국어" = "한국어";
 "Choose up to 12 distinct files, 6 MiB each and 12 MiB in total. PDFs can have up to 100 pages." = "Wähle bis zu 12 verschiedene Dateien mit höchstens 6 MiB pro Datei und 12 MiB insgesamt. PDFs dürfen bis zu 100 Seiten haben.";
-"Copies stay in this chat. Review results before sending them to the model." = "Die Kopien bleiben in diesem Chat. Prüfe die Ergebnisse, bevor du sie an das Modell sendest.";
+"Tool results go to the model automatically and can include file contents." = "Ergebnisse werden automatisch an das Modell gesendet und können Dateiinhalte enthalten.";
 "Couldn’t add the selection. Check the format, names and sizes." = "Auswahl konnte nicht hinzugefügt werden. Prüfe Format, Namen und Größe.";
 "Remove from chat" = "Aus Chat entfernen";
 "Run Python" = "Python ausführen";
-"Send this result to the model?" = "Dieses Ergebnis an das Modell senden?";
 "This removes the copy and clears Python variables. Existing messages and other files stay in the chat." = "Die Kopie und alle Python-Variablen werden gelöscht. Nachrichten und andere Dateien bleiben im Chat.";
-"Allow more results for this reply" = "Weitere Ergebnisse für diese Antwort zulassen";
-"Allow for this reply" = "Für diese Antwort erlauben";
-"Up to 8 KiB of additional results may include file contents. Web requests still need approval." = "Bis zu 8 KiB weitere Ergebnisse können Dateiinhalte enthalten. Webanfragen erfordern weiterhin deine Zustimmung.";
-"Python ran on this iPhone. Allowing adds the text above to this conversation and sends it to Maple." = "Python lief auf diesem iPhone. Mit deiner Zustimmung wird der Text oben zum Chat hinzugefügt und an Maple gesendet.";
 "Created by Maple" = "Von Maple erstellt";
 "Added by you" = "Von dir hinzugefügt";
 "No files yet" = "Noch keine Dateien";

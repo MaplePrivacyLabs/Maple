@@ -92,8 +92,9 @@ and web tools use the signed-in Maple account and need a network connection.
 - Type a question or dictate it. The composer prefers the last available
   model you used on this phone, then the Work default. Tap the model to
   change it. Try asking Maple to search the web or read a public page.
-  Expand the steps to inspect a request. Keep private details out of
-  searches and treat page content as untrusted.
+  Expand the steps to inspect a request. Web lookups go through Maple
+  to Exa automatically. Keep private details out of searches and treat
+  page content as untrusted.
 - Tap Back to open **Workspaces**. **This phone** comes first. Tap **+**
   to open a new chat or return to an unsent first message. Reopen a recent
   chat by title. With more than three chats, **All chats** lets you search
@@ -104,17 +105,18 @@ and web tools use the signed-in Maple account and need a network connection.
   new request from the saved context and can repeat an unfinished step.
   Reopening the app alone never restarts inference.
 - Tap **+** in the composer to [work with documents](phone-code-mode.md).
-  Select copies, ask for an analysis and review the result before sending
-  it to the model. Tap a draft, then **Save a copy** or **Share**.
+  Select copies and ask for an analysis. Tool results go to the model
+  automatically and can include file contents. Tap a draft, then
+  **Save a copy** or **Share**.
 - For project files, image attachments, commands or integrations, open a
   task on a computer. Each conversation keeps its own draft. Switching workspaces
   leaves messages and history where you started them.
 
 The [phone host](../crates/maple-work-mobile/src/application/phone) uses
 the same [Work session](../crates/maple-work-session/src) as desktop for
-Pi turns, streaming, compaction, permissions, tools and transcripts. The
+Pi turns, streaming, compaction, tool validation and transcripts. The
 phone offers one [Python tool](phone-code-mode.md#implementation)
-with access to `web_search` and `open_url` through Work. There is no
+with access to the V2 `web_search` and `open_urls` tools through Work. There is no
 desktop daemon, background service, shell or project directory. A phone
 message can be up to 96 KiB and each encrypted chat journal up to 64 MiB.
 
@@ -157,8 +159,8 @@ lose the connection mid-send, use **Check delivery**. A reconnect never
 automatically sends the draft again. Scroll up to read without following new
 text. Tap the down arrow to follow it again. Code wraps to fit. **Copy
 code** preserves the original line breaks. Tables scroll horizontally.
-Tap the step count to inspect
-thinking and tool calls. Failed actions and pending decisions stay visible.
+Tap the step count to inspect thinking and tool calls, including failed
+attempts and retries. Turn errors and pending decisions stay visible.
 
 Use **Review request** for a permission decision or question. Check the
 computer and action before allowing a tool. **Skip question** cannot approve

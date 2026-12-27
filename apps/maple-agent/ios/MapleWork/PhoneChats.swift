@@ -7,7 +7,7 @@ struct PhonePrivacy: View {
         Image(systemName: "lock").accessibilityHidden(true)
         Text("Chat history stays on this iPhone.")
       }
-      Text("Models and web search run through Maple.")
+      Text("Models run through Maple. Web lookups use Exa.")
     }
     .font(.footnote).foregroundStyle(Color.quietInk)
     .frame(maxWidth: .infinity).multilineTextAlignment(.center)

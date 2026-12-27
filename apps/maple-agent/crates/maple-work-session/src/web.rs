@@ -107,7 +107,6 @@ pub const OPEN_URLS_TOOL_NAME: &str = "open_urls";
 #[cfg(any(test, feature = "test-support"))]
 pub const WEB_TOOL_NAMES: [&str; 2] = [WEB_SEARCH_TOOL_NAME, OPEN_URL_TOOL_NAME];
 /// The V2 web tools (`web_search` and `open_urls`).
-#[cfg(any(test, feature = "test-support"))]
 pub const WEB_V2_TOOL_NAMES: [&str; 2] = [WEB_SEARCH_TOOL_NAME, OPEN_URLS_TOOL_NAME];
 /// All web tool names controlled by the web switch of Settings → Tools across V1 and V2.
 pub const ALL_WEB_TOOL_NAMES: [&str; 3] = [

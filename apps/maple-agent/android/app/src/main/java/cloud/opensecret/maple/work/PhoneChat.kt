@@ -81,7 +81,7 @@ internal fun PhonePrivacy() {
             Icon(Icons.Outlined.Lock, null, Modifier.size(14.dp), tint = ink.quiet)
             Text(s("Chat history stays on this phone."), style = small, color = ink.quiet, textAlign = TextAlign.Center)
         }
-        Text(s("Models and web search run through Maple."), style = small, color = ink.quiet, textAlign = TextAlign.Center)
+        Text(s("Models run through Maple. Web lookups use Exa."), style = small, color = ink.quiet, textAlign = TextAlign.Center)
     }
 }
 

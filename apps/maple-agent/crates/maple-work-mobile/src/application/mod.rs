@@ -463,7 +463,7 @@ impl Driver {
                         job = self.model.accept(intent);
                     }
                     update = self.model.phone.changed() => {
-                        let rows_only = matches!(update, phone::Change::Paint { review: false });
+                        let rows_only = matches!(update, phone::Change::Paint);
                         self.capture();
                         job = self.model.phone_changed(update);
                         if self.model.account.is_none() { break; }

@@ -17,17 +17,12 @@ impl Model {
             page.and_then(|p| p.notice)
         };
         let drafts = self.library.layout(HERE, LIBRARY);
-        let review = home
-            .active
-            .as_ref()
-            .and_then(|w| w.turn.as_ref())
-            .and_then(Turn::review);
         list.rows = home
             .history
             .iter()
             .map(|entry| {
                 let live = home.active.as_ref().filter(|t| t.page.id == entry.id);
-                let waiting = live.is_some_and(|t| t.turn.is_none() || review.is_some());
+                let waiting = live.is_some_and(|t| t.turn.is_none());
                 TaskSummary {
                     id: entry.id.clone(),
                     title: entry.title.clone(),
@@ -46,7 +41,6 @@ impl Model {
             .collect();
         let chat = page.map(|page| {
             let can_send = home.active.is_none() && home.models.contains(&page.model);
-            let selected = matches!(home.selection, Selection::Active);
             Chat {
                 id: page.id.clone(),
                 project: String::new(),
@@ -64,7 +58,7 @@ impl Model {
                 editing: None,
                 queue_revision: 0,
                 queued: vec![],
-                review: review.filter(|_| selected),
+                review: None,
                 editor: self.editor,
                 draft_scope: self.draft_scope(),
                 draft: self.text.to_string(),

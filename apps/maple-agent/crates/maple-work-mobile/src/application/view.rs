@@ -84,9 +84,6 @@ pub enum Intent {
         id: String,
     },
     ContinuePhone,
-    AllowPhoneResults {
-        request: String,
-    },
     RetryPhoneSave,
     DeletePhoneChat {
         id: String,

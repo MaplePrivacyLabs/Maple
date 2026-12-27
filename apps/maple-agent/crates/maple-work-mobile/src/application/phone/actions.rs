@@ -176,12 +176,6 @@ impl Model {
                     .ok_or(CHANGED)?;
                 home.load(service);
             }
-            Intent::Decide { request, allow }
-                if home
-                    .turn()
-                    .is_some_and(|t| t.decide(&request, allow, false)) => {}
-            Intent::AllowPhoneResults { request }
-                if home.turn().is_some_and(|t| t.decide(&request, true, true)) => {}
             Intent::Stop { run } => {
                 let turn = home.turn().filter(|t| t.id == run).ok_or(CHANGED)?;
                 turn.stop.cancel();

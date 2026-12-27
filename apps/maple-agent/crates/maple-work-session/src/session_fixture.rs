@@ -36,6 +36,8 @@ pub struct Ledger {
     pub posts: Vec<Value>,
     pub classifications: usize,
     pub searches: Vec<u8>,
+    pub v2_searches: Vec<WebSearchV2Request>,
+    pub v2_contents: Vec<maple_sdk::WebContentsV2Request>,
     pub cancelled: bool,
     pub wrong_route: bool,
 }
@@ -222,10 +224,14 @@ impl MapleWebTransport for Script {
     }
     async fn web_search_v2(
         self: Arc<Self>,
-        _request: WebSearchV2Request,
+        request: WebSearchV2Request,
         cancel: CancellationToken,
     ) -> maple_sdk::Result<WebSearchV2Response> {
         self.invoked(2, cancel).await;
+        self.ledger.lock().unwrap().v2_searches.push(request);
+        if self.unavailable.load(Ordering::Acquire) {
+            return response_error();
+        }
         Ok(WebSearchV2Response {
             trace_id: None,
             results: vec![WebSearchV2Result {
@@ -235,6 +241,43 @@ impl MapleWebTransport for Script {
                 published_at: None,
                 highlights: vec!["SHARED-WEB-EVIDENCE".into()],
             }],
+        })
+    }
+
+    async fn web_contents_v2(
+        self: Arc<Self>,
+        request: maple_sdk::WebContentsV2Request,
+        cancel: CancellationToken,
+    ) -> maple_sdk::Result<maple_sdk::WebContentsV2Response> {
+        if cancel.is_cancelled() {
+            return response_error();
+        }
+        let pages = request
+            .urls
+            .iter()
+            .map(|url| {
+                let failed = url.ends_with("/error");
+                maple_sdk::WebContentPage {
+                    url: url.clone(),
+                    title: None,
+                    author: None,
+                    published_at: None,
+                    source: None,
+                    text: (!failed).then(|| "SHARED-PAGE-EVIDENCE".into()),
+                    error: failed.then(|| maple_sdk::WebExtractPageError {
+                        code: "PRIVATE-ERROR-CODE".into(),
+                        message: "SYNTHETIC-DO-NOT-EXPOSE".into(),
+                    }),
+                }
+            })
+            .collect();
+        self.ledger.lock().unwrap().v2_contents.push(request);
+        if self.unavailable.load(Ordering::Acquire) {
+            return response_error();
+        }
+        Ok(maple_sdk::WebContentsV2Response {
+            trace_id: None,
+            pages,
         })
     }
 }

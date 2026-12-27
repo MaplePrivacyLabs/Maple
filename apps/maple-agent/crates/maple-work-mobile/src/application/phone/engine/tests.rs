@@ -28,7 +28,6 @@ fn host(script: &Arc<Script>) -> Host {
         })).unwrap()),
         lifetime: CancellationToken::new(),
         authorized: Arc::new(|| true),
-        approve: Arc::new(|_| panic!("unexpected permission prompt")),
     }
 }
 
@@ -43,7 +42,7 @@ async fn send(chat: &mut Chat, text: Option<&str>) -> Result<AgentRunTerminal, E
 }
 
 #[tokio::test]
-async fn work_live_and_restored_rows_match_including_reviewed_web_and_thinking() {
+async fn work_live_and_restored_rows_match_including_exa_and_thinking() {
     let script = Script::new(vec![search(7), Response::Thinking]);
     let host = host(&script);
     assert_eq!(default_model(&host.catalog, Some("retired")), MODEL);
@@ -90,8 +89,8 @@ async fn work_live_and_restored_rows_match_including_reviewed_web_and_thinking()
     assert!(chat.close().await.is_ok());
     let ledger = script.ledger.lock().unwrap();
     assert!(!ledger.wrong_route);
-    assert_eq!(ledger.classifications, 1);
-    assert_eq!(ledger.searches, [1]);
+    assert_eq!(ledger.classifications, 0);
+    assert_eq!(ledger.searches, [2]);
     assert_eq!(ledger.posts.len(), 2);
     assert_eq!(ledger.posts[0]["tools"].as_array().unwrap().len(), 2);
     assert!(ledger.posts[1].to_string().contains("SHARED-WEB-EVIDENCE"));
@@ -129,121 +128,78 @@ async fn inactive_builtin_overrides_are_inert_even_if_reactivated() {
 }
 
 #[tokio::test]
-async fn auto_asks_once_and_only_explicit_approval_allows_the_request() {
-    for answer in [Some(true), Some(false), None] {
-        let script = Script::new(vec![search(7), Response::Answer]);
-        script.deny.store(true, Ordering::Release);
-        let mut host = host(&script);
-        let asked = Arc::new(AtomicBool::new(false));
-        let seen = asked.clone();
-        host.approve = Arc::new(move |card| {
-            assert!(!seen.swap(true, Ordering::AcqRel));
-            assert_eq!(card.tool, "web_search");
-            assert_eq!(card.action, "qqqqqqq");
-            assert_eq!(card.reason, "destructive");
-            assert!(matches!(card.mode, Some(Access::Auto)));
-            let (tx, rx) = oneshot::channel();
-            if let Some(value) = answer {
-                tx.send(value).unwrap();
-            }
-            rx
-        });
-        let mut chat = open(&host).await;
-        assert_eq!(send(&mut chat, Some(QUESTION)).await, Ok(Completed));
-        assert!(asked.load(Ordering::Acquire));
-        let row = chat
-            .rows()
-            .into_iter()
-            .find(|r| r.item_type == "tool")
-            .unwrap();
-        let allowed = answer == Some(true);
-        assert_eq!(
-            row.status.as_deref(),
-            Some(if allowed { "completed" } else { "failed" })
-        );
-        assert_eq!(row.output.is_some(), allowed);
-        assert!(chat.close().await.is_ok());
-        assert_eq!(
-            script.ledger.lock().unwrap().searches.len(),
-            usize::from(allowed)
-        );
+async fn phone_tools_never_fall_back_to_legacy_web_or_call_the_classifier() {
+    let script = Script::new(vec![
+        search(7),
+        Response::Tool(
+            "open_urls",
+            json!({"urls":["https://example.com/"], "purpose":"read"}),
+        ),
+        Response::Answer,
+    ]);
+    script.unavailable.store(true, Ordering::Release);
+    let mut chat = open(&host(&script)).await;
+    assert_eq!(send(&mut chat, Some(QUESTION)).await, Ok(Completed));
+    let rows = chat.rows();
+    let mut tools = rows.iter().filter(|row| row.item_type == "tool");
+    for _ in 0..2 {
+        let row = tools.next().unwrap();
+        assert_eq!(row.status.as_deref(), Some("failed"));
+        assert!(row.output.is_none() && row.text.is_none());
     }
-}
-
-#[test]
-fn approvals_display_the_actual_public_target_and_never_a_model_supplied_alias() {
-    let mut call = ToolCall {
-        tool_call_id: "call".into(),
-        tool_name: "open_url".into(),
-        input: json!({"url":"https://example.com:443/doc?id=42#part","purpose":"read another site"}),
-    };
-    let card = approval(&call, AgentPermissionReason::Unavailable).unwrap();
-    assert_eq!(card.action, "https://example.com/doc?id=42");
-    assert_eq!(card.reason, "unavailable");
-    call.input["url"] = "https://localhost/".into();
-    assert!(approval(&call, AgentPermissionReason::Unavailable).is_none());
+    let ledger = script.ledger.lock().unwrap();
+    assert_eq!(ledger.classifications, 0);
+    assert_eq!(ledger.searches, [2]);
+    assert_eq!(ledger.v2_contents.len(), 1);
+    assert!(!ledger.wrong_route);
+    assert!(
+        !serde_json::to_string(&ledger.posts)
+            .unwrap()
+            .contains("unexpected fixture call")
+    );
 }
 
 #[tokio::test]
-async fn stop_or_logout_cancels_an_unanswered_card_without_waiting_for_the_ui() {
-    for logout in [false, true] {
+async fn stop_logout_or_lost_credentials_prevent_dispatch_after_tool_selection() {
+    for mode in ["stop", "logout", "credentials"] {
         let script = Script::new(vec![search(3)]);
-        script.deny.store(true, Ordering::Release);
         let mut host = host(&script);
         let stop = CancellationToken::new();
-        let token = if logout {
+        let token = if mode == "logout" {
             host.lifetime.clone()
         } else {
             stop.clone()
         };
-        let pending = Arc::new(Mutex::new(None));
-        let card = pending.clone();
-        host.approve = Arc::new(move |_| {
-            let (tx, rx) = oneshot::channel();
-            *card.lock().unwrap() = Some(tx);
-            token.cancel();
-            rx
-        });
+        let valid = Arc::new(AtomicBool::new(true));
+        let read = valid.clone();
+        host.authorized = Arc::new(move || read.load(Ordering::Acquire));
         let mut chat = open(&host).await;
-        let turn = chat.submit(Some(QUESTION), &stop, |_| {});
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), turn)
-                .await
-                .unwrap(),
-            Ok(Cancelled)
-        );
-        assert!(pending.lock().unwrap().take().unwrap().send(true).is_err());
+        let turn = chat.submit(Some(QUESTION), &stop, move |event| {
+            if matches!(
+                event,
+                AgentSessionEvent::Agent(pi_agent_core::AgentEvent::ToolExecutionStart { .. })
+            ) {
+                if mode == "credentials" {
+                    valid.store(false, Ordering::Release);
+                } else {
+                    token.cancel();
+                }
+            }
+        });
+        let result = tokio::time::timeout(Duration::from_secs(5), turn)
+            .await
+            .unwrap();
+        if mode == "credentials" {
+            assert_eq!(result, Err(Error::Unavailable));
+            assert_eq!(send(&mut chat, None).await, Err(Error::Unavailable));
+        } else {
+            assert_eq!(result, Ok(Cancelled));
+        }
         assert!(chat.close().await.is_ok());
         let ledger = script.ledger.lock().unwrap();
         assert_eq!(ledger.posts.len(), 1);
-        assert!(ledger.searches.is_empty());
+        assert!(ledger.searches.is_empty() && ledger.classifications == 0);
     }
-}
-
-#[tokio::test]
-async fn a_stale_approval_cannot_survive_credential_loss() {
-    let script = Script::new(vec![search(5)]);
-    script.deny.store(true, Ordering::Release);
-    let mut host = host(&script);
-    let valid = Arc::new(AtomicBool::new(true));
-    let read = valid.clone();
-    host.authorized = Arc::new(move || read.load(Ordering::Acquire));
-    host.approve = Arc::new(move |_| {
-        let (tx, rx) = oneshot::channel();
-        valid.store(false, Ordering::Release);
-        tx.send(true).unwrap();
-        rx
-    });
-    let mut chat = open(&host).await;
-    assert_eq!(
-        send(&mut chat, Some(QUESTION)).await,
-        Err(Error::Unavailable)
-    );
-    assert_eq!(send(&mut chat, None).await, Err(Error::Unavailable));
-    assert!(chat.close().await.is_ok());
-    let ledger = script.ledger.lock().unwrap();
-    assert_eq!(ledger.posts.len(), 1);
-    assert!(ledger.searches.is_empty());
 }
 
 #[tokio::test]
@@ -389,6 +345,6 @@ async fn failed_proposal_or_tool_result_write_stops_the_next_dispatch() {
         let ledger = script.ledger.lock().unwrap();
         assert_eq!(ledger.posts.len(), 1);
         assert_eq!(ledger.searches.len(), usize::from(!proposal));
-        assert_eq!(ledger.classifications, usize::from(!proposal));
+        assert_eq!(ledger.classifications, 0);
     }
 }

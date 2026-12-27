@@ -200,8 +200,8 @@ struct PhoneFileTray: View {
         }
       }
       Label(
-        "Copies stay in this chat. Review results before sending them to the model.",
-        systemImage: "lock"
+        "Tool results go to the model automatically and can include file contents.",
+        systemImage: "info.circle"
       )
       .font(.caption).foregroundStyle(Color.quietInk)
       .padding(.horizontal, 14).fixedSize(horizontal: false, vertical: true)

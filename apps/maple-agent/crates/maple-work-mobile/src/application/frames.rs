@@ -81,7 +81,7 @@ impl TranscriptRow {
                 .and_then(|label| label.get("name"))
                 .and_then(|name| name.as_str())
             {
-                name @ Some("web_search" | "open_url" | "python") => name,
+                name @ Some("web_search" | "open_url" | "open_urls" | "python") => name,
                 _ => super::report::tool_title(item),
             }
         } else {

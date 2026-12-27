@@ -36,7 +36,7 @@ Maple runs inference and handles web requests using your signed-in account.
   in the composer or keep the suggested one. New chats prefer the last available model you
   used on this phone, then the Work default.
 - Ask Maple to search the web or read a public link. Expand a step to
-  inspect what it did. Review any approval requests before continuing.
+  inspect what it did. Web lookups go through Maple to Exa automatically.
   Treat pages as untrusted and keep private details out of search queries.
 - Use Back to see **Workspaces**. **This iPhone** comes first. Tap
   **+** beside it for a new chat or to resume an unsent first message.
@@ -50,9 +50,9 @@ Maple runs inference and handles web requests using your signed-in account.
   never starts a model request on its own. Continuing makes a new request
   from saved context. An unfinished step may run again.
 - Tap **+** in the composer to [work with documents](phone-code-mode.md).
-  Select copies from Files, ask for an analysis and review the result
-  before sending it to the model. Open a draft and use **Share** to
-  save it. The original stays in place.
+  Select copies from Files and ask for an analysis. Tool results go to
+  the model automatically and can include file contents. Open a draft
+  and use **Share** to save it. The original stays in place.
 - For projects, terminals, image attachments or computer integrations,
   choose a [computer in Workspaces](#pair-and-switch-computers).
   Phone chats, computer tasks and their drafts stay with the place
@@ -61,12 +61,12 @@ Maple runs inference and handles web requests using your signed-in account.
 ### How a phone chat works
 
 The [phone host](../crates/maple-work-mobile/src/application/phone)
-provides the account, store, lifecycle and approval UI. The phone and
+provides the account, store, lifecycle and tool selection. The phone and
 desktop use the same [Work session](../crates/maple-work-session/src)
-for Pi turns, model selection, streaming, compaction, permission checks,
+for Pi turns, model selection, streaming, compaction, tool validation,
 web tools and transcript rendering. The phone offers the model one
 [Python tool](phone-code-mode.md#implementation). Python can call
-`web_search` and `open_url` through Work. The phone has no desktop
+the V2 `web_search` and `open_urls` tools through Work. The phone has no desktop
 daemon, shell or project directory. The phone limits a single message to 96 KiB and each chat’s
 encrypted journal to 64 MiB.
 
@@ -197,7 +197,8 @@ and manual order. Tap a folder to expand or collapse it.
   Thinking and tool calls start collapsed, with the latest short summary.
   Tap the step count to read the steps in place. Tap a step to see its
   report. **View full output** appears below the step when available.
-  Failed actions, files and requests for a decision stay visible.
+  Failed tool calls stay grouped with retries. Files, turn errors and
+  requests for a decision stay visible.
 - **Settings → This iPhone → Summarize steps** is on by default. It lets
   the computer use its summary model for missing labels in the latest
   turn. This can use additional tokens. The phone requests at most three at once

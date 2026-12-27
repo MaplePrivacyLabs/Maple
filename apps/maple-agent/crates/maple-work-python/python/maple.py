@@ -30,7 +30,7 @@ def save(name, data):
 
 
 def call(tool, **arguments):
-    """Invoke an enabled Work tool with its normal arguments and permissions."""
+    """Invoke a tool from tools() with its declared arguments."""
     return _request("call", tool, json.dumps(arguments, allow_nan=False).encode()).decode()
 
 
@@ -39,15 +39,24 @@ def tools():
     return json.loads(_request("tools"))
 
 
-def web_search(query, *, limit=None, **options):
-    """Search the public web. See tools() for all supported filters and limits."""
-    if limit is not None:
-        options["limit"] = limit
+def web_search(query, *, num_results=None, limit=None, **options):
+    """Search via Maple. See tools() for the available Exa options."""
+    # Older cells use limit. It maps to the same V2 request.
+    if num_results is None:
+        num_results = limit
+    if num_results is not None:
+        options["num_results"] = num_results
     return call("web_search", query=query, **options)
 
 
-def open_url(url, purpose):
-    return call("open_url", url=url, purpose=purpose)
+def open_urls(urls, purpose, **options):
+    """Fetch text from one to ten public HTTPS pages in one request."""
+    return call("open_urls", urls=urls, purpose=purpose, **options)
+
+
+def open_url(url, purpose, **options):
+    """Single-page convenience for existing cells. Uses the same batch tool."""
+    return open_urls([url], purpose, **options)
 
 
 def pdf(name):

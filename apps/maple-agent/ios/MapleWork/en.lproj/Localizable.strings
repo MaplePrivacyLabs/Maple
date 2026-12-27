@@ -280,7 +280,6 @@
 "Maple Work couldn’t start" = "Maple Work couldn’t start";
 "Maple Work Dev" = "Maple Work Dev";
 "Maple Work Dev · Dev accounts only" = "Maple Work Dev · Dev accounts only";
-"Maple will send this request to the web." = "Maple will send this request to the web.";
 "Mark active" = "Mark active";
 "Mark settled" = "Mark settled";
 "Maximum" = "Maximum";
@@ -290,7 +289,7 @@
 "Message wasn’t sent." = "Message wasn’t sent.";
 "Minimal" = "Minimal";
 "Model" = "Model";
-"Models and web search run through Maple." = "Models and web search run through Maple.";
+"Models run through Maple. Web lookups use Exa." = "Models run through Maple. Web lookups use Exa.";
 "More active tasks" = "More active tasks";
 "More completed tasks" = "More completed tasks";
 "More folders" = "More folders";
@@ -579,7 +578,6 @@
 "This computer didn’t return results." = "This computer didn’t return results.";
 "This could destroy data that can’t be recovered." = "This could destroy data that can’t be recovered.";
 "This could send secrets off this computer." = "This could send secrets off this computer.";
-"This could send secrets off this iPhone." = "This could send secrets off this iPhone.";
 "This installation doesn’t support remote updates." = "This installation doesn’t support remote updates.";
 "This iPhone" = "This iPhone";
 "This iPhone and your managed hosts will stay signed in. All other devices will need to sign in again." = "This iPhone and your managed hosts will stay signed in. All other devices will need to sign in again.";
@@ -679,16 +677,11 @@
 "· %lld unread" = "· %lld unread";
 "한국어" = "한국어";
 "Choose up to 12 distinct files, 6 MiB each and 12 MiB in total. PDFs can have up to 100 pages." = "Choose up to 12 distinct files, 6 MiB each and 12 MiB in total. PDFs can have up to 100 pages.";
-"Copies stay in this chat. Review results before sending them to the model." = "Copies stay in this chat. Review results before sending them to the model.";
+"Tool results go to the model automatically and can include file contents." = "Tool results go to the model automatically and can include file contents.";
 "Couldn’t add the selection. Check the format, names and sizes." = "Couldn’t add the selection. Check the format, names and sizes.";
 "Remove from chat" = "Remove from chat";
 "Run Python" = "Run Python";
-"Send this result to the model?" = "Send this result to the model?";
 "This removes the copy and clears Python variables. Existing messages and other files stay in the chat." = "This removes the copy and clears Python variables. Existing messages and other files stay in the chat.";
-"Allow more results for this reply" = "Allow more results for this reply";
-"Allow for this reply" = "Allow for this reply";
-"Up to 8 KiB of additional results may include file contents. Web requests still need approval." = "Up to 8 KiB of additional results may include file contents. Web requests still need approval.";
-"Python ran on this iPhone. Allowing adds the text above to this conversation and sends it to Maple." = "Python ran on this iPhone. Allowing adds the text above to this conversation and sends it to Maple.";
 "Created by Maple" = "Created by Maple";
 "Added by you" = "Added by you";
 "No files yet" = "No files yet";

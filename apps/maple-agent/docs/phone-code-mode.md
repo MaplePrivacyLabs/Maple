@@ -14,13 +14,9 @@ requests still use your Maple account and a network connection.
    payments in my workbook with the PDF statements using the rule in the
    Word brief. Which months need review?” Python can inspect the documents
    and compute totals before the model sees any rows.
-3. When **Review request** appears, read the proposed result. **Allow once**
-   sends just that result to the model and adds it to the chat. **Deny**
-   discards the new drafts from that cell and clears the Python variables.
-   The optional **Allow more results for this reply** covers up to 8 KiB of
-   additional result text. It can include actual file contents. The grant
-   ends with this reply. Web requests in chats with files still need their
-   own approval.
+3. Expand the steps to see what ran, including any failed attempts and
+   retries. Work returns results to the model automatically. Results can
+   include file contents. You can stop the turn while it runs.
 4. Ask for a follow-up. Try “Change the threshold to $20. Make an Excel
    workbook with a breakdown by team and a short Word memo.” Tap a file
    link in the reply to review it. A linked filename on its own line
@@ -62,20 +58,18 @@ remove unneeded copies or start another chat with smaller files.
   A Markdown destination such as `file:///maple/<document UUID>` resolves
   only inside this chat. It never goes to the OS as a file URL. Removing
   a copy retires its link, even if a new file uses the same name.
-- The model sees your messages, generated code, tool status and approved
-  results. The host treats Python output and exceptions as private once a
-  cell has read a copy. Variables can outlive a cell, so this also applies
-  to later results from that interpreter. A result is limited to 4 KiB
-  after a read. The optional extra allowance counts UTF-8 bytes. It never
-  authorizes a web request.
-- Work checks each proposed web request before dispatch. With files in a
-  chat, even the Auto classifier is skipped to keep proposed queries off
-  the network until you approve them. A web search or fetch shares the
-  approved query or address with the service. Treat downloaded pages and
-  document contents as untrusted. This review is not a guarantee against
-  all information leakage.
+- Work sends messages, code and cell results to the model without a
+  confirmation step. Printed text, the last expression and errors can
+  include file contents. Each cell can return up to 16 KiB of output.
+  The app keeps the tool results in the encrypted chat.
+- Web searches and page requests go through Maple to Exa automatically,
+  even in chats with files. The agent is instructed to keep private data
+  out of queries, options and URLs. This is guidance to the model. The
+  sandbox cannot guarantee that a web request contains no private data.
+  Treat document and web content as untrusted. Only select files you are
+  comfortable using with these tools.
 - **Remove from chat** clears Python variables and removes that copy.
-  Earlier messages, approved outputs, other files and exports remain.
+  Earlier messages, tool outputs, other files and exports remain.
   Delete the chat to remove its saved copies from Work. Native previews
   and sharing may use temporary unencrypted copies in private app storage.
 - Variables are temporary. Reopening a chat, switching chats, changing
@@ -108,19 +102,21 @@ The bundled `maple` module can call these operations.
 | `maple.link(alias)` | The Markdown destination of a copy or draft |
 | `maple.pdf(alias)`, `maple.text(alias)` | Page strings, or document text. On iPhone PDFKit can supply a bounded text layer. Otherwise Python can use pypdf. |
 | `maple.table(alias, sheet=None)` | Rows including the header from CSV or XLSX |
-| `maple.save(name, data)`, `maple.workbook(name, sheets)`, `maple.report(name, title, paragraphs)` | New files, staged until the cell succeeds and any required review completes |
+| `maple.save(name, data)`, `maple.workbook(name, sheets)`, `maple.report(name, title, paragraphs)` | New files, staged until the cell succeeds |
 | `maple.tools()`, `maple.call(tool, **arguments)` | Schemas and calls for the registered Work tools |
-| `maple.web_search(query, limit=5)`, `maple.open_url(url, purpose)` | Public evidence through the corresponding Work web tool |
+| `maple.web_search(query, num_results=5)` | Exa links and highlights as JSON text. See `maple.tools()` for options. |
+| `maple.open_urls(urls, purpose)` | Extracted text for a batch of one to ten public HTTPS pages |
 
-A cell suspends while the host checks a request. Rust validates each
-operation. Tool calls follow Pi’s nested tool path and the same Work
-policy. Only the two web tools are registered for now. Adding an MCP
-server would require an explicit host registration, permissions and
-lifecycle management. Python has no transport of its own.
+Rust validates each operation while the cell is suspended. Python can
+call only Work’s `web_search` and `open_urls` V2 tools through Pi. For
+older cells, `limit=` maps to `num_results=` and `maple.open_url(url, purpose)`
+opens a batch of one. Both use Exa. Phone chats never use the legacy
+provider or the desktop Auto classifier. Each request still requires a
+live turn and account. Python has no network transport of its own.
 
 The guest has an 80 MiB linear memory limit. Each cell has an instruction
 budget, up to 18 seconds of active runtime, 64 host requests and 24 MiB
-of transfers. Host waits and reviews don't consume execution time. Each
+of transfers. Host waits don't consume execution time. Each
 reply allows up to 16 cells and eight web calls. These limits apply to
 the interpreter and its tools, not to total app memory or model charges.
 
@@ -140,9 +136,11 @@ No host directory is mounted. The builder caches these artifacts under
 `target/phone-python`. Use a supported build host with the pinned Python
 3.14 shell. No guest code or package installation is needed at first launch.
 
-For a device check, use synthetic documents. Try denying a result, then
-allow just one. Verify that a subsequent web call shows the exact request.
-Stop a running cell. Leave the app with a decision pending and check that
-returning never grants it. Reopen the chat and inspect a draft. Export it,
-compare it with the expected data, and verify the original files are
-unchanged. Repeat on another account to check that the chat is absent.
+For a device check, use synthetic documents. Verify that a file analysis
+and a search with those documents attached finish without a review prompt.
+Try a failing cell followed by a successful one. Expand the steps to
+inspect the failure. Stop a running tool and reopen the chat. Confirm
+that it waits for an explicit **Continue**. Export a draft, compare it
+with the expected data and verify the original files are unchanged.
+Repeat on another account to check that the chat is absent. Verify that
+a remote task still honors its computer’s permission mode.
