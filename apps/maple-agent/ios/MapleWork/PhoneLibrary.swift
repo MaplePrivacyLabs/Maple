@@ -55,8 +55,11 @@ struct PhoneChatRow: View {
         kind: item.waiting ? .permission : (item.working ? .working : nil))
     }
     .buttonStyle(PressSurface()).accessibilityIdentifier("open-phone-chat")
-    .swipeActions(edge: .trailing, allowsFullSwipe: false) { delete }
-    .contextMenu { delete }
+    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+      // A destructive swipe starts removing the row before the alert can confirm it.
+      deleteButton(role: nil).tint(.red)
+    }
+    .contextMenu { deleteButton(role: .destructive) }
     .alert("Delete chat?", isPresented: $removing) {
       Button("Cancel", role: .cancel) {}
       Button("Delete", role: .destructive) {
@@ -67,9 +70,9 @@ struct PhoneChatRow: View {
     }
   }
 
-  @ViewBuilder private var delete: some View {
+  @ViewBuilder private func deleteButton(role: ButtonRole?) -> some View {
     if !item.working && !item.waiting {
-      Button("Delete", systemImage: "trash", role: .destructive) { removing = true }
+      Button("Delete", systemImage: "trash", role: role) { removing = true }
         .accessibilityIdentifier("delete-phone-chat")
     }
   }

@@ -15,7 +15,8 @@ final class PhoneChatTests: XCTestCase {
 
     func ready(_ item: XCUIElement) {
       let available = XCTNSPredicateExpectation(
-        predicate: NSPredicate(format: "exists == true AND enabled == true AND hittable == true"), object: item)
+        predicate: NSPredicate(format: "exists == true AND enabled == true AND hittable == true"),
+        object: item)
       XCTAssertEqual(XCTWaiter.wait(for: [available], timeout: 30), .completed)
     }
 
@@ -33,7 +34,8 @@ final class PhoneChatTests: XCTestCase {
     app.buttons["Done"].tap()
     ready(composer)
     XCTAssertTrue(
-      (composer.value as? String ?? "").isEmpty || composer.value as? String == composer.placeholderValue)
+      (composer.value as? String ?? "").isEmpty
+        || composer.value as? String == composer.placeholderValue)
     composer.tap()
     composer.typeText("Name one planet in our solar system. Just its name.")
     let send = app.buttons["send"]
@@ -68,6 +70,20 @@ final class PhoneChatTests: XCTestCase {
     let saved = app.buttons["open-phone-chat"].firstMatch
     ready(saved)
 
+    // A swipe only asks for confirmation. Cancelling must leave the row
+    // available to reopen with the same reply and draft below.
+    let title = saved.label
+    saved.swipeLeft()
+    let delete = app.buttons["delete-phone-chat"].firstMatch
+    ready(delete)
+    delete.tap()
+    let alert = app.alerts.firstMatch
+    ready(alert.buttons["confirm-delete-phone-chat"].firstMatch)
+    alert.buttons["Cancel"].tap()
+    XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
+    ready(saved)
+    XCTAssertEqual(saved.label, title)
+
     // A plus tap on a folded phone section must never open the remote
     // picker or leave the chat list hidden on the way back.
     app.buttons["this-phone"].tap()
@@ -77,7 +93,8 @@ final class PhoneChatTests: XCTestCase {
     ready(composer)
     XCTAssertFalse(copy.exists)
     XCTAssertTrue(
-      (composer.value as? String ?? "").isEmpty || composer.value as? String == composer.placeholderValue)
+      (composer.value as? String ?? "").isEmpty
+        || composer.value as? String == composer.placeholderValue)
     app.navigationBars.buttons.firstMatch.tap()
     ready(saved)
     saved.tap()
