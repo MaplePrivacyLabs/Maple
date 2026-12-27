@@ -2,14 +2,17 @@ package cloud.opensecret.maple.work
 
 import android.app.Application
 import android.os.Build
+import android.widget.Toast
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.SystemBarStyle
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
@@ -42,6 +45,12 @@ class WorkApplication : Application() {
 class MainActivity : ComponentActivity() {
     private val work by lazy { (application as WorkApplication).work }
 
+    private val createDocument = registerForActivityResult(StartActivityForResult()) { result ->
+        work.exports.finish(result.data?.data?.takeIf { result.resultCode == RESULT_OK })
+    }
+
+    internal fun saveCopy(preview: PreviewState) = work.exports.begin(preview) { createDocument.launch(it) }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
         if (BuildConfig.FLAVOR != "local" || Build.VERSION.SDK_INT < 33) {
@@ -62,6 +71,13 @@ class MainActivity : ComponentActivity() {
                 }
                 CompositionLocalProvider(LocalWork provides work, LocalPreferences provides preferences) {
                     WorkRoot(view)
+                    work.exports.saved?.let { saved ->
+                        val message = if (saved) s("Copy saved") else s("Couldn’t save a copy")
+                        LaunchedEffect(saved) {
+                            Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
+                            work.exports.dismiss()
+                        }
+                    }
                 }
             }
         }

@@ -34,7 +34,10 @@ def tools():
     return json.loads(_request("tools"))
 
 
-def web_search(query, **options):
+def web_search(query, *, limit=None, **options):
+    """Search the public web. See tools() for all supported filters and limits."""
+    if limit is not None:
+        options["limit"] = limit
     return call("web_search", query=query, **options)
 
 
@@ -57,7 +60,10 @@ def pdf(name):
 def text(name):
     """Read a PDF with page labels, Word body or UTF-8 text."""
     if name.lower().endswith(".pdf"):
-        return "\n\n".join(f"[Page {i}]\n{page}" for i, page in enumerate(pdf(name), 1))
+        pages = pdf(name)
+        if not any(page.strip() for page in pages):
+            raise ValueError("No readable text layer. Scanned pages may need OCR.")
+        return "\n\n".join(f"[Page {i}]\n{page}" for i, page in enumerate(pages, 1))
     if name.lower().endswith(".docx"):
         from zipfile import ZipFile
         from xml.etree import ElementTree
@@ -117,8 +123,13 @@ def report(name, title, paragraphs):
         paragraphs = paragraphs.splitlines()
     body = []
     for i, line in enumerate([title, *paragraphs]):
-        style = '<w:rPr><w:b/><w:sz w:val="36"/></w:rPr>' if i == 0 else ""
-        body.append(f'<w:p><w:r>{style}<w:t xml:space="preserve">{escape(str(line))}</w:t></w:r></w:p>')
+        text = str(line)
+        if any(ord(ch) < 32 and ch not in "\n\r\t" or ch in "\ufffe\uffff" for ch in text):
+            raise ValueError("Remove invalid control characters from the document")
+        style = '<w:b/><w:sz w:val="36"/>' if i == 0 else '<w:sz w:val="23"/>'
+        spacing = '<w:spacing w:after="180" w:line="288" w:lineRule="auto"/>'
+        runs = "<w:br/>".join(f'<w:t xml:space="preserve">{escape(t)}</w:t>' for t in text.splitlines())
+        body.append(f'<w:p><w:pPr>{spacing}</w:pPr><w:r><w:rPr>{style}</w:rPr>{runs}</w:r></w:p>')
     out = io.BytesIO()
     schemas = "http://schemas.openxmlformats.org/"
     with ZipFile(out, "w", compression=ZIP_DEFLATED) as doc:

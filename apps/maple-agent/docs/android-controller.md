@@ -103,15 +103,19 @@ and web tools use the signed-in Maple account and need a network connection.
   interrupt a reply. Work saves completed steps. **Continue** makes a
   new request from the saved context and can repeat an unfinished step.
   Reopening the app alone never restarts inference.
-- For attachments, files, commands or integrations, open a task on a
-  computer. Each conversation keeps its own draft. Switching workspaces
+- Tap **+** in the composer to [work with documents](phone-code-mode.md).
+  Select copies, ask for an analysis and review the result before sending
+  it to the model. Tap a draft, then **Save a copy** or **Share**.
+- For project files, image attachments, commands or integrations, open a
+  task on a computer. Each conversation keeps its own draft. Switching workspaces
   leaves messages and history where you started them.
 
 The [phone host](../crates/maple-work-mobile/src/application/phone) uses
 the same [Work session](../crates/maple-work-session/src) as desktop for
 Pi turns, streaming, compaction, permissions, tools and transcripts. The
-phone enables only `web_search` and `open_url`. It has no desktop daemon,
-background service, shell, project directory or Python runtime. A phone
+phone offers one [Python tool](phone-code-mode.md#implementation)
+with access to `web_search` and `open_url` through Work. There is no
+desktop daemon, background service, shell or project directory. A phone
 message can be up to 96 KiB and each encrypted chat journal up to 64 MiB.
 
 ## Use a computer
@@ -189,15 +193,18 @@ of the remote task protocol. Leaving the app stops recording and playback.
   logical storage slot. A locked device cannot open the vault. Only display,
   language and voice preferences go in standard shared preferences.
 * The [chat store](../crates/maple-work-mobile/src/storage/chats.rs)
-  encrypts the index and Pi entries with XChaCha20-Poly1305 in Android’s
+  encrypts the index, Pi entries and documents with XChaCha20-Poly1305 in Android’s
   `noBackupFilesDir`. Each account and installation has its own chat key
-  protected by the Keystore-backed vault. Signing out clears drafts and
+  protected by the Keystore-backed vault. Signing out clears unsent text and
   the last destination. Signing in again to the same account on this
   installation restores saved chats. There is no history sync or recovery
   after uninstalling the app, clearing its data or losing the phone.
 * Dev protects screen captures. Local permits emulator screenshots for design
   review on recent Android versions. Keep customer content, login fields,
   browser returns and pairing codes out of recordings, logs and test output.
+* **Save a copy** opens the system document picker. While choosing a
+  destination, Work holds a read handle to the selected preview. A cold
+  start discards the request. The agent never receives the destination.
 * A verified preview lives in app-private cache until the page closes.
   The image and PDF decoder runs in an isolated process with a read-only
   descriptor and a bounded pixel buffer. **Share** gives Android's chooser

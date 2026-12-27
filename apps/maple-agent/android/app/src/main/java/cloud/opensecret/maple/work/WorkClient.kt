@@ -122,6 +122,7 @@ internal class WorkClient(private val app: WorkApplication) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val previews = Previews(app, scope, frames)
     val imports = FileImports(app, this, scope)
+    val exports = PhoneExports(app, this, scope)
     private var composing: Pair<ULong, TextFieldValue>? = null
 
     init {

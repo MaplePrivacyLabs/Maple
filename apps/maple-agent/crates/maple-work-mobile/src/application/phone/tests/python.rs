@@ -135,7 +135,7 @@ async fn a_web_call_in_a_file_chat_cannot_send_the_query_even_to_auto_without_pe
     decide(
         &mut m,
         "shareResult",
-        "PermissionError: Web request unavailable or not approved. Do not retry.",
+        "PermissionError: Web request not approved. Do not retry.",
         false,
     )
     .await;
@@ -194,8 +194,7 @@ async fn a_grant_covers_only_python_text_in_this_turn_not_web_or_the_next_messag
 }
 
 #[tokio::test]
-async fn uncommitted_files_are_scoped_to_the_intended_editor_and_an_exception_cannot_publish_drafts()
- {
+async fn failed_cells_publish_no_drafts_and_stale_pickers_are_rejected() {
     if !maple_work_python::Runtime::BUNDLED {
         return;
     }
@@ -260,4 +259,30 @@ fn picker_restores_only_the_same_draft_with_a_fresh_editor() {
     m.thaw_phone_draft(stale);
     assert_ne!(chat(&m).draft_scope, prior.draft_scope);
     assert!(m.state(false).phone.unwrap().documents.is_empty());
+}
+
+#[tokio::test]
+async fn nested_web_validation_and_provider_errors_are_distinct_from_denial() {
+    if !maple_work_python::Runtime::BUNDLED {
+        return;
+    }
+    let dir = Sandbox::new();
+    let script = Script::new(vec![
+        run("maple.web_search('weather', max_results=5)"),
+        run("maple.open_url('https://example.com/test', 'read')"),
+        Response::Answer,
+    ]);
+    let mut m = Model::new(false);
+    dir.open(&mut m, script.clone());
+    attach(&mut m);
+    submit(&mut m, "fetch");
+    decide(&mut m, "sendsOut", "https://example.com/test", true).await;
+    settle(&mut m).await;
+    let ledger = script.ledger.lock().unwrap();
+    assert!(ledger.searches.is_empty());
+    assert!(ledger.wrong_route); // The fixture's extract endpoint returns an error.
+    let last = ledger.posts.last().unwrap().to_string();
+    assert!(last.contains("ValueError: Invalid tool arguments"));
+    assert!(last.contains("RuntimeError: The web tool"));
+    assert!(!last.contains("PermissionError") && !last.contains("SYNTHETIC-DO-NOT-EXPOSE"));
 }

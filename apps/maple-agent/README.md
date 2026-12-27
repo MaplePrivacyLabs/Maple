@@ -9,8 +9,9 @@ OpenAI-compatible proxy. See "Command line" below.
 
 You can chat without pairing a computer on [iPhone](docs/iphone-controller.md#chat-on-this-iphone)
 and [Android](docs/android-controller.md#chat-on-this-phone). The phone runs
-Work’s agent loop and saves the conversation. Model requests and web tools
-still use Maple. Both the SwiftUI and Jetpack Compose apps put phone chats
+Work’s agent loop and saves the conversation. Use [Code Mode](docs/phone-code-mode.md)
+to work on copies of documents and export new drafts. Python runs on the
+phone. Model requests and web tools still use Maple. Both the SwiftUI and Jetpack Compose apps put phone chats
 and tasks on paired computers in **Workspaces**. They use the same Rust
 remote controller as desktop.
 

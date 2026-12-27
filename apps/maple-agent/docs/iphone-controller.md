@@ -49,7 +49,11 @@ Maple runs inference and handles web requests using your signed-in account.
   steps and offers **Continue** when it can resume. Returning to the app
   never starts a model request on its own. Continuing makes a new request
   from saved context. An unfinished step may run again.
-- To work on files, attach a document, run code or use computer integrations,
+- Tap **+** in the composer to [work with documents](phone-code-mode.md).
+  Select copies from Files, ask for an analysis and review the result
+  before sending it to the model. Open a draft and use **Share** to
+  save it. The original stays in place.
+- For projects, terminals, image attachments or computer integrations,
   choose a [computer in Workspaces](#pair-and-switch-computers).
   Phone chats, computer tasks and their drafts stay with the place
   where you started them.
@@ -60,16 +64,17 @@ The [phone host](../crates/maple-work-mobile/src/application/phone)
 provides the account, store, lifecycle and approval UI. The phone and
 desktop use the same [Work session](../crates/maple-work-session/src)
 for Pi turns, model selection, streaming, compaction, permission checks,
-web tools and transcript rendering. The phone enables only `web_search`
-and `open_url`. It has no desktop daemon, shell, Python runtime or project
-directory. The phone limits a single message to 96 KiB and each chat’s
+web tools and transcript rendering. The phone offers the model one
+[Python tool](phone-code-mode.md#implementation). Python can call
+`web_search` and `open_url` through Work. The phone has no desktop
+daemon, shell or project directory. The phone limits a single message to 96 KiB and each chat’s
 encrypted journal to 64 MiB.
 
 The [chat store](../crates/maple-work-mobile/src/storage/chats.rs)
-encrypts the index and Pi entries with XChaCha20-Poly1305. Each account
+encrypts the index, Pi entries and documents with XChaCha20-Poly1305. Each account
 and installation has its own key in the device-only Keychain, available
 while unlocked. The store excludes its directory from device backups.
-Signing out clears drafts and the saved destination. Signing back in to
+Signing out clears unsent text and the saved destination. Signing back in to
 the same account on this installation restores saved chats. There is no
 history sync or recovery after deleting the app or losing the phone.
 

@@ -81,3 +81,96 @@ fn private_stdio_and_no_ambient_files() {
         ));
     }
 }
+
+#[test]
+fn document_helpers_round_trip_content_without_evaluating_cells() {
+    let mut vm = start();
+    let request = vm
+        .run(
+            r#"maple.workbook('totals.xlsx',{'Data':[['Key','Value'],['a',42],['b','=A1']]})"#,
+            || true,
+        )
+        .unwrap();
+    let Step::Request(request) = request else {
+        panic!("expected a workbook")
+    };
+    let book = request.strip_prefix(b"save\0totals.xlsx\0").unwrap();
+    assert!(book.starts_with(b"PK"));
+    assert!(matches!(
+        vm.reply(b"+", || true),
+        Ok(Step::Done { error: false, .. })
+    ));
+    assert!(matches!(
+        vm.run("print(maple.table('totals.xlsx'))", || true),
+        Ok(Step::Request(_))
+    ));
+    assert_eq!(
+        vm.reply(&[b"+".as_slice(), book].concat(), || true),
+        Ok(Step::Done {
+            text: "[['Key', 'Value'], ['a', 42], ['b', '=A1']]\n".into(),
+            error: false,
+        })
+    );
+    let Step::Request(request) = vm
+        .run(
+            "maple.report('memo.docx', 'A & B', ['Cost < 3', '서울'])",
+            || true,
+        )
+        .unwrap()
+    else {
+        panic!("expected a Word document")
+    };
+    let word = request.strip_prefix(b"save\0memo.docx\0").unwrap();
+    assert!(matches!(
+        vm.reply(b"+", || true),
+        Ok(Step::Done { error: false, .. })
+    ));
+    assert!(matches!(
+        vm.run("print(maple.text('memo.docx'))", || true),
+        Ok(Step::Request(_))
+    ));
+    assert_eq!(
+        vm.reply(&[b"+".as_slice(), word].concat(), || true),
+        Ok(Step::Done {
+            text: "A & B\nCost < 3\n서울\n".into(),
+            error: false
+        })
+    );
+}
+
+#[test]
+fn native_pdf_pages_preserve_page_numbers_and_report_unreadable_scans() {
+    let mut vm = start();
+    for pages in [br#"+["","Next"]"#.as_slice(), br#"+["",""]"#] {
+        assert_eq!(
+            vm.run("print(maple.text('a.pdf'))", || true),
+            Ok(Step::Request(b"pages\0a.pdf\0".to_vec()))
+        );
+        let Step::Done { text, error } = vm.reply(pages, || true).unwrap() else {
+            panic!()
+        };
+        if pages.len() > 10 {
+            assert!(!error);
+            assert!(text.contains("[Page 2]\nNext"));
+        } else {
+            assert!(error && text.contains("OCR"));
+        }
+    }
+}
+
+#[test]
+fn host_budget_and_private_stdio_are_bound_to_each_cell() {
+    let mut vm = start();
+    let mut step = vm.run("for i in range(65): maple.files()", || true);
+    for _ in 0..64 {
+        assert_eq!(step, Ok(Step::Request(b"files\0\0".to_vec())));
+        step = vm.reply(b"+[]", || true);
+    }
+    assert_eq!(step, Err(Failure::Limit));
+    let mut fresh = start();
+    assert!(matches!(
+        fresh.run("print('x'*50000)", || true),
+        Ok(Step::Done { error: true, .. })
+    ));
+    eval(&mut fresh, "6*7", "42");
+}

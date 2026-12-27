@@ -45,6 +45,12 @@ internal fun PhoneFilePicker(chat: Chat, ready: Boolean) {
     }
 }
 
+internal fun documentIcon(name: String) = when (name.substringAfterLast('.').lowercase()) {
+    "csv", "xlsx" -> Icons.Outlined.TableChart
+    "pdf" -> Icons.Outlined.PictureAsPdf
+    else -> Icons.Outlined.Description
+}
+
 @Composable
 internal fun PhoneFileTray(state: WorkState, chat: Chat, files: List<PhoneDocument>) {
     val work = LocalWork.current
@@ -67,7 +73,10 @@ internal fun PhoneFileTray(state: WorkState, chat: Chat, files: List<PhoneDocume
             ToolButton(Icons.Outlined.FileCopy, s("Files"), Modifier.testTag("phone-file-menu")) { menu = true }
             DropdownMenu(menu, onDismissRequest = { menu = false }) {
                 ordered.forEach { file ->
-                    DropdownMenuItem(text = { Text(file.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                    DropdownMenuItem(
+                        text = { Text(file.name, maxLines = 3, overflow = TextOverflow.MiddleEllipsis) },
+                        leadingIcon = { Icon(documentIcon(file.name), null,
+                            tint = if (file.generated) ink.accent else ink.quiet) },
                         onClick = { menu = false; open(file) })
                 }
             }
@@ -82,12 +91,7 @@ internal fun PhoneFileTray(state: WorkState, chat: Chat, files: List<PhoneDocume
                             .clickable(enabled = !state.busy) { open(file) }
                             .heightIn(min = 48.dp).padding(start = 11.dp, end = 7.dp),
                             verticalAlignment = Alignment.CenterVertically) {
-                            val icon = when (file.name.substringAfterLast('.').lowercase()) {
-                                "csv", "xlsx" -> Icons.Outlined.TableChart
-                                "pdf" -> Icons.Outlined.PictureAsPdf
-                                else -> Icons.Outlined.Description
-                            }
-                            Icon(icon, null, Modifier.size(20.dp), tint = if (file.generated) ink.accent else ink.quiet)
+                            Icon(documentIcon(file.name), null, Modifier.size(20.dp), tint = if (file.generated) ink.accent else ink.quiet)
                             Column(Modifier.widthIn(max = 185.dp).padding(start = 7.dp)) {
                                 Text(file.name, style = label, maxLines = 1, overflow = TextOverflow.MiddleEllipsis,
                                     color = ink.heading)

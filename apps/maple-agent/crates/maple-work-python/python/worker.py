@@ -18,6 +18,10 @@ def exchange(tag, data):
 
 def call(method, arg="", data=b""):
     response = exchange(b"Q", method.encode() + b"\0" + arg.encode() + b"\0" + data)
+    if response[:1] == b"?":
+        raise ValueError(response[1:].decode())
+    if response[:1] == b"!":
+        raise RuntimeError(response[1:].decode())
     if response[:1] != b"+":
         raise PermissionError(response[1:].decode())
     return response[1:]

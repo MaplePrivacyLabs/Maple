@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import runpy
 import shutil
 import subprocess
 import sys
@@ -22,22 +23,25 @@ PINS = json.loads(MANIFEST.read_bytes())
 ROOT = HERE.parent / "target" / "phone-python"
 
 
-def digest(file):
-    with file.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
+# Match the desktop runtime's lock, receipt and atomic publication policy.
+PREPARE = HERE / "prepare-python.py"
+common = runpy.run_path(str(PREPARE))
+digest = common["digest"]
 
 
 def fetch(name):
     pin = PINS[name]
     dest = ROOT / pin["sha256"]
-    if not dest.exists():
-        with tempfile.NamedTemporaryFile(dir=ROOT) as temp:
-            subprocess.run(["curl", "--proto", "=https", "--proto-redir", "=https",
-                            "--retry", "3", "-fsSL", pin["url"], "-o", temp.name], check=True)
-            if digest(Path(temp.name)) == dest.name:
-                shutil.copyfile(temp.name, dest)
-    if not dest.is_file() or digest(dest) != dest.name:
-        raise SystemExit(f"Unexpected digest for {name}")
+    if dest.is_file() and not dest.is_symlink() and digest(dest) == dest.name:
+        return dest
+    with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+        archive = Path(directory) / "download"
+        subprocess.run(["curl", "--proto", "=https", "--proto-redir", "=https",
+                        "--retry", "3", "--connect-timeout", "20", "--max-time", "300",
+                        "-fsSL", pin["url"], "-o", archive], check=True)
+        if digest(archive) != dest.name:
+            raise SystemExit(f"Unexpected digest for {name}")
+        archive.replace(dest)
     return dest
 
 
@@ -53,7 +57,10 @@ def run(args, directory, env):
 
 def interpreter(root, python, zlib):
     arch = {"aarch64": "arm64"}.get(platform.machine(), platform.machine())
-    sdk = unpack(arch + ("-macos" if sys.platform == "darwin" else "-linux"), root)
+    target = arch + ("-macos" if sys.platform == "darwin" else "-linux")
+    if target not in PINS or sys.platform not in ("darwin", "linux"):
+        raise SystemExit("Unsupported build host for the phone WASI runtime")
+    sdk = unpack(target, root)
     tools = sdk / "bin"
     # Do not send host SDK paths or Nix linker flags to the cross compiler.
     env = dict(
@@ -122,8 +129,21 @@ def prepare():
     if sys.version_info[:2] != (3, 14):
         raise SystemExit("Use Work's pinned Python 3.14")
     ROOT.mkdir(exist_ok=True, parents=True)
-    dest = ROOT / hashlib.sha256(Path(__file__).read_bytes() + MANIFEST.read_bytes()).hexdigest()[:20]
-    if not dest.exists():
+    identity = {
+        "sources": digest(MANIFEST),
+        "builder": digest(Path(__file__)),
+        "common": digest(PREPARE),
+        "bytecode": sys.implementation.cache_tag,
+        "host": [sys.platform, platform.machine(), list(sys.version_info[:3])],
+    }
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:20]
+    dest = ROOT / key
+    with common["preparation_lock"](ROOT / ".lock"):
+        if dest.is_symlink():
+            raise SystemExit("Expected a private Python build directory")
+        if common["reusable"](dest, identity):
+            print(dest)
+            return
         with tempfile.TemporaryDirectory(dir=ROOT) as directory:
             root = Path(directory)
             python, zlib = unpack("cpython", root), unpack("zlib", root)
@@ -131,7 +151,9 @@ def prepare():
             output.mkdir()
             library(root, python, zlib, output / "python314.zip")
             shutil.copyfile(interpreter(root, python, zlib), output / "python.wasm")
-            output.rename(dest)
+            receipt = {"identity": identity, "files": common["inventory"](output)}
+            (output / common["RECEIPT"]).write_text(json.dumps(receipt, sort_keys=True))
+            common["replace_directory"](output, dest)
     print(dest)
 
 

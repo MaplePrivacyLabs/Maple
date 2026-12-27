@@ -23,6 +23,9 @@ EXTRA = {
     "Move up": ("Subir", "Nach oben", "위로 이동"),
     "Move down": ("Bajar", "Nach unten", "아래로 이동"),
     "Share": ("Compartir", "Teilen", "공유"),
+    "Save a copy": ("Guardar una copia", "Kopie speichern", "사본 저장"),
+    "Copy saved": ("Copia guardada", "Kopie gespeichert", "사본을 저장했어요"),
+    "Couldn’t save a copy": ("No se pudo guardar una copia", "Kopie konnte nicht gespeichert werden", "사본을 저장하지 못했어요"),
     "Couldn’t share this file.": (
         "No se pudo compartir este archivo.", "Datei konnte nicht geteilt werden.", "파일을 공유하지 못했어요."
     ),
