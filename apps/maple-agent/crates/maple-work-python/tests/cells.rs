@@ -206,3 +206,107 @@ fn host_budget_and_private_stdio_are_bound_to_each_cell() {
     ));
     eval(&mut fresh, "6*7", "42");
 }
+
+#[test]
+fn a_fresh_interpreter_recovers_only_bounded_data_by_value() {
+    let mut vm = start();
+    eval(
+        &mut vm,
+        r#"import io
+rows = [{"name": "tête", "value": (-4.25, True, None)}]
+empty = []
+buf = io.BytesIO(b"saved")
+buf.seek(2)
+raw = b"\x00\xff"
+data = bytearray(b"b")
+class Custom(list):
+    def __reduce__(self):
+        maple.save("never.txt", "never")
+discard = [Custom()]
+cyclic = {}
+cyclic["me"] = cyclic
+bad = float("nan")
+f = lambda: None
+big = b"x" * 2200000
+overflow = 1 << 1024
+print("ok")"#,
+        "ok",
+    );
+    let checkpoint = vm.checkpoint(|| true).unwrap();
+    assert!(!checkpoint.is_empty());
+    eval(&mut vm, "print(f(), buf.tell())", "None 2");
+    drop(vm);
+    let mut new = start();
+    new.restore(&checkpoint, || true).unwrap();
+    eval(
+        &mut new,
+        r#"assert not {"io", "Custom", "discard", "cyclic", "bad", "f", "big", "overflow"}.intersection(globals())
+assert rows == [{"name": "tête", "value": (-4.25, True, None)}]
+assert empty == [] and raw == b"\x00\xff" and type(data) is bytearray
+print(buf.read(), data.decode())"#,
+        "b'ved' b",
+    );
+}
+
+#[test]
+fn recovery_cannot_dispatch_tools_or_load_source() {
+    let mut vm = start();
+    assert!(vm.checkpoint(|| true).unwrap().is_empty());
+    for bad in [
+        "maple.save('never.txt', 'oops')",
+        r#"[["ok",1],["__builtins__",false]]"#,
+        r#"[["maple", "no"]]"#,
+        r#"[["bad",["exec","print(1)"]]]"#,
+        r#"[["bad",["buffer",[-2,0]]]]"#,
+        r#"[["bad",["bytes",1]]]"#,
+        r#"[["bad",["tuple",[["bytearray",-1]]]]]"#,
+        r#"[["a",42],["a",43]]"#,
+    ] {
+        let mut fresh = start();
+        assert_eq!(
+            fresh.restore(format!("{bad}\n").as_bytes(), || true),
+            Err(Failure::Interrupted)
+        );
+    }
+    assert_eq!(
+        vm.restore(&vec![0; maple_work_python::CHECKPOINT_LIMIT + 1], || true),
+        Err(Failure::Limit)
+    );
+    let mut vm = start();
+    assert!(matches!(
+        vm.run("maple.files()", || true),
+        Ok(Step::Request(_))
+    ));
+    assert_eq!(vm.checkpoint(|| true), Err(Failure::Interrupted));
+}
+
+#[test]
+fn snapshots_prefer_finished_buffers_and_skip_whole_oversized_bindings() {
+    let mut vm = start();
+    eval(
+        &mut vm,
+        r#"import io
+report = io.BytesIO(b"PK" + b"\x00\n" * 750000)
+nested = (bytearray(b"x\n"), {"value": b"\n\xff", "empty": io.BytesIO()})
+partial = [b"not kept", object()]
+too_many = list(range(30000))
+too_large = b"x" * 1500000
+lookup = iter([11, 42])
+print(next(lookup))"#,
+        "11",
+    );
+    let data = vm.checkpoint(|| true).unwrap();
+    assert!((1_500_000..1_501_000).contains(&data.len()));
+    eval(&mut vm, "print(next(lookup), len(too_many))", "42 30000");
+    let mut restored = start();
+    restored.restore(&data, || true).unwrap();
+    eval(
+        &mut restored,
+        r#"assert not {"lookup", "partial", "too_many", "too_large"} & globals().keys()
+assert nested[0] == b"x\n" and nested[1]["empty"].getvalue() == b""
+assert nested[1]["value"] == b"\n\xff"
+print(report.read(4), len(report.getvalue()))"#,
+        r"b'PK\x00\n' 1500002",
+    );
+    assert_eq!(restored.checkpoint(|| false), Err(Failure::Cancelled));
+}

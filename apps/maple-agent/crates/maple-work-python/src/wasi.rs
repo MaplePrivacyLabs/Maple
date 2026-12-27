@@ -15,6 +15,7 @@ const ARGS: &[&str] = &[
     "-c",
     PROGRAM,
     include_str!("../python/maple.py"),
+    include_str!("../python/variables.py"),
 ];
 const ENV: &[&str] = &[
     "PWD=/",

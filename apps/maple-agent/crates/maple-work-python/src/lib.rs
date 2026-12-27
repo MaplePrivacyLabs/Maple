@@ -61,6 +61,7 @@ const TIME: Duration = Duration::from_secs(18);
 const BYTES: usize = 24 * 1024 * 1024;
 pub const CODE_LIMIT: usize = 48 * 1024;
 pub const OUTPUT_LIMIT: usize = 16 * 1024;
+pub const CHECKPOINT_LIMIT: usize = 2 * 1024 * 1024;
 
 impl Runtime {
     /// Only call with the pinned CPython command compiled by the build script.
@@ -119,6 +120,11 @@ impl Runtime {
 }
 
 impl Session {
+    /// Current size for the app's idle interpreter cache, excluding shared code.
+    pub fn linear_bytes(&self) -> usize {
+        self.memory.data_size(&self.store)
+    }
+
     /// The caller must discard the session on any failure. Host wait time
     /// (for example a permission prompt) does not consume guest CPU budget.
     pub fn run(&mut self, source: &str, running: impl Fn() -> bool) -> Result<Step> {
@@ -140,7 +146,43 @@ impl Session {
         self.send(response, running)
     }
 
-    fn send(&mut self, bytes: &[u8], running: impl Fn() -> bool) -> Result<Step> {
+    /// Opaque data from the guest. Never interpret it on the host or return
+    /// it to the model. As with run, discard this session on any failure.
+    pub fn checkpoint(&mut self, running: impl Fn() -> bool) -> Result<Vec<u8>> {
+        let mut frame = self.control(b"\xffS", running)?;
+        if frame[0] != b'S' || frame.len() > CHECKPOINT_LIMIT + 1 {
+            return Err(Interrupted);
+        }
+        frame.remove(0);
+        Ok(frame)
+    }
+
+    /// Only called on a fresh interpreter. Loading never dispatches a host
+    /// request, even if an untrusted guest sends one instead of an ack.
+    pub fn restore(&mut self, data: &[u8], running: impl Fn() -> bool) -> Result<()> {
+        if data.is_empty() || data.len() > CHECKPOINT_LIMIT {
+            return Err(Limit);
+        }
+        let request = [b"\xffL".as_slice(), data].concat();
+        if self.control(&request, running)? != b"L" {
+            return Err(Interrupted);
+        }
+        Ok(())
+    }
+
+    fn control(&mut self, request: &[u8], running: impl Fn() -> bool) -> Result<Vec<u8>> {
+        if self.in_cell {
+            return Err(Interrupted);
+        }
+        self.fuel = FUEL;
+        // Large containers still have to pass the guest's stricter capture
+        // budget. No host tools are available during either operation.
+        self.time = Duration::from_secs(3);
+        self.transferred = 0;
+        self.exchange(request, running)
+    }
+
+    fn exchange(&mut self, bytes: &[u8], running: impl Fn() -> bool) -> Result<Vec<u8>> {
         if !running() {
             return Err(Cancelled);
         }
@@ -154,11 +196,16 @@ impl Session {
         let credit = SLICE.min(self.fuel);
         self.store.set_fuel(credit)?;
         let status = pending.resume(&mut self.store, &[Val::I32(0)], &mut self.returned)?;
-        let mut frame = self.drive(status, start, credit, running)?;
+        let frame = self.drive(status, start, credit, running)?;
         self.transferred += frame.len();
         if self.transferred > BYTES {
             return Err(Limit);
         }
+        Ok(frame)
+    }
+
+    fn send(&mut self, bytes: &[u8], running: impl Fn() -> bool) -> Result<Step> {
+        let mut frame = self.exchange(bytes, running)?;
         let tag = frame.remove(0);
         match tag {
             b'Q' => {
