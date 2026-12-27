@@ -43,6 +43,38 @@ fn documents_and_imports() {
 }
 
 #[test]
+fn excel_saves_work_in_memory_without_granting_a_temp_directory() {
+    let mut vm = start();
+    eval(
+        &mut vm,
+        r#"import io, openpyxl
+for streaming in (False, True):
+    book = openpyxl.Workbook(write_only=streaming)
+    if not streaming:
+        book.remove(book.active)
+    for i in (1, 2):
+        page = book.create_sheet(f"Sheet {i}")
+        page.append(["review", i])
+    buf = io.BytesIO()
+    book.save(buf)
+    buf.seek(0)
+    copy = openpyxl.load_workbook(buf, read_only=True)
+    print([next(page.values) for page in copy])
+    copy.close()"#,
+        "[('review', 1), ('review', 2)]\n[('review', 1), ('review', 2)]",
+    );
+    eval(
+        &mut vm,
+        r#"import tempfile
+try:
+    tempfile.gettempdir()
+except FileNotFoundError:
+    print('no tempdir')"#,
+        "no tempdir",
+    );
+}
+
+#[test]
 fn pause_for_host_and_cancel_a_busy_cell() {
     let mut vm = start();
     assert_eq!(

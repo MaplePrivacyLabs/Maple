@@ -90,6 +90,24 @@ def interpreter(root, python, zlib):
     return build / "python.wasm"
 
 
+def in_memory_worksheets(package):
+    """Adapt pinned openpyxl's worksheet spool to the fileless guest."""
+    # Even save(BytesIO()) spools each sheet to a named temp file. Its
+    # writer already accepts BytesIO and can serialize it with read().
+    # Keep normal and write-only sheets inside the Wasm memory budget.
+    def replace(path, before, after):
+        source = path.read_text(encoding="utf-8")
+        if source.count(before) != 1:
+            raise SystemExit(f"Review openpyxl memory adapter for {path.name}")
+        path.write_text(source.replace(before, after), encoding="utf-8")
+
+    replace(package / "worksheet/_writer.py", "out = create_temporary_file()", "out = BytesIO()")
+    excel = package / "writer/excel.py"
+    replace(excel, "self._archive.write(writer.out, ws.path[1:])",
+            "self._archive.writestr(ws.path[1:], writer.read())")
+    replace(excel, "writer.cleanup()", "writer.out.close()")
+
+
 def library(root, python, zlib, output):
     # These modules are pure Python. Never run a package's setup.py or wheel hooks.
     omit = {"test", "tests", "idlelib", "tkinter", "turtledemo", "ensurepip", "venv",
@@ -113,6 +131,8 @@ def library(root, python, zlib, output):
             write(f"licenses/{prefix}.txt", (directory / "LICENSE").read_bytes())
         for name in ("et_xmlfile", "openpyxl"):
             source = unpack(name, root)
+            if name == "openpyxl":
+                in_memory_worksheets(source / name)
             tree(source, source / name)
             for file in sorted(source.glob("LICENCE.*")):
                 write(f"licenses/{name}/{file.name}", file.read_bytes())
