@@ -95,6 +95,46 @@ pub struct Scene {
     pub control: Option<motion::HoverBackground>,
 }
 
+// Scale both axes by the layer height. Start at the right so narrow panes
+// keep the cabin, and repeat whole pixel grids to the left on wider screens.
+fn tiles(bounds: Bounds<Pixels>, aspect: f32) -> impl Iterator<Item = Bounds<Pixels>> {
+    let width = bounds.size.height * aspect;
+    let count = if bounds.is_empty() {
+        0
+    } else {
+        (bounds.size.width / width).ceil() as usize
+    };
+    (1..=count).map(move |i| {
+        Bounds::new(
+            point(bounds.right() - width * i as f32, bounds.top()),
+            size(width, bounds.size.height),
+        )
+    })
+}
+
+fn tiled_layer(path: &'static str) -> impl IntoElement + Styled {
+    canvas(
+        move |_, window, cx| {
+            window.use_asset::<gpui::ImgResourceLoader>(&gpui::Resource::Embedded(path.into()), cx)
+        },
+        move |bounds, image, window, _| {
+            let Some(Ok(image)) = image else { return };
+            let pixels = image.size(0);
+            let aspect = u32::from(pixels.width) as f32 / u32::from(pixels.height) as f32;
+            for tile in tiles(bounds, aspect) {
+                if let Err(error) =
+                    window.paint_image(bounds, tile, Default::default(), image.clone(), 0, false)
+                {
+                    log::warn!("Cannot paint {path}: {error}");
+                    break;
+                }
+            }
+        },
+    )
+    .absolute()
+    .w_full()
+}
+
 pub fn scene(login: bool, window: &mut Window, cx: &mut App) -> Option<Scene> {
     if !active() {
         return None;
@@ -130,13 +170,7 @@ pub fn scene(login: bool, window: &mut Window, cx: &mut App) -> Option<Scene> {
         .absolute()
         .inset_0()
         .overflow_hidden()
-        .child(
-            img(sky)
-                .absolute()
-                .inset_0()
-                .size_full()
-                .object_fit(ObjectFit::Fill),
-        )
+        .child(tiled_layer(sky).inset_0().h_full())
         .child(
             snow.read(cx).clone().cached(
                 gpui::StyleRefinement::default()
@@ -146,14 +180,11 @@ pub fn scene(login: bool, window: &mut Window, cx: &mut App) -> Option<Scene> {
             ),
         )
         .child(
-            img(hills)
-                .absolute()
+            tiled_layer(hills)
                 .bottom_0()
                 .left_0()
-                .w_full()
                 .h(gpui::relative(if login { 0.34 } else { 0.25 }))
-                .max_h(px(if login { 290. } else { 200. }))
-                .object_fit(ObjectFit::Fill),
+                .max_h(px(if login { 290. } else { 200. })),
         );
     let control = (!cx.reduce_motion()).then(|| {
         let (icon, label) = if still {
@@ -260,5 +291,33 @@ impl Render for Snow {
         .absolute()
         .inset_0()
         .size_full()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backdrop_crops_and_repeats_at_a_uniform_scale() {
+        for (height, aspect) in [
+            (200., 2048. / 400.),
+            (290., 2048. / 400.),
+            (820., 1024. / 820.),
+        ] {
+            for width in [380., 1024., 1615., 3840.] {
+                let pane = Bounds::new(point(px(285.), px(73.)), size(px(width), px(height)));
+                let mut edge = pane.right();
+                for tile in tiles(pane, aspect) {
+                    assert!((tile.right() - edge).abs() < px(0.001));
+                    assert!(tile.right() > pane.left());
+                    assert_eq!(tile.top(), pane.top());
+                    assert_eq!(tile.size, size(px(height * aspect), px(height)));
+                    edge = tile.left();
+                }
+                assert!(edge <= pane.left());
+            }
+        }
+        assert_eq!(tiles(Bounds::default(), 1.).count(), 0);
     }
 }
