@@ -85,9 +85,11 @@ GITHUB_STORE_WRITERS = frozenset({
     ("ci.yml", "windows"), ("ci.yml", "agent-package-windows"), ("ci.yml", "agent-package-windows-arm64"),
     # The native ARM64 release build on GitHub's Windows ARM image.
     ("agent-desktop-build.yml", "windows-arm64-build"),
+    # The nix matrix, only for the Research dependency audit's Cargo home.
+    ("ci.yml", "nix"),
 }) | BRANCH_SCOPED_NIX
 # The only cached matrix lanes whose home runner uses GitHub's store.
-GITHUB_STORE_LANES = frozenset({"agent-full-windows", "agent-windows-updater"})
+GITHUB_STORE_LANES = frozenset({"agent-full-windows", "agent-windows-updater", "deps-research"})
 # A special job whose runner a repository variable overrides saves only on its home
 # runner's vendor; Blacksmith runner names start with "blacksmith".
 ON_BLACKSMITH = "startsWith(runner.name, 'blacksmith')"
