@@ -241,6 +241,25 @@ impl Store {
         })
     }
 
+    /// A branch move (a rewind or a compaction that rewrites the path) keeps
+    /// the old rows until its rebuild lands. Background rebuilds flip the
+    /// epoch whenever they get to it; callers that just invalidated a task's
+    /// branch use this to finish that work before presenting the task.
+    pub(crate) fn timeline_rebuild_pending(
+        &self,
+        account: AccountId,
+        task: &str,
+    ) -> StoreResult<bool> {
+        validate_task(task)?;
+        self.read(|tx| {
+            Ok(tx.query_row(
+                "SELECT last_seq > 0 AND rebuild_epoch IS NOT NULL FROM tasks WHERE account_id = ?1 AND uuid = ?2 AND deleted_ms IS NULL AND parent_task_id IS NULL",
+                params![account.0, task],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     pub fn task_history_stamp(
         &self,
         account: AccountId,
@@ -249,6 +268,41 @@ impl Store {
         validate_task(task)?;
         self.read(|tx| Ok(tx.query_row("SELECT rows_epoch,last_seq FROM tasks WHERE account_id=?1 AND uuid=?2 AND deleted_ms IS NULL AND parent_task_id IS NULL",
             params![account.0,task],|row|Ok(TaskHistoryStamp {rows_epoch:row.get(0)?,last_seq:row.get(1)?}))?))
+    }
+
+    /// The entry behind a visible row, for reopening a prompt's place in the
+    /// conversation. Fails when the epoch is not the task's current one, when
+    /// a transcript rebuild is pending, or when no visible row has that
+    /// sequence number.
+    pub fn row_entry_id(
+        &self,
+        account: AccountId,
+        task: &str,
+        rows_epoch: i64,
+        row_seq: i64,
+    ) -> StoreResult<String> {
+        validate_task(task)?;
+        if rows_epoch < 0 || row_seq < 1 {
+            return Err(StoreError::InvalidInput);
+        }
+        self.read(|tx| {
+            let key = super::tasks::task_key_tx(tx, account, task)?;
+            let (epoch, pending): (i64, Option<i64>) = tx.query_row(
+                "SELECT rows_epoch,rebuild_epoch FROM tasks WHERE id=?1",
+                params![key.0],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if epoch != rows_epoch || pending.is_some() {
+                return Err(StoreError::EpochChanged);
+            }
+            tx.query_row(
+                "SELECT e.entry_id FROM timeline_rows r JOIN entries e ON e.task_id = r.task_id AND e.seq = r.entry_seq WHERE r.task_id=?1 AND r.epoch=?2 AND r.row_seq=?3 AND r.hidden=0",
+                params![key.0, rows_epoch, row_seq],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound)
+        })
     }
 
     pub fn store_tool_summary(

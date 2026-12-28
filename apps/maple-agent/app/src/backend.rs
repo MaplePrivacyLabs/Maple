@@ -324,6 +324,7 @@ operations! {
     [dispatch_only] update_task_settings(user_id: (&str), request: (maple_agent::agent::AgentUpdateTaskSettingsRequest)) -> maple_agent::agent::AgentUpdateTaskSettingsResult;
     [dispatch_only] resolve_task_settings_change(user_id: (&str), request: (maple_agent::agent::AgentResolveTaskSettingsRequest)) -> maple_agent::agent::AgentResolveTaskSettingsResult;
     [dispatch_only] compact_session(user_id: (&str), session_id: (&str)) -> ();
+    [dispatch_only] rewind_session(user_id: (&str), session_id: (&str), rows_epoch: (i64), row_seq: (i64)) -> AgentRewound;
     session_subagents(user_id: (&str), session_id: (&str)) -> Vec<AgentSubagent>;
     [dispatch_only] cancel_external_agent(user_id: (&str), session_id: (&str), agent_id: (&str)) -> ();
     list_slash_commands(user_id: (&str), working_dir: (Option<String>)) -> Vec<AgentSlashCommand>;

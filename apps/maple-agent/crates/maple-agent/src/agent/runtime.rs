@@ -332,7 +332,7 @@ impl AgentRuntime {
                 return Err(if self.runs.is_running(session_id) {
                     "Stop the running agent before unloading this task".into()
                 } else {
-                    "Wait for compaction to finish before unloading this task".into()
+                    "Wait for the compaction or rewind to finish before unloading this task".into()
                 });
             }
             let Some(task) = sessions.get_mut(session_id) else {

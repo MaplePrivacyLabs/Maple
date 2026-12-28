@@ -21,9 +21,10 @@ use super::runtime::AgentRuntime;
 use super::store::{TaskKind, TaskRow};
 use super::timeline::{MAX_AGENT_SESSION_TITLE_CHARS, merge_into};
 use super::{
-    AgentCreateSessionRequest, AgentRenameSessionRequest, AgentRuntimeHandle, AgentServiceEvent,
-    AgentSessionDetail, AgentSessionSummary, AgentSetSessionPermissionModeRequest,
-    AgentSetSessionWebRequest, AgentTaskState, emit_agent_event,
+    AgentCreateSessionRequest, AgentRenameSessionRequest, AgentRewound, AgentRuntimeHandle,
+    AgentServiceEvent, AgentSessionDetail, AgentSessionSummary,
+    AgentSetSessionPermissionModeRequest, AgentSetSessionWebRequest, AgentTaskState,
+    emit_agent_event,
 };
 use crate::maple_api::MapleApiSession;
 
@@ -44,6 +45,33 @@ const HISTORY_PREPARATION_BUDGET: Duration = Duration::from_secs(5);
 pub(crate) const WEB_SWITCH_MOVED: &str = "Web access is now one switch for all tasks, in Settings → Tools. Update Maple to change it there.";
 const HISTORY_PREPARING: &str =
     "Maple is preparing this task's saved history. Try opening it again shortly.";
+/// Why a rewind refused to start: a run, a manual compaction, another rewind,
+/// or a background agent is active on the task.
+pub const REWIND_BUSY_ERROR: &str =
+    "This task is busy; stop it or wait for it to finish before rewinding";
+/// Why a rewind refused to start: the task's kind cannot be rewound, like an
+/// ACP task.
+pub const REWIND_UNSUPPORTED_TASK_ERROR: &str = "This kind of task cannot be rewound";
+/// Why a rewind refused: the named row is no longer this conversation's
+/// prompt, whether its epoch went stale, the row hid, or it is not a user
+/// message on the current path.
+pub const REWIND_TARGET_CHANGED_ERROR: &str = "That prompt is no longer part of the conversation";
+/// Why a rewind refused: the prompt is older than the latest compaction.
+pub const REWIND_BEFORE_COMPACTION_ERROR: &str =
+    "That prompt is from before the latest compaction and cannot be rewound to";
+/// The entry type of the marker a rewind appends, so the move survives a
+/// restart. Pi keeps custom entries out of the model's context.
+const REWIND_ENTRY_TYPE: &str = "maple.rewind";
+
+/// How a caller of the history preparation may pass the admission gate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HistoryAdmission {
+    /// A caller that needs the task idle of runs, compactions and rewinds.
+    Idle,
+    /// The caller already holds the task's rewind slot, which excludes runs,
+    /// compactions, deletes and unloads; only the store service must be open.
+    Rewind,
+}
 
 /// A title from a task's first prompt: its text on one line, shortened.
 pub(super) fn session_title_from_prompt(prompt: &str) -> String {
@@ -200,21 +228,54 @@ impl AgentRuntimeHandle {
     /// false empty conversation while it waits in the background queue. ACP uses
     /// this same boundary before capturing its immutable history replay.
     pub async fn ensure_task_history_ready(&self, task: &str) -> Result<(), String> {
+        self.ensure_history_ready(task, HistoryAdmission::Idle)
+            .await
+    }
+
+    /// Finish a pending transcript rebuild for a caller that already holds the
+    /// task's rewind slot. The rewind guard excludes runs and compactions, so
+    /// the history gate only has to keep the store service open.
+    pub(super) async fn ensure_rewind_history_ready(&self, task: &str) -> Result<(), String> {
+        self.ensure_history_ready(task, HistoryAdmission::Rewind)
+            .await
+    }
+
+    async fn ensure_history_ready(
+        &self,
+        task: &str,
+        admission: HistoryAdmission,
+    ) -> Result<(), String> {
         self.verify_generation().await?;
         let handle = self.clone();
         let task = task.to_owned();
         let deadline = Instant::now() + HISTORY_PREPARATION_BUDGET;
-        tokio::task::spawn_blocking(move || handle.prepare_history_for_read(&task, deadline))
-            .await
-            .map_err(|_| "Task history preparation worker failed".to_string())?
+        tokio::task::spawn_blocking(move || {
+            handle.prepare_history_for_read(&task, deadline, admission)
+        })
+        .await
+        .map_err(|_| "Task history preparation worker failed".to_string())?
     }
 
     pub(super) fn prepare_history_for_read(
         &self,
         task: &str,
         deadline: Instant,
+        admission: HistoryAdmission,
     ) -> Result<(), String> {
         use crate::store::{RebuildProgress, StoreError};
+
+        macro_rules! admit {
+            ($state:expr, $account:expr, $task:expr, $action:expr) => {
+                match admission {
+                    HistoryAdmission::Idle => {
+                        super::maintenance::while_task_idle($state, $account, $task, $action)
+                    }
+                    HistoryAdmission::Rewind => {
+                        super::maintenance::while_task_open($state, $account, $task, $action)
+                    }
+                }
+            };
+        }
 
         let tasks = self.store()?;
         let store = tasks.store();
@@ -224,9 +285,20 @@ impl AgentRuntimeHandle {
             StoreError::Busy => HISTORY_PREPARING.to_string(),
             other => other.to_string(),
         };
+        // The rewind hands the task back with its branch already moved, so a
+        // pending epoch from that move must be drained here rather than left
+        // to background maintenance; the plain open path keeps the cheaper
+        // legacy-format check and lets the background worker do the rest.
+        let needs_work = |store: &crate::store::Store, account: crate::store::AccountId| {
+            let mut needed = store.history_needs_rebuild(account, task)?;
+            if !needed && admission == HistoryAdmission::Rewind {
+                needed = store.timeline_rebuild_pending(account, task)?;
+            }
+            Ok::<_, StoreError>(needed)
+        };
         'readiness: loop {
             self.verify_generation_now()?;
-            match store.history_needs_rebuild(account, task) {
+            match needs_work(store, account) {
                 Ok(false) => return Ok(()),
                 Ok(true) => {}
                 Err(StoreError::Busy) => {
@@ -239,12 +311,12 @@ impl AgentRuntimeHandle {
                 return Err(HISTORY_PREPARING.to_string());
             }
             let ticket = loop {
-                let result = super::maintenance::while_task_idle(state, account, task, || {
+                let result = admit!(state, account, task, || {
                     self.verify_generation_now()
                         .map_err(|_| StoreError::NotFound)?;
                     // Completion can race the initial read or a Busy retry.
                     // Under admission, a finished task needs no new epoch.
-                    if !store.history_needs_rebuild(account, task)? {
+                    if !needs_work(store, account)? {
                         return Ok(None);
                     }
                     store.begin_timeline_rebuild(account, task, false).map(Some)
@@ -278,26 +350,29 @@ impl AgentRuntimeHandle {
                     Err(error) => return Err(preparing(error)),
                 };
                 loop {
-                    let progress =
-                        super::maintenance::while_task_idle(state, account, task, || {
-                            self.verify_generation_now()
-                                .map_err(|_| StoreError::NotFound)?;
-                            store.commit_timeline_chunk(&chunk, false)
-                        });
+                    let progress = admit!(state, account, task, || {
+                        self.verify_generation_now()
+                            .map_err(|_| StoreError::NotFound)?;
+                        store.commit_timeline_chunk(&chunk, false)
+                    });
                     match progress {
                         Ok(RebuildProgress::Pending { .. }) => break,
                         Ok(RebuildProgress::NeedsSnapshot) | Err(StoreError::Conflict) => {
                             continue 'readiness;
                         }
                         Ok(RebuildProgress::Replaced { epoch }) => {
-                            emit_agent_event(
-                                &self.service.host.events,
-                                AgentServiceEvent::HistoryReplaced {
-                                    user_id: self.user_id.to_string(),
-                                    session_id: task.to_owned(),
-                                    rows_epoch: epoch,
-                                },
-                            );
+                            // A rewind announces the replacement itself, after
+                            // any inline rebuild and this drain are both done.
+                            if matches!(admission, HistoryAdmission::Idle) {
+                                emit_agent_event(
+                                    &self.service.host.events,
+                                    AgentServiceEvent::HistoryReplaced {
+                                        user_id: self.user_id.to_string(),
+                                        session_id: task.to_owned(),
+                                        rows_epoch: epoch,
+                                    },
+                                );
+                            }
                             return Ok(());
                         }
                         // Keep the encoded chunk while admission or the writer
@@ -953,7 +1028,8 @@ impl AgentRuntimeHandle {
                 return Err(if runtime.runs.is_running(&session_id) {
                     "Stop the running agent before deleting this task".to_string()
                 } else {
-                    "Wait for compaction to finish before deleting this task".to_string()
+                    "Wait for the compaction or rewind to finish before deleting this task"
+                        .to_string()
                 });
             }
             runtime.unload_task(&session_id).await?;
@@ -1074,6 +1150,205 @@ impl AgentRuntimeHandle {
         }
         drop(guard);
         Ok(())
+    }
+
+    /// Rewind a task to just before one of its prompts: the prompt and every
+    /// turn after it leave the conversation, and the prompt's text comes back
+    /// so the caller can offer it up for editing. The prompt must be one sent
+    /// after the task's latest compaction; anything else is refused, and a
+    /// task with a run, a compaction, another rewind or a background agent is
+    /// refused before anything is read or written. The removed turns stay in
+    /// the store, out of the transcript and the model's context.
+    pub async fn rewind_session(
+        &self,
+        session_id: String,
+        rows_epoch: i64,
+        row_seq: i64,
+    ) -> Result<AgentRewound, String> {
+        use pi_ai::Message;
+        use pi_coding_agent::session::EntryKind;
+        use pi_coding_agent::{SessionMessage, TreeNavigation};
+
+        self.ensure_accepting_new_work()?;
+        let runtime = self.runtime().await?;
+        let row = runtime
+            .store
+            .get(&session_id)?
+            .ok_or_else(|| format!("Failed to find Agent task {session_id}"))?;
+        if row.kind == TaskKind::Acp {
+            return Err(REWIND_UNSUPPORTED_TASK_ERROR.to_string());
+        }
+        runtime
+            .external_agents
+            .while_session_idle(&session_id, || Ok(()))
+            .map_err(|_| REWIND_BUSY_ERROR.to_string())?;
+        let guard = runtime.begin_rewind(&session_id)?;
+        let store = self.store()?;
+        let entry_id = store
+            .store()
+            .row_entry_id(store.account(), &session_id, rows_epoch, row_seq)
+            .map_err(|error| match error {
+                crate::store::StoreError::NotFound
+                | crate::store::StoreError::EpochChanged
+                | crate::store::StoreError::InvalidInput => REWIND_TARGET_CHANGED_ERROR.to_string(),
+                other => {
+                    log::warn!("A rewind could not read the task's folded rows: {other}");
+                    "The rewind failed".to_string()
+                }
+            })?;
+        let session = match runtime.loaded_session(&session_id).await {
+            Some(session) => session,
+            None => {
+                let model_id = row.model.clone().unwrap_or_else(|| runtime.model.clone());
+                let model = runtime.pi_model(&model_id, None, None).await;
+                runtime.task_session(&row, model).await?
+            }
+        };
+        guard.attach_session(session.clone());
+        let before = session.with_session(|manager| {
+            let branch = manager.branch();
+            let Some(index) = branch.iter().position(|entry| entry.id == entry_id) else {
+                return Err(REWIND_TARGET_CHANGED_ERROR);
+            };
+            if !matches!(
+                &branch[index].kind,
+                EntryKind::Message {
+                    message: SessionMessage::Llm(Message::User(_))
+                }
+            ) {
+                return Err(REWIND_TARGET_CHANGED_ERROR);
+            }
+            if branch[index + 1..]
+                .iter()
+                .any(|entry| matches!(entry.kind, EntryKind::Compaction { .. }))
+            {
+                return Err(REWIND_BEFORE_COMPACTION_ERROR);
+            }
+            Ok(manager.leaf_id().map(str::to_owned))
+        })?;
+        let model = session.model();
+        let thinking_level = session.thinking_level();
+        // Pi treats a move to the leaf as a no-op, which would leave the
+        // marker as a child of the prompt it removes. Such a conversation
+        // has nothing before the prompt to rewind to.
+        if before.as_deref() == Some(entry_id.as_str()) {
+            return Err("The rewind failed".to_string());
+        }
+        let moved = match session
+            .navigate_tree(&entry_id, TreeNavigation::default())
+            .await
+        {
+            Ok(moved) => moved,
+            Err(pi_coding_agent::AgentSessionError::Busy) => {
+                return Err(REWIND_BUSY_ERROR.to_string());
+            }
+            Err(pi_coding_agent::AgentSessionError::Session(
+                pi_coding_agent::session::SessionError::NotFound(_)
+                | pi_coding_agent::session::SessionError::NotOnBranch(_),
+            )) => return Err(REWIND_TARGET_CHANGED_ERROR.to_string()),
+            Err(_) => {
+                log::warn!("A rewind failed unexpectedly");
+                return Err("The rewind failed".to_string());
+            }
+        };
+        let Some(prompt) = moved.editor_text else {
+            // A user-message target always yields its text, so this cannot
+            // happen after the checks above; refusing keeps the marker from
+            // landing inside the removed region if it ever does.
+            log::warn!("A rewind produced no prompt text");
+            return Err("The rewind failed".to_string());
+        };
+        let epoch_before_marker = store
+            .store()
+            .task_history_stamp(store.account(), &session_id)
+            .map(|stamp| stamp.rows_epoch)
+            .ok();
+        session.extension_context().append_entry(
+            REWIND_ENTRY_TYPE,
+            Some(serde_json::json!({ "target": entry_id, "from": before })),
+        );
+        // Model and thinking level follow the conversation's path in Pi: the
+        // branch the rewind lands on carries the choices the prompt ran
+        // with, and the store caches both from the branch. Compare the
+        // branch's projection with what the task was on and set anything
+        // back through the ordinary append path, so the change is saved as
+        // ordinary entries.
+        let branch_model = session.with_session(|manager| manager.projection().model);
+        let model_changed = match (&branch_model, &model) {
+            (Some((provider, id)), Some(model)) => provider != &model.provider || id != &model.id,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if model_changed && let Some(model) = model {
+            session.set_model(model).await;
+        }
+        let branch_level = session.with_session(|manager| manager.projection().thinking_level);
+        if branch_level != thinking_level {
+            // Pi records a level change only when the agent's level moves,
+            // and a rewind does not move it, so a direct call can no-op and
+            // leave the branch without the level. Step through another level
+            // so the branch carries the choice like an ordinary change.
+            let aside = if thinking_level == pi_ai::ThinkingLevel::Off {
+                pi_ai::ThinkingLevel::Minimal
+            } else {
+                pi_ai::ThinkingLevel::Off
+            };
+            session.set_thinking_level(aside).await;
+            session.set_thinking_level(thinking_level).await;
+        }
+        super::runtime::flush_session(&session).await?;
+        // A branch move rebuilds the transcript rows, either inline inside
+        // the append or as a pending epoch the read-side drain installs.
+        // Drain anything pending and announce the replacement exactly once,
+        // whether the rebuild happened inline or here.
+        // The rewind itself already happened; a drain failure must not turn
+        // it into an error the caller would read as "nothing changed".
+        // Background maintenance still picks the epoch up and announces it.
+        if let Err(error) = self.ensure_rewind_history_ready(&session_id).await {
+            log::warn!("A rewound task's transcript was not rebuilt inline: {error}");
+        }
+        match store
+            .store()
+            .task_history_stamp(store.account(), &session_id)
+        {
+            Ok(stamp) if Some(stamp.rows_epoch) != epoch_before_marker => {
+                emit_agent_event(
+                    &self.service.host.events,
+                    AgentServiceEvent::HistoryReplaced {
+                        user_id: self.user_id.to_string(),
+                        session_id: session_id.clone(),
+                        rows_epoch: stamp.rows_epoch,
+                    },
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                log::warn!("A rewind could not read the task's epoch stamp: {error}");
+            }
+        }
+        let facts = session.with_session(super::store::SessionFacts::of);
+        match runtime.store.refresh_caches(&session_id, &facts) {
+            Ok(Some(row)) => {
+                emit_agent_event(
+                    &self.service.host.events,
+                    AgentServiceEvent::SessionUpdated {
+                        session_id: session_id.clone(),
+                        run_id: None,
+                        session: row.summary(),
+                    },
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                log::warn!("A rewound task's summary could not be re-read: {error}");
+            }
+        }
+        drop(guard);
+        let text = match super::attachments::split_attachment_prompt(&prompt) {
+            Some((typed, _)) => typed,
+            None => prompt,
+        };
+        Ok(AgentRewound { text })
     }
 }
 

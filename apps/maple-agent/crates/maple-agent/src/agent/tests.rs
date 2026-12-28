@@ -4314,6 +4314,7 @@ async fn history_preparation_retries_brief_lifecycle_contention() {
         handle.prepare_history_for_read(
             &preparing_task,
             std::time::Instant::now() + Duration::from_secs(5),
+            crate::agent::tasks::HistoryAdmission::Idle,
         )
     });
     entered.await.unwrap();
@@ -4358,7 +4359,11 @@ async fn history_preparation_contention_stops_at_its_existing_deadline() {
     let budget = Duration::from_millis(150);
     let preparation = tokio::task::spawn_blocking(move || {
         let started = std::time::Instant::now();
-        let result = handle.prepare_history_for_read(&preparing_task, started + budget);
+        let result = handle.prepare_history_for_read(
+            &preparing_task,
+            started + budget,
+            crate::agent::tasks::HistoryAdmission::Idle,
+        );
         (started.elapsed(), result)
     });
     let (elapsed, result) = tokio::time::timeout(Duration::from_secs(2), preparation)
@@ -4405,6 +4410,7 @@ async fn history_preparation_rechecks_completion_before_starting_another_epoch()
         handle.prepare_history_for_read(
             &preparing_task,
             std::time::Instant::now() + Duration::from_secs(5),
+            crate::agent::tasks::HistoryAdmission::Idle,
         )
     });
     entered.await.unwrap();
@@ -4747,4 +4753,635 @@ async fn model_catalog_refreshes_immediately_and_falls_back_to_cache_offline() {
     harness.start().await;
     let cached = harness.handle.model_catalog().await.unwrap();
     assert_eq!(cached.data.len(), 2);
+}
+
+// ---- Rewinding to a prompt -----------------------------------------------
+
+/// The user prompts of a task's current page, with their row identity.
+async fn user_prompt_rows(harness: &Harness, task: &str) -> Vec<(String, i64, i64)> {
+    let page = harness
+        .handle
+        .open_task_page(
+            crate::store::OpenTaskPageRequest {
+                task: task.to_string(),
+                limit_rows: None,
+                limit_bytes: None,
+            },
+            crate::store::PageTransport::Local,
+        )
+        .await
+        .unwrap();
+    page.rows
+        .into_iter()
+        .filter(|row| row.item.item_type == "message" && row.item.role.as_deref() == Some("user"))
+        .map(|row| {
+            (
+                row.item.text.unwrap_or_default(),
+                row.rows_epoch,
+                row.row_seq,
+            )
+        })
+        .collect()
+}
+
+/// The visible text of a task's current page, in order.
+async fn task_rows_text(harness: &Harness, task: &str) -> String {
+    let page = harness
+        .handle
+        .open_task_page(
+            crate::store::OpenTaskPageRequest {
+                task: task.to_string(),
+                limit_rows: None,
+                limit_bytes: None,
+            },
+            crate::store::PageTransport::Local,
+        )
+        .await
+        .unwrap();
+    page.rows
+        .iter()
+        .filter_map(|row| row.item.text.as_deref())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Rewind `task` to the prompt whose text is `prompt`, or panic.
+async fn rewind_to(harness: &Harness, task: &str, prompt: &str) -> AgentRewound {
+    let row = user_prompt_rows(harness, task)
+        .await
+        .into_iter()
+        .find(|(text, _, _)| text == prompt)
+        .unwrap_or_else(|| panic!("a prompt row for {prompt:?}"));
+    harness
+        .handle
+        .rewind_session(task.to_string(), row.1, row.2)
+        .await
+        .expect("the rewind succeeds")
+}
+
+#[tokio::test]
+async fn rewind_returns_to_before_a_prompt_and_survives_restart() {
+    let mut harness = Harness::new().await;
+    let task = harness.create_task().await;
+    harness.faux.push_text("Reply one.");
+    let mut run = harness.send(&task, "First prompt").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    harness.faux.push_text("Reply two.");
+    let mut run = harness.send(&task, "Second prompt").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    harness.faux.push_text("Reply three.");
+    let mut run = harness.send(&task, "Third prompt").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+
+    rewind_to(&harness, &task, "Second prompt").await;
+    let page = task_rows_text(&harness, &task).await;
+    assert!(page.ends_with("Reply one."), "{page}");
+    assert!(!page.contains("Second prompt"), "{page}");
+    assert!(!page.contains("Third prompt"), "{page}");
+
+    // A restart reads the task back with the rewind already applied.
+    harness.restart().await;
+    harness.start().await;
+    let page = task_rows_text(&harness, &task).await;
+    assert!(page.ends_with("Reply one."), "{page}");
+    assert!(!page.contains("Second prompt"), "{page}");
+
+    harness.faux.push_text("Reply four.");
+    let mut run = harness.send(&task, "Fourth prompt").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    let request = harness.faux.requests().pop().unwrap();
+    assert_eq!(user_texts(&request), ["First prompt", "Fourth prompt"]);
+}
+
+#[tokio::test]
+async fn rewind_after_compaction_keeps_the_summary_across_a_restart() {
+    let (mut harness, task) = long_task().await;
+    harness.faux.push_text("Compaction summary.");
+    harness.handle.compact_session(task.clone()).await.unwrap();
+    harness.faux.push_text("Reply three.");
+    let mut run = harness.send(&task, "Marker third prompt").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    harness.faux.push_text("Reply four.");
+    let mut run = harness.send(&task, "Marker fourth prompt").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+
+    let rewound = rewind_to(&harness, &task, "Marker third prompt").await;
+    assert_eq!(rewound.text, "Marker third prompt");
+
+    harness.restart().await;
+    harness.start().await;
+    harness.faux.push_text("Reply five.");
+    let mut run = harness.send(&task, "Marker fifth prompt").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    let request = harness.faux.requests().pop().unwrap();
+    let texts = user_texts(&request);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("Compaction summary.")),
+        "{texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.contains("Marker third prompt")),
+        "{texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.contains("Marker fourth prompt")),
+        "{texts:?}"
+    );
+}
+
+#[tokio::test]
+async fn rewind_before_the_latest_compaction_is_refused() {
+    let (harness, task) = long_task().await;
+    harness.faux.push_text("Compaction summary.");
+    harness.handle.compact_session(task.clone()).await.unwrap();
+    harness.faux.push_text("Reply after compaction.");
+    let mut run = harness.send(&task, "Prompt after compaction").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+
+    let (store, account) = harness.handle.test_persistence().unwrap();
+    let before = store.task_history_stamp(account, &task).unwrap();
+    let oldest = user_prompt_rows(&harness, &task)
+        .await
+        .into_iter()
+        .find(|(text, _, _)| text.starts_with(OLDEST_MESSAGE))
+        .expect("the pre-compaction prompt is still visible");
+    let error = harness
+        .handle
+        .rewind_session(task.clone(), oldest.1, oldest.2)
+        .await
+        .unwrap_err();
+    assert_eq!(error, super::REWIND_BEFORE_COMPACTION_ERROR);
+    assert_eq!(
+        store.task_history_stamp(account, &task).unwrap().last_seq,
+        before.last_seq
+    );
+}
+
+#[tokio::test]
+async fn a_second_rewind_works_like_the_first() {
+    let harness = Harness::new().await;
+    let task = harness.create_task().await;
+    for (prompt, reply) in [
+        ("First prompt", "Reply one."),
+        ("Second prompt", "Reply two."),
+        ("Third prompt", "Reply three."),
+    ] {
+        harness.faux.push_text(reply);
+        let mut run = harness.send(&task, prompt).await;
+        assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    }
+    rewind_to(&harness, &task, "Second prompt").await;
+    let page = task_rows_text(&harness, &task).await;
+    assert!(page.ends_with("Reply one."), "{page}");
+
+    let rewound = rewind_to(&harness, &task, "First prompt").await;
+    assert_eq!(rewound.text, "First prompt");
+    let rows = task_rows_text(&harness, &task).await;
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
+#[tokio::test]
+async fn rewind_to_the_first_prompt_leaves_no_message_rows_and_the_task_sends() {
+    let harness = Harness::new().await;
+    let task = harness.create_task().await;
+    harness.faux.push_text("Reply one.");
+    let mut run = harness.send(&task, "First prompt").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+
+    let rewound = rewind_to(&harness, &task, "First prompt").await;
+    assert_eq!(rewound.text, "First prompt");
+
+    let page = harness
+        .handle
+        .open_task_page(
+            crate::store::OpenTaskPageRequest {
+                task: task.clone(),
+                limit_rows: None,
+                limit_bytes: None,
+            },
+            crate::store::PageTransport::Local,
+        )
+        .await
+        .unwrap();
+    assert!(
+        page.rows.iter().all(|row| row.item.item_type != "message"),
+        "no user or assistant rows remain: {:?}",
+        page.rows
+            .iter()
+            .map(|row| &row.item.item_type)
+            .collect::<Vec<_>>()
+    );
+
+    harness.faux.push_text("Reply after rewind.");
+    let mut run = harness.send(&task, "Brand new prompt").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    let request = harness.faux.requests().pop().unwrap();
+    assert_eq!(user_texts(&request), ["Brand new prompt"]);
+}
+
+#[tokio::test]
+async fn rewind_with_a_file_returns_only_the_typed_text() {
+    let harness = Harness::new().await;
+    let task = harness.create_task().await;
+    let zip = committed_file(&harness, &task, "notes.txt", "text/plain", b"hello").await;
+    harness.faux.push_text("Noted.");
+    let mut request = harness.request(&task, "Summarize this");
+    request.attachments = vec![zip.id.clone()];
+    let mut run = harness.handle.send_message(request).await.unwrap();
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+
+    let rewound = rewind_to(&harness, &task, "Summarize this").await;
+    assert_eq!(rewound.text, "Summarize this");
+    assert!(!rewound.text.contains("notes.txt"));
+}
+
+#[tokio::test]
+async fn rewind_with_only_attachments_returns_an_empty_text() {
+    let harness = Harness::new().await;
+    let task = harness.create_task().await;
+    let zip = committed_file(&harness, &task, "notes.txt", "text/plain", b"hello").await;
+    harness.faux.push_text("Noted.");
+    let mut request = harness.request(&task, "");
+    request.attachments = vec![zip.id.clone()];
+    let mut run = harness.handle.send_message(request).await.unwrap();
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+
+    let row = user_prompt_rows(&harness, &task)
+        .await
+        .into_iter()
+        .next()
+        .expect("the prompt row exists");
+    assert_eq!(row.0, "");
+    let rewound = harness
+        .handle
+        .rewind_session(task.clone(), row.1, row.2)
+        .await
+        .unwrap();
+    assert_eq!(rewound.text, "");
+}
+
+#[tokio::test]
+async fn rewind_restores_the_model_the_task_was_on() {
+    let (mut harness, task) = {
+        let harness = Harness::new().await;
+        harness
+            .serve_catalog(serde_json::json!({
+                "object": "list",
+                "data": [
+                    {"id": "glm-5-3", "short_name": "GLM 5.3", "context_window": 200_000, "reasoning": {"mandatory": true, "supported_efforts": ["max", "high", "low"], "default_effort": "max"}},
+                    {"id": "kimi-k3", "short_name": "Kimi K3", "context_window": 40_000, "reasoning": {"supported_efforts": ["high", "low"]}},
+                ],
+                "aliases": [],
+            }))
+            .await;
+        let task = harness.create_task().await;
+        (harness, task)
+    };
+    harness.faux.push_text("Reply one.");
+    let mut run = harness.send(&task, "First prompt").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    harness
+        .handle
+        .set_thinking_level(Some(&task), "glm-5-3", pi_ai::ThinkingLevel::High)
+        .await
+        .unwrap();
+    // A switch in the middle of the task.
+    harness.faux.push_text("Reply two.");
+    let mut request = harness.request(&task, "Second prompt");
+    request.model = Some("kimi-k3".to_string());
+    request.context_limit = Some(40_000);
+    let mut run = harness.handle.send_message(request).await.unwrap();
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    assert_eq!(
+        harness.handle.list_sessions(None).await.unwrap()[0]
+            .model
+            .as_deref(),
+        Some("kimi-k3")
+    );
+
+    // Rewinding to before the switch keeps the later model, including after
+    // a restart.
+    rewind_to(&harness, &task, "First prompt").await;
+    assert_eq!(
+        harness.handle.list_sessions(None).await.unwrap()[0]
+            .model
+            .as_deref(),
+        Some("kimi-k3")
+    );
+    assert_eq!(
+        harness.handle.list_sessions(None).await.unwrap()[0].thinking_level,
+        Some(pi_ai::ThinkingLevel::High)
+    );
+    {
+        let session = harness.runtime().await.loaded_session(&task).await.unwrap();
+        assert_eq!(session.thinking_level(), pi_ai::ThinkingLevel::High);
+        // The task's original model entry precedes every prompt and survives
+        // the rewind; the restore appends the model the task was on.
+        assert_eq!(
+            model_changes(&session),
+            vec!["glm-5-3".to_string(), "kimi-k3".to_string()]
+        );
+    }
+
+    harness.restart().await;
+    harness.start().await;
+    harness
+        .serve_catalog(serde_json::json!({
+            "object": "list",
+            "data": [
+                {"id": "glm-5-3", "short_name": "GLM 5.3", "context_window": 200_000, "reasoning": {"mandatory": true, "supported_efforts": ["max", "high", "low"], "default_effort": "max"}},
+                {"id": "kimi-k3", "short_name": "Kimi K3", "context_window": 40_000, "reasoning": {"supported_efforts": ["high", "low"]}},
+            ],
+            "aliases": [],
+        }))
+        .await;
+    assert_eq!(
+        harness.handle.list_sessions(None).await.unwrap()[0]
+            .model
+            .as_deref(),
+        Some("kimi-k3")
+    );
+    assert_eq!(
+        harness.handle.list_sessions(None).await.unwrap()[0].thinking_level,
+        Some(pi_ai::ThinkingLevel::High)
+    );
+    harness.faux.push_text("Reply three.");
+    let mut request = harness.request(&task, "After the rewind");
+    request.model = Some("kimi-k3".to_string());
+    request.context_limit = Some(40_000);
+    let mut run = harness.handle.send_message(request).await.unwrap();
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    let request = harness.faux.requests().pop().unwrap();
+    assert_eq!(request.model.id, "kimi-k3");
+}
+
+#[tokio::test]
+async fn rewind_refusals_leave_the_task_untouched() {
+    let harness = Harness::new().await;
+    let task = harness.create_task().await;
+    harness.faux.push_text("Reply one.");
+    let mut run = harness.send(&task, "First prompt").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    let (store, account) = harness.handle.test_persistence().unwrap();
+    let (_, rows_epoch, row_seq) = user_prompt_rows(&harness, &task).await.remove(0);
+
+    // An active run refuses the rewind.
+    harness.faux.push(pi_ai::faux::FauxResponse::Hang);
+    let mut hanging = harness.send(&task, "Hanging prompt").await;
+    eventually(|| !harness.faux.requests().is_empty()).await;
+    let busy_at = store.task_history_stamp(account, &task).unwrap();
+    assert_eq!(
+        harness
+            .handle
+            .rewind_session(task.clone(), rows_epoch, row_seq)
+            .await
+            .unwrap_err(),
+        super::REWIND_BUSY_ERROR
+    );
+    assert_eq!(
+        store.task_history_stamp(account, &task).unwrap().last_seq,
+        busy_at.last_seq
+    );
+    harness
+        .handle
+        .cancel_desktop_run(hanging.run_id.clone())
+        .await
+        .unwrap();
+    let _ = finished(&mut hanging).await;
+
+    // A compaction slot held by someone else refuses the rewind.
+    let runtime = harness.runtime().await;
+    let compaction = runtime.begin_manual_compaction(&task).unwrap();
+    let busy_at = store.task_history_stamp(account, &task).unwrap();
+    assert_eq!(
+        harness
+            .handle
+            .rewind_session(task.clone(), rows_epoch, row_seq)
+            .await
+            .unwrap_err(),
+        super::REWIND_BUSY_ERROR
+    );
+    assert_eq!(
+        store.task_history_stamp(account, &task).unwrap().last_seq,
+        busy_at.last_seq
+    );
+    drop(compaction);
+
+    // A background agent still working refuses the rewind.
+    let hold = runtime.external_agents.test_hold_working(&task);
+    let busy_at = store.task_history_stamp(account, &task).unwrap();
+    assert_eq!(
+        harness
+            .handle
+            .rewind_session(task.clone(), rows_epoch, row_seq)
+            .await
+            .unwrap_err(),
+        super::REWIND_BUSY_ERROR
+    );
+    assert_eq!(
+        store.task_history_stamp(account, &task).unwrap().last_seq,
+        busy_at.last_seq
+    );
+    drop(hold);
+
+    // An ACP task refuses the rewind.
+    let acp_uuid = uuid::Uuid::new_v4().to_string();
+    store
+        .create_task(
+            account,
+            &crate::store::NewTask {
+                uuid: acp_uuid.clone(),
+                project_root: harness.project.path().to_string_lossy().into_owned(),
+                kind: crate::store::TaskKind::Acp,
+                title: "ACP task".into(),
+                provisional: false,
+                model: None,
+                created_ms: 1,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        harness
+            .handle
+            .rewind_session(acp_uuid.clone(), rows_epoch, row_seq)
+            .await
+            .unwrap_err(),
+        super::REWIND_UNSUPPORTED_TASK_ERROR
+    );
+    assert_eq!(
+        store
+            .task_history_stamp(account, &acp_uuid)
+            .unwrap()
+            .last_seq,
+        0
+    );
+
+    // An epoch that is not the task's current one is refused.
+    let stale = store.task_history_stamp(account, &task).unwrap();
+    assert_eq!(
+        harness
+            .handle
+            .rewind_session(task.clone(), stale.rows_epoch + 1, row_seq)
+            .await
+            .unwrap_err(),
+        super::REWIND_TARGET_CHANGED_ERROR
+    );
+    assert_eq!(
+        store.task_history_stamp(account, &task).unwrap().last_seq,
+        stale.last_seq
+    );
+
+    // The row of an assistant reply is not a prompt to rewind to.
+    let page = harness
+        .handle
+        .open_task_page(
+            crate::store::OpenTaskPageRequest {
+                task: task.clone(),
+                limit_rows: None,
+                limit_bytes: None,
+            },
+            crate::store::PageTransport::Local,
+        )
+        .await
+        .unwrap();
+    let assistant = page
+        .rows
+        .iter()
+        .find(|row| row.item.role.as_deref() == Some("assistant"))
+        .expect("the reply has a row");
+    let before = store.task_history_stamp(account, &task).unwrap().last_seq;
+    assert_eq!(
+        harness
+            .handle
+            .rewind_session(task.clone(), assistant.rows_epoch, assistant.row_seq)
+            .await
+            .unwrap_err(),
+        super::REWIND_TARGET_CHANGED_ERROR
+    );
+    assert_eq!(
+        store.task_history_stamp(account, &task).unwrap().last_seq,
+        before
+    );
+}
+
+#[tokio::test]
+async fn rewind_holds_the_task_against_sends_without_looking_like_a_compaction() {
+    let harness = Harness::new().await;
+    let task = harness.create_task().await;
+    harness.faux.push_text("Reply one.");
+    let mut run = harness.send(&task, "First prompt").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    let runtime = harness.runtime().await;
+
+    let guard = runtime.begin_rewind(&task).unwrap();
+    let status = runtime.desktop_status();
+    assert!(status.compacting_sessions.is_empty());
+    assert!(!runtime.runs.is_compacting(&task));
+    assert!(runtime.runs.is_busy(&task));
+    let Err(error) = harness
+        .handle
+        .send_message(harness.request(&task, "Interrupting prompt"))
+        .await
+    else {
+        panic!("a send during a rewind must be refused")
+    };
+    assert_eq!(error, super::REWIND_BUSY_ERROR);
+    drop(guard);
+    assert!(!runtime.runs.is_busy(&task));
+}
+
+#[tokio::test]
+async fn rewind_reports_history_replaced_and_session_updated_once() {
+    let harness = Harness::new().await;
+    let task = harness.create_task().await;
+    harness.faux.push_text("Reply one.");
+    let mut run = harness.send(&task, "First prompt").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    harness.faux.push_text("Reply two.");
+    let mut run = harness.send(&task, "Second prompt").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+
+    let before = harness.recorder.events().len();
+    let _ = rewind_to(&harness, &task, "Second prompt").await;
+    let events = harness.recorder.events();
+    let window = &events[before..];
+    let history: Vec<&AgentServiceEvent> = window
+        .iter()
+        .filter(|event| {
+            matches!(event, AgentServiceEvent::HistoryReplaced { session_id, .. } if session_id == &task)
+        })
+        .collect();
+    assert_eq!(history.len(), 1, "{history:?}");
+    let page = harness
+        .handle
+        .open_task_page(
+            crate::store::OpenTaskPageRequest {
+                task: task.clone(),
+                limit_rows: None,
+                limit_bytes: None,
+            },
+            crate::store::PageTransport::Local,
+        )
+        .await
+        .unwrap();
+    if let AgentServiceEvent::HistoryReplaced { rows_epoch, .. } = history[0] {
+        assert_eq!(*rows_epoch, page.rows_epoch);
+    } else {
+        panic!("unreachable");
+    }
+    let updates = window
+        .iter()
+        .filter(|event| {
+            matches!(event, AgentServiceEvent::SessionUpdated { session_id, .. } if session_id == &task)
+        })
+        .count();
+    assert_eq!(updates, 1);
+}
+
+#[tokio::test]
+async fn rewind_keeps_queued_chips() {
+    let harness = Harness::new().await;
+    let task = harness.create_task().await;
+    harness.faux.push(pi_ai::faux::FauxResponse::Hang);
+    let mut run = harness.send(&task, "First prompt").await;
+    eventually(|| !harness.faux.requests().is_empty()).await;
+    let queued = harness
+        .handle
+        .send_message(harness.request(&task, "Queued prompt"))
+        .await
+        .unwrap();
+    assert!(queued.queued.is_some());
+    assert_eq!(
+        harness
+            .runtime()
+            .await
+            .runs
+            .queue_snapshot(&task)
+            .items
+            .len(),
+        1
+    );
+    harness
+        .handle
+        .cancel_desktop_run(run.run_id.clone())
+        .await
+        .unwrap();
+    let _ = finished(&mut run).await;
+
+    let row = user_prompt_rows(&harness, &task).await.remove(0);
+    harness
+        .handle
+        .rewind_session(task.clone(), row.1, row.2)
+        .await
+        .unwrap();
+
+    let queue = harness.runtime().await.runs.queue_snapshot(&task);
+    assert_eq!(queue.items.len(), 1);
+    assert_eq!(queue.items[0].text, "Queued prompt");
 }

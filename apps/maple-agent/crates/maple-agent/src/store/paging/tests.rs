@@ -723,3 +723,80 @@ fn history_and_project_navigation_queries_have_no_depth_dependent_sort() {
         Ok(())
     }).unwrap();
 }
+
+#[test]
+fn row_entry_id_resolves_visible_rows_and_refuses_stale_state() {
+    let (_directory, store, alice, bob) = fixture();
+    users(
+        &store,
+        alice,
+        TASK,
+        &["first".into(), "second".into(), "third".into()],
+    );
+    let stamp = store.task_history_stamp(alice, TASK).unwrap();
+    // A visible row resolves to the entry behind it.
+    assert_eq!(
+        store
+            .row_entry_id(alice, TASK, stamp.rows_epoch, 2)
+            .unwrap(),
+        "00000002"
+    );
+    // An epoch the task is not on is refused even when the row exists.
+    assert_eq!(
+        store.row_entry_id(alice, TASK, stamp.rows_epoch + 1, 2),
+        Err(StoreError::EpochChanged)
+    );
+    // A pending transcript rebuild refuses every row until it lands.
+    store
+        .write(Durability::Normal, |tx| {
+            let key = store_task(tx, alice, TASK)?;
+            tx.execute(
+                "UPDATE tasks SET rebuild_epoch=99 WHERE id=?1",
+                params![key.0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        store.row_entry_id(alice, TASK, stamp.rows_epoch, 2),
+        Err(StoreError::EpochChanged)
+    );
+    store
+        .write(Durability::Normal, |tx| {
+            let key = store_task(tx, alice, TASK)?;
+            tx.execute(
+                "UPDATE tasks SET rebuild_epoch=NULL WHERE id=?1",
+                params![key.0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    // A row that does not exist, or is hidden, is refused.
+    assert_eq!(
+        store.row_entry_id(alice, TASK, stamp.rows_epoch, 99),
+        Err(StoreError::NotFound)
+    );
+    store
+        .write(Durability::Normal, |tx| {
+            let key = store_task(tx, alice, TASK)?;
+            tx.execute(
+                "UPDATE timeline_rows SET hidden=1 WHERE task_id=?1 AND row_seq=2",
+                params![key.0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        store.row_entry_id(alice, TASK, stamp.rows_epoch, 2),
+        Err(StoreError::NotFound)
+    );
+    // Another account, or another task of the same account, sees nothing.
+    assert_eq!(
+        store.row_entry_id(bob, TASK, stamp.rows_epoch, 1),
+        Err(StoreError::NotFound)
+    );
+    assert_eq!(
+        store.row_entry_id(alice, OTHER, stamp.rows_epoch, 1),
+        Err(StoreError::NotFound)
+    );
+}

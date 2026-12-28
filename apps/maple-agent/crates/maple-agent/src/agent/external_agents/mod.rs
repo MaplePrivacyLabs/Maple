@@ -518,6 +518,13 @@ impl ExternalAgentRegistry {
             .store(clamp_subagent_depth(depth), Ordering::Relaxed);
     }
 
+    /// Hold a working admission for `session_id` until the guard is dropped,
+    /// as a background agent working for the task would.
+    #[cfg(test)]
+    pub(crate) fn test_hold_working(&self, session_id: &str) -> impl Drop {
+        self.admission.enter(session_id)
+    }
+
     /// Look up an open Maple subagent by its hidden child task UUID.
     async fn find_native_by_child_id(&self, child_id: &str) -> Option<Arc<native::NativeAgent>> {
         let sessions = self.sessions.lock().await;

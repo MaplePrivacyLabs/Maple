@@ -14,7 +14,7 @@ use std::sync::Arc;
 use maple_agent::agent::{
     AgentCreateSessionRequest, AgentDesktopQueueSnapshot, AgentEventSink, AgentIntegration,
     AgentIntegrationPermissionKind, AgentIntegrationPermissions, AgentProjectTrustStatus,
-    AgentQueueControlRequest, AgentRenameSessionRequest, AgentRuntimeStatus,
+    AgentQueueControlRequest, AgentRenameSessionRequest, AgentRewound, AgentRuntimeStatus,
     AgentSendMessageRequest, AgentServiceEvent, AgentSessionDetail, AgentSessionSummary,
     AgentSetIntegrationEnabledRequest, AgentSetToolEnabledRequest, AgentSetupIntegrationRequest,
     AgentSlashCommand, AgentStartRequest, AgentSubagent, AgentTaskState, AgentToolSwitch,
@@ -3834,6 +3834,23 @@ impl LocalBackend {
             .map_err(compaction_failure)
     }
 
+    /// Rewind a session to just before one of its prompts; reload the session
+    /// afterwards. The prompt's text comes back for the caller to offer up.
+    pub async fn rewind_session(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        rows_epoch: i64,
+        row_seq: i64,
+    ) -> Result<AgentRewound, HostFailure> {
+        self.service
+            .handle_for_user(user_id)
+            .await?
+            .rewind_session(session_id.to_string(), rows_epoch, row_seq)
+            .await
+            .map_err(rewind_failure)
+    }
+
     /// The subagents still working for a task. A task whose run ended can
     /// still have a background subagent; this rebuilds the card for it.
     pub async fn session_subagents(
@@ -4357,6 +4374,21 @@ fn compaction_failure(error: String) -> HostFailure {
     }
 }
 
+/// A refused rewind, coded so the app can word the refusal for the user.
+fn rewind_failure(error: String) -> HostFailure {
+    if error == maple_agent::agent::REWIND_BUSY_ERROR {
+        HostFailure::new("rewind-busy", error)
+    } else if error == maple_agent::agent::REWIND_UNSUPPORTED_TASK_ERROR {
+        HostFailure::new("rewind-unsupported-task", error)
+    } else if error == maple_agent::agent::REWIND_TARGET_CHANGED_ERROR {
+        HostFailure::new("rewind-target-changed", error)
+    } else if error == maple_agent::agent::REWIND_BEFORE_COMPACTION_ERROR {
+        HostFailure::new("rewind-before-compaction", error)
+    } else {
+        HostFailure::from(error)
+    }
+}
+
 #[cfg(test)]
 #[path = "project_names_tests.rs"]
 mod project_names_tests;
@@ -4378,6 +4410,62 @@ mod tests {
         assert_eq!(running.code, "already-compacting");
         let failed = compaction_failure("Compaction failed: the model refused".into());
         assert_eq!(failed.code, "unknown");
+    }
+
+    #[test]
+    fn rewind_refusals_keep_their_codes() {
+        let cases = [
+            (maple_agent::agent::REWIND_BUSY_ERROR, "rewind-busy"),
+            (
+                maple_agent::agent::REWIND_UNSUPPORTED_TASK_ERROR,
+                "rewind-unsupported-task",
+            ),
+            (
+                maple_agent::agent::REWIND_TARGET_CHANGED_ERROR,
+                "rewind-target-changed",
+            ),
+            (
+                maple_agent::agent::REWIND_BEFORE_COMPACTION_ERROR,
+                "rewind-before-compaction",
+            ),
+        ];
+        for (refusal, code) in cases {
+            let failure = rewind_failure(refusal.into());
+            assert_eq!(failure.code, code, "{refusal}");
+            assert_eq!(failure.message, refusal);
+        }
+        let failed = rewind_failure("The rewind failed".into());
+        assert_eq!(failed.code, "unknown");
+    }
+
+    #[tokio::test]
+    async fn rewind_dispatch_refuses_another_account_before_the_operation() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = LocalBackend::isolated_for_test(root.path());
+        assert!(backend.persisted_auth.claim_and_persist(&auth_snapshot(
+            "fixture-user",
+            "fixture-session",
+            1,
+            "fixture-token"
+        )));
+        let dispatch = |user: &str| {
+            super::super::dispatch_inner(
+                &backend,
+                crate::host::protocol::Request {
+                    id: 1,
+                    method: "rewind_session".into(),
+                    params: serde_json::json!([user, "00000000-0000-7000-8000-000000000000", 0, 1]),
+                    send_id: None,
+                },
+            )
+        };
+        // Another account is refused at the fence, before any task lookup.
+        let failure = dispatch("other-user").await.unwrap_err();
+        assert_eq!(failure.code, "deletion-account-changed");
+        // The host's own account gets past the fence into the operation,
+        // which this backend has no runtime for.
+        let own = dispatch("fixture-user").await.unwrap_err();
+        assert_eq!(own.code, "unknown");
     }
 
     #[test]

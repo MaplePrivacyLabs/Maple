@@ -1483,6 +1483,15 @@ pub struct AgentPersistedRowIdentity {
     pub update_seq: i64,
 }
 
+/// What a rewind hands back: the text of the prompt the task was rewound
+/// to, with the attachment listing and image hint taken off it. Empty when
+/// the prompt was only attachments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRewound {
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentLiveRowIdentity {
