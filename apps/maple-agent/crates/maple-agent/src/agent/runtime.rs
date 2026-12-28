@@ -1605,7 +1605,7 @@ impl AgentRuntime {
             .register_classifier_api(pi_ai::system_one::API, classifier);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn use_stream_fn(&self, stream: Arc<dyn pi_ai::StreamFn>) {
         self.models.register_api(super::provider::MAPLE_API, stream);
     }

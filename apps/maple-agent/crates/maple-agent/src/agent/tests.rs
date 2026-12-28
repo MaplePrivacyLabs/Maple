@@ -150,26 +150,7 @@ pub(crate) struct Harness {
     pub(crate) project: tempfile::TempDir,
 }
 
-/// Side-model requests to their own script, the rest to the task's.
-pub(super) struct SplitStream {
-    pub(super) task: FauxProvider,
-    pub(super) side: FauxProvider,
-}
-
-impl pi_ai::StreamFn for SplitStream {
-    fn stream(
-        &self,
-        model: &pi_ai::Model,
-        context: pi_ai::Context,
-        options: pi_ai::StreamOptions,
-    ) -> pi_ai::AssistantMessageStream {
-        if side_models::SIDE_MODELS.contains(&model.id.as_str()) {
-            self.side.stream(model, context, options)
-        } else {
-            self.task.stream(model, context, options)
-        }
-    }
-}
+pub(super) use super::test_support::SplitStream;
 
 fn service(data: &Path, recorder: Arc<Recorder>) -> MapleAgentService {
     MapleAgentService::new(

@@ -1,6 +1,6 @@
 //! A paired viewer changes a task's permission mode only on a host that
 //! advertises it. Real local QUIC streams drive the bridge's outbound client.
-use super::tests::endpoints;
+use super::tests::{endpoints, refusal_code, request, response};
 use super::*;
 use crate::remote::update::{
     PERMISSION_MODES_CAPABILITY, PeerInfo, ProtocolInfo, RemoteUpdateStatus, RunningApplication,
@@ -29,37 +29,6 @@ fn set_mode(id: u64) -> Command {
         method: Method::SetSessionPermissionMode,
         send_id: None,
         params: json!(["account", "task", "readOnly"]),
-    }
-}
-
-async fn request(connection: &Connection) -> (Command, SendStream) {
-    let (tx, mut rx) = connection.accept_bi().await.unwrap();
-    let header = Header::read(&mut rx).await.unwrap();
-    (header.body(&mut rx).await.unwrap(), tx)
-}
-
-async fn response(tx: &mut SendStream, id: u64, value: serde_json::Value) {
-    reply(
-        tx,
-        &Message::Response {
-            failure: None,
-            id,
-            result: Ok(value),
-        },
-    )
-    .await
-    .unwrap();
-}
-
-/// The refusal a viewer gets instead of a stream the host would drop.
-fn refusal_code(message: Message) -> String {
-    match message {
-        Message::Response {
-            result: Err(_),
-            failure: Some(failure),
-            ..
-        } => failure.code,
-        _ => panic!("expected a coded refusal"),
     }
 }
 

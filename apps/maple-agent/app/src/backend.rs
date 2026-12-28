@@ -34,9 +34,8 @@ use tokio::{runtime::Runtime, sync::mpsc};
 
 const RETIRED_AFTER_UPDATE: &str = "Maple has been updated. Quit and reopen Maple to continue.";
 
-/// How long a remote viewer waits for the host's optional capabilities
-/// before summarizing that call from its output instead.
-const TOOL_SUMMARY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a remote viewer waits for the host's optional capabilities.
+const CAPABILITY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What a tool summary asked as the call starts came back with.
 #[derive(Debug, PartialEq, Eq)]
@@ -512,6 +511,28 @@ impl AgentBackend {
             .map(ToolStartSummary::Label)
     }
 
+    /// The viewing desktop can offer rewind once the task host confirms support.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub async fn remote_supports_task_rewind(&self) -> bool {
+        self.remote_host.is_none()
+            || self
+                .probe_peer_info()
+                .await
+                .is_some_and(|info| info.supports_task_rewind())
+    }
+
+    async fn probe_peer_info(&self) -> Option<crate::remote::update::PeerInfo> {
+        let info = tokio::time::timeout(
+            CAPABILITY_PROBE_TIMEOUT,
+            self.call::<crate::remote::update::PeerInfo>("peer_info", serde_json::json!({})),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        info.validate().ok()?;
+        Some(info)
+    }
+
     async fn host_summarizes_tool_calls_at_start(&self) -> bool {
         // The local host always runs this build.
         if self.remote_host.is_none() {
@@ -525,28 +546,13 @@ impl AgentBackend {
         // answer is cached, for this connection; a probe that fails or
         // times out leaves this call on the output-based summary and the
         // next call asks again.
-        let probe = tokio::time::timeout(
-            TOOL_SUMMARY_PROBE_TIMEOUT,
-            self.call::<crate::remote::update::PeerInfo>("peer_info", serde_json::json!({})),
-        )
-        .await;
-        match probe {
-            Ok(Ok(info)) if info.validate().is_ok() => *self
-                .tool_summary_start
-                .get_or_init(|| info.supports_tool_summary_start()),
-            Ok(Ok(_)) => {
-                log::debug!("Remote capabilities were invalid; summarizing from output");
-                false
-            }
-            Ok(Err(_)) => {
-                log::debug!("Remote capability probe failed; summarizing from output");
-                false
-            }
-            Err(_) => {
-                log::debug!("Remote capability probe timed out; summarizing from output");
-                false
-            }
-        }
+        let Some(info) = self.probe_peer_info().await else {
+            log::debug!("Remote capability probe failed; summarizing from output");
+            return false;
+        };
+        *self
+            .tool_summary_start
+            .get_or_init(|| info.supports_tool_summary_start())
     }
 
     pub async fn remote_setting<R: DeserializeOwned>(
@@ -1523,6 +1529,16 @@ mod tests {
                 .await;
             assert_eq!(start, Err("Invalid host request parameters".into()));
         });
+    }
+
+    #[test]
+    fn rewind_requires_confirmed_support_only_on_a_paired_computer() {
+        let mut backend =
+            AgentBackend::for_test("http://127.0.0.1:1".into(), String::new()).unwrap();
+        let runtime = backend.runtime_handle();
+        assert!(runtime.block_on(backend.remote_supports_task_rewind()));
+        backend.remote_host = Some("peer".into());
+        assert!(!runtime.block_on(backend.remote_supports_task_rewind()));
     }
 
     #[test]

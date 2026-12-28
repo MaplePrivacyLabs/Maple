@@ -179,6 +179,8 @@ pub enum Method {
     /// Only sent to a host advertising `task_settings_v1`.
     ResolveTaskSettingsChange,
     CompactSession,
+    /// Only sent to a host advertising `task_rewind_v1`.
+    RewindSession,
     SessionSubagents,
     CancelExternalAgent,
     ListSlashCommands,
@@ -542,6 +544,7 @@ mod tests {
             "set_session_permission_mode",
             "update_task_settings",
             "resolve_task_settings_change",
+            "rewind_session",
             "set_thinking_level",
             "rename_project_root",
             "browse_project_folders",

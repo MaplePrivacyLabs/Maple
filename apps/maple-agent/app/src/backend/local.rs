@@ -4439,33 +4439,88 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rewind_dispatch_refuses_another_account_before_the_operation() {
+    async fn paired_rewind_checks_the_account_and_preserves_the_busy_code_and_prompt() {
+        use maple_agent::agent::{
+            AgentRewound, AgentRunHandle, AgentRunTerminal, AgentSendMessageRequest,
+        };
+        use maple_agent::store::{OpenTaskPageRequest, PageTransport};
+        use serde_json::json;
+
+        async fn terminal(mut run: AgentRunHandle) -> AgentRunTerminal {
+            let end = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                run.terminal.wait_for(Option::is_some),
+            )
+            .await
+            .expect("the run ends")
+            .unwrap();
+            end.expect("the run reports its terminal state")
+        }
+
         let root = tempfile::tempdir().unwrap();
-        let backend = LocalBackend::isolated_for_test(root.path());
-        assert!(backend.persisted_auth.claim_and_persist(&auth_snapshot(
-            "fixture-user",
-            "fixture-session",
-            1,
-            "fixture-token"
-        )));
-        let dispatch = |user: &str| {
-            super::super::dispatch_inner(
-                &backend,
-                crate::host::protocol::Request {
-                    id: 1,
-                    method: "rewind_session".into(),
-                    params: serde_json::json!([user, "00000000-0000-7000-8000-000000000000", 0, 1]),
-                    send_id: None,
+        let backend = signed_in_backend(root.path());
+        let user = "fixture-user";
+        let handle = backend.service.handle_for_user(user).await.unwrap();
+        let model = handle.start_scripted(root.path()).await;
+        let task = handle.create_session(None).await.unwrap().session.id;
+        let send = |text: &str| {
+            handle.send_message(AgentSendMessageRequest {
+                session_id: task.clone(),
+                text: text.into(),
+                model: Some("glm-5-3".into()),
+                context_limit: Some(200_000),
+                vision_capable: false,
+                steer: false,
+                queue_id: None,
+                attachments: Vec::new(),
+                expected_settings: None,
+                action: None,
+            })
+        };
+        model.push_text("Reply");
+        let run = send("First prompt").await.unwrap();
+        assert_eq!(terminal(run).await, AgentRunTerminal::Completed);
+
+        let page = handle
+            .open_task_page(
+                OpenTaskPageRequest {
+                    task: task.clone(),
+                    limit_rows: None,
+                    limit_bytes: None,
                 },
+                PageTransport::Remote,
+            )
+            .await
+            .unwrap();
+        let prompt = page
+            .rows
+            .iter()
+            .find(|row| row.item.role.as_deref() == Some("user"))
+            .unwrap();
+        let rewind = |account: &str| {
+            dispatch_over_wire(
+                &backend,
+                "rewind_session",
+                json!([account, task, prompt.rows_epoch, prompt.row_seq]),
             )
         };
-        // Another account is refused at the fence, before any task lookup.
-        let failure = dispatch("other-user").await.unwrap_err();
-        assert_eq!(failure.code, "deletion-account-changed");
-        // The host's own account gets past the fence into the operation,
-        // which this backend has no runtime for.
-        let own = dispatch("fixture-user").await.unwrap_err();
-        assert_eq!(own.code, "unknown");
+        let refused = rewind("other-user").await.unwrap_err();
+        assert_eq!(refused.code, "deletion-account-changed");
+
+        model.push_hang();
+        let active = send("Next prompt").await.unwrap();
+        let busy = rewind(user).await.unwrap_err();
+        assert_eq!(busy.code, "rewind-busy");
+        handle
+            .cancel_desktop_run(active.run_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(terminal(active).await, AgentRunTerminal::Cancelled);
+
+        let result = rewind(user).await.unwrap();
+        let rewound: AgentRewound = serde_json::from_value(result).unwrap();
+        assert_eq!(rewound.text, "First prompt");
+        handle.stop().await.unwrap();
     }
 
     #[test]

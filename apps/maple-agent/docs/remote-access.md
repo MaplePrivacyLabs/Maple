@@ -307,6 +307,12 @@ requests are optional fields, and `configRevision` rides task summaries and
 rows while `incarnation` rides bootstrap and task-detail snapshots. A
 controller rechecks account and grant authority after capability discovery, as
 it does for folders.
+Rewinding a task to a prompt requires `task_rewind_v1`. The controller refuses
+`rewind_session` locally with `remote-rewind-unsupported` if the host lacks the
+capability or `remote-rewind-unconfirmed` if discovery fails. It rechecks the
+account and grant before sending. The host returns the prompt text only to the
+caller. The viewing desktop owns the draft.
+
 Listing and switching tools in Settings → Tools requires `tool_switches_v1`.
 Agent 0.0.21 and earlier cannot decode either call, so a controller refuses
 both itself and the page asks for the remote computer to be updated; its tasks

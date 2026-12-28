@@ -1265,6 +1265,9 @@ impl AgentRuntimeHandle {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+mod test_support;
+
 /// The runtime on a scripted provider, which other modules' tests use too.
 #[cfg(test)]
 pub(crate) mod tests;
