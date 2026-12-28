@@ -235,6 +235,14 @@ pub struct LocalBackend {
     row_reader: Option<Arc<maple_agent::store::RowReader>>,
     #[cfg(test)]
     pub(super) ui_fixture: bool,
+    /// UI tests stub the rewind reply here; each call is recorded.
+    #[cfg(test)]
+    pub(super) rewind_calls: std::sync::Mutex<Vec<(String, String, i64, i64)>>,
+    #[cfg(test)]
+    pub(super) rewind_reply: std::sync::Mutex<Option<Result<AgentRewound, HostFailure>>>,
+    /// Scripted answers for the rewind capability probe, consumed one per call.
+    #[cfg(test)]
+    pub(super) rewind_probe: std::sync::Mutex<std::collections::VecDeque<Option<bool>>>,
     pub(crate) account_gate: Arc<tokio::sync::RwLock<()>>,
     restore_lock: tokio::sync::Mutex<()>,
     ui_settings_gate: tokio::sync::Mutex<()>,
@@ -1423,6 +1431,12 @@ impl LocalBackend {
             row_reader,
             #[cfg(test)]
             ui_fixture: false,
+            #[cfg(test)]
+            rewind_calls: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            rewind_reply: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            rewind_probe: std::sync::Mutex::new(std::collections::VecDeque::new()),
             restore_lock: tokio::sync::Mutex::new(()),
             ui_settings_gate: tokio::sync::Mutex::new(()),
             account_gate: Arc::new(tokio::sync::RwLock::new(())),
@@ -3843,6 +3857,18 @@ impl LocalBackend {
         rows_epoch: i64,
         row_seq: i64,
     ) -> Result<AgentRewound, HostFailure> {
+        #[cfg(test)]
+        {
+            self.rewind_calls.lock().unwrap().push((
+                user_id.to_string(),
+                session_id.to_string(),
+                rows_epoch,
+                row_seq,
+            ));
+            if let Some(reply) = self.rewind_reply.lock().unwrap().take() {
+                return reply;
+            }
+        }
         self.service
             .handle_for_user(user_id)
             .await?

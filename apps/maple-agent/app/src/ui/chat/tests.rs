@@ -9524,7 +9524,8 @@ mod state_tests {
     /// not its debug bounds. After a refresh the next paint has to put
     /// those bounds back; one extra frame covers a park that finished
     /// before that paint.
-    fn press(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+    fn press(cx: &mut gpui::VisualTestContext, selector: &str) {
+        let selector: &'static str = Box::leak(selector.to_string().into_boxed_str());
         let bounds = (0..2)
             .find_map(|_| {
                 cx.update(|window, _| window.refresh());
@@ -9533,6 +9534,23 @@ mod state_tests {
             })
             .unwrap_or_else(|| panic!("{selector} is not on screen"));
         cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+    }
+
+    /// UI tests run the backend on its own runtime; give it a beat, then
+    /// drain the UI executor so callbacks that already ran are applied.
+    fn settle(cx: &mut gpui::VisualTestContext) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+    }
+
+    /// A `debug_bounds` lookup for a selector built at run time.
+    fn bounds(
+        cx: &mut gpui::VisualTestContext,
+        selector: &str,
+    ) -> Option<gpui::Bounds<gpui::Pixels>> {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.debug_bounds(Box::leak(selector.to_string().into_boxed_str()))
     }
 
     #[gpui::test]
@@ -18420,6 +18438,627 @@ mod state_tests {
                 composer.top() > px(500.),
                 "composer stays at bottom, not hero center"
             );
+        }
+        // --- Rewind to prompt (ticket 003) ---
+
+        fn persisted_user_row(id: &str, row_seq: i64) -> AgentTimelineItem {
+            AgentTimelineItem {
+                persisted: Some(maple_agent::agent::AgentPersistedRowIdentity {
+                    task_id: "s1".to_string(),
+                    rows_epoch: 1,
+                    row_seq,
+                    update_seq: row_seq,
+                }),
+                ..user_item(id, &format!("prompt {id}"))
+            }
+        }
+
+        fn compacted_notice_row(id: &str) -> AgentTimelineItem {
+            let mut row = item(id, "system", Some("Context compacted"));
+            row.label = Some(maple_agent::agent::AgentTimelineLabel {
+                kind: "compacted".to_string(),
+                name: None,
+                detail: None,
+            });
+            row
+        }
+
+        fn rewind_backend() -> Arc<crate::backend::AgentBackend> {
+            Arc::new(
+                crate::backend::AgentBackend::for_test(
+                    "http://127.0.0.1:9".to_string(),
+                    String::new(),
+                )
+                .expect("backend"),
+            )
+        }
+
+        fn rewind_screen(
+            cx: &mut TestAppContext,
+            backend: Arc<crate::backend::AgentBackend>,
+            timeline: Vec<AgentTimelineItem>,
+        ) -> (Entity<ChatScreen>, &mut gpui::VisualTestContext) {
+            chat_window_in(cx, backend, |this, cx| {
+                this.sessions = vec![summary("s1", "Task")];
+                this.set_active_session(summary("s1", "Task"), timeline, HashMap::new(), cx);
+            })
+        }
+
+        /// The debug selector of the rewind button on the timeline row at
+        /// `index`. Persisted rows are re-keyed to their stored identity.
+        fn rewind_selector(
+            chat: &Entity<ChatScreen>,
+            cx: &gpui::VisualTestContext,
+            index: usize,
+        ) -> String {
+            chat.read_with(cx, |this, _| {
+                format!("rewind-message-{}", this.timeline[index].id)
+            })
+        }
+
+        fn rewind_dialog(
+            chat: &Entity<ChatScreen>,
+            cx: &gpui::VisualTestContext,
+        ) -> dialogs::ConfirmDialog {
+            chat.read_with(cx, |this, _| {
+                this.confirm.clone().expect("the rewind dialog is open")
+            })
+        }
+
+        #[gpui::test]
+        fn rewind_button_renders_for_a_persisted_prompt_in_an_idle_task(cx: &mut TestAppContext) {
+            let backend = rewind_backend();
+            let (chat, cx) = rewind_screen(cx, backend, vec![persisted_user_row("u1", 7)]);
+            cx.run_until_parked();
+            let selector = rewind_selector(&chat, cx, 0);
+            assert!(bounds(cx, &selector).is_some());
+        }
+
+        #[gpui::test]
+        fn rewind_button_hidden_without_a_saved_identity(cx: &mut TestAppContext) {
+            let backend = rewind_backend();
+            let (_chat, cx) = rewind_screen(cx, backend, vec![user_item("u1", "hello")]);
+            cx.run_until_parked();
+            assert!(bounds(cx, "rewind-message-u1").is_none());
+        }
+
+        #[gpui::test]
+        fn rewind_stops_above_the_compaction_notice(cx: &mut TestAppContext) {
+            let backend = rewind_backend();
+            let (chat, cx) = rewind_screen(
+                cx,
+                backend,
+                vec![
+                    persisted_user_row("u1", 1),
+                    compacted_notice_row("note"),
+                    persisted_user_row("u2", 3),
+                ],
+            );
+            cx.run_until_parked();
+            let before = rewind_selector(&chat, cx, 0);
+            let after = rewind_selector(&chat, cx, 2);
+            assert!(bounds(cx, &before).is_none());
+            assert!(bounds(cx, &after).is_some());
+        }
+
+        #[gpui::test]
+        fn rewind_button_hidden_while_a_run_is_active(cx: &mut TestAppContext) {
+            let backend = rewind_backend();
+            let (chat, cx) = rewind_screen(cx, backend, vec![persisted_user_row("u1", 3)]);
+            chat.update(cx, |this, _| {
+                this.active_runs
+                    .insert("s1".to_string(), "run-1".to_string());
+            });
+            cx.run_until_parked();
+            let selector = rewind_selector(&chat, cx, 0);
+            assert!(bounds(cx, &selector).is_none());
+        }
+
+        #[gpui::test]
+        fn rewind_button_hidden_while_the_task_compacts(cx: &mut TestAppContext) {
+            let backend = rewind_backend();
+            let (chat, cx) = rewind_screen(cx, backend, vec![persisted_user_row("u1", 3)]);
+            chat.update(cx, |this, _| {
+                this.compacting_sessions.insert("s1".to_string());
+            });
+            cx.run_until_parked();
+            let selector = rewind_selector(&chat, cx, 0);
+            assert!(bounds(cx, &selector).is_none());
+        }
+
+        #[gpui::test]
+        fn rewind_button_hidden_while_a_question_waits(cx: &mut TestAppContext) {
+            use maple_agent::agent::AgentQuestion;
+            let backend = rewind_backend();
+            let (chat, cx) = rewind_screen(cx, backend, vec![persisted_user_row("u1", 3)]);
+            chat.update(cx, |this, _| {
+                this.pending_questions
+                    .push(crate::backend::PendingQuestion {
+                        session_id: "s1".to_string(),
+                        request_id: "q1".to_string(),
+                        questions: vec![AgentQuestion {
+                            id: "q".to_string(),
+                            header: "Question".to_string(),
+                            question: "Which file?".to_string(),
+                            options: Vec::new(),
+                            multi_select: false,
+                            permission: None,
+                        }],
+                    });
+            });
+            cx.run_until_parked();
+            let selector = rewind_selector(&chat, cx, 0);
+            assert!(bounds(cx, &selector).is_none());
+        }
+
+        #[gpui::test]
+        fn rewind_button_hidden_for_an_acp_task(cx: &mut TestAppContext) {
+            let backend = rewind_backend();
+            let (chat, cx) = rewind_screen(cx, backend, vec![persisted_user_row("u1", 3)]);
+            chat.update(cx, |this, _| {
+                let mut acp = summary("s1", "Task");
+                acp.acp = true;
+                this.sessions = vec![acp];
+            });
+            cx.run_until_parked();
+            let selector = rewind_selector(&chat, cx, 0);
+            assert!(bounds(cx, &selector).is_none());
+        }
+
+        #[gpui::test]
+        fn rewind_button_hidden_when_the_paired_computer_lacks_the_capability(
+            cx: &mut TestAppContext,
+        ) {
+            let backend = Arc::new(
+                crate::backend::AgentBackend::for_remote_test("peer").expect("remote backend"),
+            );
+            let (chat, cx) = rewind_screen(cx, backend, vec![persisted_user_row("u1", 3)]);
+            chat.update(cx, |this, _| {
+                this.remote_task_rewind_supported = Some(false);
+            });
+            cx.run_until_parked();
+            let selector = rewind_selector(&chat, cx, 0);
+            assert!(bounds(cx, &selector).is_none());
+        }
+
+        #[gpui::test]
+        fn rewind_probe_failure_keeps_the_button_hidden(cx: &mut TestAppContext) {
+            let backend = Arc::new(
+                crate::backend::AgentBackend::for_remote_test("peer").expect("remote backend"),
+            );
+            let (chat, cx) = rewind_screen(cx, backend, vec![persisted_user_row("u1", 3)]);
+            // The paired computer never answers; the probe proves nothing,
+            // so the button stays hidden and the miss is not cached.
+            chat.update(cx, |this, cx| this.refresh_remote_rewind_support(cx));
+            settle(cx);
+            chat.update(cx, |this, _| {
+                assert_eq!(this.remote_task_rewind_supported, None);
+            });
+            let selector = rewind_selector(&chat, cx, 0);
+            assert!(bounds(cx, &selector).is_none());
+        }
+
+        #[gpui::test]
+        fn rewind_button_appears_once_a_failed_probe_succeeds(cx: &mut TestAppContext) {
+            let backend = Arc::new(
+                crate::backend::AgentBackend::for_remote_test("peer").expect("remote backend"),
+            );
+            // First probe: no answer. Second probe: the host answers yes.
+            backend.set_rewind_probe_answers(&[None, Some(true)]);
+            let (chat, cx) = rewind_screen(cx, backend, vec![persisted_user_row("u1", 3)]);
+            let selector = rewind_selector(&chat, cx, 0);
+            assert!(bounds(cx, &selector).is_none());
+            chat.update(cx, |this, cx| this.refresh_remote_rewind_support(cx));
+            settle(cx);
+            assert_eq!(
+                chat.read_with(cx, |this, _| this.remote_task_rewind_supported),
+                None
+            );
+            assert!(bounds(cx, &selector).is_none());
+            chat.update(cx, |this, cx| this.refresh_remote_rewind_support(cx));
+            settle(cx);
+            assert_eq!(
+                chat.read_with(cx, |this, _| this.remote_task_rewind_supported),
+                Some(true)
+            );
+            assert!(bounds(cx, &selector).is_some());
+        }
+
+        #[gpui::test]
+        fn rewind_in_flight_hides_the_button_on_other_tasks_until_it_settles(
+            cx: &mut TestAppContext,
+        ) {
+            let backend = rewind_backend();
+            backend.set_rewind_reply(Some(Ok(maple_agent::agent::AgentRewound {
+                text: "prompt u1".to_string(),
+            })));
+            let (chat, cx) = rewind_screen(cx, backend, vec![persisted_user_row("u1", 7)]);
+            cx.run_until_parked();
+            let selector = rewind_selector(&chat, cx, 0);
+            press(cx, &selector);
+            chat.update(cx, |this, cx| this.accept_confirm(cx));
+            assert_eq!(
+                chat.read_with(cx, |this, _| this
+                    .rewind_in_flight
+                    .as_deref()
+                    .map(str::to_string)),
+                Some("s1".to_string())
+            );
+            // Switch to an idle task with its own persisted prompt. No
+            // executor park from here until the rewind reply lands: the row
+            // is rewindable, but the in-flight rewind must hide the button.
+            chat.update(cx, |this, cx| {
+                this.set_active_session(
+                    summary("s2", "Other"),
+                    vec![persisted_user_row("u9", 9)],
+                    HashMap::new(),
+                    cx,
+                )
+            });
+            let other_row = chat.read_with(cx, |this, _| this.timeline[0].id.clone());
+            assert!(chat.read_with(cx, |this, _| this.rewindable_rows.contains(&other_row)));
+            assert!(!chat.read_with(cx, |this, _| this.rewind_available()));
+            // The click path agrees with rendering: no dialog opens.
+            chat.update(cx, |this, cx| this.request_rewind_for_row(&other_row, cx));
+            assert!(chat.read_with(cx, |this, _| this.confirm.is_none()));
+            // Once the rewind settles, the other task offers rewind again.
+            settle(cx);
+            assert!(chat.read_with(cx, |this, _| this.rewind_available()));
+            let other = rewind_selector(&chat, cx, 0);
+            assert!(bounds(cx, &other).is_some());
+        }
+
+        #[gpui::test]
+        fn rewind_button_hidden_while_a_queued_prompt_is_edited(cx: &mut TestAppContext) {
+            let backend = rewind_backend();
+            let (chat, cx) = rewind_screen(cx, backend, vec![persisted_user_row("u1", 3)]);
+            chat.update(cx, |this, _| {
+                this.queue_edit = Some(QueueEdit {
+                    queue_id: "q1".to_string(),
+                    draft: String::new(),
+                });
+            });
+            cx.run_until_parked();
+            let selector = rewind_selector(&chat, cx, 0);
+            assert!(bounds(cx, &selector).is_none());
+        }
+
+        #[gpui::test]
+        fn rewind_button_hidden_while_a_rewind_is_in_flight(cx: &mut TestAppContext) {
+            let backend = rewind_backend();
+            let (chat, cx) = rewind_screen(cx, backend, vec![persisted_user_row("u1", 3)]);
+            chat.update(cx, |this, _| {
+                this.rewind_in_flight = Some("s1".to_string());
+            });
+            cx.run_until_parked();
+            let selector = rewind_selector(&chat, cx, 0);
+            assert!(bounds(cx, &selector).is_none());
+        }
+
+        #[gpui::test]
+        fn rewind_click_opens_the_dialog_without_calling_the_backend(cx: &mut TestAppContext) {
+            let backend = rewind_backend();
+            let (chat, cx) = rewind_screen(cx, backend.clone(), vec![persisted_user_row("u1", 41)]);
+            cx.run_until_parked();
+            let selector = rewind_selector(&chat, cx, 0);
+            press(cx, &selector);
+            match rewind_dialog(&chat, cx) {
+                dialogs::ConfirmDialog::Rewind {
+                    task,
+                    rows_epoch,
+                    row_seq,
+                    has_attachments,
+                    has_draft,
+                } => {
+                    assert_eq!(task, "s1");
+                    assert_eq!((rows_epoch, row_seq), (1, 41));
+                    assert!(!has_attachments);
+                    assert!(!has_draft);
+                }
+                other => panic!("expected the rewind dialog, got {other:?}"),
+            }
+            assert!(backend.rewind_calls().is_empty());
+            assert_eq!(
+                chat.update(cx, |this, cx| this.composer_text(cx)),
+                Some(String::new())
+            );
+        }
+
+        #[gpui::test]
+        fn rewind_dialog_escape_closes_without_side_effects(cx: &mut TestAppContext) {
+            let backend = rewind_backend();
+            let (chat, cx) = rewind_screen(cx, backend.clone(), vec![persisted_user_row("u1", 41)]);
+            chat.update(cx, |this, cx| {
+                if let Some(composer) = this.composer.clone() {
+                    composer.update(cx, |input, cx| input.set_text("keep me", cx));
+                }
+            });
+            cx.run_until_parked();
+            let selector = rewind_selector(&chat, cx, 0);
+            press(cx, &selector);
+            chat.update(cx, |this, cx| this.escape(cx));
+            assert!(chat.read_with(cx, |this, _| this.confirm.is_none()));
+            assert_eq!(
+                chat.update(cx, |this, cx| this.composer_text(cx)),
+                Some("keep me".to_string())
+            );
+            assert!(backend.rewind_calls().is_empty());
+        }
+
+        #[gpui::test]
+        fn rewind_dialog_cancel_closes_without_side_effects(cx: &mut TestAppContext) {
+            let backend = rewind_backend();
+            let (chat, cx) = rewind_screen(cx, backend.clone(), vec![persisted_user_row("u1", 41)]);
+            cx.run_until_parked();
+            let selector = rewind_selector(&chat, cx, 0);
+            press(cx, &selector);
+            press(cx, "confirm-cancel");
+            assert!(chat.read_with(cx, |this, _| this.confirm.is_none()));
+            assert!(backend.rewind_calls().is_empty());
+        }
+
+        #[gpui::test]
+        fn rewind_dialog_lines_follow_the_prompt_and_the_composer(cx: &mut TestAppContext) {
+            let with_attachments = AgentTimelineItem {
+                input: Some(serde_json::json!({
+                    "attachments": [
+                        {"id": "a1", "name": "notes.txt", "mimeType": "text/plain", "size": 17}
+                    ]
+                })),
+                ..persisted_user_row("u1", 41)
+            };
+            let backend = rewind_backend();
+            let (chat, cx) = rewind_screen(cx, backend, vec![with_attachments]);
+            chat.update(cx, |this, cx| {
+                if let Some(composer) = this.composer.clone() {
+                    composer.update(cx, |input, cx| input.set_text("unsent draft", cx));
+                }
+            });
+            cx.run_until_parked();
+            let selector = rewind_selector(&chat, cx, 0);
+            press(cx, &selector);
+            let lines = chat.read_with(cx, |this, app| {
+                let dialog = this.confirm.as_ref().expect("dialog is open");
+                match dialog {
+                    dialogs::ConfirmDialog::Rewind {
+                        has_attachments,
+                        has_draft,
+                        ..
+                    } => {
+                        assert!(*has_attachments);
+                        assert!(*has_draft);
+                    }
+                    other => panic!("expected the rewind dialog, got {other:?}"),
+                }
+                this.confirm_copy(dialog, app).lines
+            });
+            assert_eq!(
+                lines,
+                vec![
+                    tr("chat-rewind-actions-kept"),
+                    tr("chat-rewind-attachments"),
+                    tr("chat-rewind-draft-replaced"),
+                ]
+            );
+        }
+
+        #[gpui::test]
+        fn rewind_dialog_omits_lines_that_do_not_apply(cx: &mut TestAppContext) {
+            let backend = rewind_backend();
+            let (chat, cx) = rewind_screen(cx, backend, vec![persisted_user_row("u1", 41)]);
+            cx.run_until_parked();
+            let selector = rewind_selector(&chat, cx, 0);
+            press(cx, &selector);
+            let lines = chat.read_with(cx, |this, app| {
+                this.confirm_copy(this.confirm.as_ref().expect("dialog is open"), app)
+                    .lines
+            });
+            assert_eq!(lines, vec![tr("chat-rewind-actions-kept")]);
+        }
+
+        #[gpui::test]
+        fn confirming_rewind_calls_the_backend_once_and_applies_the_result(
+            cx: &mut TestAppContext,
+        ) {
+            let backend = rewind_backend();
+            backend.set_rewind_reply(Some(Ok(maple_agent::agent::AgentRewound {
+                text: "prompt u1".to_string(),
+            })));
+            let (chat, cx) = rewind_screen(cx, backend.clone(), vec![persisted_user_row("u1", 41)]);
+            chat.update(cx, |this, cx| {
+                if let Some(composer) = this.composer.clone() {
+                    composer.update(cx, |input, cx| input.set_text("unsent draft", cx));
+                }
+                this.draft_attachments
+                    .push(attachments::DraftAttachment::preparing(
+                        1,
+                        "notes.txt".to_string(),
+                    ));
+            });
+            cx.run_until_parked();
+            let reload_before = chat.read_with(cx, |this, _| this.reload_generation);
+            let selector = rewind_selector(&chat, cx, 0);
+            press(cx, &selector);
+            chat.update(cx, |this, cx| this.accept_confirm(cx));
+            assert!(chat.read_with(cx, |this, _| this.rewind_in_flight.is_some()));
+            settle(cx);
+            assert_eq!(
+                backend.rewind_calls(),
+                vec![("user".to_string(), "s1".to_string(), 1, 41)]
+            );
+            chat.read_with(cx, |this, _cx| {
+                assert!(this.rewind_in_flight.is_none());
+                assert!(this.reload_generation > reload_before);
+                assert!(this.notice.is_some());
+                assert_eq!(this.draft_attachments.len(), 1);
+            });
+            assert_eq!(
+                chat.update(cx, |this, cx| this.composer_text(cx)),
+                Some("prompt u1".to_string())
+            );
+            assert_eq!(
+                chat.read_with(cx, |this, _| {
+                    this.composer_drafts
+                        .get(&crate::settings::ComposerDraftTarget::Session {
+                            id: "s1".to_string(),
+                        })
+                        .cloned()
+                }),
+                Some("prompt u1".to_string())
+            );
+        }
+
+        #[gpui::test]
+        fn rewind_saves_the_text_as_the_tasks_draft_when_the_user_left(cx: &mut TestAppContext) {
+            let backend = rewind_backend();
+            backend.set_rewind_reply(Some(Ok(maple_agent::agent::AgentRewound {
+                text: "prompt u1".to_string(),
+            })));
+            let (chat, cx) = rewind_screen(cx, backend.clone(), vec![persisted_user_row("u1", 41)]);
+            cx.run_until_parked();
+            let selector = rewind_selector(&chat, cx, 0);
+            press(cx, &selector);
+            chat.update(cx, |this, cx| {
+                this.accept_confirm(cx);
+                // The user switches to another task before the reply lands.
+                this.set_active_session(summary("s2", "Other"), Vec::new(), HashMap::new(), cx);
+            });
+            settle(cx);
+            assert_eq!(
+                chat.update(cx, |this, cx| this.composer_text(cx)),
+                Some(String::new())
+            );
+            assert_eq!(
+                chat.read_with(cx, |this, _| {
+                    this.composer_drafts
+                        .get(&crate::settings::ComposerDraftTarget::Session {
+                            id: "s1".to_string(),
+                        })
+                        .cloned()
+                }),
+                Some("prompt u1".to_string())
+            );
+        }
+
+        #[gpui::test]
+        fn a_rewind_in_flight_swallows_a_second_attempt(cx: &mut TestAppContext) {
+            let backend = rewind_backend();
+            backend.set_rewind_reply(Some(Ok(maple_agent::agent::AgentRewound {
+                text: "prompt u1".to_string(),
+            })));
+            let (chat, cx) = rewind_screen(cx, backend.clone(), vec![persisted_user_row("u1", 41)]);
+            cx.run_until_parked();
+            let selector = rewind_selector(&chat, cx, 0);
+            let row_id = chat.read_with(cx, |this, _| this.timeline[0].id.clone());
+            press(cx, &selector);
+            chat.update(cx, |this, cx| this.accept_confirm(cx));
+            chat.update(cx, |this, cx| this.request_rewind_for_row(&row_id, cx));
+            assert!(chat.read_with(cx, |this, _| this.confirm.is_none()));
+            settle(cx);
+            assert_eq!(backend.rewind_calls().len(), 1);
+        }
+
+        #[gpui::test]
+        fn rewind_failures_keep_the_composer_and_show_the_coded_notice(cx: &mut TestAppContext) {
+            let _locale = crate::ui::i18n::TestLocalizationGuard::enable();
+            crate::ui::i18n::apply_preference(Some("en"));
+            for code in [
+                "rewind-busy",
+                "rewind-target-changed",
+                "rewind-before-compaction",
+                "rewind-unsupported-task",
+                "remote-rewind-unsupported",
+                "remote-rewind-unconfirmed",
+            ] {
+                let mapped = crate::ui::host_errors::failure_text(
+                    &crate::backend::HostFailure::new(code, "raw diagnostic"),
+                );
+                assert!(
+                    !mapped.resolve().is_empty(),
+                    "{code} maps to a translated message"
+                );
+            }
+            for (code, key) in [
+                ("rewind-busy", "chat-rewind-busy"),
+                ("rewind-target-changed", "chat-rewind-target-changed"),
+                ("rewind-before-compaction", "chat-rewind-before-compaction"),
+                ("rewind-unsupported-task", "chat-rewind-unsupported-task"),
+                (
+                    "remote-rewind-unsupported",
+                    "runtime-error-remote-rewind-unsupported",
+                ),
+                (
+                    "remote-rewind-unconfirmed",
+                    "runtime-error-remote-rewind-unconfirmed",
+                ),
+            ] {
+                let backend = rewind_backend();
+                backend.set_rewind_reply(Some(Err(crate::backend::HostFailure::new(
+                    code,
+                    "raw diagnostic",
+                ))));
+                let (chat, cx) = rewind_screen(cx, backend, vec![persisted_user_row("u1", 41)]);
+                chat.update(cx, |this, cx| {
+                    if let Some(composer) = this.composer.clone() {
+                        composer.update(cx, |input, cx| input.set_text("unsent draft", cx));
+                    }
+                });
+                cx.run_until_parked();
+                let reload_before = chat.read_with(cx, |this, _| this.reload_generation);
+                let selector = rewind_selector(&chat, cx, 0);
+                press(cx, &selector);
+                chat.update(cx, |this, cx| this.accept_confirm(cx));
+                settle(cx);
+                assert_eq!(
+                    chat.update(cx, |this, cx| this.composer_text(cx)),
+                    Some("unsent draft".to_string()),
+                    "composer keeps its text for {code}"
+                );
+                let notice = chat.read_with(cx, |this, _| {
+                    this.notice
+                        .as_ref()
+                        .map(|notice| notice.resolve().to_string())
+                });
+                let reload_after = chat.read_with(cx, |this, _| this.reload_generation);
+                if code == "rewind-target-changed" {
+                    // The reload is attempted; in the fixture it then fails and
+                    // its error replaces the notice, so there is nothing more to
+                    // assert about its text here.
+                    assert!(reload_after > reload_before, "target changed reloads");
+                } else {
+                    assert_eq!(reload_after, reload_before);
+                    assert_eq!(notice.as_deref(), Some(tr(key).as_ref()), "{code}");
+                }
+                let remembered = chat.read_with(cx, |this, _| this.remote_task_rewind_supported);
+                match code {
+                    // A host that answered "no" is remembered; one that could
+                    // not be reached is not.
+                    "remote-rewind-unsupported" => assert_eq!(remembered, Some(false)),
+                    "remote-rewind-unconfirmed" => assert_ne!(remembered, Some(false)),
+                    _ => {}
+                }
+            }
+        }
+
+        #[gpui::test]
+        fn an_uncoded_rewind_failure_shows_the_generic_failure_text(cx: &mut TestAppContext) {
+            let backend = rewind_backend();
+            backend.set_rewind_reply(Some(Err(crate::backend::HostFailure::new(
+                "unknown",
+                "The rewind failed",
+            ))));
+            let (chat, cx) = rewind_screen(cx, backend, vec![persisted_user_row("u1", 41)]);
+            cx.run_until_parked();
+            let selector = rewind_selector(&chat, cx, 0);
+            press(cx, &selector);
+            chat.update(cx, |this, cx| this.accept_confirm(cx));
+            settle(cx);
+            let notice = chat.read_with(cx, |this, _| {
+                this.notice
+                    .as_ref()
+                    .map(|notice| notice.resolve().to_string())
+            });
+            assert_eq!(notice.as_deref(), Some("The rewind failed"));
         }
     }
 }

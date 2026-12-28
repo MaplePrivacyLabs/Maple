@@ -150,6 +150,8 @@ impl ChatScreen {
                     render: &render_ctx,
                     speech: chat.speech.as_ref(),
                     speech_available: chat.audio_caps.speech,
+                    rewind_rows: &chat.rewindable_rows,
+                    rewind_available: chat.rewind_available(),
                     position: (ix + 1, chat.timeline.len()),
                     reveal: chat.row_motion.disclosure(&item.id, now, reduced),
                     // Steps of one turn that sit next to each other share
@@ -1100,6 +1102,73 @@ pub(super) fn attachment_metadata(
         })
 }
 
+/// Hover-revealed button that rewinds the conversation to just before a
+/// prompt. Shown only on the rows the caller decided could be rewound.
+fn rewind_message_button(
+    item_id: &str,
+    group: &SharedString,
+    chat: &gpui::WeakEntity<ChatScreen>,
+) -> crate::ui::motion::HoverBackground {
+    let label = tr("chat-rewind-label");
+    let id = item_id.to_string();
+    let activate = {
+        let chat = chat.clone();
+        let item_id = id.clone();
+        move |cx: &mut gpui::App| {
+            chat.update(cx, |chat, cx| chat.request_rewind_for_row(&item_id, cx))
+                .ok();
+        }
+    };
+    div()
+        .id(SharedString::from(format!("rewind-message-{item_id}")))
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
+        .debug_selector({
+            let id = id.clone();
+            move || format!("rewind-message-{id}")
+        })
+        .tooltip(widgets::tooltip(label, None))
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_1p5()
+        .py_0p5()
+        .rounded(theme::RADIUS_SM)
+        .text_xs()
+        .text_color(gpui::rgb(theme::text_muted()))
+        .opacity(0.)
+        .group_hover(group.clone(), |style| style.opacity(1.))
+        .key_context("Button")
+        .tab_index(0)
+        .focus_visible(|style| widgets::focus_ring(style.opacity(1.)))
+        .hover(|style| {
+            style
+                .text_color(gpui::rgb(theme::text_secondary()))
+                .cursor_pointer()
+        })
+        .hover_bg(gpui::rgb(theme::bg_sidebar_pill()))
+        .on_click({
+            let activate = activate.clone();
+            move |_event, _window, cx| {
+                cx.stop_propagation();
+                activate(cx);
+            }
+        })
+        .on_key_down(move |event: &gpui::KeyDownEvent, _window, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ")
+                && !event.keystroke.modifiers.modified()
+            {
+                cx.stop_propagation();
+                activate(cx);
+            }
+        })
+        .child(icon("undo-2", px(12.), theme::text_secondary()))
+        .child(gpui::text!(
+            id = SharedString::from(format!("rewind-label-{item_id}")),
+            tr("chat-rewind")
+        ))
+}
+
 /// All file references count as message content, including retired images.
 pub(super) fn attachment_refs(item: &AgentTimelineItem) -> impl Iterator<Item = (&str, &str)> {
     attachment_metadata(item).map(|attachment| (attachment.id, attachment.name))
@@ -1455,6 +1524,8 @@ fn render_message(item: &AgentTimelineItem, revision: u64, transcript: &Transcri
     let display = transcript.derived.get(item, revision).text.clone();
     let copy = (!text.trim().is_empty())
         .then(|| copy_message_button(&item.id, &group, display.clone(), transcript.render.view));
+    let rewind =
+        is_user && transcript.rewind_available && transcript.rewind_rows.contains(&item.id);
     if is_user {
         let user_ctx = RenderCtx {
             selection: ctx.selection.clone(),
@@ -1504,7 +1575,10 @@ fn render_message(item: &AgentTimelineItem, revision: u64, transcript: &Transcri
                     .items_center()
                     .gap_2()
                     .child(timestamp_label(item, &group, transcript.messages))
-                    .children(copy),
+                    .children(copy)
+                    .when(rewind, |row| {
+                        row.child(rewind_message_button(&item.id, &group, transcript.chat))
+                    }),
             )
     } else {
         typography::chat_reading(div())

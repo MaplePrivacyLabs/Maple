@@ -511,14 +511,53 @@ impl AgentBackend {
             .map(ToolStartSummary::Label)
     }
 
-    /// The viewing desktop can offer rewind once the task host confirms support.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub async fn remote_supports_task_rewind(&self) -> bool {
-        self.remote_host.is_none()
-            || self
-                .probe_peer_info()
-                .await
-                .is_some_and(|info| info.supports_task_rewind())
+    /// The viewing desktop can offer rewind once the task host confirms
+    /// support. A failed probe answers `None`: it says nothing about the
+    /// host, so a caller must not cache it as "unsupported".
+    pub async fn remote_supports_task_rewind(&self) -> Option<bool> {
+        if self.remote_host.is_none() {
+            return Some(true);
+        }
+        #[cfg(test)]
+        if let BackendClient::InProcess(local) = &self.client
+            && let Some(answer) = local.rewind_probe.lock().unwrap().pop_front()
+        {
+            return answer;
+        }
+        self.probe_peer_info()
+            .await
+            .map(|info| info.supports_task_rewind())
+    }
+
+    /// Calls the UI fixture recorded on the in-process backend, if any.
+    #[cfg(test)]
+    pub(crate) fn rewind_calls(&self) -> Vec<(String, String, i64, i64)> {
+        match &self.client {
+            BackendClient::InProcess(local) => local.rewind_calls.lock().unwrap().clone(),
+            BackendClient::Host(_) => Vec::new(),
+        }
+    }
+
+    /// Script the reply the next fixture rewind returns. `None` falls
+    /// through to the real (unavailable in fixtures) path.
+    #[cfg(test)]
+    pub(crate) fn set_rewind_reply(
+        &self,
+        reply: Option<Result<maple_agent::agent::AgentRewound, HostFailure>>,
+    ) {
+        if let BackendClient::InProcess(local) = &self.client {
+            *local.rewind_reply.lock().unwrap() = reply;
+        }
+    }
+
+    /// Script the answers the rewind capability probe returns, one per
+    /// call. An empty queue falls through to the real probe, which the
+    /// in-process fixture cannot answer.
+    #[cfg(test)]
+    pub(crate) fn set_rewind_probe_answers(&self, answers: &[Option<bool>]) {
+        if let BackendClient::InProcess(local) = &self.client {
+            *local.rewind_probe.lock().unwrap() = answers.iter().copied().collect();
+        }
     }
 
     async fn probe_peer_info(&self) -> Option<crate::remote::update::PeerInfo> {
@@ -1536,9 +1575,16 @@ mod tests {
         let mut backend =
             AgentBackend::for_test("http://127.0.0.1:1".into(), String::new()).unwrap();
         let runtime = backend.runtime_handle();
-        assert!(runtime.block_on(backend.remote_supports_task_rewind()));
+        assert_eq!(
+            runtime.block_on(backend.remote_supports_task_rewind()),
+            Some(true)
+        );
         backend.remote_host = Some("peer".into());
-        assert!(!runtime.block_on(backend.remote_supports_task_rewind()));
+        // An unreachable peer answers neither yes nor no.
+        assert_eq!(
+            runtime.block_on(backend.remote_supports_task_rewind()),
+            None
+        );
     }
 
     #[test]

@@ -1712,6 +1712,21 @@ chat-send-mode-changed-restored = Mensaje no enviado: los permisos cambiaron a {
 # $mode is the mode now active on the task, such as Read only.
 chat-send-mode-changed-retained = Mensaje no enviado: los permisos cambiaron a { $mode }. Tu borrador se conserva.
 chat-compacting-wait = Esta tarea se está compactando; espera a que termine.
+# Rebobinar corta la conversación a antes de un mensaje enviado.
+chat-rewind = Rebobinar
+chat-rewind-label = Rebobinar hasta este mensaje
+chat-rewind-title = ¿Rebobinar hasta este mensaje?
+chat-rewind-body = Este mensaje y todo lo que viene después se eliminarán de la conversación. El mensaje volverá al cuadro de texto.
+chat-rewind-actions-kept = Las ediciones de archivos y demás acciones ya realizadas se mantienen.
+chat-rewind-attachments = Los archivos adjuntos no volverán. Agrégalos de nuevo antes de enviar.
+chat-rewind-draft-replaced = El borrador del cuadro de texto será reemplazado.
+chat-rewound = Conversación rebobinada
+chat-rewind-busy = La tarea está ocupada. Espera a que termine e inténtalo de nuevo.
+chat-rewind-target-changed = Ese mensaje ya no está en la conversación. La transcripción se recargó.
+chat-rewind-before-compaction = Ese mensaje está antes de la última compactación, así que no se puede rebobinar hasta él.
+chat-rewind-unsupported-task = Esta tarea no se puede rebobinar.
+chat-rewinding = Rebobinando…
+chat-rewinding-wait = Ya hay un rebobinado en curso. Espera a que termine.
 chat-btw-no-attachments = Las preguntas aparte no pueden incluir archivos adjuntos. Quítalos o envíalos en el hilo principal.
 chat-remote-update-action = Actualizar computadora remota…
 # $message is the underlying error, which may be untranslated.
@@ -1953,6 +1968,8 @@ runtime-error-remote-tools-unsupported = Actualiza Maple en la computadora remot
 runtime-error-remote-tools-unconfirmed = No se pudieron comprobar las herramientas de la computadora remota. Inténtalo de nuevo o actualiza Maple ahí.
 runtime-error-remote-task-files-unsupported = Actualiza Maple en la computadora remota para descargar archivos desde ella.
 runtime-error-remote-task-files-unconfirmed = No se pudo comprobar si la computadora remota puede enviar archivos. Inténtalo de nuevo o actualiza Maple ahí.
+runtime-error-remote-rewind-unsupported = Actualiza Maple en la computadora remota para rebobinar tareas.
+runtime-error-remote-rewind-unconfirmed = No se pudo comprobar si la computadora remota puede rebobinar tareas. Inténtalo de nuevo.
 runtime-error-task-file-missing = Maple no encontró este archivo en la carpeta de la tarea.
 runtime-error-task-file-outside = Maple solo abre archivos dentro de la carpeta de la tarea.
 runtime-error-task-file-folder = No se puede descargar una carpeta desde otra computadora.

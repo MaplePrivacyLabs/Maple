@@ -1845,6 +1845,21 @@ chat-send-mode-changed-restored = Message not sent: permissions changed to { $mo
 # $mode is the mode now active on the task, such as Read only.
 chat-send-mode-changed-retained = Message not sent: permissions changed to { $mode }. Your draft is retained.
 chat-compacting-wait = This task is compacting; wait for it to finish.
+# Rewind cuts the conversation back to before a sent prompt.
+chat-rewind = Rewind
+chat-rewind-label = Rewind to this prompt
+chat-rewind-title = Rewind to this prompt?
+chat-rewind-body = The prompt and everything after it will be removed from the conversation. The prompt will be put back in the message box.
+chat-rewind-actions-kept = File edits and other actions already taken stay as they are.
+chat-rewind-attachments = Attachments won't come back. Add them again before sending.
+chat-rewind-draft-replaced = The draft in the message box will be replaced.
+chat-rewound = Conversation rewound
+chat-rewind-busy = The task is busy. Wait for it to finish, then try again.
+chat-rewind-target-changed = That prompt is no longer in the conversation. The transcript was reloaded.
+chat-rewind-before-compaction = That prompt is before the last compaction, so it can't be rewound to.
+chat-rewind-unsupported-task = This task can't be rewound.
+chat-rewinding = Rewinding…
+chat-rewinding-wait = A rewind is already in progress. Wait for it to finish.
 chat-btw-no-attachments = Side questions cannot include attachments. Remove them or send in the main thread.
 chat-remote-update-action = Update remote computer…
 # $message is the underlying error, which may be untranslated.
@@ -2127,6 +2142,8 @@ runtime-error-remote-tools-unsupported = Update Maple on the remote computer to 
 runtime-error-remote-tools-unconfirmed = Could not check the remote computer's tools. Try again, or update Maple there.
 runtime-error-remote-task-files-unsupported = Update Maple on the remote computer to download files from it.
 runtime-error-remote-task-files-unconfirmed = Could not check whether the remote computer can send files. Try again, or update Maple there.
+runtime-error-remote-rewind-unsupported = Update Maple on the remote computer to rewind tasks.
+runtime-error-remote-rewind-unconfirmed = Could not confirm that the remote computer can rewind tasks. Try again.
 runtime-error-task-file-missing = Maple could not find this file in the task's folder.
 runtime-error-task-file-outside = Maple opens only files inside the task's folder.
 runtime-error-task-file-folder = A folder cannot be downloaded from another computer.

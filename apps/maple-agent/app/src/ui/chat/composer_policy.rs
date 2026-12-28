@@ -211,6 +211,7 @@ pub(super) enum DisabledReason {
     CreatingTask,
     Sending,
     Compacting,
+    Rewinding,
     ThinkingSaving,
     ModeChangePending,
     RemoteUpdateRequired,
@@ -243,6 +244,7 @@ pub(super) struct ComposerInputs {
     pub session_setup_pending: bool,
     pub send_pending: bool,
     pub is_compacting: bool,
+    pub is_rewinding: bool,
     pub thinking_saving: bool,
     pub mode_change_pending: bool,
     pub remote_task_settings_unsupported: bool,
@@ -294,6 +296,8 @@ pub(super) fn derive_controls(inputs: &ComposerInputs) -> ComposerControls {
         "chat-opening-task"
     } else if inputs.is_compacting {
         "chat-compacting"
+    } else if inputs.is_rewinding {
+        "chat-rewinding"
     } else if pending_create {
         "chat-creating-task"
     } else if inputs.has_attachments && !inputs.attachments_ready {
@@ -302,8 +306,11 @@ pub(super) fn derive_controls(inputs: &ComposerInputs) -> ComposerControls {
         "chat-sending"
     };
 
-    let busy_status_shown =
-        inputs.booting || inputs.loading_session || pending_create || inputs.send_pending;
+    let busy_status_shown = inputs.booting
+        || inputs.loading_session
+        || pending_create
+        || inputs.send_pending
+        || inputs.is_rewinding;
 
     // Determine whether submitting the current draft is blocked.
     let disabled_reason = if inputs.loading_session {
@@ -316,6 +323,8 @@ pub(super) fn derive_controls(inputs: &ComposerInputs) -> ComposerControls {
         Some(DisabledReason::CreatingTask)
     } else if inputs.is_compacting {
         Some(DisabledReason::Compacting)
+    } else if inputs.is_rewinding {
+        Some(DisabledReason::Rewinding)
     } else if inputs.send_pending {
         Some(DisabledReason::Sending)
     } else if inputs.thinking_saving {
@@ -344,7 +353,13 @@ pub(super) fn derive_controls(inputs: &ComposerInputs) -> ComposerControls {
         PrimaryAction::Recording
     } else if dictation_busy {
         PrimaryAction::Busy
-    } else if running && !inputs.booting && !pending_create && !inputs.is_compacting && !drafting {
+    } else if running
+        && !inputs.booting
+        && !pending_create
+        && !inputs.is_compacting
+        && !inputs.is_rewinding
+        && !drafting
+    {
         PrimaryAction::Stop
     } else if can_send {
         if running && !asks_now {
@@ -368,7 +383,7 @@ pub(super) fn derive_controls(inputs: &ComposerInputs) -> ComposerControls {
         // Draft is present, waiting on a pending mode save / question / remote update:
         // render disabled Send arrow rather than spinner or mic.
         PrimaryAction::Idle
-    } else if drafting || busy_status_shown || inputs.is_compacting {
+    } else if drafting || busy_status_shown || inputs.is_compacting || inputs.is_rewinding {
         PrimaryAction::Busy
     } else if inputs.audio_transcription_available && !inputs.host_unavailable {
         PrimaryAction::Dictate
@@ -453,6 +468,7 @@ pub(super) enum SubmitBlockedReason {
     Booting,
     CreatingTask,
     Compacting,
+    Rewinding,
     ThinkingSaving,
     ModeChangePending,
     RemoteUpdateRequired,
@@ -468,6 +484,7 @@ impl SubmitBlockedReason {
             Self::Booting => Some("chat-runtime-starting"),
             Self::CreatingTask => Some("chat-task-creating"),
             Self::Compacting => Some("chat-compacting-wait"),
+            Self::Rewinding => Some("chat-rewinding-wait"),
             Self::ThinkingSaving => Some("chat-thinking-still-saving"),
             Self::ModeChangePending => Some("chat-mode-wait-before-send"),
             Self::RemoteUpdateRequired => Some("runtime-error-remote-task-settings-unsupported"),
@@ -560,6 +577,9 @@ pub(super) fn resolve_submit(
         if inputs.is_compacting {
             return SubmitDecision::Blocked(SubmitBlockedReason::Compacting);
         }
+        if inputs.is_rewinding {
+            return SubmitDecision::Blocked(SubmitBlockedReason::Rewinding);
+        }
         if inputs.remote_task_settings_unsupported {
             return SubmitDecision::Blocked(SubmitBlockedReason::RemoteUpdateRequired);
         }
@@ -623,6 +643,7 @@ mod tests {
             session_setup_pending: false,
             send_pending: false,
             is_compacting: false,
+            is_rewinding: false,
             thinking_saving: false,
             mode_change_pending: false,
             remote_task_settings_unsupported: false,

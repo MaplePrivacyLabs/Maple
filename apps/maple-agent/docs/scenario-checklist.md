@@ -101,6 +101,15 @@ unavailable. Full access bypasses the permission gate.
 | A2 | Proxy, `login`, `--version` | Run each mode | Each works as the README says |
 | A4 | ACP client setup | Follow each Settings → ACP example in Zed, a JetBrains IDE, Paseo and T3 Code on a packaged build | Each lists the agent, starts a task in the open folder, and keeps working after an update (launcher paths **automated**: `acp::tests`) |
 
+## Rewind
+
+| # | Scenario | How | Pass when |
+|---|---|---|---|
+| R1 | Rewind and resend | In a task with a few turns, hover the second prompt and click Rewind, confirm, edit the text and send | The transcript cuts back to before that prompt, the message box holds the prompt's text instead of any draft, and the resent turn answers from the cut conversation |
+| R2 | Rewind survives a restart | Rewind a task, quit Maple, reopen it, reopen the task | The task is still rewound; the removed turns do not come back |
+| R3 | No rewind above a compaction | Compact a task, then hover the prompts before and after the "Context compacted" line | Prompts above the line offer no Rewind; prompts below it do (**automated**: `rewind_stops_above_the_compaction_notice`) |
+| R4 | Rewind on a paired computer | From a paired computer, rewind a task that runs on the other computer | The rewind button shows, the task on the far computer is rewound, and the transcript here shows the cut conversation; an older computer without the capability shows no button |
+
 ## Shared local host
 
 Use the same isolated profile and exact binary for desktop and ACP. Avoid

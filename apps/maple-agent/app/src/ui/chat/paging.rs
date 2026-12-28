@@ -329,6 +329,7 @@ impl ChatScreen {
             self.timeline.extend(items);
         }
         self.bound_transcript_window(!older);
+        self.refresh_rewindable_rows();
         self.rebuild_window(anchor);
         self.warm_markdown(cx);
         self.load_attachment_images(cx);
@@ -439,6 +440,7 @@ impl ChatScreen {
             self.attachment_requests.clear();
             self.attachment_failures.clear();
             self.attachment_queue.clear();
+            self.refresh_rewindable_rows();
         }
     }
 
@@ -547,6 +549,7 @@ impl ChatScreen {
                             this.local_error_text.remove(&key);
                             this.timeline[index] = item;
                             this.pages.weights.set(&this.timeline[index]);
+                            this.refresh_rewindable_rows();
                             // Restoring a full todo status can promote or
                             // demote an entire activity step and its chunk.
                             this.rebuild_turns();

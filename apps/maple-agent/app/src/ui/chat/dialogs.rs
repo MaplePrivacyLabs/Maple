@@ -28,14 +28,30 @@ pub(super) enum ConfirmDialog {
     },
     /// One confirmation for the complete viewer-scoped task selection.
     DeleteTasks { targets: Vec<SidebarItemKey> },
+    /// Cut the conversation back to just before a sent prompt.
+    Rewind {
+        /// The task to rewind.
+        task: String,
+        /// Identity of the prompt row to rewind to.
+        rows_epoch: i64,
+        row_seq: i64,
+        /// The prompt's files won't come back with it.
+        has_attachments: bool,
+        /// The message box holds unsent text that will be replaced.
+        has_draft: bool,
+    },
 }
 
 /// The words a confirmation shows.
-struct ConfirmCopy {
+pub(super) struct ConfirmCopy {
     title: gpui::SharedString,
     body: gpui::SharedString,
-    /// The path or title shown in monospace under the body.
-    detail: String,
+    /// Extra prose lines under the body, rendered as body text. Empty for
+    /// the dialogs that only carry a body.
+    pub(super) lines: Vec<gpui::SharedString>,
+    /// The path or title shown in monospace under the body, when there is
+    /// one.
+    detail: Option<String>,
     confirm_label: gpui::SharedString,
 }
 
@@ -243,7 +259,7 @@ impl ChatScreen {
         self.open_confirm(ConfirmDialog::DeleteComputerTask { target, title }, cx);
     }
 
-    fn open_confirm(&mut self, dialog: ConfirmDialog, cx: &mut Context<Self>) {
+    pub(super) fn open_confirm(&mut self, dialog: ConfirmDialog, cx: &mut Context<Self>) {
         self.confirm = Some(dialog);
         self.dialog_focus.get_or_insert_with(|| cx.focus_handle());
         self.dialog_focus_pending = true;
@@ -272,13 +288,21 @@ impl ChatScreen {
             Some(ConfirmDialog::DeleteTasks { targets }) => {
                 cx.emit(BulkTaskDeleteRequest { targets });
             }
+            Some(ConfirmDialog::Rewind {
+                task,
+                rows_epoch,
+                row_seq,
+                ..
+            }) => {
+                self.begin_rewind(task, rows_epoch, row_seq, cx);
+            }
             None => {}
         }
         self.screen_focus_pending = true;
         cx.notify();
     }
 
-    fn confirm_copy(&self, dialog: &ConfirmDialog, cx: &gpui::App) -> ConfirmCopy {
+    pub(super) fn confirm_copy(&self, dialog: &ConfirmDialog, cx: &gpui::App) -> ConfirmCopy {
         match dialog {
             ConfirmDialog::RemoveRoot(root) => {
                 let name = self.sidebar.read(cx).root_name(root);
@@ -287,7 +311,8 @@ impl ChatScreen {
                         .messages
                         .get("chat-remove-title", [("name", name.into())]),
                     body: tr("chat-remove-description"),
-                    detail: root.clone(),
+                    lines: Vec::new(),
+                    detail: Some(root.clone()),
                     confirm_label: tr("chat-remove"),
                 }
             }
@@ -301,14 +326,16 @@ impl ChatScreen {
                 ConfirmCopy {
                     title: tr("chat-delete-title"),
                     body: tr("chat-delete-description"),
-                    detail: title,
+                    lines: Vec::new(),
+                    detail: Some(title),
                     confirm_label: tr("chat-delete"),
                 }
             }
             ConfirmDialog::DeleteComputerTask { title, .. } => ConfirmCopy {
                 title: tr("chat-delete-title"),
                 body: tr("chat-delete-description"),
-                detail: title.clone(),
+                lines: Vec::new(),
+                detail: Some(title.clone()),
                 confirm_label: tr("chat-delete"),
             },
             ConfirmDialog::DeleteTasks { targets } => ConfirmCopy {
@@ -317,12 +344,33 @@ impl ChatScreen {
                     "chat-delete-selected-tasks-description",
                     [("count", targets.len().into())],
                 ),
-                detail: String::new(),
+                lines: Vec::new(),
+                detail: None,
                 confirm_label: self.messages.get(
                     "chat-delete-selected-tasks",
                     [("count", targets.len().into())],
                 ),
             },
+            ConfirmDialog::Rewind {
+                has_attachments,
+                has_draft,
+                ..
+            } => {
+                let mut lines = vec![tr("chat-rewind-actions-kept")];
+                if *has_attachments {
+                    lines.push(tr("chat-rewind-attachments"));
+                }
+                if *has_draft {
+                    lines.push(tr("chat-rewind-draft-replaced"));
+                }
+                ConfirmCopy {
+                    title: tr("chat-rewind-title"),
+                    body: tr("chat-rewind-body"),
+                    lines,
+                    detail: None,
+                    confirm_label: tr("chat-rewind"),
+                }
+            }
         }
     }
 
@@ -405,30 +453,42 @@ impl ChatScreen {
                             .text_color(gpui::rgb(theme::text_secondary()))
                             .child(copy.body),
                     )
-                    .child(
+                    .children(copy.lines.into_iter().map(|line| {
                         div()
-                            .text_xs()
-                            .font_family(crate::assets::FONT_MONO)
-                            .text_color(gpui::rgb(theme::text_muted()))
-                            .child(copy.detail),
-                    )
+                            .text_sm()
+                            .text_color(gpui::rgb(theme::text_secondary()))
+                            .child(line)
+                    }))
+                    .when_some(copy.detail, |this, detail| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .font_family(crate::assets::FONT_MONO)
+                                .text_color(gpui::rgb(theme::text_muted()))
+                                .child(detail),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
                             .justify_end()
                             .gap_2()
-                            .child(button("confirm-cancel", tr("chat-cancel"), false).on_click(
-                                cx.listener(|this, _event, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.dismiss_confirm(cx);
-                                }),
-                            ))
-                            .child(button("confirm-ok", copy.confirm_label, true).on_click(
-                                cx.listener(|this, _event, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.accept_confirm(cx);
-                                }),
-                            )),
+                            .child(
+                                button("confirm-cancel", tr("chat-cancel"), false)
+                                    .debug_selector(|| "confirm-cancel".to_string())
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.dismiss_confirm(cx);
+                                    })),
+                            )
+                            .child(
+                                button("confirm-ok", copy.confirm_label, true)
+                                    .debug_selector(|| "confirm-ok".to_string())
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.accept_confirm(cx);
+                                    })),
+                            ),
                     ),
             ))
     }
