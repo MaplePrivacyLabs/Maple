@@ -1,9 +1,9 @@
 import SwiftUI
 
-// Only the device name and glyph depend on hardware. Window size and
-// SwiftUI navigation determine the layout, including on an open iPhone Duo.
+// Use the device idiom for naming and keyboard conventions. Window size
+// and SwiftUI navigation determine the layout, including on an open iPhone Duo.
 @MainActor enum LocalDevice {
-  private static let pad = UIDevice.current.userInterfaceIdiom == .pad
+  static let pad = UIDevice.current.userInterfaceIdiom == .pad
   static let symbol = pad ? "ipad" : "iphone"
   static var label: LocalizedStringKey { pad ? "This iPad" : "This iPhone" }
   static var pair: LocalizedStringKey { pad ? "Pair this iPad" : "Pair this iPhone" }

@@ -17,6 +17,7 @@ struct Composer: View {
   @Environment(\.verticalSizeClass) private var verticalSize
   @Environment(\.accessibilityReduceMotion) private var still
   @Environment(\.colorSchemeContrast) private var contrast
+  @ScaledMetric(relativeTo: .body) private var lineHeight: CGFloat = 21
   @State private var draft: String
   @State private var preparing = false
   @FocusState private var focus: Bool
@@ -41,6 +42,14 @@ struct Composer: View {
   private var canSubmit: Bool {
     chat.canSend && !state.busy && !preparing && !voice.dictating && hasContent
       && chat.attachments.allSatisfy { $0.phase == .ready }
+  }
+
+  // Match desktop Return during a run. Steer and Stop are explicit actions.
+  private var defaultDelivery: Delivery? {
+    guard let run = chat.run else { return .send }
+    guard state.phone == nil else { return nil }
+    if draft.split(maxSplits: 1, whereSeparator: \.isWhitespace).first == "/btw" { return .send }
+    return .queue(run: run)
   }
 
   private var prompt: LocalizedStringKey {
@@ -188,34 +197,49 @@ struct Composer: View {
   }
 
   private var field: some View {
-    TextField(
-      prompt,
-      text: Binding(
-        // Hide the submitted draft immediately. Only a confirmed change of
-        // editor retires it. On refusal this binding reveals the original.
-        get: { store.outgoing == nil ? draft : "" },
-        set: { value in
-          guard store.outgoing == nil else { return }
-          draft = value
-          store.edit(value, in: chat.editor)
-        }),
-      prompt: Text(prompt).foregroundColor(.quietInk),
-      axis: .vertical
-    )
-    .font(.body)
-    .foregroundStyle(Color.ink)
-    .focused($focus)
-    .lineLimit(1...maxLines)
-    .padding(.horizontal, 14)
-    .padding(.top, narrowHeight ? 6 : 13).padding(.bottom, narrowHeight ? 6 : 9)
-    .frame(minHeight: 44)
-    // Reserve the full editor height, including its insets. A 44 pt
-    // proposal can otherwise leave large text overlapping the menu below.
-    .fixedSize(horizontal: false, vertical: true)
-    .contentShape(Rectangle())
-    .onTapGesture { focus = true }
-    .disabled(store.outgoing != nil || state.resuming)
-    .accessibilityIdentifier("composer")
+    let text = Binding(
+      // Hide the submitted draft immediately. Only a confirmed change of
+      // editor retires it. On refusal this binding reveals the original.
+      get: { store.outgoing == nil ? draft : "" },
+      set: { value in
+        guard store.outgoing == nil else { return }
+        draft = value
+        store.edit(value, in: chat.editor)
+      })
+    // A vertical TextField submits even on Shift-Return. TextEditor leaves
+    // modified keys, software input and paste to the native text system.
+    return TextEditor(text: text)
+      .font(.body)
+      .foregroundStyle(Color.ink)
+      .scrollContentBackground(.hidden)
+      .focused($focus)
+      .onKeyPress(.return, phases: [.down, .repeat]) { key in
+        guard LocalDevice.pad, focus, key.modifiers.subtracting([.capsLock, .numericPad]).isEmpty
+        else { return .ignored }
+        if key.phase == .down, let defaultDelivery { submit(defaultDelivery) }
+        return .handled
+      }
+      .lineLimit(1...maxLines)
+      // Account for TextEditor's native text container insets.
+      .frame(maxHeight: lineHeight * CGFloat(maxLines) + 16)
+      .padding(.horizontal, -5).padding(.vertical, -8)
+      .overlay(alignment: .topLeading) {
+        if text.wrappedValue.isEmpty {
+          Text(prompt).foregroundStyle(Color.quietInk).lineLimit(1)
+            .allowsHitTesting(false).accessibilityHidden(true)
+        }
+      }
+      .padding(.horizontal, 14)
+      .padding(.top, narrowHeight ? 6 : 13).padding(.bottom, narrowHeight ? 6 : 9)
+      .frame(minHeight: 44)
+      // Reserve the full editor height, including its insets. A 44 pt
+      // proposal can otherwise leave large text overlapping the menu below.
+      .fixedSize(horizontal: false, vertical: true)
+      .contentShape(Rectangle())
+      .onTapGesture { focus = true }
+      .disabled(store.outgoing != nil || state.resuming)
+      .accessibilityLabel(Text(prompt))
+      .accessibilityIdentifier("composer")
   }
 
   private var controls: some View {
@@ -312,13 +336,13 @@ struct Composer: View {
 
   @ViewBuilder private var delivery: some View {
     if let run = chat.run {
-      if state.phone == nil && hasContent {
-        if draft.split(maxSplits: 1, whereSeparator: \.isWhitespace).first == "/btw" {
+      if hasContent, let defaultDelivery {
+        if defaultDelivery == .send {
           action("Ask", .send).accessibilityIdentifier("ask-command")
         } else {
           action("Steer", .steer(run: run)).accessibilityIdentifier("steer")
           Button {
-            submit(.queue(run: run))
+            submit(defaultDelivery)
           } label: {
             Image(systemName: "text.badge.plus").font(.title3).dynamicTypeSize(
               ...DynamicTypeSize.xxxLarge

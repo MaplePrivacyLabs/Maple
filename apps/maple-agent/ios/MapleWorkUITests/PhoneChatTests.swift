@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 
 /// Opt in only on a disposable Work Local simulator signed in to a test
@@ -42,7 +43,9 @@ final class PhoneChatTests: XCTestCase {
       XCTAssertTrue(app.buttons[title].firstMatch.waitForExistence(timeout: 5))
     }
     XCTAssertFalse(app.buttons["Skills and commands"].exists)
-    app.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.2)).tap()
+    // The open Duo reports a portrait application frame and a landscape window.
+    let window = app.windows.firstMatch
+    window.coordinate(withNormalizedOffset: CGVector(dx: 0.82, dy: 0.22)).tap()
     ready(menu)
     menu.tap()
     ready(app.buttons["phone-file-menu"])
@@ -54,17 +57,38 @@ final class PhoneChatTests: XCTestCase {
       (composer.value as? String ?? "").isEmpty
         || composer.value as? String == composer.placeholderValue)
     composer.tap()
-    composer.typeText("Name one planet in our solar system. Just its name.")
+    // Text insertion must stay multiline, even where hardware Return sends.
+    let pad = UIDevice.current.userInterfaceIdiom == .pad
+    let question = "Name one planet\nin our solar system."
+    composer.typeText(question)
+    if pad {
+      composer.typeKey("\n", modifierFlags: .shift)
+    } else {
+      composer.typeText("\n")
+    }
+    composer.typeText("Just its name.")
+    XCTAssertEqual(composer.value as? String, question + "\nJust its name.")
     let send = app.buttons["send"]
     ready(send)
-    send.tap()
+    if pad {
+      composer.typeKey("\n", modifierFlags: [])
+    } else {
+      send.tap()
+    }
     XCTAssertTrue(copy.waitForExistence(timeout: 90))
     XCTAssertFalse(app.buttons["continue-phone"].exists)
     ready(composer)
     composer.tap()
     composer.typeText(draft)
 
-    XCUIDevice.shared.press(.home)
+    if split && !pad {
+      // XCTest's Home button leaves the open Duo in the foreground.
+      let edge = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.999))
+      let top = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
+      edge.press(forDuration: 0.05, thenDragTo: top, withVelocity: .fast, thenHoldForDuration: 0)
+    } else {
+      XCUIDevice.shared.press(.home)
+    }
     XCTAssertTrue(app.wait(for: .runningBackground, timeout: 10))
     app.activate()
     ready(menu)

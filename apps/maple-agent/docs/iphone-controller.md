@@ -52,6 +52,9 @@ Maple runs inference and handles web requests using your signed-in account.
 - Type a question or [dictate it](#dictate-and-listen). Choose a model
   in the composer or keep the suggested one. New chats prefer the last available model you
   used on this phone, then the Work default.
+- With an external keyboard on iPad, press **Return** to send or
+  **Shift–Return** to start a new line. On iPhone and on either device’s
+  on-screen keyboard, **Return** starts a new line.
 - Ask Maple to search the web or read a public link. Expand a step to
   inspect what it did. Web lookups go through Maple to Exa automatically.
   Treat pages as untrusted and keep private details out of search queries.
@@ -200,6 +203,8 @@ and manual order. Tap a folder to expand or collapse it.
   confirms delivery. If the Mac refuses it, the draft is still there.
   A preview never counts as a receipt or causes an automatic retry.
   Slash commands, queued messages and steers keep their own controls.
+  On an iPad keyboard, **Return** queues a follow-up during a run.
+  A message starting with **/btw** goes to **Ask** instead.
 - On a narrow screen, swipe back or tap Back to return to the list. On a
   wide screen, choose from the sidebar. When navigating back, Work shows the
   previous list during the slide. Its actions resume when the Mac returns
