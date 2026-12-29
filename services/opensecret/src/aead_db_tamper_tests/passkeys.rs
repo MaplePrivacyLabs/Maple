@@ -1285,7 +1285,12 @@ async fn db_passkey_001_down_migration_guard_refuses_rollback_with_passkey_or_wr
 
     let app_state = build_local_test_app_state(database_url).await;
     let project = first_active_project(&app_state);
-    let down_sql = include_str!("../../migrations/2026-12-21-120000_passkey_2fa_core/down.sql");
+    // The EIF build compiles ignored tests without packaging Diesel migrations.
+    let down_sql = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("migrations/2026-12-21-120000_passkey_2fa_core/down.sql"),
+    )
+    .expect("read passkey rollback migration");
     let user = app_state
         .db
         .create_user(NewUser::new(
@@ -1306,7 +1311,7 @@ async fn db_passkey_001_down_migration_guard_refuses_rollback_with_passkey_or_wr
 
         let err = conn
             .transaction::<(), diesel::result::Error, _>(|sp| {
-                sp.batch_execute(down_sql)?;
+                sp.batch_execute(&down_sql)?;
                 Ok(())
             })
             .expect_err("down.sql must refuse rollback when user_passkeys has rows");
@@ -1330,7 +1335,7 @@ async fn db_passkey_001_down_migration_guard_refuses_rollback_with_passkey_or_wr
 
         let err = conn
             .transaction::<(), diesel::result::Error, _>(|sp| {
-                sp.batch_execute(down_sql)?;
+                sp.batch_execute(&down_sql)?;
                 Ok(())
             })
             .expect_err("down.sql must refuse rollback when password_passkey wraps exist");
