@@ -157,7 +157,7 @@ impl SettingsScreen {
                 [
                     ("pace", pace.into()),
                     ("count", pace_count.into()),
-                    ("projected", fmt_count(progress.projected).into()),
+                    ("projected", fmt_credits(progress.projected).into()),
                     ("allowance", fmt_count(progress.allowance).into()),
                     ("reset", reset.to_string().into()),
                 ],

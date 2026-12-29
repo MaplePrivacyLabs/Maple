@@ -160,7 +160,7 @@ impl SettingsScreen {
             let spend = format!(
                 "{} ({})",
                 fmt_credits(row.credits),
-                format_usd_from_credits(row.credits.round() as i64, 1_000)
+                format_usd_from_credits_f64(row.credits, 1_000)
             );
             let name = div()
                 .flex()

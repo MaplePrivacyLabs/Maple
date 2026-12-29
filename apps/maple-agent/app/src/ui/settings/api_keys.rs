@@ -25,14 +25,22 @@ use crate::ui::widgets;
 
 const MAX_API_KEY_CAP_CREDITS: i64 = 1_000_000_000;
 
-pub(super) fn format_usd_from_credits(credits: i64, credits_per_usd: u32) -> String {
-    let safe = credits.max(0) as f64;
+pub(super) fn format_usd_from_credits_f64(credits: f64, credits_per_usd: u32) -> String {
+    let safe = if credits.is_finite() {
+        credits.max(0.0)
+    } else {
+        0.0
+    };
     let usd = safe / (credits_per_usd.max(1) as f64);
-    if credits > 0 && usd < 0.01 {
+    if safe > 0.0 && usd < 0.01 {
         "<$0.01".to_string()
     } else {
         format!("${usd:.2}")
     }
+}
+
+pub(super) fn format_usd_from_credits(credits: i64, credits_per_usd: u32) -> String {
+    format_usd_from_credits_f64(credits as f64, credits_per_usd)
 }
 
 pub(super) fn format_credits_as_usd_input(credits: Option<i64>, credits_per_usd: u32) -> String {
@@ -1616,6 +1624,14 @@ mod tests {
         assert_eq!(format_usd_from_credits(0, 1_000), "$0.00");
         assert_eq!(format_usd_from_credits(5, 1_000), "<$0.01");
         assert_eq!(format_usd_from_credits(12_500, 1_000), "$12.50");
+        assert_eq!(format_usd_from_credits_f64(0.0, 1_000), "$0.00");
+        assert_eq!(format_usd_from_credits_f64(0.04, 1_000), "<$0.01");
+        assert_eq!(format_usd_from_credits_f64(0.25, 1_000), "<$0.01");
+        assert_eq!(format_usd_from_credits_f64(12.5, 1_000), "$0.01");
+        assert_eq!(format_usd_from_credits_f64(12_500.0, 1_000), "$12.50");
+        assert_eq!(format_usd_from_credits_f64(-1.0, 1_000), "$0.00");
+        assert_eq!(format_usd_from_credits_f64(f64::NAN, 1_000), "$0.00");
+        assert_eq!(format_usd_from_credits_f64(f64::INFINITY, 1_000), "$0.00");
         assert_eq!(format_credits_as_usd_input(None, 1_000), "");
         assert_eq!(format_credits_as_usd_input(Some(0), 1_000), "0");
         assert_eq!(format_credits_as_usd_input(Some(50_000), 1_000), "50");

@@ -1262,6 +1262,10 @@ mod tests {
         assert_eq!(fmt_credits(1.662_25), "2");
         assert_eq!(fmt_credits(15.956_09), "16");
         assert_eq!(fmt_credits(10_499.6), "10,500");
+        assert_eq!(fmt_credits(-0.25), "-0.25");
+        assert_eq!(fmt_credits(-1.5), "-2");
+        assert_eq!(fmt_credits(f64::NAN), "0");
+        assert_eq!(fmt_credits(f64::INFINITY), "0");
         assert_eq!(fmt_compact(950.0), "950");
         assert_eq!(fmt_compact(12.5), "12.5");
         assert_eq!(fmt_compact(20_000.0), "20K");

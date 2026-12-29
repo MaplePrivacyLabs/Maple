@@ -169,7 +169,10 @@ function StatTiles({
         value={fmt(summary.requests)}
         sub={
           summary.requests > 0
-            ? `About ${fmtCredits(summary.credits / summary.requests)} credits each, background requests included`
+            ? (() => {
+                const avg = fmtCredits(summary.credits / summary.requests);
+                return `About ${avg} ${avg === "1" ? "credit" : "credits"} each, background requests included`;
+              })()
             : "Background requests included"
         }
       />

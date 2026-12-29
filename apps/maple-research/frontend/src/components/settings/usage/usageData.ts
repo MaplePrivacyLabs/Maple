@@ -139,7 +139,19 @@ export function fmtCredits(n: number): string {
     if (cents >= 100) return intFormatter.format(n < 0 ? -1 : 1);
     return subCreditFormatter.format(n < 0 ? -(cents / 100) : cents / 100);
   }
-  return intFormatter.format(Math.round(n));
+  return intFormatter.format(Math.sign(n) * Math.round(abs));
+}
+
+/**
+ * Compact credit formatting: shows `0.XX` (or `<0.01`) below 1 so small
+ * sub-credit totals don't collapse to `0`, and compact notation (`20K`, `1.2M`)
+ * for rounded whole values at or above 1.
+ */
+export function fmtCreditsCompact(n: number): string {
+  if (!Number.isFinite(n) || n === 0) return "0";
+  const abs = Math.abs(n);
+  if (abs < 1) return fmtCredits(n);
+  return fmtCompact(Math.sign(n) * Math.round(abs));
 }
 
 export function fmtCompact(n: number): string {

@@ -22,6 +22,7 @@ import {
   fmt,
   fmtCompact,
   fmtCredits,
+  fmtCreditsCompact,
   fmtDay,
   fmtRange,
   fmtWeekday,
@@ -132,7 +133,7 @@ export function CreditPlanCard({
                   About {fmtCredits(progress.pace)}{" "}
                   {fmtCredits(progress.pace) === "1" ? "credit" : "credits"} a day comes to roughly{" "}
                   <span className="font-medium text-foreground">
-                    {fmtCompact(progress.projected)}
+                    {fmtCreditsCompact(progress.projected)}
                   </span>{" "}
                   of {fmtCompact(allowance)} by {resetDay}.
                 </>
@@ -155,7 +156,7 @@ export function CreditPlanCard({
                   label: fmtDay(progress.dates[index])
                 }))}
                 height={CHART_HEIGHT}
-                format={fmtCompact}
+                format={fmtCreditsCompact}
               />
               <p className="mt-2 text-xs text-muted-foreground">
                 Solid line: credits used so far. Dashed line: projection at the average daily pace.
@@ -310,7 +311,7 @@ export function TeamPlanCard({
                   About {fmtCredits(progress.pace)}{" "}
                   {fmtCredits(progress.pace) === "1" ? "credit" : "credits"} a day comes to roughly{" "}
                   <span className="font-medium text-foreground">
-                    {fmtCompact(progress.projected)}
+                    {fmtCreditsCompact(progress.projected)}
                   </span>{" "}
                   of {fmtCompact(allowance)} by {resetDay}.
                 </>

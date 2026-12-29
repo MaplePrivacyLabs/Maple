@@ -12,6 +12,7 @@ import {
   dateRange,
   extraCreditSpan,
   fmtCredits,
+  fmtCreditsCompact,
   fmtRange,
   fmtRequestTime,
   freeResetLabel,
@@ -806,5 +807,21 @@ describe("fmtCredits", () => {
     expect(fmtCredits(1.66225)).toBe("2");
     expect(fmtCredits(15.95609)).toBe("16");
     expect(fmtCredits(10_499.6)).toBe("10,500");
+    expect(fmtCredits(-0.25)).toBe("-0.25");
+    expect(fmtCredits(-1.5)).toBe("-2");
+    expect(fmtCredits(Number.NaN)).toBe("0");
+    expect(fmtCredits(Number.POSITIVE_INFINITY)).toBe("0");
+  });
+
+  test("fmtCreditsCompact preserves sub-1 precision and rounds compact values at or above 1", () => {
+    expect(fmtCreditsCompact(0)).toBe("0");
+    expect(fmtCreditsCompact(0.004)).toBe("<0.01");
+    expect(fmtCreditsCompact(0.04)).toBe("0.04");
+    expect(fmtCreditsCompact(0.45)).toBe("0.45");
+    expect(fmtCreditsCompact(0.996)).toBe("1");
+    expect(fmtCreditsCompact(1.4)).toBe("1");
+    expect(fmtCreditsCompact(15.9)).toBe("16");
+    expect(fmtCreditsCompact(20_000)).toBe("20K");
+    expect(fmtCreditsCompact(Number.NaN)).toBe("0");
   });
 });

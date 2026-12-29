@@ -28,7 +28,9 @@ use self::model::{
     percent,
 };
 use self::ui::*;
-use super::api_keys::{build_api_key_label_map, format_usd_from_credits, resolve_api_key_label};
+use super::api_keys::{
+    build_api_key_label_map, format_usd_from_credits_f64, resolve_api_key_label,
+};
 use super::billing::BillingTarget;
 use super::{Section, SettingMenu, SettingsScreen, SettingsTarget, subsection_title};
 use crate::backend::MapleApiKey;
