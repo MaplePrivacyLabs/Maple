@@ -10445,6 +10445,7 @@ mod state_tests {
         for plan in [
             None,
             Some(crate::billing::PlanUsage {
+                bitcoin_term_end: None,
                 product_name: None,
                 reset_at: None,
                 plan_label: "Pro".into(),
@@ -16437,6 +16438,7 @@ mod state_tests {
             ])
         });
         let plan = |percent_used, credit_balance| crate::billing::PlanUsage {
+            bitcoin_term_end: None,
             product_name: Some("Max".into()),
             reset_at: None,
             plan_label: "Max Plan".into(),
@@ -16532,6 +16534,37 @@ mod state_tests {
         assert_eq!(requests(cx), 1);
         come_back(cx);
         assert_eq!(requests(cx), 1);
+    }
+
+    #[gpui::test]
+    fn bitcoin_reminder_opens_billing_and_can_be_dismissed(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _| {
+            let now = chrono::Local::now();
+            chat.sidebar_plan = crate::billing::PlanUsage::from_status(
+                &crate::billing::BillingStatus {
+                    is_subscribed: true,
+                    subscription_status: Some("active".into()),
+                    payment_provider: Some("zaprite".into()),
+                    current_period_end: Some(now.timestamp() + 3600),
+                    total_tokens: Some(100),
+                    used_tokens: Some(10),
+                    ..Default::default()
+                },
+                now,
+            );
+        });
+        let opened = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = opened.clone();
+        let _subscription = cx.update(|_, app| {
+            app.subscribe(&chat, move |_, request: &OpenSettingsSection, _| {
+                flag.set(request.0 == Section::Billing);
+            })
+        });
+        assert!(cx.debug_bounds("try-christmas").is_none());
+        press(cx, "bitcoin-renewal");
+        assert!(opened.get());
+        press(cx, "dismiss-bitcoin-renewal");
+        assert!(cx.debug_bounds("bitcoin-renewal").is_none());
     }
 
     #[gpui::test]

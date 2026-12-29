@@ -125,6 +125,7 @@ settings-theme-label-enamel = Esmalte
 settings-theme-label-gilded = Gilded
 settings-theme-label-christmas = Navidad
 settings-theme-label-christmas-light = { settings-theme-label-christmas }
+chat-bitcoin-renewal = Tu plan vence el { $date }. Después, paga con Bitcoin para renovarlo por un año.
 christmas-invite = ¿Un toque festivo?
 christmas-try = Probar Navidad
 christmas-pause = Pausar la nevada

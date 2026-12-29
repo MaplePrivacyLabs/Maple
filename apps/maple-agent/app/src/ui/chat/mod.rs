@@ -49,6 +49,7 @@ mod dialogs;
 mod drafts;
 mod effort;
 mod holiday;
+mod renewal;
 pub(crate) use holiday::HolidayResponse;
 mod feedback;
 mod navigation;
@@ -682,6 +683,7 @@ pub struct ChatScreen {
     /// on activation changes because they force a redraw.
     window_active: bool,
     sidebar_plan: Option<crate::billing::PlanUsage>,
+    dismissed_bitcoin_end: Option<i64>,
     /// When the plan was last asked for; `None` until the first request.
     plan_requested_at: Option<std::time::Instant>,
     /// Bumped per plan request, so a reply to an older one is dropped.
@@ -1747,6 +1749,7 @@ impl ChatScreen {
             notify_details: settings.notification_details_enabled(),
             window_active: true,
             sidebar_plan: None,
+            dismissed_bitcoin_end: None,
             plan_requested_at: None,
             plan_generation: 0,
             refused_on_credits: None,
@@ -9193,7 +9196,10 @@ impl ChatScreen {
             })
             .when(expansion > 0., |column| {
                 // Keep the task list height fixed while the whole column fades.
-                let invitation = self.holiday_notice(chrono::Local::now().date_naive(), cx);
+                let now = chrono::Local::now();
+                let invitation = self
+                    .renewal_notice(now.timestamp(), cx)
+                    .or_else(|| self.holiday_notice(now.date_naive(), cx));
                 column.child(
                     div()
                         .absolute()

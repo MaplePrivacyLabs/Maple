@@ -302,6 +302,9 @@ pub fn configured_billing_api_url() -> String {
 /// extra credits that take over once the quota runs out.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PlanUsage {
+    /// End of prepaid access, independent of the monthly usage reset.
+    #[serde(default)]
+    pub bitcoin_term_end: Option<i64>,
     /// Semantic presentation inputs; optional for older hosts.
     #[serde(default)]
     pub product_name: Option<String>,
@@ -327,6 +330,14 @@ impl PlanUsage {
         let used = status.used_tokens?.max(0);
         let percent = ((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
         Some(Self {
+            bitcoin_term_end: match (
+                status.is_subscribed,
+                status.payment_provider.as_deref(),
+                status.subscription_status.as_deref(),
+            ) {
+                (true, Some("zaprite"), Some("active")) => status.current_period_end,
+                _ => None,
+            },
             // The name shown is billing's display name. `plan_label` keeps the
             // name every host parses to tell a paid plan, so it must not follow.
             product_name: plan_display_name(status),
@@ -658,6 +669,21 @@ mod tests {
             usage_reset_date: Some(reset.to_string()),
             ..BillingStatus::default()
         }
+    }
+
+    #[test]
+    fn bitcoin_term_is_independent_of_usage_reset() {
+        let mut s = status("Pro", 1, 100, "2026-09-06T00:00:00Z");
+        s.is_subscribed = true;
+        s.subscription_status = Some("active".into());
+        s.current_period_end = Some(1_800_000_000);
+        let end = |s: &BillingStatus| PlanUsage::from_status(s, now()).unwrap().bitcoin_term_end;
+        for provider in ["stripe", "subscription_pass", "apple", "zaprite"] {
+            s.payment_provider = Some(provider.into());
+            assert_eq!(end(&s), (provider == "zaprite").then_some(1_800_000_000));
+        }
+        s.subscription_status = Some("canceled".into());
+        assert_eq!(end(&s), None);
     }
 
     #[test]
