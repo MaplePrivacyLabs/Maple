@@ -273,6 +273,7 @@ pub(crate) struct AttemptFailure {
     pub(crate) upstream_request_id: Option<Box<str>>,
     pub(crate) upstream_code: Option<String>,
     pub(crate) upstream_diagnostic: Option<Box<UpstreamDiagnostic>>,
+    pub(crate) route_health_neutral: bool,
 }
 
 impl AttemptFailure {
@@ -290,7 +291,13 @@ impl AttemptFailure {
             upstream_request_id: None,
             upstream_code: None,
             upstream_diagnostic: None,
+            route_health_neutral: false,
         }
+    }
+
+    pub(crate) const fn with_route_health_neutral(mut self) -> Self {
+        self.route_health_neutral = true;
+        self
     }
 
     pub(crate) fn with_upstream_response(
