@@ -756,6 +756,31 @@ pub(crate) fn fmt_count(value: f64) -> String {
     crate::billing::format_count(value.round() as i64)
 }
 
+/// Credit amounts: exact `0`, two decimals `0.XX` (or `<0.01`) when `< 1`,
+/// and rounded whole numbers with thousands separators when `>= 1`.
+pub(crate) fn fmt_credits(value: f64) -> String {
+    if !value.is_finite() || value == 0.0 {
+        return "0".into();
+    }
+    let abs = value.abs();
+    if abs < 1.0 {
+        let cents = (abs * 100.0).round() as i64;
+        if cents == 0 {
+            return if value < 0.0 {
+                "-<0.01".into()
+            } else {
+                "<0.01".into()
+            };
+        }
+        if cents >= 100 {
+            return crate::billing::format_count(if value < 0.0 { -1 } else { 1 });
+        }
+        let sign = if value < 0.0 { "-" } else { "" };
+        return format!("{sign}0.{cents:02}");
+    }
+    crate::billing::format_count(value.round() as i64)
+}
+
 /// `1.2M`, `950`, `20K`: at most one decimal, trailing `.0` dropped.
 pub(crate) fn fmt_compact(value: f64) -> String {
     const UNITS: [(f64, &str); 4] = [(1e3, "K"), (1e6, "M"), (1e9, "B"), (1e12, "T")];
@@ -1221,6 +1246,22 @@ mod tests {
     #[test]
     fn numbers_format_like_the_web_page() {
         assert_eq!(fmt_count(10_499.6), "10,500");
+        assert_eq!(fmt_credits(0.0), "0");
+        assert_eq!(fmt_credits(0.000_001), "<0.01");
+        assert_eq!(fmt_credits(0.004), "<0.01");
+        assert_eq!(fmt_credits(0.005), "0.01");
+        assert_eq!(fmt_credits(0.015_15), "0.02");
+        assert_eq!(fmt_credits(0.036_8), "0.04");
+        assert_eq!(fmt_credits(0.061_95), "0.06");
+        assert_eq!(fmt_credits(0.1), "0.10");
+        assert_eq!(fmt_credits(0.445_372), "0.45");
+        assert_eq!(fmt_credits(0.993_6), "0.99");
+        assert_eq!(fmt_credits(0.995), "1");
+        assert_eq!(fmt_credits(1.0), "1");
+        assert_eq!(fmt_credits(1.4), "1");
+        assert_eq!(fmt_credits(1.662_25), "2");
+        assert_eq!(fmt_credits(15.956_09), "16");
+        assert_eq!(fmt_credits(10_499.6), "10,500");
         assert_eq!(fmt_compact(950.0), "950");
         assert_eq!(fmt_compact(12.5), "12.5");
         assert_eq!(fmt_compact(20_000.0), "20K");

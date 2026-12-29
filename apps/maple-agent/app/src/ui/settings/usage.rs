@@ -24,7 +24,8 @@ use self::chart::Tip;
 use self::labels::*;
 use self::model::{
     DailyChart, Metric, MonthBucket, Origin, PeriodProgress, PlanKind, PlanWindow, RangeSummary,
-    SeriesKey, Split, TokenKind, UsageRange, fmt_compact, fmt_count, fmt_price, percent,
+    SeriesKey, Split, TokenKind, UsageRange, fmt_compact, fmt_count, fmt_credits, fmt_price,
+    percent,
 };
 use self::ui::*;
 use super::api_keys::{build_api_key_label_map, format_usd_from_credits, resolve_api_key_label};

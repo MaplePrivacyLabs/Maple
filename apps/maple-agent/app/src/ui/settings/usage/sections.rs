@@ -236,7 +236,7 @@ impl SettingsScreen {
                                         .child(tr("settings-usage-paid-extra")),
                                 )
                             })
-                            .child(number_cell(fmt_count(request.credits)))
+                            .child(number_cell(fmt_credits(request.credits)))
                             .into_any_element(),
                     ),
                 ])

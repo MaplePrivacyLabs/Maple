@@ -31,6 +31,7 @@ import {
   buildMonths,
   fmt,
   fmtCompact,
+  fmtCredits,
   fmtMonth,
   fmtPrice,
   fmtRequestTime,
@@ -149,7 +150,7 @@ export function RecentRequests({
                     </td>
                     {!free && (
                       <td className="px-3 py-2 text-right font-medium tabular-nums">
-                        {fmt(r.credits)}
+                        {fmtCredits(r.credits)}
                       </td>
                     )}
                     {showPool && (
@@ -301,7 +302,7 @@ export function LastTwelveMonths({
     footer: (
       <span>
         {fmt(m.requests)} requests
-        {m.extraCredits > 0 && ` · ${fmt(m.extraCredits)} from Extra credits`}
+        {m.extraCredits > 0 && ` · ${fmtCredits(m.extraCredits)} from Extra credits`}
       </span>
     )
   }));
@@ -316,7 +317,7 @@ export function LastTwelveMonths({
         series={series}
         height={200}
         format={fmtCompact}
-        formatValue={fmt}
+        formatValue={fmtCredits}
         unit="credits"
         ariaLabel="Credits per calendar month by app"
         maxBarWidth={34}

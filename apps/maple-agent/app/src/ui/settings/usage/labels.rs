@@ -119,7 +119,11 @@ pub(super) fn day_tip(data: Option<&UsageData>, index: usize, metric: Metric) ->
         return empty;
     };
     let messages = crate::ui::i18n::MessageCache::default();
-    let format = fmt_count;
+    let format = if metric == Metric::Credits {
+        fmt_credits
+    } else {
+        fmt_count
+    };
     let mut rows: Vec<(u32, SharedString, SharedString)> = range
         .chart
         .series
@@ -140,7 +144,14 @@ pub(super) fn day_tip(data: Option<&UsageData>, index: usize, metric: Metric) ->
         let folded: Vec<String> = day
             .folded
             .iter()
-            .map(|(model, value)| format!("{model} {}", fmt_compact(*value)))
+            .map(|(model, value)| {
+                let formatted = if metric == Metric::Credits && *value < 1.0 {
+                    fmt_credits(*value)
+                } else {
+                    fmt_compact(*value)
+                };
+                format!("{model} {formatted}")
+            })
             .collect();
         notes.push(messages.get(
             "settings-usage-tip-more-models",
@@ -161,7 +172,7 @@ pub(super) fn day_tip(data: Option<&UsageData>, index: usize, metric: Metric) ->
             " · {}",
             messages.get(
                 "settings-usage-tip-extra",
-                [("credits", fmt_count(day.extra_credits).into())],
+                [("credits", fmt_credits(day.extra_credits).into())],
             )
         ));
     }
@@ -209,7 +220,7 @@ pub(super) fn month_tip(data: Option<&UsageData>, index: usize) -> Tip {
             (
                 palette::origin(origin),
                 origin_name(origin),
-                SharedString::from(fmt_count(month.origins[origin.index()])),
+                SharedString::from(fmt_credits(month.origins[origin.index()])),
             )
         })
         .collect();
@@ -228,7 +239,7 @@ pub(super) fn month_tip(data: Option<&UsageData>, index: usize) -> Tip {
             " · {}",
             messages.get(
                 "settings-usage-tip-extra",
-                [("credits", fmt_count(month.extra).into())],
+                [("credits", fmt_credits(month.extra).into())],
             )
         ));
     }
@@ -304,10 +315,20 @@ pub(super) fn tip_total(
 ) -> SharedString {
     let count = value.round() as i64;
     match metric {
-        Metric::Credits => messages.get(
-            "settings-usage-tip-credits",
-            [("value", fmt_count(value).into()), ("count", count.into())],
-        ),
+        Metric::Credits => {
+            let formatted = fmt_credits(value);
+            let credit_count = if formatted == "1" {
+                1
+            } else if value == 0.0 {
+                0
+            } else {
+                count.max(2)
+            };
+            messages.get(
+                "settings-usage-tip-credits",
+                [("value", formatted.into()), ("count", credit_count.into())],
+            )
+        }
         Metric::Requests => messages.get(
             "settings-usage-tip-requests",
             [

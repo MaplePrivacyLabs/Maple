@@ -11,6 +11,7 @@ import {
   buildPeriodProgress,
   dateRange,
   extraCreditSpan,
+  fmtCredits,
   fmtRange,
   fmtRequestTime,
   freeResetLabel,
@@ -784,5 +785,26 @@ describe("niceScale", () => {
     // The Free chart's 100-message limit line keeps a tight axis.
     expect(niceScale(104)).toEqual({ max: 125, ticks: [0, 25, 50, 75, 100, 125] });
     expect(niceScale(0).max).toBeGreaterThan(0);
+  });
+});
+
+describe("fmtCredits", () => {
+  test("shows 0.XX (or <0.01) below 1 and rounded integers at or above 1", () => {
+    expect(fmtCredits(0)).toBe("0");
+    expect(fmtCredits(0.000001)).toBe("<0.01");
+    expect(fmtCredits(0.004)).toBe("<0.01");
+    expect(fmtCredits(0.005)).toBe("0.01");
+    expect(fmtCredits(0.01515)).toBe("0.02");
+    expect(fmtCredits(0.0368)).toBe("0.04");
+    expect(fmtCredits(0.06195)).toBe("0.06");
+    expect(fmtCredits(0.1)).toBe("0.10");
+    expect(fmtCredits(0.445372)).toBe("0.45");
+    expect(fmtCredits(0.9936)).toBe("0.99");
+    expect(fmtCredits(0.995)).toBe("1");
+    expect(fmtCredits(1)).toBe("1");
+    expect(fmtCredits(1.4)).toBe("1");
+    expect(fmtCredits(1.66225)).toBe("2");
+    expect(fmtCredits(15.95609)).toBe("16");
+    expect(fmtCredits(10_499.6)).toBe("10,500");
   });
 });
