@@ -1104,6 +1104,8 @@ pub(super) fn attachment_metadata(
 
 /// Hover-revealed button that rewinds the conversation to just before a
 /// prompt. Shown only on the rows the caller decided could be rewound.
+/// Keyboard focus reveals it too, on a fill of its own, so the focus ring
+/// surrounds a readable label.
 fn rewind_message_button(
     item_id: &str,
     group: &SharedString,
@@ -1111,14 +1113,8 @@ fn rewind_message_button(
 ) -> crate::ui::motion::HoverBackground {
     let label = tr("chat-rewind-label");
     let id = item_id.to_string();
-    let activate = {
-        let chat = chat.clone();
-        let item_id = id.clone();
-        move |cx: &mut gpui::App| {
-            chat.update(cx, |chat, cx| chat.request_rewind_for_row(&item_id, cx))
-                .ok();
-        }
-    };
+    let chat = chat.clone();
+    let row_id = id.clone();
     div()
         .id(SharedString::from(format!("rewind-message-{item_id}")))
         .role(gpui::Role::Button)
@@ -1140,28 +1136,22 @@ fn rewind_message_button(
         .group_hover(group.clone(), |style| style.opacity(1.))
         .key_context("Button")
         .tab_index(0)
-        .focus_visible(|style| widgets::focus_ring(style.opacity(1.)))
+        .focus_visible(|style| {
+            widgets::focus_ring_on(gpui::rgb(theme::bg_sidebar_pill()))(style.opacity(1.))
+        })
         .hover(|style| {
             style
                 .text_color(gpui::rgb(theme::text_secondary()))
                 .cursor_pointer()
         })
         .hover_bg(gpui::rgb(theme::bg_sidebar_pill()))
-        .on_click({
-            let activate = activate.clone();
-            move |_event, _window, cx| {
-                cx.stop_propagation();
-                activate(cx);
-            }
+        // Enter and Space reach here as a keyboard click on release.
+        .on_click(move |_event, _window, cx| {
+            cx.stop_propagation();
+            chat.update(cx, |chat, cx| chat.request_rewind_for_row(&row_id, cx))
+                .ok();
         })
-        .on_key_down(move |event: &gpui::KeyDownEvent, _window, cx| {
-            if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ")
-                && !event.keystroke.modifiers.modified()
-            {
-                cx.stop_propagation();
-                activate(cx);
-            }
-        })
+        .on_key_down(ChatScreen::sidebar_button_key_down)
         .child(icon("undo-2", px(12.), theme::text_secondary()))
         .child(gpui::text!(
             id = SharedString::from(format!("rewind-label-{item_id}")),
@@ -3350,6 +3340,63 @@ mod refusal_tests {
             .map(|label| label.to_string())
             .collect();
         assert_eq!(labels, ["touch denied.txt: the user declined it."]);
+    }
+}
+
+#[cfg(test)]
+mod rewind_button_tests {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use gpui::{TestAppContext, div, px};
+
+    use super::*;
+
+    struct Host {
+        background: Rc<RefCell<gpui::Fill>>,
+        opacity: Rc<Cell<f32>>,
+    }
+
+    impl gpui::Render for Host {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let group = SharedString::from("rewind-row");
+            let button = rewind_message_button("u1", &group, &gpui::WeakEntity::new_invalid())
+                .observe_paint(self.background.clone(), self.opacity.clone());
+            div()
+                .size_full()
+                .p(px(40.))
+                .child(div().group(group).child(button))
+        }
+    }
+
+    /// Keyboard focus with the pointer elsewhere shows the button at full
+    /// opacity on its own fill, so the ring surrounds a readable label
+    /// rather than tinting the whole button.
+    #[gpui::test]
+    fn keyboard_focus_shows_the_label_on_its_own_fill(cx: &mut TestAppContext) {
+        let background = Rc::new(RefCell::new(gpui::Fill::default()));
+        let opacity = Rc::new(Cell::new(1.));
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (_, cx) = cx.add_window_view(|_, _| Host {
+            background: background.clone(),
+            opacity: opacity.clone(),
+        });
+        cx.run_until_parked();
+        assert_eq!(opacity.get(), 0., "hidden until hovered or focused");
+
+        // A key press makes focus visible, as Tab does in the app.
+        cx.simulate_keystrokes("tab");
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        assert_eq!(opacity.get(), 1.);
+        assert_eq!(
+            *background.borrow(),
+            gpui::Fill::from(gpui::rgb(theme::bg_sidebar_pill()))
+        );
     }
 }
 

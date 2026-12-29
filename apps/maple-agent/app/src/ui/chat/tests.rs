@@ -18764,6 +18764,70 @@ mod state_tests {
             );
         }
 
+        /// With the rewind button focused, Tab and Shift+Tab move on from it
+        /// in both directions, and Enter or Space opens the dialog on
+        /// release without typing into the composer.
+        #[gpui::test]
+        fn rewind_button_takes_part_in_keyboard_focus(cx: &mut TestAppContext) {
+            let backend = rewind_backend();
+            let (chat, cx) = rewind_screen(cx, backend.clone(), vec![persisted_user_row("u1", 41)]);
+            cx.run_until_parked();
+            let selector = rewind_selector(&chat, cx, 0);
+            let focused = |cx: &mut gpui::VisualTestContext| {
+                cx.update(|window, app| window.focused(app)).expect("focus")
+            };
+            for key in ["enter", "space"] {
+                // A press that is released elsewhere focuses the button
+                // without clicking it.
+                let center = bounds(cx, &selector).expect("rewind button").center();
+                cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
+                cx.simulate_mouse_up(
+                    gpui::point(px(1.), px(1.)),
+                    gpui::MouseButton::Left,
+                    gpui::Modifiers::default(),
+                );
+                let button = focused(cx);
+
+                cx.simulate_keystrokes("tab");
+                assert_ne!(focused(cx), button, "Tab moves on to the next stop");
+                cx.simulate_keystrokes("shift-tab");
+                assert_eq!(focused(cx), button);
+                cx.simulate_keystrokes("shift-tab");
+                assert_ne!(
+                    focused(cx),
+                    button,
+                    "Shift+Tab moves on to the previous stop"
+                );
+                cx.simulate_keystrokes("tab");
+                assert_eq!(focused(cx), button);
+                assert!(chat.read_with(cx, |this, _| this.confirm.is_none()));
+
+                cx.simulate_keystrokes(key);
+                cx.update(|window, app| {
+                    let keystroke = gpui::Keystroke::parse(key).unwrap();
+                    window.dispatch_event(
+                        gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+                        app,
+                    );
+                });
+                cx.run_until_parked();
+                assert!(
+                    matches!(
+                        rewind_dialog(&chat, cx),
+                        dialogs::ConfirmDialog::Rewind { row_seq: 41, .. }
+                    ),
+                    "{key} opens the rewind dialog"
+                );
+                assert_eq!(
+                    chat.update(cx, |this, cx| this.composer_text(cx)),
+                    Some(String::new())
+                );
+                chat.update(cx, |this, cx| this.escape(cx));
+                cx.run_until_parked();
+            }
+            assert!(backend.rewind_calls().is_empty());
+        }
+
         #[gpui::test]
         fn rewind_dialog_escape_closes_without_side_effects(cx: &mut TestAppContext) {
             let backend = rewind_backend();

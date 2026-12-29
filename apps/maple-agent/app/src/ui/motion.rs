@@ -1227,6 +1227,19 @@ impl HoverBackground {
         self.instant = instant;
         self
     }
+
+    /// Record the background and opacity this control paints with, so a
+    /// test can see how a state such as keyboard focus looks.
+    #[cfg(test)]
+    pub(crate) fn observe_paint(
+        mut self,
+        background: std::rc::Rc<RefCell<gpui::Fill>>,
+        opacity: std::rc::Rc<std::cell::Cell<f32>>,
+    ) -> Self {
+        self.observed = Some(background);
+        self.observed_opacity = Some(opacity);
+        self
+    }
 }
 
 impl Styled for HoverBackground {
