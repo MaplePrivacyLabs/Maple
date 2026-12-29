@@ -24,7 +24,7 @@ internal fun conversation(): WorkState {
     )
     val peer = Peer("desktop", "Computer", "12345678", PairState.PAIRED, true)
     return WorkState(
-        workspace = WorkspaceState(emptyList(), false, false), phone = null,
+        workspace = WorkspaceState(emptyList(), false, false, emptyList()), phone = null,
         ticket = 1u, sessionScope = 3u, stage = Stage.CONVERSATION, devRelay = false, busy = false,
         resuming = false, account = null, computers = listOf(peer), connected = listOf(peer.endpoint),
         matches = null, activity = emptyList(), selected = peer, retrying = false, projects = emptyList(),
@@ -79,7 +79,21 @@ class ConversationTest {
         assertEquals(0uL, invalid.sequence)
         val file = FileReference("sample", "image.png", 5u, "image/png")
         assertFalse(message("output", RowKind.TOOL).copy(files = listOf(file)).foldable)
-        assertFalse(message("broken", RowKind.TOOL).copy(status = "failed").foldable)
+    }
+
+    @Test fun aFailedToolKeepsItsPlaceThroughRetryAndCompletion() {
+        val tool = message("first", RowKind.TOOL, "first")
+        val rows = listOf(message("plan", RowKind.THINKING, "plan"), tool.copy(status = "running"))
+        val live = TurnEntry.update(emptyList(), rows, 0)
+        val recovered = listOf(rows.first(), tool.copy(status = "failed"),
+            message("retry", RowKind.TOOL, "retry").copy(status = "completed"),
+            message("answer", RowKind.ASSISTANT, "answer"))
+        val entries = TurnEntry.update(live, recovered, 1)
+        assertEquals(listOf(live.single().copy(end = 3)), entries.filter { it.steps })
+        assertEquals(2, entries.size)
+        for (status in listOf("waiting", "pending", "denied", "cancelled", "unknown")) {
+            assertFalse(tool.copy(status = status).foldable)
+        }
     }
 
     @Test fun optimisticMessageIsReplacedByItsOwnTurnAndNeverReplayed() {

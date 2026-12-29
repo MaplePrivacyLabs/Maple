@@ -1,27 +1,33 @@
 # Maple Work Dev on TestFlight
 
-This manual lane builds **Maple Work Dev** for iPhone (iOS 18 or later).
+This manual lane builds **Maple Work Dev** for iPhone and iPad
+(iOS or iPadOS 18 or later).
 It uses the Work Dev account service, development attestation, billing
 service and remote relay. Its bundle ID is `cloud.opensecret.maple.agent.dev`.
 The [Research iOS pipeline](../../../docs/ios-dev-testflight.md) has a separate
 bundle ID, signing workflow and TestFlight groups. Work has no production
-iPhone target or automatic upload.
+iOS target or automatic upload.
 
 ## Try the build
 
 1. Install the internal build from TestFlight. [Sign in](iphone-controller.md#sign-in-or-register)
    with your Dev account. If Work restores a paired computer, go back to
-   **Workspaces** and tap **+** beside [This iPhone](iphone-controller.md#chat-on-this-iphone).
-   Try a web search,
-   leave a follow-up in the composer and reopen Work. Check the answer
-   and the unsent draft. You can do this without a computer.
-2. To try remote control, sign in on **Maple Work Dev** on the Mac with the
+   **Workspaces** and tap **+** beside [This iPhone or This iPad](iphone-controller.md#chat-on-this-device).
+   Try a web search. Use **+** in the composer to select a few sample
+   documents and [try Code Mode](phone-code-mode.md). Leave a follow-up
+   in the composer and reopen Work. Check the answer, documents and
+   unsent text. You can do this without a computer.
+2. On an iPad or an open iPhone Duo, switch chats in the
+   [sidebar](iphone-controller.md#workspaces-on-a-wide-screen). Hide it and
+   reopen the app. Check the draft before showing the sidebar again.
+   Try narrowing the window or closing the Duo while typing.
+3. To try remote control, sign in on **Maple Work Dev** on the Mac with the
    same eligible Dev account. Enable **Settings → Remote computers** there.
-   On iPhone choose **This iPhone → Remote computers**, tap
+   In Workspaces choose **Remote computers**, tap
    **Find computers**, check the endpoint suffix and [pair](iphone-controller.md#pair-and-switch-computers).
    A packaged phone lists only accepting Dev computers on the Dev relay.
    Local source builds and production belong to separate channels.
-3. Open a project or task. Leave Work and return. Confirm the task stays
+4. Open a project or task. Leave Work and return. Confirm the task stays
    visible. Quit and reopen the app to check the saved pairing. The computer must
    stay online. **Sign out** ends the phone session. To remove the pairing,
    forget the computer on the phone and revoke the phone on the computer.
@@ -42,7 +48,7 @@ then archives the `MapleWorkDev` scheme with signing disabled. It checks the
 bundle, embedded Rust profile, source revision, iOS platform, privacy manifest
 and debug symbols. Keep the printed archive path and its matching dSYM.
 Each version, build and commit has a separate directory under
-`target/ios/dev/`. A [simulator rehearsal](../README.md#control-a-mac-from-maple-work-dev-on-iphone)
+`target/ios/dev/`. A [simulator rehearsal](../README.md#control-a-mac-from-maple-work-dev-on-iphone-or-ipad)
 uses the same profile and a separate library.
 
 ## Check a local export

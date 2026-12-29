@@ -3,8 +3,10 @@
 //! transcripts and sends typed actions to the same application driver.
 mod actions;
 mod drafts;
+pub(super) use drafts::PhoneDraft;
 mod engine;
 mod presentation;
+mod scratchpads;
 #[cfg(test)]
 mod tests;
 mod turn;
@@ -37,6 +39,9 @@ const CHANGED: Issue = Issue::Remote(Problem::Changed);
 #[derive(Default)]
 pub(super) struct Device {
     mounted: Option<Box<Home>>,
+    // The device survives suspension, but is replaced on sign-out/account
+    // change. Only a verified mount can obtain a matching chat instance.
+    scratchpads: scratchpads::Scratchpads,
     away: bool,
     all_chats: bool,
     directory: workspaces::Discovery,
@@ -47,8 +52,11 @@ struct Home {
     chats: Chats,
     history: Vec<Summary>,
     selection: Selection,
+    // The new-chat editor has no journal yet. Keep its picked files in
+    // this account's memory while another workspace is in front.
+    composition: Option<Page>,
     // Exactly one local turn, retained when browsing older conversations or
-    // attached to a remote machine. No idle runtime or worker per saved chat.
+    // attached to a remote machine. Parked interpreters have no worker.
     active: Option<Active>,
     client: Arc<dyn engine::Client>,
     authorized: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -65,6 +73,7 @@ enum Selection {
 }
 
 struct Page {
+    desk: Arc<engine::Desk>,
     id: String,
     title: String,
     model: String,
@@ -84,6 +93,7 @@ impl Page {
     fn fresh(id: String) -> Self {
         Self {
             id,
+            desk: Arc::default(),
             title: String::new(),
             model: String::new(),
             rows: vec![],
@@ -123,6 +133,7 @@ impl Home {
             client,
             authorized,
             selection: Selection::History,
+            composition: None,
             active: None,
             lifetime: CancellationToken::new(),
             catalog: None,
@@ -177,6 +188,7 @@ impl Home {
         let manager = self.chats.open(id)?;
         let rows = engine::rows(&manager).into_iter().map(turn::item).collect();
         let mut page = Page {
+            desk: Arc::new(engine::Desk::new(self.chats.documents(id)?)),
             id: saved.id.clone(),
             title: saved.title.clone(),
             model: saved.model.clone(),
@@ -320,7 +332,7 @@ impl Drop for Home {
 pub(super) enum Change {
     Directory(Box<crate::Reply>),
     Catalog(Option<Arc<ModelCatalogResponse>>),
-    Paint { review: bool },
+    Paint,
     Finished(End),
 }
 
@@ -353,6 +365,10 @@ impl Device {
         }
     }
 
+    pub fn trim_idle(&self) {
+        self.scratchpads.trim();
+    }
+
     pub fn suspend(&mut self) {
         self.directory = Default::default();
         self.mounted = None;
@@ -378,15 +394,21 @@ impl Device {
 
 impl Model {
     pub(super) fn launch_phone(&mut self) -> bool {
+        self.phone.scratchpads.expire();
         if self.restore_focus && self.library.focus().is_some_and(|f| f.host != HERE) {
             self.phone.away = true;
         }
-        if self.selected.is_some()
-            || self.phone.away
-            || self
-                .account
-                .as_ref()
-                .is_none_or(|info| info.services.is_none())
+        if self.selected.is_some() || self.phone.away {
+            // A restored remote detail can have a visible local sidebar.
+            // Read the local index only. A locked library cannot block a host.
+            self.phone.away = true;
+            let _ = self.mount_index();
+            return false;
+        }
+        if self
+            .account
+            .as_ref()
+            .is_none_or(|info| info.services.is_none())
         {
             return false;
         }
@@ -406,20 +428,33 @@ impl Model {
         Ok(())
     }
 
-    fn mount_phone(&mut self, restore: bool) -> Result<(), Issue> {
+    fn mount_index(&mut self) -> Result<(), Issue> {
         if self.phone.mounted.is_none() {
             let service = self
                 .account
                 .as_ref()
-                .and_then(|user| user.services.clone())
+                .and_then(|user| user.services.as_ref())
                 .ok_or(CHANGED)?;
-            let mut home = Home::mount(&service)?;
+            let home = Home::mount(service)?;
             home.reconcile(&mut self.library);
-            if restore {
-                home.restore(&self.library)?;
-            }
-            home.load(service);
             self.phone.mounted = Some(home);
+        }
+        Ok(())
+    }
+
+    fn mount_phone(&mut self, restore: bool) -> Result<(), Issue> {
+        self.mount_index()?;
+        let home = self.phone.mounted.as_mut().ok_or(CHANGED)?;
+        if !(home.authorized)() {
+            return Err(Issue::Expired);
+        }
+        if restore && matches!(home.selection, Selection::History) {
+            home.restore(&self.library)?;
+        }
+        if home.catalog.is_none()
+            && let Some(service) = self.account.as_ref().and_then(|user| user.services.clone())
+        {
+            home.load(service);
         }
         Ok(())
     }
@@ -451,7 +486,7 @@ impl Model {
         match change {
             Change::Directory(reply) => return self.found_computers(*reply),
             Change::Catalog(value) => home.loaded(value),
-            Change::Paint { .. } => {
+            Change::Paint => {
                 if let Some(work) = &mut home.active
                     && let Some(turn) = &mut work.turn
                 {

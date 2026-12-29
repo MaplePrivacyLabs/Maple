@@ -21,7 +21,7 @@ class PhoneUiTest {
     @get:Rule val rule = createComposeRule()
     private val remote = conversation()
     private val local = remote.copy(
-        selected = null, phone = PhoneState(false, null),
+        selected = null, phone = PhoneState(emptyList(), false, null),
         chat = remote.chat!!.copy(title = "", project = "", settingsRevision = null),
     )
     private fun summary(id: String, title: String = id) = TaskSummary(
@@ -55,7 +55,7 @@ class PhoneUiTest {
         assertNotEquals(local.place, direct.place)
         assertNotEquals(remote.place, remote.copy(selected = remote.selected!!.copy(endpoint = "laptop")).place)
         assertEquals(Intent.Workspaces, joining.copy(stage = Stage.DISCONNECTED, busy = false).place.back)
-        val all = local.copy(chat = null, stage = Stage.PROJECTS, phone = PhoneState(true, null))
+        val all = local.copy(chat = null, stage = Stage.PROJECTS, phone = PhoneState(emptyList(), true, null))
         assertEquals(Place.Library, all.place)
         assertEquals(Intent.Workspaces, all.place.back)
     }
@@ -69,6 +69,16 @@ class PhoneUiTest {
         assertFalse(outgoing.pending(local.copy(chat = local.chat!!.copy(editor = 42u))))
         assertFalse(outgoing.pending(local.copy(resuming = true)))
         assertNull(Outgoing.create(remote, emptyList(), "/help"))
+    }
+
+    @Test fun localAttachmentMenuOffersPhotosAndFilesWithoutComputerCommands() {
+        display(language = { "en" }) { Workspace(Screen(state = local), local) }
+        rule.onNodeWithTag("phone-add-file").performClick()
+        for (title in listOf("Choose Files", "Photo Library", "Paste image")) {
+            rule.onNodeWithText(title).assertIsDisplayed()
+        }
+        rule.onNodeWithText("Skills and commands").assertDoesNotExist()
+        rule.onNodeWithText("Ask a side question").assertDoesNotExist()
     }
 
     @Test fun localizedComposersKeepTheirActivityResultOwner() {
@@ -96,6 +106,48 @@ class PhoneUiTest {
         rule.onNodeWithText("이 휴대전화").assertIsDisplayed()
     }
 
+    @Test fun theComposerOnlyShowsNewCopiesAndTheMenuKeepsBothKinds() {
+        val input = PhoneDocument("a", "Ledger.xlsx", "f12345678.xlsx", 12uL, false, 1u, true)
+        val saved = input.copy(pending = false)
+        val draft = PhoneDocument("b", "Review.docx", "f87654321.docx", 11uL, true, 1u, false)
+        val archived = local.copy(phone = PhoneState(listOf(saved, draft), false, null))
+        var current by mutableStateOf(local.copy(phone = PhoneState(listOf(input), false, null)))
+        display { Workspace(Screen(state = current), current) }
+        rule.onNodeWithTag("phone-file").assertIsDisplayed()
+        rule.runOnIdle { current = archived }
+        rule.onNodeWithTag("phone-file").assertDoesNotExist()
+        rule.onNodeWithTag("phone-draft").assertDoesNotExist()
+        rule.onNodeWithTag("phone-menu").performClick()
+        rule.onNodeWithTag("phone-file-menu").assertIsDisplayed()
+    }
+
+    @Test fun onlyStandaloneFilenamesFromThisChatGetLargeTapTargets() {
+        val file = PhoneDocument("a", "Review.docx", "f87654321.docx", 11uL, true, 1u, false)
+        val state = local.copy(phone = PhoneState(listOf(file), false, null))
+        fun link(text: String, id: String) = RichSpan(text, false, false, false, false, "maple-file://chat/$id", 0u)
+        fun line(span: RichSpan) = RichBlock(BlockStyle.Paragraph, 0u, null, false, listOf(span))
+        val row = message("files").copy(blocks = listOf(
+            line(link(file.name, file.id)), line(link("Open the memo", file.id)), line(link("Old.docx", "gone"))
+        ))
+        display { RichReply(row, listOf(row), state) }
+        rule.onNodeWithTag("open-file").assertHasClickAction().assertIsDisplayed()
+        rule.onNodeWithText("Open the memo").assertIsDisplayed()
+        rule.onNodeWithText("Old.docx").assertIsDisplayed()
+    }
+
+    @Test fun conversationFilesDistinguishDraftsAndOriginals() {
+        val docs = listOf(
+            PhoneDocument("a", "Ledger.xlsx", "f12345678.xlsx", 12uL, false, 1u, false),
+            PhoneDocument("b", "Review.docx", "f87654321.docx", 11uL, true, 1u, false),
+        )
+        val state = local.copy(phone = PhoneState(docs, false, null))
+        display { PhoneFileList(state, state.chat!!) }
+        rule.onNodeWithTag("phone-draft").assertIsDisplayed()
+        rule.onNodeWithTag("phone-copy").assertIsDisplayed()
+        rule.onNodeWithContentDescription("Ledger.xlsx").assertIsDisplayed()
+        rule.onNodeWithContentDescription("Review.docx").assertIsDisplayed()
+    }
+
     @Test fun freshPhoneChatDoesNotExposeDesktopActionsWhileLoading() {
         val screen = local.copy(chat = local.chat!!.copy(model = null, canSend = false, canChooseModel = false))
         display { Workspace(Screen(state = screen), screen) }
@@ -117,7 +169,7 @@ class PhoneUiTest {
         val state = local.copy(
             stage = Stage.PROJECTS, chat = null, activity = listOf(pending),
             list = local.list.copy(rows = listOf(summary("one", "Look up Mars").copy(waiting = true))),
-            workspace = WorkspaceState(listOf(host), false, false),
+            workspace = WorkspaceState(listOf(host), false, false, emptyList()),
         )
         display { Workspace(Screen(state = state), state) }
         rule.onNodeWithText("Plot orbit").assertIsDisplayed()
@@ -159,7 +211,7 @@ class PhoneUiTest {
         assertEquals(listOf("four", "three", "one"), rows.recentChats(place).map { it.id })
         assertEquals(rows.take(3), rows.recentChats(remote.place))
         val state = local.copy(stage = Stage.PROJECTS, chat = null,
-            phone = PhoneState(true, null), list = local.list.copy(rows = rows))
+            phone = PhoneState(emptyList(), true, null), list = local.list.copy(rows = rows))
         display { Workspace(Screen(state = state), state) }
         rule.onNode(hasSetTextAction()).performTextInput("OnE")
         rule.onNodeWithText("one").assertIsDisplayed()
@@ -173,7 +225,7 @@ class PhoneUiTest {
     @Test fun savingAndResumingAreDifferentActionsAtLargeFontSizes() {
         var notice by mutableStateOf(PhoneNotice.INTERRUPTED)
         display(2f) {
-            val state = local.copy(phone = PhoneState(false, notice))
+            val state = local.copy(phone = PhoneState(emptyList(), false, notice))
             PhoneStatus(state, state.chat)
         }
         rule.onNodeWithTag("continue-phone").assertIsEnabled().assertIsDisplayed()

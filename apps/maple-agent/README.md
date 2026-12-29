@@ -7,10 +7,12 @@ and its executable is `maple-agent`.
 The same binary also runs as an Agent Client Protocol (ACP) agent and as an
 OpenAI-compatible proxy. See "Command line" below.
 
-You can chat without pairing a computer on [iPhone](docs/iphone-controller.md#chat-on-this-iphone)
-and [Android](docs/android-controller.md#chat-on-this-phone). The phone runs
-Work’s agent loop and saves the conversation. Model requests and web tools
-still use Maple. Both the SwiftUI and Jetpack Compose apps put phone chats
+You can chat without pairing a computer on [iPhone and iPad](docs/iphone-controller.md#chat-on-this-device)
+and [Android](docs/android-controller.md#chat-on-this-phone). The device runs
+Work’s agent loop and saves the conversation. Use [Code Mode](docs/phone-code-mode.md)
+to work on copies of documents and export new drafts. Python runs on the
+device. Model requests and web tools still use Maple. Both the SwiftUI and
+Jetpack Compose apps put local chats
 and tasks on paired computers in **Workspaces**. They use the same Rust
 remote controller as desktop.
 
@@ -52,7 +54,7 @@ crates/maple-work-voice/
                       Shared audio formats, spoken text and playback options.
 crates/maple-work-mobile/
                       Mobile account, foreground session, state and actions.
-ios/                  SwiftUI views and the iPhone Xcode project.
+ios/                  SwiftUI views and the universal iPhone and iPad project.
 android/              Compose UI, Android platform services and Gradle app.
 docs/                 Architecture, UI, testing and release guides.
 scripts/              Build, packaging and verification tools.
@@ -524,27 +526,29 @@ To control a Mac, sign in to the same Dev account on both devices and
 [pair the computer](docs/android-controller.md#use-a-computer).
 Work Local uses a separate application ID and the workspace’s loopback services.
 
-### Control a Mac from Maple Work Dev on iPhone
+### Control a Mac from Maple Work Dev on iPhone or iPad
 
-For a phone chat, [sign in on the iPhone](docs/iphone-controller.md#chat-on-this-iphone).
+[Sign in on your device](docs/iphone-controller.md#chat-on-this-device) to chat locally.
+On iPad and an open iPhone Duo, [Workspaces](docs/iphone-controller.md#workspaces-on-a-wide-screen)
+can stay beside your conversation.
 To work on files on a Mac, use **Maple Work Dev** on both devices. [Sign in or register](docs/iphone-controller.md#sign-in-or-register)
 with the same Dev account, then [pair the computer](docs/iphone-controller.md#pair-and-switch-computers).
-The phone uses the packaged Dev channel. It can connect to the installed
+The mobile app uses the packaged Dev channel. It can connect to the installed
 Dev desktop app over the Dev relay. The Mac runs remote tasks. See
 [Maple Work Dev on TestFlight](docs/ios-dev-testflight.md) for device
 installation, archiving and export verification.
 
 To rehearse this setup on an Apple Silicon Mac with Xcode, choose a dedicated
-iPhone simulator running iOS 18 or later and run this from `apps/maple-agent`.
+iPhone or iPad simulator running iOS or iPadOS 18 or later and run this from `apps/maple-agent`.
 
 ```sh
 nix develop --no-update-lock-file .#ios -c just ios-dev "$udid"
 ```
 
-### Control a Mac from Work Local on the iPhone Simulator
+### Control a Mac from Work Local in Simulator
 
-On an Apple Silicon Mac with full Xcode and an iPhone simulator (iOS 18
-or later), start the **Local** Maple API and billing server. From
+On an Apple Silicon Mac with full Xcode and an iPhone or iPad simulator
+(iOS or iPadOS 18 or later), start the **Local** Maple API and billing server. From
 `apps/maple-agent`, load the workspace's Local Agent environment, then run
 the following in the optional simulator shell. Use a dedicated simulator.
 These commands replace only the Work Local test app on that device.
@@ -552,7 +556,7 @@ These commands replace only the Work Local test app on that device.
 ```sh
 nix develop --no-update-lock-file .#ios-simulator
 xcrun simctl list devices available
-udid="<iPhone simulator UDID>"
+udid="<simulator UDID>"
 # MAPLE_API_URL must be http://127.0.0.1:<port>.
 # MAPLE_CLIENT_ID must be the same Local project UUID used by the Mac.
 # For usage, set MAPLE_BILLING_API_URL to the Local http://127.0.0.1:<port>.
@@ -575,8 +579,8 @@ settings and launch arguments. Stop a dedicated simulator with
 `xcrun simctl shutdown "$udid"`.
 
 For a [phone chat test](docs/iphone-controller.md#test-a-phone-chat), start
-with an empty **This iPhone** conversation. To control a Mac, tap
-**This iPhone → Remote computers → Find computers** instead.
+with an empty local conversation. To control a Mac, open **Remote computers**
+in Workspaces and tap **Find computers**.
 A verified account on a paid plan is
 required for discovery. A free account can sign in and see the eligibility
 message. To register the Mac for this local exercise, use a separate
@@ -604,7 +608,7 @@ Work Local accepts only unpackaged peers on loopback. A registration can
 outlive a stopped host. Open an existing task on that Mac or use **+** on a
 project and choose a model. To try a handoff, start a task in the desktop
 app, open it on the phone and send a follow-up. See
-[iPhone remote control](docs/iphone-controller.md) for authority, pairing
+[iPhone and iPad remote control](docs/iphone-controller.md) for authority, pairing
 lifetime and recovery.
 
 For cleanup, choose **Computer options → Forget computer** and confirm, then
@@ -629,7 +633,7 @@ simulator password is copied into the bundle.
 ### Pair unpackaged builds over the hosted Dev relay
 
 For a separate test using the hosted Dev account service and relay, see
-[iPhone relay setup](docs/iphone-controller.md#hosted-dev-relay) or
+[iOS relay setup](docs/iphone-controller.md#hosted-dev-relay) or
 [Android relay setup](docs/android-controller.md#verification).
 The Local recipes stay on loopback.
 

@@ -27,13 +27,7 @@ impl Model {
             self.stage = Stage::Computers;
             return Ok(Some(Request::Discover));
         }
-        if matches!(
-            intent,
-            Intent::Connect { .. }
-                | Intent::OpenWorkspaceTask { .. }
-                | Intent::NewWorkspaceTask { .. }
-                | Intent::OpenActivity { .. }
-        ) {
+        if matches!(intent, Intent::OpenActivity { .. }) {
             return self.open_workspace(intent);
         }
         if matches!(intent, Intent::ToolDetail { .. }) {
@@ -43,37 +37,42 @@ impl Model {
             intent,
             Intent::Projects | Intent::OpenTask { .. } | Intent::NewPhoneChat
         ) {
-            self.persist_editor();
+            return self.show_phone(intent);
         }
         let home = self.phone.mounted.as_mut().ok_or(CHANGED)?;
         if !(home.authorized)() {
             return Ok(Some(Request::Restore));
         }
         match intent {
-            Intent::AllPhoneChats if matches!(home.selection, Selection::History) => {
-                self.phone.all_chats = true;
-            }
-            Intent::Projects | Intent::OpenTask { .. } | Intent::NewPhoneChat => {
-                home.selection = match intent {
-                    Intent::OpenTask { id } => home.read(&id)?,
-                    Intent::NewPhoneChat => Selection::Chat(Page::fresh(SessionManager::new_id())),
-                    _ => Selection::History,
-                };
-                home.select_default();
-                self.move_editor();
-            }
-            Intent::DeletePhoneChat {
-                id,
-                confirmed: true,
-            } if matches!(home.selection, Selection::History)
-                && home.history.iter().any(|s| s.id == id)
-                && !home.active.as_ref().is_some_and(|a| a.page.id == id) =>
-            {
-                home.chats.delete(&id)?;
-                home.history.retain(|s| s.id != id);
-                self.library.draft(HERE, LIBRARY, &id, "");
-            }
             Intent::DismissPanel => self.panel = None,
+            Intent::PhoneFiles { chat } if home.page().is_some_and(|page| page.id == chat) => {
+                self.panel = Some(PanelState::PhoneFiles);
+            }
+            Intent::OpenPhoneFile { chat, id } => {
+                let page = home.page().filter(|p| p.id == chat).ok_or(CHANGED)?;
+                let document = page.desk.documents().by_id(&id).ok_or(CHANGED)?;
+                self.panel = Some(PanelState::Preview(crate::remote::files::Download::local(
+                    document,
+                )));
+            }
+            Intent::PickPhoneFiles {
+                chat,
+                editor,
+                files,
+            } if editor == self.editor && !files.is_empty() => {
+                home.change_files(&chat, |docs, turn| {
+                    for file in files {
+                        docs.add(file, false, turn)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            Intent::RemovePhoneFile { chat, id } => {
+                home.change_files(&chat, |docs, _| {
+                    docs.remove(&id).then_some(()).ok_or(CHANGED)
+                })?;
+                self.phone.scratchpads.forget(&chat);
+            }
             Intent::ChooseModel { project: None }
                 if home.active.is_none() && !home.models.is_empty() =>
             {
@@ -107,7 +106,7 @@ impl Model {
                 }
                 let key = home.page().ok_or(CHANGED)?.draft_key().to_owned();
                 let keep = !self.text.is_empty() && *self.text != text;
-                home.start(Some(Zeroizing::new(text.clone())))?;
+                home.start(Some(Zeroizing::new(text.clone())), &self.phone.scratchpads)?;
                 home.save_submit(&mut self.library, &key, text);
                 home.remember(&mut self.library);
                 self.editor += 1;
@@ -125,7 +124,7 @@ impl Model {
                     ) && page.users() > 0
                 }) =>
             {
-                home.start(None)?
+                home.start(None, &self.phone.scratchpads)?
             }
             Intent::RetryPhoneSave if matches!(home.selection, Selection::Active) => {
                 let active = home
@@ -149,8 +148,6 @@ impl Model {
                     .ok_or(CHANGED)?;
                 home.load(service);
             }
-            Intent::Decide { request, allow }
-                if home.turn().is_some_and(|t| t.decide(&request, allow)) => {}
             Intent::Stop { run } => {
                 let turn = home.turn().filter(|t| t.id == run).ok_or(CHANGED)?;
                 turn.stop.cancel();
@@ -163,7 +160,44 @@ impl Model {
 }
 
 impl Home {
-    fn start(&mut self, text: Option<Zeroizing<String>>) -> Result<(), Issue> {
+    fn change_files(
+        &mut self,
+        chat: &str,
+        change: impl FnOnce(&mut crate::documents::Documents, u32) -> Result<(), Issue>,
+    ) -> Result<(), Issue> {
+        let Selection::Chat(page) = &mut self.selection else {
+            return Err(CHANGED);
+        };
+        if !maple_work_python::Runtime::BUNDLED || page.id != chat || self.active.is_some() {
+            return Err(CHANGED);
+        }
+        let mut docs = page.desk.documents();
+        let previous = docs.handles().len();
+        if let Err(err) = change(&mut docs, page.users() as u32 + 1) {
+            if err == Issue::Storage {
+                page.notice = Some(PhoneNotice::Files);
+                return Ok(());
+            }
+            return Err(err);
+        }
+        if !page.title.is_empty() {
+            if docs.handles().len() < previous {
+                self.chats.reset_python(&page.id)?;
+            }
+            self.chats.save_documents(&page.id, &docs)?;
+        }
+        page.desk = Arc::new(engine::Desk::new(docs));
+        if page.notice == Some(PhoneNotice::Files) {
+            page.notice = None;
+        }
+        Ok(())
+    }
+
+    fn start(
+        &mut self,
+        text: Option<Zeroizing<String>>,
+        scratchpads: &super::scratchpads::Scratchpads,
+    ) -> Result<(), Issue> {
         let Selection::Chat(page) = &mut self.selection else {
             return Err(CHANGED);
         };
@@ -182,10 +216,26 @@ impl Home {
                 .collect::<Vec<_>>()
                 .join(" ");
             let store = self.chats.create(&page.id, &title, &page.model)?;
+            let docs = page.desk.documents();
+            if !docs.is_empty()
+                && let Err(issue) = self.chats.save_documents(&page.id, &docs)
+            {
+                self.chats.delete(&page.id)?;
+                return Err(issue);
+            }
             page.title = title;
             store
         } else {
             let store = self.chats.open(&page.id)?;
+            if text.is_none() {
+                // Continue has no new user row. A new selection follows the
+                // turn being resumed, never a future unrelated question.
+                let mut docs = page.desk.documents();
+                if docs.include_pending(page.users() as u32) {
+                    self.chats.save_documents(&page.id, &docs)?;
+                    page.desk = Arc::new(engine::Desk::new(docs));
+                }
+            }
             let saved = self
                 .history
                 .iter()
@@ -195,6 +245,17 @@ impl Home {
                 .update(&page.id, &page.model, saved.interrupted)?;
             store
         };
+        let workspace = if maple_work_python::Runtime::BUNDLED {
+            Some(engine::Workspace {
+                desk: page.desk.clone(),
+                turn: page.users() as u32 + u32::from(text.is_some()),
+                chats: self.chats.clone(),
+                instance: self.chats.instance(&page.id)?,
+                scratchpads: scratchpads.clone(),
+            })
+        } else {
+            None
+        };
         // The journal marks admission atomically with the user entry.
         page.notice = None;
         let id = page.id.clone();
@@ -203,7 +264,7 @@ impl Home {
         else {
             return Err(CHANGED);
         };
-        let turn = Turn::start(self, catalog, manager, &page, text);
+        let turn = Turn::start(self, catalog, manager, &page, text, workspace);
         self.active = Some(Active {
             page,
             turn: Some(turn),

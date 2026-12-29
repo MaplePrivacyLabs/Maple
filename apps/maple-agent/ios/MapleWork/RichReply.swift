@@ -7,6 +7,7 @@ struct RichReply: View {
   @Environment(WorkStore.self) private var store
   @Environment(\.openURL) private var openURL
   @State private var destination: URL?
+  @State private var unavailable = false
 
   var body: some View {
     Group {
@@ -18,6 +19,8 @@ struct RichReply: View {
               if index == 0 || !blocks[index - 1].isTable || block.isHeader {
                 table(blocks[index...])
               }
+            } else if let file = standaloneFile(block) {
+              FileChip(file: file, row: row.id).disabled(store.state?.busy == true)
             } else {
               section(block)
             }
@@ -31,6 +34,18 @@ struct RichReply: View {
     .environment(
       \.openURL,
       OpenURLAction { url in
+        if url.scheme == "maple-file" {
+          guard let state = store.state, let chat = state.chat,
+            let file = state.phone?.documents.first(where: {
+              url.absoluteString == "maple-file://chat/\($0.id)"
+            })
+          else {
+            unavailable = true
+            return .handled
+          }
+          store.send(.openPhoneFile(chat: chat.id, id: file.id), from: state)
+          return .handled
+        }
         guard ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
           url.host != nil, url.user == nil, url.password == nil
         else { return .discarded }
@@ -38,6 +53,9 @@ struct RichReply: View {
         return .handled
       }
     )
+    .alert("This file is no longer in this chat.", isPresented: $unavailable) {
+      Button("OK", role: .cancel) {}
+    }
     .alert(
       "Open web link?",
       isPresented: Binding(
@@ -48,6 +66,18 @@ struct RichReply: View {
     } message: { url in
       Text(verbatim: url.absoluteString)
     }
+  }
+
+  // A filename on its own line gets a full-size tap target. Preserve
+  // descriptive labels and links inside sentences as selectable text.
+  private func standaloneFile(_ block: RichBlock) -> FileReference? {
+    guard case .paragraph = block.style, !block.quote, block.spans.count == 1,
+      let span = block.spans.first, let link = span.link, link.hasPrefix("maple-file://chat/"),
+      let file = store.state?.phone?.documents.first(where: {
+        link == "maple-file://chat/\($0.id)" && span.text == $0.name
+      })
+    else { return nil }
+    return FileReference(key: file.id, name: file.name, size: file.size, mime: nil)
   }
 
   @ViewBuilder private func section(_ block: RichBlock) -> some View {

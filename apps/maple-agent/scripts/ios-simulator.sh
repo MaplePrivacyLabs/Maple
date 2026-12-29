@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 
 if [[ "$(uname -sm)" != "Darwin arm64" || $# != 2 ||
       ! "${1:-}" =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]]; then
-    echo "Choose a dedicated iPhone simulator UDID on an Apple Silicon Mac." >&2
+    echo "Choose a dedicated iOS simulator UDID on an Apple Silicon Mac." >&2
     exit 1
 fi
 

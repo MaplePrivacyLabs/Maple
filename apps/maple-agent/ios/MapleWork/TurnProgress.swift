@@ -43,10 +43,10 @@ extension TranscriptRow {
     guard files.isEmpty else { return false }
     switch kind {
     case .thinking, .tool:
-      // Failed actions, outstanding requests and unknown statuses always
-      // get their own visible row.
+      // A tool can fail and be retried within one turn. Its status stays
+      // visible on expansion. Requests and terminal notices stay separate.
       return status == nil || status == "completed" || status == "running"
-        || status == "in_progress"
+        || status == "in_progress" || (kind == .tool && status == "failed")
     default: return false
     }
   }
@@ -152,7 +152,8 @@ extension TranscriptRow {
         case "bash", "shell", "terminal": ("terminal", Text("Run command"))
         case "find", "grep", "ls", "search": ("magnifyingglass", Text("Find files"))
         case "web_search", "web_fetch": ("globe", Text("Web search"))
-        case "open_url": ("link", Text("Open web link"))
+        case "python": ("chevron.left.forwardslash.chevron.right", Text("Run Python"))
+        case "open_url", "open_urls": ("link", Text("Open web link"))
         case "subagent", "agent": ("person.2", Text("Agent"))
         default: ("wrench.and.screwdriver", Text("Tool"))
         }

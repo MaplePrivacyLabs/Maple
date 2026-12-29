@@ -49,6 +49,7 @@ internal data class TurnEntry(val key: String, val first: Int, val end: Int, val
 internal val TranscriptRow.foldable: Boolean
     get() = files.isEmpty() && (kind == RowKind.TOOL || kind == RowKind.THINKING) && when (status) {
         null, "completed", "running", "in_progress" -> true
+        "failed" -> kind == RowKind.TOOL
         else -> false
     }
 
@@ -108,8 +109,9 @@ private fun TranscriptRow.step(): Pair<ImageVector, String> {
         "write", "edit", "apply_patch", "write_file" -> Icons.Outlined.Edit to "Edit file"
         "bash", "shell", "terminal" -> Icons.Outlined.Terminal to "Run command"
         "find", "grep", "ls", "search" -> Icons.Outlined.Search to "Find files"
+        "python" -> Icons.Outlined.Code to "Run Python"
         "web_search", "web_fetch" -> Icons.Outlined.Language to "Web search"
-        "open_url" -> Icons.Outlined.Language to "Open web link"
+        "open_url", "open_urls" -> Icons.Outlined.Language to "Open web link"
         "subagent", "agent" -> Icons.Outlined.People to "Agent"
         else -> Icons.Outlined.Build to "Tool"
     }

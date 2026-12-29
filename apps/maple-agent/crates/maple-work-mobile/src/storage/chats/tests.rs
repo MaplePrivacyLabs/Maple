@@ -362,3 +362,295 @@ fn unreadable_tool_details_do_not_poison_a_readable_session() {
     assert!(session.flush().is_err());
     assert_eq!(chats.open(session.id()).unwrap().entries().len(), 1);
 }
+
+#[test]
+fn document_copies_are_private_to_one_account_chat_and_generation() {
+    use crate::documents::{Documents, PhoneSource};
+    let sandbox = Sandbox::new();
+    let chats = sandbox.chats();
+    let first = create(&chats);
+    let second = create(&chats);
+    let mut docs = Documents::default();
+    assert!(chats.documents(first.id()).unwrap().is_empty());
+    docs.add(
+        PhoneSource {
+            name: "private.pdf".into(),
+            data: b"%PDF-very-secret".to_vec(),
+            pages: vec!["private layer".into()],
+        },
+        false,
+        1,
+    )
+    .unwrap();
+    docs.add(
+        PhoneSource {
+            name: "new.txt".into(),
+            data: b"draft123".to_vec(),
+            pages: vec![],
+        },
+        true,
+        1,
+    )
+    .unwrap();
+    chats.save_documents(first.id(), &docs).unwrap();
+    let restored = chats.documents(first.id()).unwrap();
+    assert_eq!(restored.handles(), docs.handles());
+    assert_eq!(restored.encode(), docs.encode());
+    assert!(restored.list()[1].generated);
+    let file = |id| chats.0.path(&stem(id).unwrap(), "docs");
+    let path = file(first.id());
+    let bytes = fs::read(&path).unwrap();
+    let raw = String::from_utf8_lossy(&bytes);
+    for text in [
+        "private.pdf",
+        "very-secret",
+        "private layer",
+        "new.txt",
+        "draft123",
+    ] {
+        assert!(!raw.contains(text));
+    }
+    fs::write(file(second.id()), &bytes).unwrap();
+    assert!(chats.documents(second.id()).is_err());
+    fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+    assert!(chats.documents(first.id()).is_err());
+    assert!(chats.open(first.id()).is_ok());
+    chats.delete(first.id()).unwrap();
+    assert!(!path.exists());
+    chats.create(first.id(), "recreated", "general").unwrap();
+    fs::write(&path, &bytes).unwrap();
+    assert!(chats.documents(first.id()).is_err());
+    chats
+        .save_documents(first.id(), &Documents::default())
+        .unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
+fn scratch_data_is_private_versioned_and_disposable() {
+    let bytes = |data: &[u8]| zeroize::Zeroizing::new(data.to_vec());
+    let dir = Sandbox::new();
+    let chats = dir.chats();
+    let first = create(&chats);
+    let second = create(&chats);
+    let a = chats.instance(first.id()).unwrap();
+    let b = chats.instance(second.id()).unwrap();
+    let path = |k: &ChatInstance| chats.0.path(&stem(&k.id).unwrap(), "python");
+    let plain = b"private workbook data";
+    assert!(chats.python_data(&a).unwrap().is_none());
+    chats.save_python(&a, bytes(plain)).unwrap();
+    chats.save_python(&b, bytes(b"other")).unwrap();
+    let encrypted = fs::read(path(&a)).unwrap();
+    assert!(!encrypted.windows(plain.len()).any(|w| w == plain));
+    assert_eq!(&dir.chats().python_data(&a).unwrap().unwrap()[..], plain);
+    fs::write(path(&b), &encrypted).unwrap();
+    assert!(chats.python_data(&b).is_err());
+    assert!(chats.open(&b.id).is_ok());
+
+    chats.save_python(&a, bytes(b"new version")).unwrap();
+    fs::write(path(&a), &encrypted).unwrap();
+    assert!(chats.python_data(&a).is_err());
+    let oversized = maple_work_python::CHECKPOINT_LIMIT + 1;
+    assert!(
+        chats
+            .save_python(&a, zeroize::Zeroizing::new(vec![0; oversized]))
+            .is_err()
+    );
+    fs::File::create(path(&a))
+        .unwrap()
+        .set_len(python::MAX_FILE + 1)
+        .unwrap();
+    assert!(chats.python_data(&a).is_err());
+    assert!(chats.open(&a.id).is_ok());
+    let key = FakeItem::default();
+    key.add(&[42; 32]).unwrap();
+    let other = Chats::load(&dir.0, "test", Uuid::from_u128(1), Uuid::from_u128(3), &key).unwrap();
+    other.create(&a.id, "other", "general").unwrap();
+    assert!(other.save_python(&a, bytes(plain)).is_err());
+    assert!(other.python_data(&a).is_err());
+
+    chats.reset_python(&a.id).unwrap();
+    assert!(!path(&a).exists());
+    assert!(chats.save_python(&a, bytes(plain)).is_err());
+    let reset = chats.instance(&a.id).unwrap();
+    assert!(chats.python_data(&reset).unwrap().is_none());
+    chats.save_python(&reset, bytes(plain)).unwrap();
+    chats.delete(&a.id).unwrap();
+    assert!(!path(&a).exists());
+    chats.create(&a.id, "reused", "general").unwrap();
+    assert!(chats.save_python(&reset, bytes(plain)).is_err());
+    assert!(
+        chats
+            .python_data(&chats.instance(&a.id).unwrap())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn cancelled_disk_work_cannot_publish_or_discard_a_completed_cell() {
+    let dir = Sandbox::new();
+    let chats = dir.chats();
+    let chat = chats.instance(create(&chats).id()).unwrap();
+    let bytes = |v: &str| zeroize::Zeroizing::new(v.as_bytes().to_vec());
+    chats.save_python(&chat, bytes("completed")).unwrap();
+
+    // A blocking task can outlive its caller. Retire it while another
+    // operation holds the disk lock, before it can publish or clean up.
+    std::thread::scope(|scope| {
+        let guard = lock().unwrap();
+        let (started, waiting) = std::sync::mpsc::channel();
+        let retired = tokio_util::sync::CancellationToken::new();
+        let cancelled = retired.clone();
+        let (store, key) = (chats.clone(), chat.clone());
+        scope.spawn(move || {
+            let active = || !cancelled.is_cancelled();
+            started.send(()).unwrap();
+            store
+                .save_python_if(&key, bytes("interrupted"), active)
+                .unwrap();
+            store.discard_python_if(&key, active).unwrap();
+        });
+        waiting.recv().unwrap();
+        retired.cancel();
+        drop(guard);
+    });
+    assert_eq!(
+        chats.python_data(&chat).unwrap().unwrap().as_slice(),
+        b"completed"
+    );
+}
+
+#[test]
+fn prune_only_derived_state_after_three_days_or_an_incompatible_upgrade() {
+    use maple_work_python::IMAGE_ID;
+    let dir = Sandbox::new();
+    let chats = dir.chats();
+    let session = create(&chats);
+    let a = chats.instance(session.id()).unwrap();
+    let name = stem(&a.id).unwrap();
+    let path = chats.0.path(&name, "python");
+    let mut docs = crate::documents::Documents::default();
+    docs.add(
+        crate::documents::PhoneSource {
+            name: "note.txt".into(),
+            data: b"keep me".to_vec(),
+            pages: vec![],
+        },
+        true,
+        1,
+    )
+    .unwrap();
+    chats.save_documents(&a.id, &docs).unwrap();
+    chats
+        .save_python(&a, zeroize::Zeroizing::new(b"state".to_vec()))
+        .unwrap();
+    let saved = fs::read(&path).unwrap();
+    let offset = IMAGE_ID.len();
+    let when = u64::from_le_bytes(saved[offset..offset + 8].try_into().unwrap());
+    let tick = |now| {
+        let _guard = lock().unwrap();
+        python::prune_at(&dir.0, python::BUDGET, now);
+    };
+    let day = 24 * 60 * 60 * 1000;
+    tick(when + day);
+    assert!(chats.has_python(&a));
+    assert_eq!(chats.python_data(&a).unwrap().unwrap().as_slice(), b"state");
+    tick(when + 3 * day);
+    assert!(!path.exists());
+    assert!(!chats.has_python(&a));
+    assert!(chats.python_data(&a).unwrap().is_none());
+
+    // Even changing the timestamp to another unexpired one breaks authentication.
+    let mut changed = saved.clone();
+    changed[offset..offset + 8].copy_from_slice(&(when - 1).to_le_bytes());
+    fs::write(&path, changed).unwrap();
+    assert!(chats.python_data(&a).is_err());
+
+    let mut incompatible = saved.clone();
+    incompatible[0] ^= 1;
+    fs::write(&path, incompatible).unwrap();
+    let temp = path.with_extension("new");
+    fs::write(&temp, &saved).unwrap();
+    let reopened = dir.chats();
+    assert!(!path.exists() && !temp.exists());
+    fs::write(&path, b"previous format").unwrap();
+    assert!(reopened.python_data(&a).unwrap().is_none());
+    assert!(!path.exists());
+    let orphan = chats
+        .0
+        .path(&stem(&SessionManager::new_id()).unwrap(), "python");
+    fs::write(&orphan, &saved).unwrap();
+    tick(when);
+    assert!(!orphan.exists());
+    assert!(reopened.open(&a.id).is_ok());
+    assert_eq!(
+        &reopened
+            .documents(&a.id)
+            .unwrap()
+            .by_handle("note.txt")
+            .unwrap()
+            .data[..],
+        b"keep me"
+    );
+}
+
+#[test]
+fn python_budget_is_shared_across_accounts_and_prunes_oldest_first() {
+    let dir = Sandbox::new();
+    let chats = dir.chats();
+    let key = FakeItem::default();
+    key.add(&[7; 32]).unwrap();
+    let other = Chats::load(&dir.0, "test", Uuid::from_u128(1), Uuid::from_u128(3), &key).unwrap();
+    let old = chats.instance(create(&chats).id()).unwrap();
+    let new = other.instance(create(&other).id()).unwrap();
+    let save = |chats: &Chats, chat: &ChatInstance| {
+        chats
+            .save_python(chat, zeroize::Zeroizing::new(b"guest".to_vec()))
+            .unwrap();
+        chats.0.path(&stem(&chat.id).unwrap(), "python")
+    };
+    let first = save(&chats, &old);
+    // Backdate just the public eviction hint. The older entry must
+    // be removed without decrypting either account's data.
+    let mut bytes = fs::read(&first).unwrap();
+    let offset = maple_work_python::IMAGE_ID.len();
+    let older = pi_ai::now_ms() as u64 - 1000;
+    bytes[offset..offset + 8].copy_from_slice(&older.to_le_bytes());
+    fs::write(&first, bytes).unwrap();
+    let second = save(&other, &new);
+    let size = second.metadata().unwrap().len();
+    let time = pi_ai::now_ms() as u64;
+    {
+        let _guard = lock().unwrap();
+        python::prune_at(&dir.0, size, time);
+    }
+    assert!(!first.exists());
+    assert!(chats.python_data(&old).unwrap().is_none());
+    assert!(chats.open(&old.id).is_ok());
+    assert_eq!(
+        other.python_data(&new).unwrap().unwrap().as_slice(),
+        b"guest"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_skips_unrelated_files_and_linked_directories() {
+    use std::os::unix::fs::symlink;
+    let dir = Sandbox::new();
+    let chats = dir.chats();
+    let target = Sandbox::new();
+    fs::create_dir_all(&target.0).unwrap();
+    let name = stem(&SessionManager::new_id()).unwrap();
+    let external = target.0.join(format!("{name}.python"));
+    fs::write(&external, b"untouched").unwrap();
+    symlink(&target.0, dir.0.join(format!("chats-v1-{name}"))).unwrap();
+    let linked = chats.0.path(&name, "python");
+    symlink(&external, &linked).unwrap();
+    let unrelated = chats.0.path("unrelated", "python");
+    fs::write(&unrelated, b"discard nothing").unwrap();
+    let _guard = lock().unwrap();
+    python::prune_at(&dir.0, 0, pi_ai::now_ms() as u64);
+    assert!(linked.is_symlink() && external.is_file() && unrelated.is_file());
+}

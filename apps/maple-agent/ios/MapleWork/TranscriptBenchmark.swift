@@ -106,14 +106,14 @@
       guard layout.entries.map(\.range) == [0..<3, 3..<4] else { throw Failure.incomplete }
       rows[1].shortened = true
       rows[1].expandable = true
-      for status in ["running", "in_progress", "completed"] {
+      for status in ["running", "in_progress", "failed", "completed"] {
         rows[1].status = status
         layout.update(rows, from: 1)
         guard layout.entries.map(\.range) == [0..<3, 3..<4],
           layout.entries.first?.id == first
         else { throw Failure.incomplete }
       }
-      for status in ["waiting", "pending", "failed", "denied", "cancelled", "unknown"] {
+      for status in ["waiting", "pending", "denied", "cancelled", "unknown"] {
         rows[1].status = status
         layout.update(rows, from: 1)
         guard layout.entries.map(\.folded) == [true, false, true, false],
@@ -165,7 +165,7 @@
       // Neither optimistic bubble may follow a switch to the other one.
       var local = screen
       local.selected = nil
-      local.phone = PhoneState(allChats: false, notice: nil)
+      local.phone = PhoneState(documents: [], allChats: false, notice: nil)
       guard !pending.isPending(in: local, rows: before),
         let preview = OutgoingMessage(text: "/plain text", from: local, rows: before),
         preview.isPending(in: local, rows: before), !preview.isPending(in: screen, rows: before),

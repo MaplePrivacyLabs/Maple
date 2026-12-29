@@ -41,12 +41,19 @@ def check_identity(info, metadata, build, source, *, exported):
         "CFBundleShortVersionString": VERSION,
         "CFBundleVersion": build,
         "CFBundleSupportedPlatforms": ["iPhoneOS"],
-        "UIDeviceFamily": [1],
+        "UIDeviceFamily": [1, 2],
         "MapleWorkLane": "dev",
         "MapleWorkSource": source,
     }
     for key, value in expected.items():
         require(info.get(key) == value, f"Unexpected {key}")
+    orientations = {"UIInterfaceOrientation" + name for name in (
+        "Portrait", "PortraitUpsideDown", "LandscapeLeft", "LandscapeRight",
+    )}
+    require(set(info.get("UISupportedInterfaceOrientations~ipad", [])) == orientations
+            and not info.get("UIRequiresFullScreen"), "Expected a resizable iPad window")
+    require(info.get("UIApplicationSceneManifest", {}).get("UIApplicationSupportsMultipleScenes") is False,
+            "Expected a single workspace scene")
     require("ITSAppUsesNonExemptEncryption" not in info, "Leave the export answer for App Store Connect")
     if exported:
         require(info.get("TFInternalTestingOnly") is True, "Missing internal-only TestFlight restriction")
@@ -72,7 +79,7 @@ def check_app(app, build, source, *, exported):
     check_identity(info, read_build_info(binary), build, source, exported=exported)
     require((app / "PrivacyInfo.xcprivacy").is_file(), "Missing iOS privacy manifest")
     platform = subprocess.check_output(["xcrun", "vtool", "-show-build", binary], text=True)
-    require(re.findall(r"^\s*platform (\S+)", platform, re.M) == ["IOS"], "Expected an iPhone executable")
+    require(re.findall(r"^\s*platform (\S+)", platform, re.M) == ["IOS"], "Expected an iOS device executable")
     imports = subprocess.check_output(["xcrun", "nm", "-u", binary])
     require(b"SCDynamicStore" not in imports, "Unexpected macOS dynamic store import")
 

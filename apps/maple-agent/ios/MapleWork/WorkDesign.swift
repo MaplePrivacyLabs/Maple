@@ -1,5 +1,17 @@
 import SwiftUI
 
+// Use the device idiom for naming and keyboard conventions. Window size
+// and SwiftUI navigation determine the layout, including on an open iPhone Duo.
+@MainActor enum LocalDevice {
+  static let pad = UIDevice.current.userInterfaceIdiom == .pad
+  static let symbol = pad ? "ipad" : "iphone"
+  static var label: LocalizedStringKey { pad ? "This iPad" : "This iPhone" }
+  static var pair: LocalizedStringKey { pad ? "Pair this iPad" : "Pair this iPhone" }
+  static var privacy: LocalizedStringKey {
+    pad ? "Chat history stays on this iPad." : "Chat history stays on this iPhone."
+  }
+}
+
 // Cloud and Graphite, from docs/brand.md. Increase Contrast uses the
 // system text colors and a stronger outline without changing the layout.
 private func workColor(_ light: UInt32, _ dark: UInt32, strong: UIColor? = nil) -> Color {
@@ -13,6 +25,11 @@ private func workColor(_ light: UInt32, _ dark: UInt32, strong: UIColor? = nil) 
         red: CGFloat(rgb >> 16) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
         blue: CGFloat(rgb & 255) / 255, alpha: 1)
     })
+}
+
+enum WorkLayout {
+  /// Center the header, messages and editor on a common reading column.
+  static let conversationWidth: CGFloat = 780
 }
 
 extension ShapeStyle where Self == Color {

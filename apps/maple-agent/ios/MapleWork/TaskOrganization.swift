@@ -62,7 +62,7 @@ struct NameForm: View {
           case .project(let project): Text("The folder stays at \(project.root).")
           case .computer:
             Text(
-              "Only this iPhone will use this nickname. Leave it blank to use the computer’s name.")
+              "Only this device will use this nickname. Leave it blank to use the computer’s name.")
           }
         }
       }
@@ -156,7 +156,7 @@ struct OrderForm: View {
             Text(verbatim: row.name).lineLimit(2)
           }.onMove { index, offset in rows.move(fromOffsets: index, toOffset: offset) }
         } footer: {
-          Text("This order applies only on this iPhone.")
+          Text("This order applies only on this device.")
         }
       }.workList().environment(\.editMode, .constant(.active))
         .navigationTitle(order.title)

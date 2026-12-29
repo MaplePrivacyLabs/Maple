@@ -1,18 +1,22 @@
 import SwiftUI
 
-/// One navigation root, even while the phone is displaying a Mac's transcript.
-/// The list behind a native back swipe retains titles only, never chat content.
+/// One list serves both the leading column and the compact Back destination.
 struct Workspaces: View {
   let state: WorkState
   @Binding var settings: Bool
   @Environment(WorkStore.self) private var store
   @Environment(\.accessibilityReduceMotion) private var still
-  @State private var retained: [TaskSummary] = []
-  @State private var selection: WorkNavigation.Page?
+  @Environment(\.workSidebarHidden) private var sidebarHidden
+  @State private var lastPage: WorkNavigation.Page?
+  private var sidebar: Bool { sidebarHidden != nil }
+  private var selection: WorkNavigation.Page? { sidebar ? state.conversationPage : lastPage }
   @State private var phoneOpen = true
 
-  private var live: Bool { state.phone != nil && state.stage == .projects }
-  private var chats: [TaskSummary] { state.phone != nil ? state.list.rows : retained }
+  private var home: Bool { state.phone != nil && state.stage == .projects }
+  private var live: Bool { sidebar || home }
+  private var chats: [TaskSummary] {
+    state.phone != nil ? state.list.rows : state.workspace.phoneRecents
+  }
   // Keep an older chat in reach when returning from a search.
   private var recent: [TaskSummary] {
     let first = chats.prefix(3)
@@ -28,10 +32,10 @@ struct Workspaces: View {
   var body: some View {
     List {
       Group {
-        Text("Workspaces").font(.display()).foregroundStyle(Color.displayInk)
+        Text("Workspaces").font(.display(sidebar ? 26 : 32)).foregroundStyle(Color.displayInk)
           .accessibilityAddTraits(.isHeader)
           .padding(.top, 10).padding(.bottom, 6)
-        if live {
+        if home && state.phone?.allChats == false {
           StatusMessage(state: state)
           if let notice = state.phone?.notice {
             PhoneNoticeBar(state: state, notice: notice)
@@ -51,7 +55,7 @@ struct Workspaces: View {
         RemoteComputersButton(state: state, manage: !computers.isEmpty)
           .font(.chrome(15, emphasis: true)).foregroundStyle(Color.quietInk)
           .buttonStyle(PressSurface())
-        if computers.isEmpty { PhonePrivacy().padding(.vertical, 16) }
+        if !sidebar && computers.isEmpty { PhonePrivacy().padding(.vertical, 16) }
       }
       .listRowInsets(EdgeInsets(top: 0, leading: 18, bottom: 0, trailing: 14))
       .listRowBackground(Color.clear)
@@ -59,6 +63,9 @@ struct Workspaces: View {
     }
     .environment(\.defaultMinListRowHeight, 0)
     .listStyle(.plain).workList()
+    .overlay(alignment: .trailing) {
+      if sidebar { HStack { Divider() }.ignoresSafeArea().allowsHitTesting(false) }
+    }
     .navigationTitle("Workspaces").navigationBarTitleDisplayMode(.inline)
     .toolbar {
       ToolbarItem(placement: .topBarLeading) {
@@ -69,12 +76,11 @@ struct Workspaces: View {
         ToolbarItem(placement: .topBarTrailing) { ActivityButton(state: state) }
       }
     }
-    .allowsHitTesting(live && !state.busy)
+    .allowsHitTesting(live && !state.busy && !state.resuming)
     .accessibilityHidden(!live)
-    .onChange(of: state.ticket, initial: true) { _, _ in
-      if state.phone != nil { retained = state.list.rows }
-      if let page = state.conversationPage {
-        selection = page
+    .onChange(of: state.conversationPage, initial: true) { _, page in
+      if let page {
+        lastPage = page
         if case .phoneChat = page { phoneOpen = true }
       }
     }
@@ -82,39 +88,47 @@ struct Workspaces: View {
 
   @ViewBuilder private var phone: some View {
     HStack(spacing: 0) {
-      WorkspaceDisclosure(title: Text("This iPhone"), icon: "iphone", expanded: phoneOpen) {
+      WorkspaceDisclosure(
+        title: Text(LocalDevice.label), icon: LocalDevice.symbol, expanded: phoneOpen
+      ) {
         withAnimation(still ? nil : .snappy(duration: 0.23)) { phoneOpen.toggle() }
       }.accessibilityIdentifier("this-phone")
       if !phoneOpen, let pending = chats.first(where: \.waiting) {
         Button {
-          store.send(.openTask(id: pending.id), from: state)
+          store.send(.openPhoneChat(id: pending.id), from: state)
         } label: {
           WorkspaceStatus(kind: .permission)
         }
         .buttonStyle(PressSurface()).accessibilityIdentifier("review-phone")
       }
       WorkspacePlus(label: "New chat") {
-        store.send(.newPhoneChat, from: state)
+        store.send(.openPhoneChat(id: nil), from: state)
       }.accessibilityIdentifier("new-phone-chat")
     }
     if phoneOpen {
-      if state.workspace.composeDraft || chats.isEmpty {
+      if state.workspace.composeDraft || chats.isEmpty
+        || (sidebar && state.phone != nil && state.chat?.title == "")
+      {
         Button {
-          store.send(.newPhoneChat, from: state)
+          store.send(.openPhoneChat(id: nil), from: state)
         } label: {
           WorkspaceRow(
             title: Text("New chat"), icon: "square.and.pencil",
+            selected: sidebar && state.phone != nil && state.chat?.title == "",
             draft: state.workspace.composeDraft)
         }.buttonStyle(PressSurface()).accessibilityIdentifier("compose-phone")
       }
       ForEach(recent, id: \.id) { item in
-        PhoneChatRow(state: state, item: item, selected: selection == .phoneChat(item.id))
+        PhoneChatRow(
+          state: state, item: item, selected: selection == .phoneChat(item.id), inLibrary: false)
       }
       if chats.count > 3 {
         Button {
           store.send(.allPhoneChats, from: state)
         } label: {
-          WorkspaceMore(title: "All chats")
+          WorkspaceMore(
+            title: "All chats",
+            selected: sidebar && state.phone?.allChats == true && state.chat == nil)
         }.buttonStyle(PressSurface()).accessibilityIdentifier("all-phone-chats")
       }
     }
@@ -203,7 +217,9 @@ private struct ComputerWorkspace: View {
       Button {
         store.send(.connect(endpoint: peer.endpoint), from: state)
       } label: {
-        WorkspaceMore(title: online ? "All tasks" : "Reconnect")
+        WorkspaceMore(
+          title: online ? "All tasks" : "Reconnect",
+          selected: state.selected?.id == peer.id && state.stage == .projects)
       }
       .buttonStyle(PressSurface())
       .accessibilityIdentifier("workspace-all-tasks")
@@ -252,6 +268,7 @@ private struct ComputerWorkspace: View {
     draft: Bool = false
   ) -> some View {
     Button {
+      guard state.conversationPage != .task(peer.id, id) else { return }
       if store.send(.openWorkspaceTask(workspace: space.id, task: id), from: state) {
         opening = .task(id)
       }

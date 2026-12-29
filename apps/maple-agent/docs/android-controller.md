@@ -92,8 +92,9 @@ and web tools use the signed-in Maple account and need a network connection.
 - Type a question or dictate it. The composer prefers the last available
   model you used on this phone, then the Work default. Tap the model to
   change it. Try asking Maple to search the web or read a public page.
-  Expand the steps to inspect a request. Keep private details out of
-  searches and treat page content as untrusted.
+  Expand the steps to inspect a request. Web lookups go through Maple
+  to Exa automatically. Keep private details out of searches and treat
+  page content as untrusted.
 - Tap Back to open **Workspaces**. **This phone** comes first. Tap **+**
   to open a new chat or return to an unsent first message. Reopen a recent
   chat by title. With more than three chats, **All chats** lets you search
@@ -103,15 +104,25 @@ and web tools use the signed-in Maple account and need a network connection.
   interrupt a reply. Work saves completed steps. **Continue** makes a
   new request from the saved context and can repeat an unfinished step.
   Reopening the app alone never restarts inference.
-- For attachments, files, commands or integrations, open a task on a
-  computer. Each conversation keeps its own draft. Switching workspaces
+- A recent chat can resume its Python session, including an open workbook,
+  after the app restarts. [Local recovery](phone-code-mode.md#pick-up-where-you-left-off)
+  lasts up to three days after the last successful cell. Save important
+  results to **Files**.
+- Tap **+** to [work with photos and documents](phone-code-mode.md).
+  Choose photos or files, or paste an image. Work reads PDF scans on the
+  phone. Photos go to Maple vision or your selected image model. Tool
+  results can include file contents. Tap a draft, then **Save a copy**
+  or **Share**.
+- For project files, commands or integrations, open a
+  task on a computer. Each conversation keeps its own draft. Switching workspaces
   leaves messages and history where you started them.
 
 The [phone host](../crates/maple-work-mobile/src/application/phone) uses
 the same [Work session](../crates/maple-work-session/src) as desktop for
-Pi turns, streaming, compaction, permissions, tools and transcripts. The
-phone enables only `web_search` and `open_url`. It has no desktop daemon,
-background service, shell, project directory or Python runtime. A phone
+Pi turns, streaming, compaction, tool validation and transcripts. The
+phone offers one [Python tool](phone-code-mode.md#implementation)
+with access to the V2 `web_search` and `open_urls` tools through Work. There is no
+desktop daemon, background service, shell or project directory. A phone
 message can be up to 96 KiB and each encrypted chat journal up to 64 MiB.
 
 ## Use a computer
@@ -153,8 +164,8 @@ lose the connection mid-send, use **Check delivery**. A reconnect never
 automatically sends the draft again. Scroll up to read without following new
 text. Tap the down arrow to follow it again. Code wraps to fit. **Copy
 code** preserves the original line breaks. Tables scroll horizontally.
-Tap the step count to inspect
-thinking and tool calls. Failed actions and pending decisions stay visible.
+Tap the step count to inspect thinking and tool calls, including failed
+attempts and retries. Turn errors and pending decisions stay visible.
 
 Use **Review request** for a permission decision or question. Check the
 computer and action before allowing a tool. **Skip question** cannot approve
@@ -189,20 +200,48 @@ of the remote task protocol. Leaving the app stops recording and playback.
   logical storage slot. A locked device cannot open the vault. Only display,
   language and voice preferences go in standard shared preferences.
 * The [chat store](../crates/maple-work-mobile/src/storage/chats.rs)
-  encrypts the index and Pi entries with XChaCha20-Poly1305 in Android’s
+  encrypts the index, Pi entries and documents with XChaCha20-Poly1305 in Android’s
   `noBackupFilesDir`. Each account and installation has its own chat key
-  protected by the Keystore-backed vault. Signing out clears drafts and
+  protected by the Keystore-backed vault. Signing out clears unsent text and
   the last destination. Signing in again to the same account on this
   installation restores saved chats. There is no history sync or recovery
   after uninstalling the app, clearing its data or losing the phone.
 * Dev protects screen captures. Local permits emulator screenshots for design
   review on recent Android versions. Keep customer content, login fields,
   browser returns and pairing codes out of recordings, logs and test output.
+* **Save a copy** opens the system document picker. While choosing a
+  destination, Work holds a read handle to the selected preview. A cold
+  start discards the request. The agent never receives the destination.
 * A verified preview lives in app-private cache until the page closes.
   The image and PDF decoder runs in an isolated process with a read-only
   descriptor and a bounded pixel buffer. **Share** gives Android's chooser
   a read grant for that file only. Its separate cache link is removed after
   ten minutes or at next startup. A recipient can keep its own copy.
+
+### Android OCR
+
+The local reader uses [bundled ML Kit Latin text
+recognition](https://developers.google.com/ml-kit/vision/text-recognition/v2/android).
+It can read a scan without a model download, Play Services or the Play
+Store. A chat request still needs Maple. The isolated renderer gets a
+read-only descriptor to the selected copy. A separate, private OCR service
+receives only a read-only page bitmap and its dimensions. Keep the
+decoder isolated. The OCR service is non-exported and runs under Work’s
+app UID. On Android 9, 12 and 16, using an isolated UID for ML Kit
+caused Android to reject its `getMyMemoryState` call and kill the worker.
+
+[Google’s ML Kit terms](https://developers.google.com/ml-kit/terms)
+describe on-device processing of inputs and recognition results. The SDK
+can also collect [diagnostics and usage
+metrics](https://developers.google.com/ml-kit/android-data-disclosure),
+including device, app, installation and timing information. Work removes
+ML Kit auto-initialization and the DataTransport upload components from
+the merged manifest. It starts ML Kit only in the OCR service. On Android
+11+ the [per-process Internet
+permission](https://developer.android.com/develop/connectivity/network-ops/managing)
+is denied for both workers. Android 9 and 10 lack this restriction.
+These controls limit the SDK’s ability to report metrics. They cannot
+guarantee zero telemetry across all OS and SDK versions.
 
 ## Verification
 

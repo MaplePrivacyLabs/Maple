@@ -29,6 +29,7 @@ private val Panel.title: String get() = when (this) {
     is Panel.Commands -> "Commands"
     is Panel.Folders -> "Browse folders"
     is Panel.Trust -> "Project trust"
+    is Panel.PhoneFiles -> "Files"
     is Panel.Preview -> "Preview"
     is Panel.Details -> "Task details"
 }
@@ -38,14 +39,17 @@ internal fun WorkPanel(state: WorkState, panel: Panel, hasMessages: Boolean, pre
     val work = LocalWork.current
     // A reference to a local function can compare equal across panels
     // even when its captured ticket changed. Bind the displayed frame.
-    PanelPage(s(panel.title), state.busy, close = { work.dispatch(state, Intent.DismissPanel) }) {
+    val files = state.chat?.takeIf { panel is Panel.Preview && state.phone != null }
+    PanelPage(s(panel.title), state.busy, close = { work.dispatch(state, Intent.DismissPanel) },
+        files = files?.let { chat -> { work.dispatch(state, Intent.PhoneFiles(chat.id)); Unit } }) {
         Status(state)
         when (panel) {
             is Panel.Models -> ModelList(state, panel, hasMessages)
             is Panel.Side -> SideQuestion(state, panel.turns)
             is Panel.Commands -> CommandList(state, panel.choices)
             is Panel.Folders -> FolderBrowser(state, panel.page)
-            is Panel.Preview -> FilePreview(preview)
+            is Panel.PhoneFiles -> state.chat?.let { PhoneFileList(state, it) }
+            is Panel.Preview -> FilePreview(preview, state.phone != null)
             is Panel.FullOutput -> FullOutput(preview)
             is Panel.PreviewTool -> ToolDetails(panel.report)
             else -> key(panel.title) {
@@ -74,7 +78,8 @@ internal fun WorkPanel(state: WorkState, panel: Panel, hasMessages: Boolean, pre
 // the platform hide a sheet while Rust is settling an admitted command.
 @Composable
 internal fun PanelPage(
-    title: String, busy: Boolean, close: () -> Unit, editing: Boolean = false, content: @Composable ColumnScope.() -> Unit,
+    title: String, busy: Boolean, close: () -> Unit, editing: Boolean = false, files: (() -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit,
 ) {
     val dismiss: () -> Unit = { if (!busy && !editing) close() }
     Dialog(onDismissRequest = dismiss, properties = DialogProperties(
@@ -83,6 +88,8 @@ internal fun PanelPage(
         Surface(Modifier.fillMaxSize(), color = ink.paper, contentColor = ink.text) {
             Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding(), horizontalAlignment = Alignment.CenterHorizontally) {
                 Header(title) {
+                    if (files != null) ToolButton(Icons.Outlined.Folder, s("Files"),
+                        Modifier.testTag("phone-back-to-files"), enabled = !busy, action = files)
                     if (busy) SmallSpinner()
                     if (!editing) TextButton(dismiss, enabled = !busy, modifier = Modifier.testTag("panel-done")) { Text(s("Done")) }
                 }

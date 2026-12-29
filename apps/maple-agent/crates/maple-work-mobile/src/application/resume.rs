@@ -10,6 +10,7 @@ pub(super) struct Resume {
     endpoint: Option<String>,
     history: Option<Box<History>>,
     draft: Option<PickerDraft>,
+    phone_draft: Option<super::phone::PhoneDraft>,
 }
 
 struct PickerDraft {
@@ -63,6 +64,7 @@ impl Driver {
                 .map(|host| host.endpoint.clone()),
             history: self.model.history.take(),
             draft: self.picker_draft(),
+            phone_draft: self.model.freeze_phone_draft(),
         });
     }
 
@@ -74,6 +76,9 @@ impl Driver {
             if busy || self.model.retry_at.is_some() {
                 self.resume = Some(resume);
                 return true;
+            }
+            if let Some(draft) = resume.phone_draft {
+                self.model.thaw_phone_draft(draft);
             }
             if let Some(before) = resume.draft
                 && let Some(now) = self.picker_draft()

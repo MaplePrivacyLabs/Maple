@@ -75,10 +75,10 @@ internal fun QueuePage(state: WorkState, chat: Chat, dismiss: () -> Unit) {
     }
 }
 
-private fun Approval.explanation(phone: Boolean) = when (reason) {
+private fun Approval.explanation() = when (reason) {
     "secrets" -> "This reads secrets or credentials."
-    "secretsLeaving" -> if (phone) "This could send secrets off this phone." else "This could send secrets off this computer."
-    "sendsOut" -> if (phone) "Maple will send this request to the web." else "This sends or publishes something outside this computer."
+    "secretsLeaving" -> "This could send secrets off this computer."
+    "sendsOut" -> "This sends or publishes something outside this computer."
     "remoteCode" -> "This runs code from the network."
     "rewritesHistory" -> "This rewrites shared version-control history."
     "discardsWork" -> "This throws away uncommitted work."
@@ -94,15 +94,10 @@ private fun Approval.explanation(phone: Boolean) = when (reason) {
 private fun LazyListScope.approval(state: WorkState, id: String, prompt: Approval) {
     item {
         Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-            val phone = state.phone != null
-            SectionTitle(s(prompt.explanation(phone)))
+            SectionTitle(s(prompt.explanation()))
             Caption(s("Tool"))
-            Text(when {
-                phone && prompt.tool == "web_search" -> s("Web search")
-                phone && prompt.tool == "open_url" -> s("Open web link")
-                else -> prompt.tool
-            }, style = label)
-            if (!phone) prompt.mode?.let { Caption(s("Task access")); Text(s(it.message()), style = label) }
+            Text(prompt.tool, style = label)
+            prompt.mode?.let { Caption(s("Task access")); Text(s(it.message()), style = label) }
             prompt.subagent?.let { Caption(s("Subagent")); Text(it, style = label) }
             Spacer(Modifier.height(5.dp))
         }
@@ -117,7 +112,7 @@ private fun LazyListScope.approval(state: WorkState, id: String, prompt: Approva
             item { SectionLabel(s("Proposed file contents")) }
             textParts(proposed)
         }
-    } else if (!prompt.canAllow && state.phone == null) {
+    } else if (!prompt.canAllow) {
         item { Caption(s("Open this request on the computer to see the complete action.")) }
     } else if (prompt.tool == "write") {
         item { Caption(s("This is the action summary from the computer. A file path doesn’t show the contents being written.")) }
@@ -130,8 +125,10 @@ private fun LazyListScope.approval(state: WorkState, id: String, prompt: Approva
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
                 Text(s("Deny"))
             }
-            if (prompt.canAllow) Primary(s("Allow once"), Modifier.weight(1f).testTag("allow-once"),
-                enabled = !state.busy) { work.dispatch(state, Intent.Decide(id, true)) }
+            if (prompt.canAllow) Primary(s("Allow once"),
+                Modifier.weight(1f).testTag("allow-once"), enabled = !state.busy) {
+                work.dispatch(state, Intent.Decide(id, true))
+            }
         }
     }
 }
@@ -188,8 +185,7 @@ internal fun ReviewPage(state: WorkState, chat: Chat, review: Review, dismiss: (
         LazyColumn(Modifier.fillMaxSize().testTag("request"), contentPadding = PaddingValues(bottom = 38.dp)) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (state.phone != null) Caption(s("This phone"))
-                    else state.selected?.let { Caption(it.name + " · " + it.suffix) }
+                    state.selected?.let { Caption(it.name + " · " + it.suffix) }
                     if (chat.title.isNotEmpty()) Text(chat.title, style = label)
                     HorizontalDivider(color = ink.border)
                     Status(state)

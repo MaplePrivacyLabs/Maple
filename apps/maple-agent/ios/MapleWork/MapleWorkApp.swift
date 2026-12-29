@@ -7,10 +7,11 @@ enum WorkBuild {
   #elseif targetEnvironment(simulator)
     static let packagedDev = false
   #else
-    #error("Use the MapleWorkDev scheme for iPhone builds.")
+    #error("Use the MapleWorkDev scheme for iOS device builds.")
   #endif
 
   static func startClient() -> WorkCore? {
+    installPageReader(reader: DevicePageReader())
     let id = Bundle.main.bundleIdentifier
     #if WORK_DEV
       guard id == "cloud.opensecret.maple.agent.dev" else { return nil }
@@ -123,6 +124,10 @@ final class WorkStore {
     core?.setSummaryGeneration(enabled: enabled)
   }
 
+  func memoryPressure() {
+    core?.memoryPressure()
+  }
+
   func foreground(_ active: Bool) {
     if !active { outgoing = nil }
     core?.foreground(active: active)
@@ -169,6 +174,9 @@ struct MapleWorkApp: App {
         .task { await store.run(generateSummaries: summaries) }
         .onChange(of: summaries) { _, enabled in store.setSummaryGeneration(enabled) }
       #endif
+      .onReceive(
+        NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)
+      ) { _ in store.memoryPressure() }
       .onChange(of: phase) { _, next in
         if next == .background { store.foreground(false) }
         if next == .active { store.foreground(true) }

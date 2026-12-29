@@ -920,3 +920,117 @@ mod resume;
 mod transcript;
 
 mod organization;
+
+#[tokio::test]
+async fn phone_files_follow_their_message_and_only_virtual_markdown_links_are_active() {
+    use crate::documents::PhoneDocument;
+    let id = Uuid::new_v4().to_string();
+    let selection = PhoneDocument {
+        id: Uuid::new_v4().to_string(),
+        name: "ledger.xlsx".into(),
+        handle: "f12345678.xlsx".into(),
+        size: 42,
+        turn: 1,
+        generated: false,
+        pending: false,
+    };
+    let draft = PhoneDocument {
+        id: id.clone(),
+        name: "report.docx".into(),
+        handle: "f98765432.docx".into(),
+        size: 27,
+        turn: 1,
+        generated: true,
+        pending: false,
+    };
+    let scratch = PhoneDocument {
+        id: Uuid::new_v4().to_string(),
+        name: "calculation.xlsx".into(),
+        handle: "f91234567.xlsx".into(),
+        ..draft.clone()
+    };
+    let Page::Chat(page) = chat().page else {
+        unreachable!()
+    };
+    let line = |role: &str, text: &str| {
+        let mut item = page.timeline[0].clone();
+        item.item_type = "message".into();
+        item.role = Some(role.into());
+        item.text = Some(text.into());
+        item.input = None;
+        item
+    };
+    let mut items = vec![
+        line("user", "Use the ledger."),
+        line("assistant", "I made a report."),
+        line("user", "What happened?"),
+        line("assistant", "Done."),
+    ];
+    let state = || {
+        let mut state = Model::new(false).state(false);
+        state.phone = Some(PhoneState {
+            documents: vec![selection.clone(), draft.clone(), scratch.clone()],
+            all_chats: false,
+            notice: None,
+        });
+        state
+    };
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    Publication::publish(&tx, Some(state()), &items);
+    let rows = frames::next(rx.clone(), 0)
+        .await
+        .unwrap()
+        .rows
+        .unwrap()
+        .insert;
+    assert_eq!(rows[0].files[0].key, selection.id);
+    assert_eq!(rows[1].files[0].key, draft.id);
+    assert_eq!(rows[1].files[1].key, scratch.id);
+    assert!(rows[2..].iter().all(|row| row.files.is_empty()));
+    let url = draft.link();
+    items[1].text = Some(format!(
+        "[Report]({url}) [device](file:///tmp/path) [elsewhere](notes.md) \
+         [bad]({url}/more) [scheme](maple-file://chat/{id}) [web](https://example.org/) \
+         \x60[code]({url})\x60"
+    ));
+    // A headless stream patch must inherit the current chat's link policy.
+    Publication::publish(&tx, None, &items);
+    let rows = frames::next(rx.clone(), 0)
+        .await
+        .unwrap()
+        .rows
+        .unwrap()
+        .insert;
+    assert!(
+        rows[1].files.is_empty(),
+        "a reply with file links leaves scratch files in Files and needs no duplicate cards"
+    );
+    let links = rows[1]
+        .blocks
+        .as_ref()
+        .unwrap()
+        .iter()
+        .flat_map(|b| &b.spans)
+        .filter_map(|s| s.link.as_deref())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        links,
+        [
+            format!("maple-file://chat/{id}"),
+            "https://example.org/".to_owned()
+        ]
+    );
+    Publication::publish(&tx, Some(Model::new(false).state(false)), &items);
+    let remote = frames::next(rx, 0).await.unwrap().rows.unwrap().insert;
+    assert!(
+        remote[1]
+            .blocks
+            .as_ref()
+            .unwrap()
+            .iter()
+            .flat_map(|b| &b.spans)
+            .filter_map(|s| s.link.as_ref())
+            .all(|link| link.starts_with("https://"))
+    );
+    assert!(remote[1].files.iter().any(|f| f.key == "notes.md"));
+}

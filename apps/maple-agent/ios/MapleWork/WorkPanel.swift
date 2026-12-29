@@ -26,7 +26,11 @@ struct WorkPanel: ViewModifier {
             case .previewTool(let report): ToolDetails(report: report)
             case .folders(let page): ProjectFolders(state: current, page: page)
             case .trust(let info): ProjectTrustView(state: current, info: info)
-            case .preview(let stream): FilePreview(stream: stream)
+            case .phoneFiles:
+              if let chat = current.chat, let phone = current.phone {
+                PhoneFileList(state: current, chat: chat, files: phone.documents)
+              }
+            case .preview(let stream): FilePreview(stream: stream, local: current.phone != nil)
             case .models(let project, let choices, let saved):
               ModelPicker(state: current, project: project, choices: choices, saved: saved)
             case .details(let info):
@@ -37,6 +41,13 @@ struct WorkPanel: ViewModifier {
           .disabled(current.busy)
           .navigationBarTitleDisplayMode(.inline)
           .toolbar {
+            if current.phone != nil, case .preview = current.panel, let chat = current.chat {
+              ToolbarItem(placement: .navigation) {
+                Button("Files", systemImage: "folder") {
+                  store.send(.phoneFiles(chat: chat.id), from: current)
+                }.disabled(current.busy).accessibilityIdentifier("phone-back-to-files")
+              }
+            }
             ToolbarItem(placement: .confirmationAction) {
               Button("Done") { store.send(.dismissPanel, from: current) }.disabled(current.busy)
             }

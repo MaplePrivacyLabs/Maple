@@ -73,7 +73,7 @@ internal fun CopyAction(title: String, modifier: Modifier = Modifier, content: (
 }
 
 @Composable
-internal fun RichReply(row: TranscriptRow, rows: List<TranscriptRow>) {
+internal fun RichReply(row: TranscriptRow, rows: List<TranscriptRow>, state: WorkState? = null) {
     val blocks = row.blocks
     if (blocks == null) {
         SelectionContainer { Text(row.displayed(), color = ink.text) }
@@ -82,7 +82,23 @@ internal fun RichReply(row: TranscriptRow, rows: List<TranscriptRow>) {
     val activity = LocalActivity.current
     var destination by remember { mutableStateOf<Uri?>(null) }
     var failed by remember { mutableStateOf(false) }
-    val choose = remember { { url: Uri -> destination = url } }
+    var missing by remember { mutableStateOf(false) }
+    val local = if (state?.phone != null) LocalWork.current else null
+    val current by rememberUpdatedState(state)
+    val choose = remember(local) { { url: Uri ->
+        if (url.scheme == "maple-file") {
+            val view = current
+            val chat = view?.chat
+            val file = view?.phone?.documents?.singleOrNull { "maple-file://chat/" + it.id == url.toString() }
+            if (local != null && view != null && chat != null && file != null) {
+                local.dispatch(view, uniffi.maple_work_mobile.Intent.OpenPhoneFile(chat.id, file.id))
+            } else missing = true
+        } else destination = url
+        Unit
+    } }
+    if (missing) AlertDialog(onDismissRequest = { missing = false },
+        text = { Text(s("This file is no longer in this chat.")) },
+        confirmButton = { TextButton({ missing = false }) { Text(s("OK")) } })
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(11.dp)) {
         var index = 0
         while (index < blocks.size) {
@@ -97,7 +113,11 @@ internal fun RichReply(row: TranscriptRow, rows: List<TranscriptRow>) {
                 }
                 is BlockStyle.Code -> CodeBlock(row, rows, block, style)
                 BlockStyle.Rule -> HorizontalDivider(color = ink.border)
-                else -> Paragraph(block, choose)
+                else -> {
+                    val file = state?.phone?.let { standaloneFile(block, it) }
+                    if (state != null && file != null) FileChip(file, row.id, state)
+                    else Paragraph(block, choose)
+                }
             }
             index++
         }
@@ -123,7 +143,9 @@ private fun styled(spans: List<RichSpan>, choose: (Uri) -> Unit): AnnotatedStrin
     return remember(spans, colors, choose) {
         buildAnnotatedString {
             for (part in spans) {
-                val url = part.link?.let(::externalLink)
+                val url = part.link?.let { target ->
+                    if (target.startsWith("maple-file://chat/")) target.toUri() else externalLink(target)
+                }
                 val decoration = buildList {
                     if (part.strike) add(TextDecoration.LineThrough)
                     if (url != null) add(TextDecoration.Underline)
@@ -144,6 +166,17 @@ private fun styled(spans: List<RichSpan>, choose: (Uri) -> Unit): AnnotatedStrin
             }
         }
     }
+}
+
+// A filename on its own line gets a full-size tap target. Keep inline links
+// and descriptive labels in the text.
+private fun standaloneFile(block: RichBlock, phone: PhoneState): FileReference? {
+    if (block.style != BlockStyle.Paragraph || block.quote) return null
+    val span = block.spans.singleOrNull() ?: return null
+    val link = span.link ?: return null
+    val file = phone.documents.firstOrNull { link == "maple-file://chat/" + it.id && span.text == it.name }
+        ?: return null
+    return FileReference(file.id, file.name, file.size, null)
 }
 
 @Composable

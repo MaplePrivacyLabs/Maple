@@ -55,6 +55,11 @@ impl Storage {
     }
     #[cfg(any(target_os = "ios", target_os = "android"))]
     pub fn open(profile: Profile) -> Result<Self, Issue> {
+        // Reclaim old interpreter state even when opening signed out or
+        // directly into a remote task. Cleanup never needs a chat key.
+        if let Ok(root) = keychain::private_directory() {
+            chats::prune_python(&root);
+        }
         Ok(Self {
             profile,
             installation: keychain::installation()?,

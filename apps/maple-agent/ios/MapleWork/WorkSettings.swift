@@ -104,7 +104,7 @@ struct WorkSettings: View {
             }.accessibilityIdentifier("step-summaries")
           }
         } header: {
-          Text("This iPhone")
+          Text(LocalDevice.label)
         } footer: {
           if state.phone == nil {
             Text(
@@ -134,7 +134,7 @@ struct WorkSettings: View {
           .accessibilityIdentifier("confirm-sign-out")
       } message: {
         Text("Unsent drafts will be cleared. Your paired computers stay saved for this account.")
-        Text("Chat history stays on this iPhone.")
+        Text(LocalDevice.privacy)
       }
     }
     .id(language)
@@ -167,7 +167,7 @@ private struct SpeechSettings: View {
         Text("Read aloud")
       } footer: {
         Text(
-          "Maple reads replies aloud using this voice and speed on your iPhone. Code blocks are skipped."
+          "Maple reads replies aloud using this voice and speed on your device. Code blocks are skipped."
         )
       }
       Section {

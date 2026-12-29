@@ -1,11 +1,28 @@
-# Maple Work on iPhone
+# Maple Work on iPhone and iPad
 
-Choose [Maple Work Dev on iPhone](../README.md#control-a-mac-from-maple-work-dev-on-iphone)
-or [Work Local on a simulator](../README.md#control-a-mac-from-work-local-on-the-iphone-simulator).
-Sign in to start a [chat on this iPhone](#chat-on-this-iphone) or
+Choose [Maple Work Dev on TestFlight](../README.md#control-a-mac-from-maple-work-dev-on-iphone-or-ipad)
+or [Work Local on a simulator](../README.md#control-a-mac-from-work-local-in-simulator).
+Sign in to start a [chat on this device](#chat-on-this-device) or
 [control a computer](#pair-and-switch-computers). The label at the top
 of a conversation tells you where the agent is running. Work remembers
 your last destination, including a task on a paired computer.
+
+## Workspaces on a wide screen
+
+On iPad or an open iPhone Duo, **Workspaces** appears beside your conversation
+when the window is wide enough. Your device is first, followed by paired
+computers and their projects. Select a chat or task to switch. To make more
+room for the conversation, tap **Hide Sidebar**. **Show Sidebar** brings the
+list back. Work remembers that choice when you reopen the app.
+
+Close the Duo or narrow the window to keep the current conversation on
+screen. Use Back to browse Workspaces. Widen the window again to return to
+your preferred layout. Hiding the sidebar leaves the conversation and draft
+in place. A local chat stays on the device where you started it.
+
+Work uses one resizable window. The sidebar and detail share the same
+controller, active editor and account. The layout follows the window’s
+horizontal size class, including when sharing the screen with another app.
 
 ## Sign in or register
 
@@ -25,9 +42,9 @@ an SDK-bound target. It expires after 15 minutes. The browser hands a
 one-use grant to that listener. No provider secrets, custom URL handlers
 or clipboard steps are required. Keep browser URLs out of support logs.
 
-## Chat on this iPhone
+## Chat on this device
 
-A fresh sign-in opens a new chat on **This iPhone**. You can start
+A fresh sign-in opens a new chat on **This iPhone** or **This iPad**. You can start
 typing before a paired computer comes online. Sending a message still
 needs a network connection.
 Maple runs inference and handles web requests using your signed-in account.
@@ -35,11 +52,16 @@ Maple runs inference and handles web requests using your signed-in account.
 - Type a question or [dictate it](#dictate-and-listen). Choose a model
   in the composer or keep the suggested one. New chats prefer the last available model you
   used on this phone, then the Work default.
+- With an external keyboard on iPad, press **Return** to send or
+  **Shift–Return** to start a new line. On iPhone and on either device’s
+  on-screen keyboard, **Return** starts a new line.
 - Ask Maple to search the web or read a public link. Expand a step to
-  inspect what it did. Review any approval requests before continuing.
+  inspect what it did. Web lookups go through Maple to Exa automatically.
   Treat pages as untrusted and keep private details out of search queries.
-- Use Back to see **Workspaces**. **This iPhone** comes first. Tap
+- Open **Workspaces**. Your device comes first. Tap
   **+** beside it for a new chat or to resume an unsent first message.
+  Files picked for a new chat stay with that draft while you switch chats
+  in the app. Send the first message before closing Work to save them.
   Tap a recent title to reopen a conversation. When you have more
   than three chats, **All chats** shows the full history and lets you
   search titles on this device. One phone chat can run at a time.
@@ -49,7 +71,16 @@ Maple runs inference and handles web requests using your signed-in account.
   steps and offers **Continue** when it can resume. Returning to the app
   never starts a model request on its own. Continuing makes a new request
   from saved context. An unfinished step may run again.
-- To work on files, attach a document, run code or use computer integrations,
+- A recent chat can resume its Python session, including an open workbook,
+  after the app restarts. [Local recovery](phone-code-mode.md#pick-up-where-you-left-off)
+  lasts up to three days after the last successful cell. Save important
+  results to **Files**.
+- Tap **+** to [work with photos and documents](phone-code-mode.md).
+  Choose from Files or Photo Library, or paste an image. Work reads PDF
+  scans on the phone. Photos go to Maple vision or your selected image
+  model. Tool results can include file contents. Open a draft and use
+  **Share** to save it. The original stays in place.
+- For projects, terminals or computer integrations,
   choose a [computer in Workspaces](#pair-and-switch-computers).
   Phone chats, computer tasks and their drafts stay with the place
   where you started them.
@@ -57,19 +88,21 @@ Maple runs inference and handles web requests using your signed-in account.
 ### How a phone chat works
 
 The [phone host](../crates/maple-work-mobile/src/application/phone)
-provides the account, store, lifecycle and approval UI. The phone and
+provides the account, store, lifecycle and tool selection. The phone and
 desktop use the same [Work session](../crates/maple-work-session/src)
-for Pi turns, model selection, streaming, compaction, permission checks,
-web tools and transcript rendering. The phone enables only `web_search`
-and `open_url`. It has no desktop daemon, shell, Python runtime or project
-directory. The phone limits a single message to 96 KiB and each chat’s
+for Pi turns, model selection, streaming, compaction, tool validation,
+web tools and transcript rendering. The phone offers the model one
+[Python tool](phone-code-mode.md#implementation). Python can call
+the V2 `web_search` and `open_urls` tools through Work. The phone has no desktop
+daemon, shell or project directory. The phone limits a single message to 96 KiB and each chat’s
 encrypted journal to 64 MiB.
 
 The [chat store](../crates/maple-work-mobile/src/storage/chats.rs)
-encrypts the index and Pi entries with XChaCha20-Poly1305. Each account
+encrypts the index, Pi entries, documents and Python recovery records
+with XChaCha20-Poly1305. Each account
 and installation has its own key in the device-only Keychain, available
 while unlocked. The store excludes its directory from device backups.
-Signing out clears drafts and the saved destination. Signing back in to
+Signing out clears unsent text and the saved destination. Signing back in to
 the same account on this installation restores saved chats. There is no
 history sync or recovery after deleting the app or losing the phone.
 
@@ -81,22 +114,22 @@ tool processes, task history and queue. Quitting the phone app leaves
 remote tasks running.
 
 1. Sign in on both devices with the same verified, eligible account,
-   project, API origin and build channel. For a TestFlight phone use the
+   project, API origin and build channel. For a TestFlight build use the
    installed **Maple Work Dev** desktop app. Unlock its profile locally
    if necessary. Enable access under **Settings → Remote computers**.
-2. On the iPhone, tap **This iPhone → Remote computers** from a chat
-   or **Remote computers** in Workspaces. If a computer is already
-   paired, use **Manage computers** in Workspaces. Tap **Find computers**.
+2. On your iPhone or iPad, open **Workspaces → Remote computers**.
+   If you already paired one, choose **Manage computers** instead.
+   Tap **Find computers**.
    Match the endpoint suffix, including
    when two computers have the same name. Generate a fresh code on that Mac,
    choose **Pair** and type or paste the eight characters. Letters are
    capitalized for you and the middle dash is optional. Each window allows one
    attempt within five minutes. If interrupted during confirmation, try
    **Finish pairing** before opening a new window.
-3. Go back to **Workspaces**. Expand a computer, then a project. Tap a
+3. In **Workspaces**, expand a computer, then a project. Tap a
    task to open it, or **+** next to the project to create a task there.
-   Back returns straight to Workspaces. A task with unsent text on
-   this iPhone shows **Draft**. If it isn't among the recent tasks,
+   In compact windows, Back returns straight to Workspaces. A task with unsent text on
+   this device shows **Draft**. If it isn't among the recent tasks,
    use **Resume draft** under the computer. Choose **All tasks** to open
    the full task browser, including search, organization and host tools.
 4. Repeat pairing for each Mac. Selection follows the endpoint ID. Use
@@ -138,7 +171,7 @@ pinned tasks and task states. The sort menu switches between recent activity
 and manual order. Tap a folder to expand or collapse it.
 
 - Long press a task for actions. Pins, manual order, collapsed projects
-  and computer nicknames apply to this iPhone. They do not rearrange
+  and computer nicknames apply to this device. They do not rearrange
   the desktop sidebar.
 - Renaming, marking a task settled or active, archiving and restoring
   change the computer’s records. Deleting a task removes its history
@@ -170,7 +203,10 @@ and manual order. Tap a folder to expand or collapse it.
   confirms delivery. If the Mac refuses it, the draft is still there.
   A preview never counts as a receipt or causes an automatic retry.
   Slash commands, queued messages and steers keep their own controls.
-- Swipe back or tap Back to return to the task list. The phone shows the
+  On an iPad keyboard, **Return** queues a follow-up during a run.
+  A message starting with **/btw** goes to **Ask** instead.
+- On a narrow screen, swipe back or tap Back to return to the list. On a
+  wide screen, choose from the sidebar. When navigating back, Work shows the
   previous list during the slide. Its actions resume when the Mac returns
   the current list. Leaving a chat lets the agent keep working.
 - When the keyboard leaves little room, the draft takes priority. Tap the
@@ -192,8 +228,9 @@ and manual order. Tap a folder to expand or collapse it.
   Thinking and tool calls start collapsed, with the latest short summary.
   Tap the step count to read the steps in place. Tap a step to see its
   report. **View full output** appears below the step when available.
-  Failed actions, files and requests for a decision stay visible.
-- **Settings → This iPhone → Summarize steps** is on by default. It lets
+  Failed tool calls stay grouped with retries. Files, turn errors and
+  requests for a decision stay visible.
+- **Summarize steps** in your device settings is on by default. It lets
   the computer use its summary model for missing labels in the latest
   turn. This can use additional tokens. The phone requests at most three at once
   and considers only the last 40 rows. An early thinking label stays in
@@ -205,9 +242,9 @@ and manual order. Tap a folder to expand or collapse it.
   Code wraps to fit. **Copy code** includes the whole block.
   Review a web link before allowing the phone to open it. **Copy reply** joins
   all the displayed pieces with their original line endings and keeps
-  the copy on this iPhone. For large inputs and tool results in the action
+  the copy on this device. For large inputs and tool results in the action
   details, **View text** opens a scrollable reader.
-- A paired iPhone has the same authority as a paired desktop. **Auto**,
+- A paired iPhone or iPad has the same authority as a paired desktop. **Auto**,
   **Read only** and **Full access** configure the agent for that task.
   They apply on the Mac and to the same task on every client. Full access
   requires an explicit confirmation in this UI.
@@ -297,15 +334,15 @@ and respects the computer’s own download preferences.
 Only an eligible host can offer **Update and restart**. Inspect the target
 version and build before confirming. Restarting can stop work and break
 remote access, including from this phone. Do this only when you have
-another way to reach that computer. It leaves this iPhone on its current
+another way to reach that computer. It leaves the mobile app on its current
 version. After reconnecting, return to the screen to check the result.
 If it is unconfirmed, inspect the computer before clearing the result.
 Clearing a result never cancels or repeats an installation.
 
 ## Dictate and listen
 
-Tap the microphone beside the draft and grant microphone access on the
-iPhone. Tap **Transcribe** to finish and send the audio to Maple using
+Tap the microphone beside the draft and grant microphone access on your
+iPhone or iPad. Tap **Transcribe** to finish and send the audio to Maple using
 this phone’s account. At ten minutes, recording stops and waits for your
 choice. **Cancel** discards the recording. Check the draft before sending.
 Transcription never starts a turn by itself.
@@ -317,7 +354,7 @@ the text, skips code blocks and splits longer answers for playback. The
 phone handles microphone permission, recording and audio interruptions.
 These actions do not use the microphone or speakers on the paired computer.
 
-## Settings on the iPhone
+## Settings on this device
 
 Open the gear in **Workspaces**. Appearance, language, reading voice and
 speed belong to this installation. Choose **System** to follow the phone
@@ -364,7 +401,8 @@ The system manages its own permission dialogs.
 ## Test a phone chat
 
 Sign in to a disposable Work Local simulator with a test account that can
-use models. Open an empty **This iPhone** chat with no draft. From
+use models. Open a fresh local chat with no draft on a device with no prior
+chats. For a wide window, show the sidebar. From
 `apps/maple-agent` with the Local environment loaded, run
 
 ```sh
@@ -373,8 +411,11 @@ nix develop --no-update-lock-file .#ios-simulator -c just ios-local-phone-test "
 
 This opt-in test sends one short question through Maple, types a follow-up
 without sending it and checks the reply and draft after backgrounding and
-a process restart. It folds **This iPhone**, opens a new chat with **+**
-and checks that returning to Workspaces reveals the saved conversation.
+a process restart. It collapses the local section, opens a new chat with
+**+** and reopens the original conversation. In a wide window it also
+checks the sidebar preference after a relaunch and returns directly from
+the computer directory. In Device Hub, try the same draft in the Closed,
+Partially Open and Open poses of iPhone Duo.
 It leaves the original chat and draft on that simulator.
 The signed-out tests and transcript benchmark do not send this request.
 
@@ -397,7 +438,7 @@ Use a separate, signed-out simulator for `ios-local-test`.
 
 ## Measure a heavy transcript
 
-On an Apple Silicon Mac choose a dedicated iPhone simulator. From
+On an Apple Silicon Mac choose a dedicated iPhone or iPad simulator. From
 `apps/maple-agent`, run the following with that simulator's UDID. No
 server, account, pairing or model is required.
 
@@ -554,7 +595,7 @@ the controller key and per-host grants to this installation, server,
 project, channel and verified user. A pending remote send stores identifiers only.
 Sign-out drops the session and live access. Signing in as the same verified
 account restores its saved pairings. **Forget computer** removes the local
-pairing and any pending receipt. Revoke the iPhone on the Mac to invalidate
+pairing and any pending receipt. Revoke the device on the Mac to invalidate
 its authority there, including when the phone is lost or uninstalled.
 
 When you switch apps, the app switcher hides your work. On return, the
@@ -572,7 +613,7 @@ uses the last computer, store and task identifiers saved with your
 device-only preferences. It can reopen a task only after checking the
 account, pairing and host. An unavailable task or replaced store takes
 you back to the computer's task list. Signing out clears the saved
-destination and drafts. A fresh sign-in opens **This iPhone**.
+destination and drafts. A fresh sign-in opens a local chat.
 
 After losing the connection,
 the phone drops the old subscription, attempts a bounded reconnect and

@@ -65,6 +65,7 @@ pub struct WorkCore {
     active_ticket: Arc<AtomicU64>,
     edits: Edits,
     edited: Arc<tokio::sync::Notify>,
+    trim: Arc<tokio::sync::Notify>,
     lifecycle: watch::Sender<Lifecycle>,
     generate_summaries: watch::Sender<bool>,
     frames: Receiver,
@@ -153,6 +154,12 @@ impl WorkCore {
         }
     }
 
+    /// A memory warning can arrive without a foreground screen or a valid
+    /// command ticket. Drop idle interpreters on the driver, never the UI.
+    pub fn memory_pressure(&self) {
+        self.trim.notify_one();
+    }
+
     pub fn foreground(&self, active: bool) {
         self.lifecycle.send_if_modified(|current| {
             let next = if active {
@@ -200,7 +207,9 @@ impl WorkCore {
         let active_ticket = Arc::new(AtomicU64::new(0));
         let (sender, jobs) = mpsc::channel(2);
         let edited = Arc::new(tokio::sync::Notify::new());
+        let trim = Arc::new(tokio::sync::Notify::new());
         let driver = Driver {
+            trim: trim.clone(),
             edited: edited.clone(),
             account: Account(sender),
             model: Model::new(dev_relay),
@@ -213,6 +222,7 @@ impl WorkCore {
             out,
         };
         let client = Self {
+            trim,
             edited,
             commands,
             active_ticket,
@@ -256,6 +266,7 @@ struct Driver {
     generate_summaries: watch::Receiver<bool>,
     drafts: Edits,
     edited: Arc<tokio::sync::Notify>,
+    trim: Arc<tokio::sync::Notify>,
     out: Publisher,
 }
 
@@ -317,7 +328,10 @@ impl Driver {
             let activity = *self.lifecycle.borrow_and_update();
             match activity {
                 Lifecycle::Closed => return None,
-                Lifecycle::Background => self.lifecycle.changed().await.ok()?,
+                Lifecycle::Background => tokio::select! {
+                    changed = self.lifecycle.changed() => changed.ok()?,
+                    _ = self.trim.notified() => self.model.phone.trim_idle(),
+                },
                 Lifecycle::Active => {
                     self.model.stage = Stage::Restoring;
                     return Some(Request::Restore);
@@ -356,6 +370,7 @@ impl Driver {
                         return None;
                     }
                 }
+                _ = self.trim.notified() => self.model.phone.trim_idle(),
                 reply = &mut response => {
                     let reply = reply.unwrap_or(Reply::Blocked(Issue::Unavailable));
                     if browser && *self.lifecycle.borrow() == Lifecycle::Background {
@@ -463,7 +478,7 @@ impl Driver {
                         job = self.model.accept(intent);
                     }
                     update = self.model.phone.changed() => {
-                        let rows_only = matches!(update, phone::Change::Paint { review: false });
+                        let rows_only = matches!(update, phone::Change::Paint);
                         self.capture();
                         job = self.model.phone_changed(update);
                         if self.model.account.is_none() { break; }
@@ -474,6 +489,10 @@ impl Driver {
                             Publication::publish(&self.out, state, self.model.rows());
                         }
                         if job.is_none() { continue; }
+                    }
+                    _ = self.trim.notified() => {
+                        self.model.phone.trim_idle();
+                        continue;
                     }
                     _ = self.edited.notified() => {
                         save_at=Some(Instant::now()+Duration::from_millis(650));

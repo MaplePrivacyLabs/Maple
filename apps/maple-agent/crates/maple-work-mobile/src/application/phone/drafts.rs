@@ -63,3 +63,44 @@ impl Model {
         }
     }
 }
+
+/// Android's document picker backgrounds Work. Preserve only the unsubmitted
+/// copies and the picker identity in memory until this account is revalidated.
+/// An existing chat reloads its encrypted copies. Neither path carries a
+/// session, permission or provider URL. Idle Python state belongs to the chat.
+pub(in crate::application) struct PhoneDraft {
+    id: String,
+    scope: u64,
+    unsent: Option<crate::documents::Documents>,
+}
+
+impl Model {
+    pub(in crate::application) fn freeze_phone_draft(&self) -> Option<PhoneDraft> {
+        let Selection::Chat(page) = &self.phone.view()?.selection else {
+            return None;
+        };
+        Some(PhoneDraft {
+            id: page.id.clone(),
+            scope: self.draft_scope(),
+            unsent: page.title.is_empty().then(|| page.desk.documents()),
+        })
+    }
+
+    pub(in crate::application) fn thaw_phone_draft(&mut self, draft: PhoneDraft) {
+        if self.phone.away || self.stage != Stage::Conversation {
+            return;
+        }
+        let Some(home) = self.phone.mounted.as_mut() else {
+            return;
+        };
+        if let Selection::Chat(page) = &mut home.selection
+            && page.id == draft.id
+            && page.title.is_empty() == draft.unsent.is_some()
+        {
+            if let Some(files) = draft.unsent {
+                page.desk = Arc::new(engine::Desk::new(files));
+            }
+            self.resumed_draft = Some((self.editor, draft.scope));
+        }
+    }
+}

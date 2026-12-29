@@ -53,7 +53,11 @@ final class ResumeTests: XCTestCase {
     app.activate()
     waitForConnection()
     checkPage()
-    app.navigationBars.buttons.firstMatch.tap()
+    if app.buttons["this-phone"].isHittable {
+      XCTAssertTrue(app.buttons["workspace-task"].firstMatch.isSelected)
+    } else {
+      app.buttons["BackButton"].firstMatch.tap()
+    }
     XCTAssertTrue(app.buttons["this-phone"].waitForExistence(timeout: 8))
     XCTAssertFalse(app.buttons["computer-options"].exists)
     XCTAssertFalse(app.buttons["discover"].exists)

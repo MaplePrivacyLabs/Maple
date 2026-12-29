@@ -18,6 +18,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -44,28 +45,39 @@ internal fun LazyListScope.textParts(text: String, heading: String? = null) {
 }
 
 @Composable
-internal fun FilePreview(id: ULong) {
+internal fun FilePreview(id: ULong, local: Boolean) {
     val service = LocalWork.current.previews
     val current by service.current.collectAsStateWithLifecycle()
     val view = current
     val activity = LocalActivity.current
     val file = view.file
     var shareFailure by remember(id) { mutableStateOf(false) }
+    val save = if (local) activity as? MainActivity else null
+    val enabled = save != null && !LocalWork.current.exports.busy
+    val previewable = view.text != null || view.type == "application/pdf" || view.type.startsWith("image/")
+    fun share() {
+        if (activity != null) shareFailure = !service.share(activity, view)
+    }
     when {
         id != view.sequence -> SmallSpinner()
         view.failed -> Centered {
             Text(s("Couldn’t open this file"), style = label)
-            Caption(s("Check that it’s still available on the computer and hasn’t changed."))
+            if (!local) Caption(s("Check that it’s still available on the computer and hasn’t changed."))
         }
         file == null -> Centered {
             LinearProgressIndicator(progress = { view.progress })
-            Caption(s("Reading from computer…"))
+            if (!local) Caption(s("Reading from computer…"))
         }
         else -> Column(Modifier.fillMaxSize().padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(file.name, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis, style = label)
-                ToolButton(Icons.Outlined.Share, s("Share"), enabled = activity != null) {
-                    if (activity != null) shareFailure = !service.share(activity, view)
+                if (local && previewable) {
+                    ToolButton(Icons.Outlined.SaveAlt, s("Save a copy"), Modifier.testTag("save-copy"), enabled) {
+                        save?.saveCopy(view)
+                    }
+                }
+                if (!local || previewable) {
+                    ToolButton(Icons.Outlined.Share, s("Share"), enabled = activity != null) { share() }
                 }
             }
             if (shareFailure) Caption(s("Couldn’t share this file."))
@@ -73,6 +85,20 @@ internal fun FilePreview(id: ULong) {
                 view.text != null -> SelectionContainer { LazyColumn { textParts(view.text) } }
                 view.type == "application/pdf" || view.type.startsWith("image/") ->
                     ImagePreview(file, view.type == "application/pdf")
+                local -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically),
+                    horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(documentIcon(file.name), null, Modifier.size(60.dp), tint = ink.accent)
+                    Text(s("File ready"), style = MaterialTheme.typography.titleLarge, color = ink.heading)
+                    Caption(file.extension.uppercase() + " · " + LocalStrings.current.fileSize(file.length()))
+                    Primary(s("Save a copy"), Modifier.testTag("save-copy"), enabled) { save?.saveCopy(view) }
+                    OutlinedButton({ share() }, Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                        enabled = activity != null) {
+                        Icon(Icons.Outlined.Share, null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(s("Share"))
+                    }
+                }
                 else -> Centered { Caption(s("Use Share to save or open this file.")) }
             }
         }
@@ -192,6 +218,7 @@ internal fun ToolDetails(report: ToolReport?) {
                 entries("Checklist", child.todos)
                 entries("Tools", child.tools)
             }
+            entries("Tools", report.operations)
             report.input?.let { textParts(it, strings.text("Input")) }
             val result = report.result
             if (result != null) textParts(result, strings.text(if (report.thinking) "Thinking" else "Result"))

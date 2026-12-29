@@ -10,6 +10,7 @@ publish = false
 workspace = true
 
 [dependencies]
+base64 = "0.22"
 maple-work-auth = { path = "../maple-work-auth" }
 maple-billing = { path = "../maple-billing" }
 url = "2"
@@ -39,6 +40,7 @@ pi-coding-agent = { path = "../pi-coding-agent" }
 pi-agent-core = { path = "../pi-agent-core" }
 tokio-util.workspace = true
 maple-work-session = { path = "../maple-work-session" }
+maple-work-python = { path = "../maple-work-python" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.22.4"

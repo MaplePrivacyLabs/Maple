@@ -7,7 +7,7 @@ struct StatusMessage: View {
   private func message(_ issue: Issue) -> LocalizedStringKey {
     guard state.phone != nil else { return issue.label }
     switch issue {
-    case .storage: return "Couldn’t access chat history on this iPhone."
+    case .storage: return "Couldn’t access chat history on this device."
     case .remote(.changed): return "This chat changed. Try again."
     default: return issue.label
     }
@@ -25,7 +25,7 @@ struct StatusMessage: View {
     }
     if state.preferencesUnsaved {
       Label(
-        "Changes to drafts and preferences couldn’t be saved on this iPhone.",
+        "Changes to drafts and preferences couldn’t be saved on this device.",
         systemImage: "externaldrive.badge.exclamationmark"
       ).font(.footnote).foregroundStyle(.secondary)
     }
@@ -66,9 +66,9 @@ extension Issue {
     case .plan: "Remote access requires a paid Maple plan."
     case .eligibilityUnavailable: "Maple couldn’t check your plan. Try again in a moment."
     case .invalidListing: "Couldn’t verify the computer list."
-    case .locked: "Unlock this iPhone and try again."
-    case .storage: "Couldn’t access the Keychain on this iPhone."
-    case .clearFailed: "Couldn’t remove your account. Unlock this iPhone and retry sign-out."
+    case .locked: "Unlock this device and try again."
+    case .storage: "Couldn’t access the Keychain on this device."
+    case .clearFailed: "Couldn’t remove your account. Unlock this device and retry sign-out."
     case .saveFailed: "Couldn’t save the session. Sign in again."
     case .remote(let problem): problem.label
     }

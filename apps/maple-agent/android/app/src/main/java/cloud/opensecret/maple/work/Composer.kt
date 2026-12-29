@@ -191,6 +191,9 @@ internal fun Composer(
             }
             Column(Modifier.fillMaxWidth()) {
                 if (!pending && chat.attachments.isNotEmpty()) AttachmentTray(chat, state)
+                if (!pending) state.phone?.documents?.filter { it.pending }?.takeIf { it.isNotEmpty() }?.let {
+                    PhoneFileTray(state, chat, it)
+                }
                 if (voice.dictating) DictationBar(voice) { inserted ->
                     if (work.frames.value.state?.chat?.editor == chat.editor) {
                         val value = draft.text + (if (draft.text.lastOrNull()?.isWhitespace() == false) " " else "") + inserted
@@ -225,7 +228,7 @@ internal fun Composer(
                     )
                     Row(Modifier.padding(horizontal = 3.dp, vertical = 1.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (!phone) AttachmentMenu(state, chat, !state.busy && !pending && !voice.dictating)
-                        else if (!inline) Spacer(Modifier.width(9.dp))
+                        else AttachmentMenu(state, chat, ready && chat.canSend && work.imports.preparing == null, phone = true)
                         if (!stack && !midTurn && !inline) ModelButton(state, chat, Modifier.weight(1f))
                         else if (!inline) Spacer(Modifier.weight(1f))
                         if (!stack && !phone) TaskMode(state, chat, compact = narrow || midTurn || inline)

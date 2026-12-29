@@ -23,6 +23,10 @@ use std::{
 use uuid::Uuid;
 
 mod files;
+mod python;
+pub(crate) use python::PYTHON_TTL;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(super) use python::prune_python;
 #[cfg(test)]
 mod tests;
 
@@ -50,6 +54,11 @@ struct Manifest {
     summary: Summary,
     header: SessionHeader,
     cursor: Cursor,
+    // Old chats have neither field. Removal invalidates even a late writer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    python_reset: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    python_record: Option<Uuid>,
 }
 
 // A stale manager cannot append after a second writer advances this session,
@@ -59,6 +68,15 @@ struct Cursor {
     generation: Uuid,
     bytes: u64,
     entries: usize,
+}
+
+/// Cache keys follow authenticated chat generations, never a UI row or title.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ChatInstance {
+    scope: String,
+    pub id: String,
+    generation: Uuid,
+    reset: Option<Uuid>,
 }
 
 #[derive(Clone)]
@@ -146,6 +164,7 @@ impl Chats {
             }
         };
         let cipher = XChaCha20Poly1305::new_from_slice(&key).map_err(|_| Issue::Storage)?;
+        python::prune(&root, python::BUDGET);
         Ok(Self(Arc::new(Files {
             root,
             scope,
@@ -182,6 +201,17 @@ impl Chats {
         Ok(summaries)
     }
 
+    pub(crate) fn instance(&self, id: &str) -> Result<ChatInstance, Issue> {
+        let _guard = lock()?;
+        let manifest = self.0.manifest(&stem(id)?)?;
+        Ok(ChatInstance {
+            scope: self.0.scope.clone(),
+            id: id.to_owned(),
+            generation: manifest.cursor.generation,
+            reset: manifest.python_reset,
+        })
+    }
+
     pub(crate) fn summary(&self, id: &str) -> Result<Summary, Issue> {
         let _guard = lock()?;
         Ok(self.0.manifest(&stem(id)?)?.summary)
@@ -203,6 +233,8 @@ impl Chats {
         {
             return Err(Issue::Storage);
         }
+        self.0.remove_if_present(&name, "docs")?;
+        self.0.remove_if_present(&name, "python")?;
         let cursor = Cursor {
             generation: Uuid::new_v4(),
             bytes: 0,
@@ -220,6 +252,8 @@ impl Chats {
             },
             header: manager.header().clone(),
             cursor,
+            python_reset: None,
+            python_record: None,
         };
         self.0.publish(&name, &manifest)?;
         self.0.sync()?;
@@ -265,6 +299,8 @@ impl Chats {
         // Make the deletion durable before discarding its backing log.
         self.0.sync()?;
         self.0.remove_if_present(&name, "log")?;
+        self.0.remove_if_present(&name, "docs")?;
+        self.0.remove_if_present(&name, "python")?;
         self.0.remove_if_present(&name, "new")?;
         self.0.sync()
     }

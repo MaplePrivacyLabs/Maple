@@ -15,39 +15,34 @@ use std::time::Duration;
 use futures_util::FutureExt;
 use pi_ai::{
     AssistantContent, AssistantMessage, AssistantMessageEvent, Context, Message, Model, StopReason,
-    StreamOptions, ThinkingLevel, UserMessage,
+    StreamOptions, UserMessage,
 };
 use pi_coding_agent::ModelRegistry;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::provider::{CatalogEntry, maple_model};
 use super::tasks::session_title_from_prompt;
 use super::{
     AgentEventDispatcher, AgentRuntimeHandle, AgentServiceEvent, SideQuestionEvent,
     SideQuestionTurn, emit_agent_event,
 };
+pub(super) use maple_work_session::side_models::IMAGE_DESCRIPTION_CONTEXT_MAX_CHARS;
+#[cfg(any(embedded_cua, test))]
+use maple_work_session::side_models::IMAGE_DESCRIPTION_MODEL;
+use maple_work_session::side_models::{self, SideRequest, UTILITY_SIDE_MODEL, ask_side_model};
+#[cfg(embedded_cua)]
+use maple_work_session::side_models::{
+    IMAGE_DESCRIPTION_MAX_TOKENS, IMAGE_DESCRIPTION_TEMPERATURE, IMAGE_DESCRIPTION_TIMEOUT,
+};
 
-/// Titles and summaries ask the unlisted Utility tier, so the backend picks a
-/// fast, non-thinking model for the account's plan and moves to the tier's
-/// fallback when that model is unavailable.
-const UTILITY_SIDE_MODEL: &str = "auto:utility";
 /// The model that generates task titles.
 pub(super) const TITLE_MODEL: &str = UTILITY_SIDE_MODEL;
 /// The model that summarizes tool calls and thinking.
 pub(super) const SUMMARY_MODEL: &str = UTILITY_SIDE_MODEL;
-/// The unlisted Vision tier that describes images for a model without vision,
-/// letting the backend switch or fail over vision models without a client release.
-pub(super) const IMAGE_DESCRIPTION_MODEL: &str = "auto:vision";
 /// Every model asked beside a task.
 #[cfg(test)]
 pub(super) const SIDE_MODELS: [&str; 3] = [TITLE_MODEL, SUMMARY_MODEL, IMAGE_DESCRIPTION_MODEL];
 
-const IMAGE_DESCRIPTION_TIMEOUT: Duration = Duration::from_secs(60);
-const IMAGE_DESCRIPTION_TEMPERATURE: f64 = 0.0;
-const IMAGE_DESCRIPTION_MAX_TOKENS: u64 = 2_048;
-/// The longest task context a description request takes.
-pub(super) const IMAGE_DESCRIPTION_CONTEXT_MAX_CHARS: usize = 12_000;
 const IMAGE_DESCRIPTION_SYSTEM_PROMPT: &str = r#"You are the visual perception helper for a coding agent that cannot inspect images directly.
 
 Use the supplied task context only to determine which visual details are relevant. Do not continue
@@ -98,88 +93,6 @@ const SIDE_QUESTION_TIMEOUT: Duration = Duration::from_secs(120);
 /// system prompt, so the request keeps the task's cached prefix.
 const SIDE_QUESTION_PREFIX: &str = "The user asks a quick side question about the task so far. Answer it directly and briefly in plain prose. Do not call tools and do not continue the task; the task carries on separately and this exchange is not part of it.";
 
-/// One bounded question to a side model.
-struct SideRequest<'a> {
-    model: &'a str,
-    system_prompt: &'a str,
-    text: String,
-    /// An image the question is about.
-    image: Option<(String, String)>,
-    temperature: f64,
-    max_tokens: u64,
-    timeout: Duration,
-}
-
-/// The side model's answer, or why there is none. A timeout cancels the
-/// request and waits for it to end, so nothing it started outlives it.
-async fn ask_side_model(
-    models: &ModelRegistry,
-    request: SideRequest<'_>,
-    cancel: CancellationToken,
-) -> Result<String, String> {
-    let has_image = request.image.is_some();
-    // Both unlisted internal tiers prefer non-thinking output. Advertise
-    // optional reasoning so Off reaches the backend as an explicit
-    // `reasoning_effort: "none"`; the backend moves it to the nearest effort
-    // a fallback model accepts (and strips thinking-off template switches if
-    // a vision fallback requires reasoning).
-    let side_reasoning = matches!(request.model, UTILITY_SIDE_MODEL | IMAGE_DESCRIPTION_MODEL)
-        .then_some(ThinkingLevel::Off);
-    let model = maple_model(
-        request.model,
-        Some(&CatalogEntry {
-            context_window: None,
-            vision: Some(has_image),
-            reasoning: side_reasoning.map(|_| Default::default()),
-        }),
-        None,
-    );
-    let mut content = vec![pi_ai::Content::text(request.text)];
-    if let Some((data, mime_type)) = request.image {
-        content.push(pi_ai::Content::image(data, mime_type));
-    }
-    let context = Context::new(
-        request.system_prompt,
-        Vec::new(),
-        vec![Message::User(UserMessage {
-            content,
-            timestamp: pi_ai::now_ms(),
-        })],
-    );
-    // Side utility and vision calls are stateless single-turn requests that do
-    // not share a KV prefix with the task, so omit `session_id` /
-    // `prompt_cache_key` to keep them unpinned across DP ranks.
-    let options = StreamOptions {
-        reasoning: side_reasoning,
-        max_tokens: Some(request.max_tokens),
-        temperature: Some(request.temperature),
-        cancel: cancel.clone(),
-        // A vision model that thinks by default needs it turned off in the
-        // request body, as Goose's runtime sent it.
-        on_payload: has_image.then(|| {
-            Arc::new(|payload| futures_util::future::ready(without_thinking(payload)).boxed())
-                as pi_ai::PayloadHook
-        }),
-        ..StreamOptions::default()
-    };
-    let answer = models.stream_fn().stream(&model, context, options).result();
-    tokio::pin!(answer);
-    let message = tokio::select! {
-        message = &mut answer => message,
-        () = tokio::time::sleep(request.timeout) => {
-            cancel.cancel();
-            let _ = answer.await;
-            return Err("timed out".to_string());
-        }
-    };
-    match message.stop_reason {
-        StopReason::Error | StopReason::Aborted => Err(message
-            .error_message
-            .unwrap_or_else(|| "the request failed".to_string())),
-        _ => Ok(message.text()),
-    }
-}
-
 /// A title for a new task from its first prompt, or `None` when the model
 /// gave nothing usable.
 pub(super) async fn generate_title(
@@ -219,30 +132,15 @@ pub(super) async fn describe_image(
     image: (String, String),
     cancel: CancellationToken,
 ) -> Result<String, String> {
-    let source = serde_json::to_string(source).unwrap_or_else(|_| "\"image\"".to_string());
-    let description = ask_side_model(
+    side_models::describe_image(
         models,
-        SideRequest {
-            model: IMAGE_DESCRIPTION_MODEL,
-            system_prompt: IMAGE_DESCRIPTION_SYSTEM_PROMPT,
-            text: format!(
-                "Describe the attached image in detail for another coding agent. Use the supplied task context to prioritize relevant details.\n\nImage source: {source}\n\nTask context:\n{task_context}"
-            ),
-            image: Some(image),
-            temperature: IMAGE_DESCRIPTION_TEMPERATURE,
-            max_tokens: IMAGE_DESCRIPTION_MAX_TOKENS,
-            timeout: IMAGE_DESCRIPTION_TIMEOUT,
-        },
+        IMAGE_DESCRIPTION_SYSTEM_PROMPT,
+        source,
+        task_context,
+        image,
         cancel,
     )
-    .await?;
-    let description = description.trim();
-    if description.is_empty() {
-        return Err(format!(
-            "{IMAGE_DESCRIPTION_MODEL} returned an empty description"
-        ));
-    }
-    Ok(description.to_string())
+    .await
 }
 
 /// A description of screenshot `index` of `count` that the computer-use
@@ -284,19 +182,6 @@ pub(super) async fn describe_screenshot(
         ));
     }
     Ok(description.to_string())
-}
-
-/// The request body with thinking turned off for OpenAI-compatible
-/// endpoints that take it there.
-fn without_thinking(mut payload: Value) -> Value {
-    if let Some(body) = payload.as_object_mut() {
-        body.insert("include_reasoning".to_string(), json!(false));
-        body.insert(
-            "chat_template_kwargs".to_string(),
-            json!({ "enable_thinking": false }),
-        );
-    }
-    payload
 }
 
 /// `raw` without `<think>` and `<analysis>` blocks; an unclosed block runs

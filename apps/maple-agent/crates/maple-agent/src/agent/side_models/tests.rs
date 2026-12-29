@@ -1,4 +1,5 @@
 use super::*;
+use maple_work_session::provider::maple_model;
 
 #[test]
 fn generated_titles_are_cleaned_and_bounded() {

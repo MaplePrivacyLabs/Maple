@@ -174,7 +174,7 @@ private fun TranscriptLine(
     Column(Modifier.fillMaxWidth(), horizontalAlignment = if (user) Alignment.End else Alignment.Start) {
         when (row.kind) {
             RowKind.USER -> if (row.text.isNotEmpty()) Bubble(row.displayed(), first, row.more)
-            RowKind.ASSISTANT -> RichReply(row, rows)
+            RowKind.ASSISTANT -> RichReply(row, rows, state)
             RowKind.THINKING, RowKind.TOOL -> ActionLine(row, state)
             RowKind.STOPPED -> Caption(s("Stopped by user"))
             RowKind.CANCELLED -> Caption(s("Request cancelled"))
@@ -223,7 +223,11 @@ internal fun RowOutput(row: TranscriptRow, state: WorkState) {
 @Composable
 internal fun FileChip(file: FileReference, row: String, state: WorkState) {
     val work = LocalWork.current
-    Surface(onClick = { work.dispatch(state, Intent.OpenFile(row, file)) }, enabled = !state.busy,
+    Surface(onClick = {
+        val chat = state.chat
+        if (state.phone != null && chat != null) work.dispatch(state, Intent.OpenPhoneFile(chat.id, file.key))
+        else work.dispatch(state, Intent.OpenFile(row, file))
+    }, enabled = !state.busy,
         modifier = Modifier.padding(vertical = 4.dp).testTag("open-file"), shape = RoundedCornerShape(16.dp), color = ink.sidebar) {
         Row(Modifier.heightIn(min = 52.dp).padding(horizontal = 13.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {

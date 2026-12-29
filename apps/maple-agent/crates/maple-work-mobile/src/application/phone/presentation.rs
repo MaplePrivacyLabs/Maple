@@ -16,37 +16,9 @@ impl Model {
         } else {
             page.and_then(|p| p.notice)
         };
-        let drafts = self.library.layout(HERE, LIBRARY);
-        let review = home
-            .active
-            .as_ref()
-            .and_then(|w| w.turn.as_ref())
-            .and_then(Turn::review);
-        list.rows = home
-            .history
-            .iter()
-            .map(|entry| {
-                let live = home.active.as_ref().filter(|t| t.page.id == entry.id);
-                let waiting = live.is_some_and(|t| t.turn.is_none() || review.is_some());
-                TaskSummary {
-                    id: entry.id.clone(),
-                    title: entry.title.clone(),
-                    model: Some(entry.model.clone()),
-                    project: String::new(),
-                    updated_ms: entry.updated_ms,
-                    working: live.is_some() && !waiting,
-                    waiting,
-                    draft: drafts.is_some_and(|l| l.drafts.contains_key(&entry.id)),
-                    settled: false,
-                    archived: false,
-                    reopen: None,
-                    pinned: false,
-                }
-            })
-            .collect();
+        list.rows = home.summaries(&self.library, usize::MAX);
         let chat = page.map(|page| {
             let can_send = home.active.is_none() && home.models.contains(&page.model);
-            let selected = matches!(home.selection, Selection::Active);
             Chat {
                 id: page.id.clone(),
                 project: String::new(),
@@ -64,7 +36,7 @@ impl Model {
                 editing: None,
                 queue_revision: 0,
                 queued: vec![],
-                review: review.filter(|_| selected),
+                review: None,
                 editor: self.editor,
                 draft_scope: self.draft_scope(),
                 draft: self.text.to_string(),
@@ -76,11 +48,51 @@ impl Model {
         });
         (
             Some(PhoneState {
+                documents: page
+                    .map(|page| {
+                        let mut files = page.desk.documents().list();
+                        if !files.is_empty() && home.active.is_none() {
+                            let sent = page.users() as u32;
+                            for file in &mut files {
+                                file.pending = !file.generated && file.turn > sent;
+                            }
+                        }
+                        files
+                    })
+                    .unwrap_or_default(),
                 all_chats: self.phone.all_chats,
                 notice,
             }),
             chat,
             list,
         )
+    }
+}
+
+impl Home {
+    pub(super) fn summaries(&self, library: &Library, limit: usize) -> Vec<TaskSummary> {
+        let drafts = library.layout(HERE, LIBRARY);
+        self.history
+            .iter()
+            .take(limit)
+            .map(|entry| {
+                let live = self.active.as_ref().filter(|t| t.page.id == entry.id);
+                let waiting = live.is_some_and(|t| t.turn.is_none());
+                TaskSummary {
+                    id: entry.id.clone(),
+                    title: entry.title.clone(),
+                    model: Some(entry.model.clone()),
+                    project: String::new(),
+                    updated_ms: entry.updated_ms,
+                    working: live.is_some() && !waiting,
+                    waiting,
+                    draft: drafts.is_some_and(|l| l.drafts.contains_key(&entry.id)),
+                    settled: false,
+                    archived: false,
+                    reopen: None,
+                    pinned: false,
+                }
+            })
+            .collect()
     }
 }

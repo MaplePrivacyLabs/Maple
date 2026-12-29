@@ -561,7 +561,7 @@ impl Controller {
                 if cfg!(target_os = "android") {
                     "Maple Work on Android"
                 } else {
-                    "Maple Work on iPhone"
+                    "Maple Work on iOS"
                 }
                 .into(),
                 false,

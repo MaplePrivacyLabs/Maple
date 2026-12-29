@@ -16,6 +16,11 @@ headless := "--no-default-features --features acp,proxy"
 default:
     @just --list --unsorted
 
+# Execute the same WASI guest the two phone targets link.
+phone-python-test:
+    image="$(PYTHONHASHSEED=0 python3 scripts/prepare-phone-python.py)"; \
+      WORK_PHONE_PYTHON_DIR="$image" cargo test --locked -p maple-work-python -p maple-work-mobile
+
 # Sign in to a Local account in a separate simulator app.
 ios-local $udid:
     ./scripts/ios-simulator.sh "$udid" --local
@@ -40,7 +45,7 @@ android-relay abi="":
 ios-dev $udid:
     ./scripts/ios-simulator.sh "$udid" --dev
 
-# Prepare an unsigned iPhone archive from a clean commit in the ios shell.
+# Prepare an unsigned iPhone and iPad archive from a clean commit in the ios shell.
 ios-dev-archive $build:
     python3 scripts/ios_dev.py archive "$build"
 

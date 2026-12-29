@@ -122,6 +122,7 @@ internal class WorkClient(private val app: WorkApplication) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val previews = Previews(app, scope, frames)
     val imports = FileImports(app, this, scope)
+    val exports = PhoneExports(app, this, scope)
     private var composing: Pair<ULong, TextFieldValue>? = null
 
     init {
@@ -191,6 +192,10 @@ internal class WorkClient(private val app: WorkApplication) {
         val prior = composing
         composing = editor to value
         if (prior?.first != editor || prior.second.text != value.text) core?.editDraft(editor, value.text)
+    }
+
+    fun memoryPressure() {
+        core?.memoryPressure()
     }
 
     fun foreground(on: Boolean) {

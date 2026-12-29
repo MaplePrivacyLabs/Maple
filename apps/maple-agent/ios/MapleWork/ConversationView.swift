@@ -9,12 +9,14 @@ struct ConversationView: View {
   @State private var reviewID: String?
   @State private var voice = WorkVoice()
   @State private var queue = false
-  @State private var phoneTitleWidth: CGFloat = 180
+  @State private var titleWidth: CGFloat = 180
   @State private var fullAccessRevision: UInt64?
 
   @Environment(\.verticalSizeClass) private var verticalSize
   @Environment(\.dynamicTypeSize) private var typeSize
   @Environment(\.accessibilityReduceMotion) private var still
+  @Environment(\.workSidebarHidden) private var sidebarHidden
+  private var sidebar: Bool { sidebarHidden?.wrappedValue == false }
 
   private var fresh: Bool {
     chat.history == nil && !chat.earlier && chat.run == nil && chat.review == nil
@@ -35,12 +37,16 @@ struct ConversationView: View {
 
   private var workspaceButton: some View {
     Button("Workspaces", systemImage: "sidebar.leading") {
-      store.send(.workspaces, from: state)
+      if let sidebarHidden {
+        withAnimation(still ? nil : .default) { sidebarHidden.wrappedValue = false }
+      } else {
+        store.send(.workspaces, from: state)
+      }
     }.disabled(state.busy).accessibilityIdentifier("show-workspaces")
   }
 
   var body: some View {
-    let titleGutter: CGFloat = remoteActivity && !fresh ? 211 : 160
+    let titleGutter: CGFloat = !sidebar && remoteActivity && !fresh ? 211 : 160
     GeometryReader { area in
       let first = fresh
       let room =
@@ -68,6 +74,7 @@ struct ConversationView: View {
             .font(.chrome(15, emphasis: true)).foregroundStyle(Color.ink)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 22).padding(.bottom, 10)
+            .frame(maxWidth: WorkLayout.conversationWidth)
             .transition(.identity)
           }
         } else {
@@ -79,6 +86,7 @@ struct ConversationView: View {
         }
 
         dock(first: first, height: area.size.height)
+          .frame(maxWidth: WorkLayout.conversationWidth)
           // Let the keyboard and the new-task layout move the whole tray.
           // Without a geometry boundary, controls that change identity can
           // animate in screen coordinates and escape the rounded background.
@@ -89,14 +97,16 @@ struct ConversationView: View {
             if state.phone != nil {
               VStack(spacing: 14) {
                 PhonePrivacy()
-                Group {
-                  if state.computers.contains(where: { $0.pairing == .paired }) {
-                    workspaceButton
-                  } else {
-                    RemoteComputersButton(state: state)
+                if !sidebar {
+                  Group {
+                    if state.computers.contains(where: { $0.pairing == .paired }) {
+                      workspaceButton
+                    } else {
+                      RemoteComputersButton(state: state)
+                    }
                   }
+                  .font(.chrome(14, emphasis: true)).tint(Color.ink).frame(minHeight: 44)
                 }
-                .font(.chrome(14, emphasis: true)).tint(Color.ink).frame(minHeight: 44)
               }
               .padding(.horizontal).padding(.top, 18)
               .transition(.identity)
@@ -114,12 +124,12 @@ struct ConversationView: View {
       .animation(still ? nil : .smooth(duration: 0.23), value: first)
       .background(Color.paper.ignoresSafeArea())
     }
-    // A principal Menu asks its label for the full, unbounded intrinsic
-    // title. Reserve both native controls before laying out the first line.
+    // A principal Menu asks for its unbounded intrinsic title. Even with
+    // the sidebar visible, the system can place status items beside it.
     .onGeometryChange(for: CGFloat.self) { geometry in
       max(121, min(356, geometry.size.width - titleGutter))
     } action: { width in
-      if state.phone != nil { phoneTitleWidth = width }
+      titleWidth = width
     }
     .navigationTitle(title)
     .navigationBarTitleDisplayMode(.inline)
@@ -127,7 +137,14 @@ struct ConversationView: View {
       if state.phone != nil {
         ToolbarItem(placement: .principal) {
           Menu {
-            workspaceButton
+            Button("Files", systemImage: "folder") {
+              store.send(.phoneFiles(chat: chat.id), from: state)
+            }
+            .badge(state.phone?.documents.count ?? 0)
+            .disabled(state.busy)
+            .accessibilityIdentifier("phone-file-menu")
+            Divider()
+            if !sidebar { workspaceButton }
             RemoteComputersButton(state: state)
             PhoneSettingsButton(state: state, settings: $settings)
           } label: {
@@ -136,27 +153,27 @@ struct ConversationView: View {
                 title.font(.chrome(16, emphasis: true)).foregroundStyle(Color.heading).lineLimit(1)
               }
               HStack(spacing: 5) {
-                Text("This iPhone")
+                Text(LocalDevice.label)
                   .font(chat.title.isEmpty ? .chrome(16, emphasis: true) : .caption2)
                   .foregroundStyle(chat.title.isEmpty ? Color.heading : Color.quietInk)
                   .lineLimit(1)
                 Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
                   .foregroundStyle(Color.quietInk)
               }
-            }.frame(maxWidth: phoneTitleWidth, minHeight: 44).contentShape(Rectangle())
+            }.frame(maxWidth: titleWidth, minHeight: 44).contentShape(Rectangle())
           }.accessibilityIdentifier("phone-menu")
         }
         ToolbarItemGroup(placement: .topBarTrailing) {
-          if remoteActivity { ActivityButton(state: state) }
-          if !fresh {
+          if !sidebar && remoteActivity { ActivityButton(state: state) }
+          if !fresh && !sidebar {
             NewChatButton(state: state)
-          } else if !remoteActivity {
+          } else if !sidebar && !remoteActivity {
             PhoneSettingsButton(state: state, settings: $settings)
           }
         }
       } else {
         ToolbarItem(placement: .principal) { remoteTitle }
-        ToolbarItem(placement: .topBarTrailing) { ActivityButton(state: state) }
+        if !sidebar { ToolbarItem(placement: .topBarTrailing) { ActivityButton(state: state) } }
       }
     }
     .environment(voice)
@@ -239,7 +256,7 @@ struct ConversationView: View {
           .font(.caption2).lineLimit(1)
           .accessibilityLabel(Text(verbatim: peer.name))
         }
-      }.frame(minHeight: 44).contentShape(Rectangle())
+      }.frame(maxWidth: titleWidth, minHeight: 44).contentShape(Rectangle())
     }
     .buttonStyle(PressSurface(dimWhenDisabled: !state.resuming))
     .accessibilityIdentifier("task-details")
@@ -270,7 +287,7 @@ struct ConversationView: View {
                 systemImage: active.waiting ? "hand.raised" : "bubble.left.and.bubble.right"
               ).font(.chrome(15, emphasis: true))
               if !compactAccessories {
-                Text("One chat can run at a time on this iPhone.")
+                Text("One chat can run at a time on this device.")
                   .font(.caption).foregroundStyle(Color.quietInk)
               }
             }

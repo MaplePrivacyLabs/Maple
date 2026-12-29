@@ -1,7 +1,18 @@
 //! Exercise typed native commands through the same SessionManager, tool
 //! policy and encrypted journal as the app. Only the SDK endpoints are fake.
 use super::*;
-use maple_work_session::session_fixture::{Response, Script, search};
+use maple_work_session::session_fixture::{Response, Script};
+
+fn search(n: usize) -> Response {
+    if maple_work_python::Runtime::BUNDLED {
+        Response::Tool(
+            "python",
+            json!({"code":format!("print(maple.web_search('{}'))","q".repeat(n))}),
+        )
+    } else {
+        maple_work_session::session_fixture::search(n)
+    }
+}
 use serde_json::json;
 use std::{path::PathBuf, sync::atomic::Ordering};
 use uuid::Uuid;
@@ -19,7 +30,7 @@ impl Sandbox {
         home.loaded(Some(Arc::new(
             serde_json::from_value(json!({
                 "object":"list",
-                "data":[{"id":"retired","enabled":false},{"id":"general"},{"id":"favorite"}],
+                "data":[{"id":"retired","enabled":false},{"id":"general"},{"id":"favorite","capabilities":{"vision":true,"chat":true}}],
                 "defaults":{"agent":"general"}
             }))
             .unwrap(),
@@ -52,13 +63,21 @@ fn submit(model: &mut Model, message: &str) {
 }
 
 async fn update(model: &mut Model) {
-    let change = tokio::time::timeout(Duration::from_secs(6), model.phone.changed())
+    update_within(model, Duration::from_secs(6)).await;
+}
+
+async fn update_within(model: &mut Model, timeout: Duration) {
+    let change = tokio::time::timeout(timeout, model.phone.changed())
         .await
         .unwrap();
     assert!(model.phone_changed(change).is_none());
 }
 
 async fn settle(model: &mut Model) {
+    settle_within(model, Duration::from_secs(6)).await;
+}
+
+async fn settle_within(model: &mut Model, step_timeout: Duration) {
     while model
         .phone
         .mounted
@@ -68,7 +87,8 @@ async fn settle(model: &mut Model) {
         .as_ref()
         .is_some_and(|w| w.turn.is_some())
     {
-        update(model).await;
+        assert!(chat(model).review.is_none());
+        update_within(model, step_timeout).await;
     }
 }
 
@@ -188,28 +208,21 @@ async fn switching_back_after_a_cold_start_on_a_computer_opens_the_chat_we_left(
 }
 
 #[tokio::test]
-async fn a_review_belongs_to_one_chat_and_one_decision_even_after_switching_destinations() {
+async fn automatic_web_runs_without_a_review_and_can_be_stopped_after_switching_chats() {
     let dir = Sandbox::new();
     let script = Script::new(vec![search(7), Response::Answer]);
     script.deny.store(true, Ordering::Release);
-    let mut m = Model::new(true);
+    *script.stall_tool.lock().unwrap() = Some(dir.0.join("started"));
+    let mut m = Model::new(false);
     dir.open(&mut m, script.clone());
     let id = chat(&m).id;
-    submit(&mut m, "look it up");
-    // A tool can pause without sending another token. Its next frame
-    // must include the native approval controls, even when no rows change.
-    loop {
-        let update = tokio::time::timeout(Duration::from_secs(6), m.phone.changed())
-            .await
-            .unwrap();
-        let show = matches!(update, Change::Paint { review: true });
-        assert!(m.phone_changed(update).is_none());
-        if show {
-            break;
-        }
+    submit(&mut m, "look up");
+    wait_for_search(&dir).await;
+    while !m.rows().iter().any(|r| r.item_type == "tool") {
+        assert!(chat(&m).review.is_none());
+        update(&mut m).await;
     }
-    let request = chat(&m).review.unwrap().id;
-    assert!(script.ledger.lock().unwrap().searches.is_empty());
+    assert!(chat(&m).review.is_none());
     assert!(m.rows().iter().any(|r| r.item_type == "tool"));
     let (tx, rx) = tokio::sync::watch::channel(None);
     crate::application::Publication::publish(&tx, Some(m.state(false)), m.rows());
@@ -220,21 +233,19 @@ async fn a_review_belongs_to_one_chat_and_one_decision_even_after_switching_dest
             .unwrap()
             .insert
             .iter()
-            .any(|row| row.title.as_deref() == Some("web_search"))
+            .any(|row| row.title.as_deref()
+                == Some(if maple_work_python::Runtime::BUNDLED {
+                    "python"
+                } else {
+                    "web_search"
+                }))
     );
     act(&mut m, Intent::Projects);
-    assert!(m.state(false).list.rows[0].waiting);
+    assert!(m.state(false).list.rows[0].working && !m.state(false).list.rows[0].waiting);
     assert!(
         m.command(Intent::DeletePhoneChat {
             id: id.clone(),
             confirmed: true
-        })
-        .is_err()
-    );
-    assert!(
-        m.command(Intent::Decide {
-            request: request.clone(),
-            allow: true
         })
         .is_err()
     );
@@ -245,15 +256,9 @@ async fn a_review_belongs_to_one_chat_and_one_decision_even_after_switching_dest
         Some(Request::Discover)
     ));
     assert!(m.state(false).phone.is_none() && m.rows().is_empty());
-    assert!(
-        m.command(Intent::Decide {
-            request: request.clone(),
-            allow: true
-        })
-        .is_err()
-    );
     act(&mut m, Intent::ThisPhone);
     act(&mut m, Intent::OpenTask { id });
+    assert!(chat(&m).review.is_none());
     assert!(
         m.command(Intent::Decide {
             request: "unrelated".into(),
@@ -261,23 +266,27 @@ async fn a_review_belongs_to_one_chat_and_one_decision_even_after_switching_dest
         })
         .is_err()
     );
-    act(
-        &mut m,
-        Intent::Decide {
-            request: request.clone(),
-            allow: true,
-        },
-    );
-    assert!(
-        m.command(Intent::Decide {
-            request,
-            allow: true
-        })
-        .is_err()
-    );
+    let run = chat(&m).run.unwrap();
+    act(&mut m, Intent::Stop { run });
     settle(&mut m).await;
-    assert_eq!(script.ledger.lock().unwrap().searches, [1]);
-    assert_eq!(m.rows().iter().filter(|r| r.item_type == "tool").count(), 1);
+    let ledger = script.ledger.lock().unwrap();
+    assert_eq!(ledger.searches, [2]);
+    assert_eq!(ledger.classifications, 0);
+    assert_eq!(ledger.posts.len(), 1);
+    assert_eq!(
+        m.state(false).phone.unwrap().notice,
+        Some(PhoneNotice::Interrupted)
+    );
+}
+
+async fn wait_for_search(dir: &Sandbox) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !dir.0.join("started").exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -301,7 +310,7 @@ async fn interrupted_reply_restores_without_work_and_continues_once_without_repl
     let paint = tokio::time::timeout(Duration::from_secs(6), m.phone.changed())
         .await
         .unwrap();
-    assert!(matches!(paint, Change::Paint { review: false }));
+    assert!(matches!(paint, Change::Paint));
     assert!(m.phone_changed(paint).is_none());
     assert!(Chats::temporary(&dir.0).summary(&id).unwrap().interrupted);
     assert!(m.edit(m.editor, Zeroizing::new("unsent follow-up".into())));
@@ -365,10 +374,10 @@ async fn immediate_stop_or_process_exit_returns_an_unadmitted_follow_up_without_
 }
 
 #[tokio::test]
-async fn sign_out_revokes_a_pending_web_question_and_clears_the_view() {
+async fn sign_out_cancels_a_running_search_and_clears_the_view() {
     let dir = Sandbox::new();
     let script = Script::new(vec![search(8), Response::Answer]);
-    script.deny.store(true, Ordering::Release);
+    *script.stall_tool.lock().unwrap() = Some(dir.0.join("started"));
     let mut m = Model::new(true);
     m.account = Some(crate::AccountInfo {
         id: Uuid::new_v4(),
@@ -377,24 +386,26 @@ async fn sign_out_revokes_a_pending_web_question_and_clears_the_view() {
         services: None,
     });
     dir.open(&mut m, script.clone());
-    submit(&mut m, "web approval");
-    while chat(&m).review.is_none() {
-        update(&mut m).await;
-    }
-    let card = chat(&m).review.unwrap().id;
+    submit(&mut m, "search");
+    wait_for_search(&dir).await;
+    assert!(chat(&m).review.is_none());
     let lifetime = m.phone.view().unwrap().lifetime.clone();
     assert!(matches!(m.accept(Intent::SignOut), Some(Request::SignOut)));
     assert!(lifetime.is_cancelled() && m.rows().is_empty());
     assert!(m.state(false).phone.is_none());
     assert!(
         m.command(Intent::Decide {
-            request: card,
+            request: "stale".into(),
             allow: true
         })
         .is_err()
     );
     tokio::task::yield_now().await;
-    assert!(script.ledger.lock().unwrap().searches.is_empty());
+    let ledger = script.ledger.lock().unwrap();
+    assert_eq!(ledger.searches, [2]);
+    assert_eq!(ledger.posts.len(), 1);
 }
 
 mod workspaces;
+
+mod python;

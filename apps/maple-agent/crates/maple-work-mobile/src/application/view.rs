@@ -57,6 +57,11 @@ pub enum Intent {
     Computers,
     ThisPhone,
     AllPhoneChats,
+    /// Select a local sidebar row, even when the detail is on a host.
+    /// None selects the local compose draft. Never resolve this on a host.
+    OpenPhoneChat {
+        id: Option<String>,
+    },
     Workspaces,
     OpenWorkspaceTask {
         workspace: u64,
@@ -67,6 +72,22 @@ pub enum Intent {
         project: String,
     },
     NewPhoneChat,
+    PickPhoneFiles {
+        chat: String,
+        editor: u64,
+        files: Vec<crate::documents::PhoneSource>,
+    },
+    PhoneFiles {
+        chat: String,
+    },
+    OpenPhoneFile {
+        chat: String,
+        id: String,
+    },
+    RemovePhoneFile {
+        chat: String,
+        id: String,
+    },
     ContinuePhone,
     RetryPhoneSave,
     DeletePhoneChat {
@@ -248,11 +269,13 @@ pub enum PhoneNotice {
     Failed,
     Unsaved,
     Offline,
+    Files,
     Limit,
 }
 
 #[derive(Clone, uniffi::Record)]
 pub struct PhoneState {
+    pub documents: Vec<crate::documents::PhoneDocument>,
     pub all_chats: bool,
     pub notice: Option<PhoneNotice>,
 }
@@ -271,6 +294,9 @@ pub struct WorkspaceState {
     pub hosts: Vec<WorkspaceHost>,
     pub compose_draft: bool,
     pub direct: bool,
+    /// While away, only the summaries needed by the local sidebar. The
+    /// full library and transcript remain off the remote connection.
+    pub phone_recents: Vec<TaskSummary>,
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -476,6 +502,7 @@ pub struct WaitingMessage {
 
 #[derive(Clone, uniffi::Enum)]
 pub enum Panel {
+    PhoneFiles,
     Features {
         info: crate::remote::features::ComputerFeatures,
     },

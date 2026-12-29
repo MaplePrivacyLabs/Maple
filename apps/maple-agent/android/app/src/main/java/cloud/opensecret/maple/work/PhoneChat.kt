@@ -51,6 +51,11 @@ internal fun PhoneHeader(
                 }
             }
             DropdownMenu(menu, { menu = false }) {
+                DropdownMenuItem({ Text(s("Files")) }, leadingIcon = { Icon(Icons.Outlined.Folder, null) },
+                    trailingIcon = { state.phone?.documents?.size?.takeIf { it > 0 }?.let { Caption(it.toString()) } },
+                    modifier = Modifier.testTag("phone-file-menu"),
+                    enabled = !state.busy, onClick = { menu = false; work.dispatch(state, Intent.PhoneFiles(chat.id)) })
+                HorizontalDivider(color = ink.border)
                 DropdownMenuItem({ Text(s("Workspaces")) }, leadingIcon = { Icon(Icons.Outlined.ViewSidebar, null) },
                     enabled = !state.busy, onClick = { menu = false; work.dispatch(state, Intent.Workspaces) })
                 DropdownMenuItem({ Text(s("Remote computers")) }, leadingIcon = { Icon(Icons.Outlined.Computer, null) },
@@ -76,7 +81,7 @@ internal fun PhonePrivacy() {
             Icon(Icons.Outlined.Lock, null, Modifier.size(14.dp), tint = ink.quiet)
             Text(s("Chat history stays on this phone."), style = small, color = ink.quiet, textAlign = TextAlign.Center)
         }
-        Text(s("Models and web search run through Maple."), style = small, color = ink.quiet, textAlign = TextAlign.Center)
+        Text(s("Models run through Maple. Web lookups use Exa."), style = small, color = ink.quiet, textAlign = TextAlign.Center)
     }
 }
 
@@ -119,6 +124,7 @@ internal fun PhoneStatus(state: WorkState, chat: Chat? = null, compact: Boolean 
         PhoneNotice.FAILED -> "Maple couldn’t finish the reply." to Intent.ContinuePhone
         PhoneNotice.UNSAVED -> "This chat couldn’t be saved." to Intent.RetryPhoneSave
         PhoneNotice.OFFLINE -> "Couldn’t load models." to Intent.Refresh
+        PhoneNotice.FILES -> "Couldn’t add the selection. Check the format, names and sizes." to null
         PhoneNotice.LIMIT -> "This message is too long. Shorten it and try again." to null
     }
     val retry: @Composable () -> Unit = {

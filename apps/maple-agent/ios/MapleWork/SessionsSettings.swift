@@ -36,9 +36,9 @@ struct SessionsSettings: View {
           "The selected device will need to sign in again."
         }
       case .others(true):
-        "Only this iPhone will stay signed in. Work on managed hosts may stop."
+        "Only this device will stay signed in. Work on managed hosts may stop."
       case .others(false):
-        "This iPhone and your managed hosts will stay signed in. All other devices will need to sign in again."
+        "This device and your managed hosts will stay signed in. All other devices will need to sign in again."
       }
     }
   }
@@ -149,7 +149,8 @@ private struct DeviceRow: View {
     VStack(alignment: .leading, spacing: 6) {
       HStack {
         if item.current {
-          Label("This iPhone", systemImage: "iphone").accessibilityIdentifier("current-device")
+          Label(LocalDevice.label, systemImage: LocalDevice.symbol).accessibilityIdentifier(
+            "current-device")
         } else if let name = item.name, !name.isEmpty {
           Text(verbatim: name)
         } else if item.managed {
