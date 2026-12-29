@@ -974,15 +974,25 @@ mod tests {
                 "the pace needs only the status, not the history"
             );
 
-            for used in [0, 1] {
-                this.billing.status = Some(status(used, "Pro"));
-                this.rebuild_usage_data();
-                let data = this.usage.data.clone().expect("usage data");
-                assert!(
-                    this.pace_text(&data.plan).is_none(),
-                    "under a credit a day the bar says enough, not \"About 0 credits a day\""
-                );
-            }
+            this.billing.status = Some(status(0, "Pro"));
+            this.rebuild_usage_data();
+            let data = this.usage.data.clone().expect("usage data");
+            assert!(
+                this.pace_text(&data.plan).is_none(),
+                "with zero usage in the period, the bar says enough"
+            );
+
+            this.billing.status = Some(status(1, "Pro"));
+            this.rebuild_usage_data();
+            let data = this.usage.data.clone().expect("usage data");
+            let sub_credit_pace = this
+                .pace_text(&data.plan)
+                .expect("fractional daily pace below 0.5 credits/day should display")
+                .to_string();
+            assert!(
+                sub_credit_pace.contains("0.25 credits"),
+                "expected fractional pace in {sub_credit_pace:?}"
+            );
 
             assert!(
                 !this.usage.shows_insights(Some(&status(0, "Free"))),

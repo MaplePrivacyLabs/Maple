@@ -95,11 +95,10 @@ impl SettingsScreen {
     }
 
     /// Where the pace leads: when the plan runs out, or where it ends up.
-    /// `None` while less than a credit a day has been used, when the bar
-    /// says enough and "About 0 credits a day" would read wrong.
+    /// `None` while no credits have been used in the period yet.
     pub(super) fn pace_text(&self, plan: &PlanData) -> Option<SharedString> {
         let progress = plan.progress.as_ref()?;
-        if progress.pace < 0.5 && !progress.exhausted {
+        if (progress.used <= 0.0 || progress.pace <= 0.0) && !progress.exhausted {
             return None;
         }
         let reset = plan
