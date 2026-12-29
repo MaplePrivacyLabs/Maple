@@ -1,5 +1,11 @@
-import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import {
+  keepPreviousData,
+  useInfiniteQuery,
+  useQuery,
+  type QueryClient
+} from "@tanstack/react-query";
 import { getBillingService } from "./billingService";
+import type { ApiCreditBalance } from "./billingApi";
 import type { UsageQuery } from "./usageApi";
 
 // Usage history is account-scoped, so every key carries the account id. These
@@ -30,6 +36,23 @@ export const usageKeys = {
     ["usage", accountId, "requests", apiKeyId ?? null] as const,
   prices: ["usagePrices"] as const
 };
+
+/** Use the acknowledged account balance immediately, even if the subsequent
+ * refresh is offline. Never add the pack amount locally on a replay. */
+export function refreshAppleCreditBalance(
+  queryClient: QueryClient,
+  owner: string,
+  balance: number | undefined
+) {
+  const queryKey = ["apiCreditBalance", owner];
+  if (balance !== undefined && Number.isSafeInteger(balance)) {
+    queryClient.setQueryData<ApiCreditBalance>(queryKey, (current) =>
+      current ? { ...current, balance } : undefined
+    );
+  }
+  void queryClient.invalidateQueries({ queryKey });
+  void queryClient.invalidateQueries({ queryKey: usageKeys.all(owner) });
+}
 
 export function useUsageSummary(
   accountId: string | undefined,

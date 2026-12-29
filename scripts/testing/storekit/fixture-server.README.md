@@ -68,13 +68,27 @@ verified original transaction ID is already in this fixture's durable journal.
 Null, invalid, or nonmatching values always return `409 wrong_account_token`,
 even for a known original ID.
 
-Only `environment: "Xcode"`, bundle `cloud.opensecret.maple`, and these product
-IDs are accepted. Account ownership requires the fixture token or the existing
-original transaction lineage described below:
+The fixture only accepts `environment: "Xcode"`. Its default bundle is
+`cloud.opensecret.maple`. With `--dev` the bundle and every product prefix below
+become `cloud.opensecret.maple.dev`. Use the same flag on the runner and a
+manual fixture, with a separate journal per variant. Host status includes the
+selected `bundle_id`. The verifier rejects mixed bundles and products, including
+journal entries from the other app. Account ownership requires the fixture token
+or the existing original transaction lineage described below.
 
 - `cloud.opensecret.maple.pro.monthly`
 - `cloud.opensecret.maple.max.monthly`
 - `cloud.opensecret.maple.pro.yearly`
+- `cloud.opensecret.maple.credits.20000`
+- `cloud.opensecret.maple.credits.40000`
+- `cloud.opensecret.maple.credits.100000`
+- `cloud.opensecret.maple.credits.400000`
+
+Consumables always require the exact fixture token, quantity one and a distinct
+purchase whose original ID equals its transaction ID. The response adds a
+test-only active plan, `credit_purchase` and `api_credit_balance` so the actual
+checkout and strict client parser can run. The balance is computed only from
+the unique, durable consumable journal entries. No real account is credited.
 
 Transaction and original transaction IDs must be decimal strings and are never
 converted to JavaScript numbers. The journal retains only those IDs, product ID,
@@ -86,7 +100,7 @@ Duplicates reuse the durable record, and conflicting identities fail. A damaged
 or incomplete journal fails startup. Preserve it as failure evidence and use a
 new run output directory; this process has no destructive reset route.
 
-StoreKit management can omit the account token on later transactions. A first
+For subscriptions only, StoreKit management can omit the account token on later transactions. A first
 acknowledgement for an original transaction ID must carry the fixture token;
 later verified transactions with that exact original ID may omit it, including
 product changes and after a fixture restart. The journal is trusted local test

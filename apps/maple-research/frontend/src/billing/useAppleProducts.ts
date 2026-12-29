@@ -3,20 +3,18 @@ import { storeKit, type StoreKitBridge, type StoreKitProduct } from "@/services/
 import {
   appleProductIds,
   monthlyAppleProducts,
-  monthlyAppleSizeProducts,
-  type ApplePlan
+  monthlyAppleSizeProducts
 } from "./applePricingPolicy";
 
 type CatalogState = {
-  products: Partial<Record<ApplePlan, StoreKitProduct>>;
-  /** Valid products for the larger sizes billing lists, by App Store product. */
-  sizes: Record<string, StoreKitProduct>;
+  products: StoreKitProduct[];
+  requestKey: string;
   loading: boolean;
   error: string | null;
 };
 
 const noSizes: readonly string[] = [];
-const idle: CatalogState = { products: {}, sizes: {}, loading: true, error: null };
+const idle: CatalogState = { products: [], requestKey: "", loading: true, error: null };
 
 interface CatalogEvents {
   visibility?: EventTarget & { visibilityState: DocumentVisibilityState };
@@ -44,41 +42,55 @@ export function useAppleProducts(
   events: CatalogEvents = browserEvents,
   sizeIds: readonly string[] = noSizes
 ) {
+  const ids = appleProductIds(variant);
+  const catalog = useStoreKitCatalog(
+    ids ? [...Object.values(ids), ...sizeIds] : [],
+    bridge,
+    events
+  );
+  const products = ids ? monthlyAppleProducts(catalog.products, ids) : {};
+  return {
+    products,
+    sizes: monthlyAppleSizeProducts(catalog.products, sizeIds),
+    loading: catalog.loading,
+    error:
+      catalog.error ??
+      (!catalog.loading && Object.keys(products).length !== 2
+        ? "Some plans are unavailable from the App Store. Try reloading prices."
+        : null),
+    retry: catalog.retry
+  };
+}
+
+/** Prices are scoped to the exact request, storefront and latest refresh. */
+export function useStoreKitCatalog(
+  productIds: readonly string[],
+  bridge: Pick<StoreKitBridge, "getProducts" | "onStorefront"> = storeKit,
+  events: CatalogEvents = browserEvents
+) {
   const [state, setState] = useState<CatalogState>(idle);
   const [attempt, setAttempt] = useState(0);
-  // The caller derives this list on every render; reload only when it changes.
-  const sizeKey = sizeIds.join("\n");
+  const requestKey = JSON.stringify(productIds);
 
   useEffect(() => {
     let active = true;
     let generation = 0;
     let removeListener: (() => void) | undefined;
     let listening = false;
-    const ids = appleProductIds(variant);
-    const sizes = sizeKey ? sizeKey.split("\n") : [];
+    const ids: string[] = JSON.parse(requestKey);
     const load = async () => {
       const request = ++generation;
       setState(idle);
       try {
-        if (!ids) throw new Error("invalid_app_variant");
-        const products = await bridge.getProducts([...Object.values(ids), ...sizes]);
+        if (ids.length === 0) throw new Error("empty_catalog");
+        const products = await bridge.getProducts(ids);
         if (!active || request !== generation) return;
-        const validated = monthlyAppleProducts(products, ids);
-        setState({
-          products: validated,
-          // A size the App Store does not return is simply not offered.
-          sizes: monthlyAppleSizeProducts(products, sizes),
-          loading: false,
-          error:
-            Object.keys(validated).length === 2
-              ? null
-              : "Some plans are unavailable from the App Store. Try reloading prices."
-        });
+        setState({ products, requestKey, loading: false, error: null });
       } catch {
         if (active && request === generation) {
           setState({
-            products: {},
-            sizes: {},
+            products: [],
+            requestKey,
             loading: false,
             error: "App Store prices could not be loaded. Try again when you are connected."
           });
@@ -108,8 +120,8 @@ export function useAppleProducts(
       .catch(() => {
         if (active) {
           setState({
-            products: {},
-            sizes: {},
+            products: [],
+            requestKey,
             loading: false,
             error: "Could not connect to the App Store."
           });
@@ -122,8 +134,8 @@ export function useAppleProducts(
       events.focus?.removeEventListener("focus", refreshOnResume);
       stopListening(removeListener);
     };
-  }, [bridge, variant, attempt, events, sizeKey]);
+  }, [bridge, attempt, events, requestKey]);
 
   const retry = useCallback(() => setAttempt((value) => value + 1), []);
-  return { ...state, retry };
+  return { ...(state.requestKey === requestKey ? state : idle), retry };
 }

@@ -27,14 +27,21 @@ SUITE_ORDER = (
     "MapleStoreKitUITests/test03FailureRelaunchAndRecovery",
     "MapleStoreKitUITests/test04PendingApprovalUsesListener",
     "MapleStoreKitUITests/test05CancelledPurchase",
+    "MapleStoreKitUITests/test06ConsumableOutageRecoveryAndRepeat",
+    "MapleStoreKitUITests/test07CreditCheckoutRetryAndBalance",
+    "MapleStoreKitUITests/test08BuyAllCreditPacks",
+    "MapleStoreKitUITests/test09CreditApprovalAndRecovery",
 )
-SUITE = set(SUITE_ORDER)
+# The system payment sheet depends on the simulator's OS and language.
+PAYMENT_SHEET = "MapleStoreKitUITests/test10CreditPaymentSheet"
+SUITE = set(SUITE_ORDER) | {PAYMENT_SHEET}
 CAPTURE = "MapleStoreKitCaptureUITests/testExportPublicSigningCertificate"
 CATALOG = SUITE_ORDER[0]
 CERTIFICATE = SUITE_ORDER[1]
-ACKNOWLEDGEMENT_CASES = set(SUITE_ORDER[2:5])
+ACKNOWLEDGEMENT_CASES = SUITE - {CATALOG, CERTIFICATE, "MapleStoreKitUITests/test05CancelledPurchase"}
 FIXTURE_PORT = 38863
 MAPLE_BUNDLE = "cloud.opensecret.maple"
+DEV_BUNDLE = MAPLE_BUNDLE + ".dev"
 RUNNER_BUNDLE = "cloud.opensecret.maple.storekit.uitests.xctrunner"
 FIXTURE_HEADERS = {"X-Maple-StoreKit-Fixture": "1",
                    "X-Maple-Fixture-Control": "storekit-harness"}
@@ -79,6 +86,7 @@ def fixture_policy(cases, certificate=None, bootstrap=False, external=False):
 
 def source_hashes():
     paths = [TESTS / "MapleStoreKitUITests.swift", TESTS / "HarnessHost.swift",
+             TESTS / "MapleTestCatalog.swift",
              TESTS / "Maple.storekit", TESTS / "StoreKitHarness.xcodeproj/project.pbxproj",
              TESTS / "StoreKitHarness.xcodeproj/xcshareddata/xcschemes/MapleStoreKitHarness.xcscheme"]
     return {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
@@ -92,19 +100,20 @@ def fixture_status():
         return json.load(response)
 
 
-def validate_fresh_fixture(status, bootstrap):
+def validate_fresh_fixture(status, bootstrap, bundle_id=MAPLE_BUNDLE):
     if (status.get("fixture_only") is not True
+            or status.get("bundle_id") != bundle_id
             or status.get("bootstrap_only") is not bootstrap
             or status.get("mode") != "ok"
             or status.get("acknowledged_transactions") != []):
         raise ValueError("Fixture must have the selected mode and an empty fresh journal")
 
 
-def validate_external_fixture(status, requires_acknowledgment):
+def validate_external_fixture(status, requires_acknowledgment, bundle_id=MAPLE_BUNDLE):
     bootstrap = status.get("bootstrap_only")
     if not isinstance(bootstrap, bool) or (requires_acknowledgment and bootstrap):
         raise ValueError("External acknowledgment tests require a certificate-pinned fixture")
-    validate_fresh_fixture(status, bootstrap)
+    validate_fresh_fixture(status, bootstrap, bundle_id)
 
 
 def fixture_listener_pids():
@@ -134,7 +143,8 @@ def stop_owned_process(process, grace=5):
 class FixtureProcess:
     """One owned server and a new durable journal for exactly one test case."""
 
-    def __init__(self, directory, certificate=None, bootstrap=False):
+    def __init__(self, directory, certificate=None, bootstrap=False, bundle_id=MAPLE_BUNDLE):
+        self.bundle_id = bundle_id
         self.directory = directory
         self.certificate = certificate
         self.bootstrap = bootstrap
@@ -154,6 +164,8 @@ class FixtureProcess:
                 raise RuntimeError("Node is unavailable; use the pinned Apple Nix shell")
             command = [node, str(ROOT / "scripts/testing/storekit/fixture-server.mjs"),
                        "--local-fixture", "--journal", str(journal)]
+            if self.bundle_id == DEV_BUNDLE:
+                command.append("--dev")
             if self.bootstrap:
                 command.append("--bootstrap-only")
             else:
@@ -170,7 +182,7 @@ class FixtureProcess:
                 # Do not accept readiness from an unrelated process that won a bind race.
                 if fixture_listener_pids() == {self.process.pid}:
                     status = fixture_status()
-                    validate_fresh_fixture(status, self.bootstrap)
+                    validate_fresh_fixture(status, self.bootstrap, self.bundle_id)
                     self.metadata["initial_status"] = status
                     write_json(self.directory / "fixture-identity.json", self.metadata)
                     return self
@@ -262,7 +274,9 @@ def export_attachments(result, run, expected):
         manifest = json.loads((attachments / "manifest.json").read_text())
         for test in manifest:
             for item in test["attachments"]:
-                if "MapleStoreKitSigningCertificate.cer" in item["suggestedHumanReadableName"]:
+                # Xcode 27 inserts an index and attachment UUID before the extension.
+                if re.fullmatch(r"MapleStoreKitSigningCertificate(?:_\d+_[0-9A-Fa-f-]{36})?\.cer",
+                                item["suggestedHumanReadableName"]):
                     certificate = run / "MapleStoreKitSigningCertificate.cer"
                     shutil.copyfile(attachments / item["exportedFileName"], certificate)
                     print(f"Public StoreKit test certificate: {certificate}")
@@ -405,6 +419,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", type=Path, required=True)
     parser.add_argument("--udid", required=True)
+    parser.add_argument("--dev", action="store_true", help="Require the internal Maple Dev simulator bundle and catalog")
     parser.add_argument("--output", type=Path, default=ROOT / ".local/storekit-harness")
     parser.add_argument("--only", action="append", default=[], help="Exact class/test identifier; repeat to select cases")
     parser.add_argument("--skip-build", action="store_true", help="Reuse a runner only when its source and toolchain identity match")
@@ -432,8 +447,9 @@ def main():
     if app.suffix != ".app":
         parser.error("--app must be a built iOS simulator .app bundle")
     info = plistlib.loads((app / "Info.plist").read_bytes())
-    if info.get("DTPlatformName") != "iphonesimulator" or info.get("CFBundleIdentifier") != MAPLE_BUNDLE:
-        parser.error("--app must be the exact cloud.opensecret.maple iOS Simulator bundle")
+    bundle_id = DEV_BUNDLE if args.dev else MAPLE_BUNDLE
+    if info.get("DTPlatformName") != "iphonesimulator" or info.get("CFBundleIdentifier") != bundle_id:
+        parser.error(f"--app must be the exact {bundle_id} iOS Simulator bundle")
     toolchain = {
         "developer_dir": str(Path(os.environ["DEVELOPER_DIR"]).resolve()),
         "xcode_version": subprocess.check_output(["/usr/bin/xcodebuild", "-version"], text=True, timeout=10).strip(),
@@ -484,14 +500,18 @@ def main():
     capture_only = cases == [CAPTURE]
     if not capture_only:
         target["UITargetAppPath"] = str(app)
+        # Do not mirror WebKit's system activity into XCTest's stderr pipe.
+        # A full pipe can block the main thread before the WebView appears.
+        target.setdefault("UITargetAppEnvironmentVariables", {})["OS_ACTIVITY_DT_MODE"] = "NO"
         target["DependentProductPaths"] = [str(app) if item == old_app else item for item in target["DependentProductPaths"]]
-    target["BundleIdentifiersForCrashReportEmphasis"] = [MAPLE_BUNDLE, RUNNER_BUNDLE]
+    target.setdefault("EnvironmentVariables", {})["MAPLE_TEST_BUNDLE_ID"] = bundle_id
+    target["BundleIdentifiersForCrashReportEmphasis"] = [bundle_id, RUNNER_BUNDLE]
     target["ParallelizationEnabled"] = False
     target["SystemAttachmentLifetime"] = "keepAlways"
     target["UserAttachmentLifetime"] = "keepAlways"
     target["PreferredScreenCaptureFormat"] = "screenshots"
     metadata = {
-        "app": str(app), "bundle_id": MAPLE_BUNDLE, "udid": args.udid,
+        "app": str(app), "bundle_id": bundle_id, "udid": args.udid,
         "bundle_sha256": bundle_digest(app), "bundle_digest_algorithm": "sha256-path-type-content-v1",
         "executable_sha256": hashlib.sha256((app / info["CFBundleExecutable"]).read_bytes()).hexdigest(),
         "toolchain": toolchain, "simulator_runtime": runtime, "simulator": device,
@@ -502,6 +522,12 @@ def main():
         "fixture_source_sha256": hashlib.sha256((ROOT / "scripts/testing/storekit/fixture-server.mjs").read_bytes()).hexdigest(),
     }
     write_json(run / "identity.json", metadata)
+    if not capture_only:
+        # StoreKitTest configures the application *before* XCUIApplication.launch
+        # installs it on a fresh device. Register the exact test input first.
+        subprocess.run(["/usr/bin/xcrun", "simctl", "install", args.udid, str(app)],
+                       check=True, timeout=90)
+        metadata.update(installed_identity(args.udid, bundle_id, metadata["bundle_sha256"]))
     results = []
     for index, case in enumerate(cases, 1):
         case_dir = run / f"{index:02d}-{case.split('/')[-1]}"
@@ -509,12 +535,12 @@ def main():
         code = 1
         try:
             if case != CATALOG and mode in ("pinned", "bootstrap"):
-                with FixtureProcess(case_dir, certificate, bootstrap=mode == "bootstrap"):
+                with FixtureProcess(case_dir, certificate, bootstrap=mode == "bootstrap", bundle_id=bundle_id):
                     code = run_case(case, definition, case_dir, metadata, args.timeout, certificate)
             else:
                 if case != CATALOG and mode == "external":
                     status = fixture_status()
-                    validate_external_fixture(status, case in ACKNOWLEDGEMENT_CASES)
+                    validate_external_fixture(status, case in ACKNOWLEDGEMENT_CASES, bundle_id)
                     write_json(case_dir / "fixture-external-status.json", status)
                 code = run_case(case, definition, case_dir, metadata, args.timeout, certificate)
         except Exception as error:

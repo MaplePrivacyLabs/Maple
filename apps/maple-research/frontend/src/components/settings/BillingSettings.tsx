@@ -1,12 +1,13 @@
 import { Link } from "@tanstack/react-router";
 import { useOpenSecret } from "@mapleai/sdk";
-import { CreditCard, KeyRound, Sparkles } from "lucide-react";
+import { Coins, CreditCard, KeyRound, Sparkles } from "lucide-react";
+import { canBuyCredits } from "@/billing/appleCreditPacks";
 import { billingPeriodDate } from "@/billing/subscriptionManagement";
 import { isTeamPlan, planDisplayName, planRank } from "@/billing/plan";
 import { useAppleBilling } from "@/billing/useAppleBilling";
 import { Button } from "@/components/ui/button";
 import { useBillingState } from "@/state/useLocalState";
-import { isAndroid, isMobile } from "@/utils/platform";
+import { isAndroid, isIOS, isMobile } from "@/utils/platform";
 import { SettingsPage, SettingsSection } from "./SettingsPage";
 import { BillingSubscriptions } from "./BillingSubscriptions";
 import { ApplePurchaseRecovery } from "./ApplePurchaseRecovery";
@@ -14,6 +15,8 @@ import { ApplePurchaseRecovery } from "./ApplePurchaseRecovery";
 export function BillingSettings() {
   const { billingStatus } = useBillingState();
   const apple = useAppleBilling();
+  const showCreditStore = isIOS() && apple.available && canBuyCredits(billingStatus);
+  const CreditIcon = showCreditStore ? Coins : KeyRound;
   const accountId = useOpenSecret().auth.user?.user.id ?? "signed-out";
 
   const productName = planDisplayName(billingStatus) ?? "";
@@ -62,17 +65,19 @@ export function BillingSettings() {
       <ApplePurchaseRecovery key={`recovery:${accountId}:${apple.ownerKey}`} apple={apple} />
 
       <SettingsSection
-        title="API credits"
+        title={showCreditStore ? "Extra credits" : "API credits"}
         description={
-          isMobile()
-            ? "View your extra credit balance and manage API access."
-            : "View your extra credit balance or purchase credits for API and extended plan usage."
+          showCreditStore
+            ? "Buy extra credits for chat and API usage after your plan credits run out."
+            : isMobile()
+              ? "View your extra credit balance and manage API access."
+              : "View your extra credit balance or purchase credits for API and extended plan usage."
         }
       >
         <Button asChild variant="outline">
           <Link to="/settings/api" replace>
-            <KeyRound className="mr-2 h-4 w-4" />
-            Manage API and credits
+            <CreditIcon className="mr-2 h-4 w-4" />
+            {showCreditStore ? "View balance and buy credits" : "Manage API and credits"}
           </Link>
         </Button>
       </SettingsSection>

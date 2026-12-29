@@ -18,6 +18,7 @@ export interface AppleBillingLifecycleState {
   ready: boolean;
   busy: boolean;
   recoveryError: string | null;
+  lastCreditPurchase?: AppleTransactionResponse["credit_purchase"];
 }
 
 interface Options {
@@ -41,7 +42,7 @@ export function appleBillingErrorMessage(error: unknown): string {
     return "Your account changed. Please try again.";
   }
   if (error instanceof AppleBillingApiError && error.code === "conflict") {
-    return "This Apple subscription belongs to another Maple account. Sign in to that account or contact support.";
+    return "This Apple purchase belongs to another Maple account. Sign in to that account or contact support.";
   }
   if (error instanceof StoreKitRecoveryError && error.failures.length > 0) {
     const conflict = error.failures.find(({ error: failure }) => hasOwnershipConflict(failure));
@@ -105,6 +106,7 @@ export class AppleBillingLifecycle {
       next.ownerKey === this.state.ownerKey &&
       next.ready === this.state.ready &&
       next.busy === this.state.busy &&
+      next.lastCreditPurchase === this.state.lastCreditPurchase &&
       next.recoveryError === this.state.recoveryError
     )
       return;
@@ -156,7 +158,13 @@ export class AppleBillingLifecycle {
     this.recovering = null;
     this.retryAt = null;
     this.failures = 0;
-    this.publish({ ownerKey: null, ready: false, busy: false, recoveryError: null });
+    this.publish({
+      ownerKey: null,
+      ready: false,
+      busy: false,
+      recoveryError: null,
+      lastCreditPurchase: undefined
+    });
   }
 
   tick = (): void => {
@@ -187,6 +195,9 @@ export class AppleBillingLifecycle {
           (response) => {
             if (!this.current(session)) return;
             this.options.onAcknowledged(response, owner);
+            if (response.credit_purchase && this.current(session)) {
+              this.publish({ lastCreditPurchase: response.credit_purchase });
+            }
           },
           (error) => {
             if (this.current(session)) this.failed(error);

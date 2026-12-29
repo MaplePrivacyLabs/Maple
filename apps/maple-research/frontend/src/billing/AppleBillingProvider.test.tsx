@@ -1,6 +1,8 @@
 import { expect, mock, spyOn, test } from "bun:test";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
+import { QueryClient } from "@tanstack/react-query";
 import { AppleBillingRuntime } from "./AppleBillingProvider";
+import { refreshAppleCreditBalance } from "./useUsage";
 import { AppleBillingLifecycle } from "./appleBillingLifecycle";
 import {
   AppleBillingSessionChangedError,
@@ -9,6 +11,31 @@ import {
 import { useAppleBilling, type AppleBillingContextValue } from "./useAppleBilling";
 import { AppleBillingApiError } from "./appleBillingApi";
 import { StoreKitRecoveryError } from "@/services/storeKitService";
+
+test("credit acknowledgement replaces the purchaser's balance, preserves settings and only invalidates their usage", () => {
+  const client = new QueryClient();
+  const key = ["apiCreditBalance", "a"];
+  const other = ["apiCreditBalance", "b"];
+  const original = { balance: 123, auto_topup_enabled: false };
+  client.setQueryData(key, original);
+  client.setQueryData(other, original);
+  client.setQueryData(["usage", "a", "summary"], {});
+  client.setQueryData(["usage", "b", "summary"], {});
+  for (let retry = 0; retry < 2; retry++) {
+    refreshAppleCreditBalance(client, "a", 20123);
+    expect(client.getQueryData<typeof original>(key)).toEqual({ ...original, balance: 20123 });
+  }
+  expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+  expect(client.getQueryState(["usage", "a", "summary"])?.isInvalidated).toBe(true);
+  expect(client.getQueryData<typeof original>(other)).toEqual(original);
+  expect(client.getQueryState(other)?.isInvalidated).toBe(false);
+  expect(client.getQueryState(["usage", "b", "summary"])?.isInvalidated).toBe(false);
+  refreshAppleCreditBalance(client, "a", undefined);
+  expect(client.getQueryData<typeof original>(key)).toEqual({ ...original, balance: 20123 });
+  refreshAppleCreditBalance(client, "a", 0);
+  expect(client.getQueryData<typeof original>(key)).toEqual({ ...original, balance: 0 });
+  client.clear();
+});
 
 test("provider preserves current purchase feedback across busy updates and revokes old owner actions", async () => {
   let revision = 1;

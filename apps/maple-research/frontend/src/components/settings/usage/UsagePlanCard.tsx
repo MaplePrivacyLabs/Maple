@@ -8,7 +8,8 @@ import { SettingsSection } from "@/components/settings/SettingsPage";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import type { TeamStatus } from "@/types/team";
-import { isAndroid, isMobile } from "@/utils/platform";
+import { canBuyCredits } from "@/billing/appleCreditPacks";
+import { isAndroid } from "@/utils/platform";
 import {
   formatTeamSeatMismatchMessage,
   getTeamSeatCounts,
@@ -179,7 +180,7 @@ export function CreditPlanCard({
             · used after plan credits run out; they don't expire and require an active subscription
           </span>
         </p>
-        {!isMobile() && (
+        {canBuyCredits(status) && (
           <Button asChild variant="outline" size="sm" className="h-8 shrink-0">
             <Link to="/settings/api">Buy credits</Link>
           </Button>

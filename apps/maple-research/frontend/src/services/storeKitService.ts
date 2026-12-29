@@ -7,6 +7,8 @@ export interface StoreKitProduct {
   formattedPrice: string;
   priceCurrencyCode: string;
   subscriptionPeriod: string | null;
+  isConsumable?: boolean;
+  appEnvironment?: string;
 }
 
 export interface SignedStoreKitTransaction {
@@ -106,6 +108,7 @@ interface RevisionRequest<Acknowledgement> {
 
 interface ObservedRevision<Acknowledgement> {
   jws: string;
+  productId: string;
   acknowledgement?: Acknowledgement;
   request?: RevisionRequest<Acknowledgement>;
 }
@@ -135,7 +138,8 @@ export class StoreKitRecovery<
     >,
     private readonly submit: (
       signedTransaction: string,
-      transactionId: string
+      transactionId: string,
+      productId: string
     ) => Promise<Acknowledgement>
   ) {}
 
@@ -156,8 +160,9 @@ export class StoreKitRecovery<
   private acknowledgeRevision({
     transactionId,
     originalTransactionId,
+    productId,
     jws
-  }: Omit<SignedStoreKitTransaction, "productId">): Promise<Acknowledgement> {
+  }: SignedStoreKitTransaction): Promise<Acknowledgement> {
     this.assertActive();
     let recovery = this.transactions.get(transactionId);
     if (!recovery) {
@@ -166,7 +171,7 @@ export class StoreKitRecovery<
     }
     let revision = recovery.revisions.get(jws);
     if (!revision) {
-      revision = { jws };
+      revision = { jws, productId };
       recovery.revisions.set(jws, revision);
     }
     if (revision.request) return revision.request.promise;
@@ -191,12 +196,13 @@ export class StoreKitRecovery<
   private submitInChainOrder(
     originalTransactionId: string,
     jws: string,
-    transactionId: string
+    transactionId: string,
+    productId: string
   ): Promise<Acknowledgement> {
     const previous = this.chainSubmissions.get(originalTransactionId) ?? Promise.resolve();
     const submission = previous.then(() => {
       this.assertActive();
-      return this.submit(jws, transactionId);
+      return this.submit(jws, transactionId, productId);
     });
     const settled = submission.then(
       () => undefined,
@@ -228,7 +234,8 @@ export class StoreKitRecovery<
             const acknowledgement = await this.submitInChainOrder(
               recovery.originalTransactionId,
               revision.jws,
-              transactionId
+              transactionId,
+              revision.productId
             );
             this.assertActive();
             if (acknowledgement.acknowledged_transaction_id !== transactionId) {
@@ -273,22 +280,18 @@ export class StoreKitRecovery<
     this.assertActive();
     const { transactions } = await this.bridge.getSignedTransactions();
     this.assertActive();
-    const candidates = transactions.map(({ transactionId, originalTransactionId, jws }) => ({
-      transactionId,
-      originalTransactionId,
-      jws
-    }));
+    const candidates = [...transactions];
     const listedIds = new Set(candidates.map(({ transactionId }) => transactionId));
     // Retry retained failures even when StoreKit omits the ID from this query.
     for (const [transactionId, recovery] of this.transactions) {
       if (!listedIds.has(transactionId)) {
-        const revisions = [...recovery.revisions.keys()];
-        const jws = revisions.at(-1);
-        if (jws !== undefined) {
+        const latest = [...recovery.revisions.values()].at(-1);
+        if (latest) {
           candidates.push({
             transactionId,
             originalTransactionId: recovery.originalTransactionId,
-            jws
+            productId: latest.productId,
+            jws: latest.jws
           });
         }
       }

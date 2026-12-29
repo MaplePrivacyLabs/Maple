@@ -4,6 +4,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import * as sdk from "@mapleai/sdk";
 import * as platform from "@/utils/platform";
 import * as billing from "@/billing/billingService";
+import { AppleBillingContext, type AppleBillingContextValue } from "@/billing/useAppleBilling";
+import { mapleAppVariant, nativeCallbackScheme } from "@/config/mapleAppVariant";
+import { storeKit } from "@/services/storeKitService";
 import { ApiCreditsSection } from "./ApiCreditsSection";
 
 function textContent(node: ReactTestInstance): string {
@@ -24,7 +27,11 @@ describe("API credits platform policy", () => {
       .forEach((restore) => restore());
   });
 
-  async function mount(platformName: "ios" | "android" | "web" | "desktop") {
+  const productId = nativeCallbackScheme(mapleAppVariant()) + ".credits.20000";
+  async function mount(
+    platformName: "ios" | "android" | "web" | "desktop",
+    apple?: AppleBillingContextValue
+  ) {
     const iosSpy = spyOn(platform, "isIOS").mockReturnValue(platformName === "ios");
     const androidSpy = spyOn(platform, "isAndroid").mockReturnValue(platformName === "android");
     const mobileSpy = spyOn(platform, "isMobile").mockReturnValue(
@@ -49,12 +56,26 @@ describe("API credits platform policy", () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: 0 } }
     });
-    client.setQueryData(["apiCreditBalance"], { balance: 12345 });
+    client.setQueryData(["apiCreditBalance", "account-fixture"], { balance: 12345 });
+    client.setQueryData(["billingStatus", "account-fixture"], {
+      plan_group: "individual",
+      is_subscribed: true,
+      payment_provider: "subscription_pass",
+      ios_iap_enabled: true,
+      ios_sandbox_credits_enabled: mapleAppVariant() === "dev",
+      ios_credit_packs: [{ product_id: productId, credits: 20000 }]
+    });
     cleanup.push(() => client.clear());
     await act(async () => {
       renderer = create(
         <QueryClientProvider client={client}>
-          <ApiCreditsSection />
+          {apple ? (
+            <AppleBillingContext.Provider value={apple}>
+              <ApiCreditsSection />
+            </AppleBillingContext.Provider>
+          ) : (
+            <ApiCreditsSection />
+          )}
         </QueryClientProvider>
       );
     });
@@ -66,11 +87,64 @@ describe("API credits platform policy", () => {
       expect(textContent(renderer!.root)).toContain("Extra Credit Balance");
       expect(textContent(renderer!.root)).toContain("12,345");
       expect(textContent(renderer!.root)).toContain(
-        "Extends your subscription when plan credits run out. Credits don't expire and require an active subscription to use."
+        "Used after your plan credits run out. Credits don't expire and require an active subscription to use."
       );
       expect(textContent(renderer!.root)).not.toContain("Purchase Credits");
       expect(textContent(renderer!.root)).not.toContain("$1 per 1,000 credits");
       expect(renderer!.root.findAllByType("button")).toHaveLength(0);
+    });
+  }
+
+  for (const platformName of ["ios", "android"] as const) {
+    test(`${platformName} only mounts the Apple checkout on iOS with a ready billing owner`, async () => {
+      const products = spyOn(storeKit, "getProducts").mockResolvedValue([
+        {
+          productId,
+          title: "Maple credits",
+          description: "",
+          subscriptionPeriod: null,
+          isConsumable: true,
+          formattedPrice: "$23.00",
+          priceCurrencyCode: "USD",
+          appEnvironment: "Production"
+        }
+      ]);
+      const listener = spyOn(storeKit, "onStorefront").mockResolvedValue(() => {});
+      cleanup.push(
+        () => products.mockRestore(),
+        () => listener.mockRestore()
+      );
+      const purchases: string[] = [];
+      await mount(platformName, {
+        available: true,
+        ready: true,
+        ownerKey: "account-fixture-1",
+        busy: false,
+        recoveryError: null,
+        purchase: async (id) => {
+          purchases.push(id);
+          return { status: "cancelled" };
+        },
+        retry: async () => {},
+        restore: async () => []
+      });
+      const content = textContent(renderer!.root);
+      expect(content).toContain("12,345");
+      expect(content).not.toMatch(/Pay with|Bitcoin|Stripe|per 1,000|Custom Amount/);
+      if (platformName === "ios") {
+        expect(content).toContain("20,000 credits for $23.00");
+        const buy = renderer!.root
+          .findAllByType("button")
+          .find((node) => textContent(node) === "Buy for $23.00");
+        await act(async () => {
+          buy!.props.onClick();
+        });
+        expect(purchases).toEqual([productId]);
+        expect(textContent(renderer!.root)).not.toContain("credits added");
+      } else {
+        expect(products).not.toHaveBeenCalled();
+        expect(renderer!.root.findAllByType("button")).toHaveLength(0);
+      }
     });
   }
 

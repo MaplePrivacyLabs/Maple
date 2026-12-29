@@ -1,8 +1,9 @@
 # Apple billing in the Maple application
 
-The iOS app uses StoreKit for monthly Pro and Max subscriptions. The regular
-application mounts `AppleBillingProvider`; the simulator-only StoreKit Lab is
-a separate diagnostic entry point and is not part of this flow.
+The iOS app uses StoreKit for subscriptions and one-time credit purchases.
+The regular application mounts `AppleBillingProvider`. A simulator-only
+[StoreKit Lab](../frontend/src-tauri/tests/storekit/README.md) exercises the
+same checkout, bridge and recovery code with an isolated local verifier.
 
 ## Ownership and recovery
 
@@ -39,12 +40,12 @@ revision that started the operation.
 - Native iOS mounts an Apple pricing page instead of the legacy checkout
   component. Product IDs use `cloud.opensecret.maple` or the separate
   `cloud.opensecret.maple.dev` app according to the compiled app variant.
-- Prices come exclusively from StoreKit, and require the expected monthly
-  subscription period. Missing products or invalid variants cannot start a
-  purchase. Storefront changes refresh the catalog.
+- Prices come exclusively from StoreKit. Subscription offers require the expected
+  monthly period. Missing products and invalid variants cannot start a purchase.
+  Storefront changes refresh the catalog.
 - `ios_iap_enabled` controls new purchases only. Missing flags fail closed.
   Restore, confirmation retry, and Apple management remain available.
-- Existing Team/provider subscriptions block a conflicting new Apple purchase.
+- Existing Team/provider subscriptions block a conflicting new Apple subscription.
   An Apple subscription also directs other platforms to Apple management rather
   than starting another provider's checkout.
 - Billing settings list every server-reported subscription, including one not
@@ -56,7 +57,7 @@ revision that started the operation.
   selects that plan; acknowledgement alone does not imply an entitlement change.
 - Anonymous accounts may buy with Apple, but must preserve their Maple Account
   ID and password. Restoring a purchase does not recover a lost Maple login.
-- The iOS application hides credit purchases, Team seat-purchase prompts,
+- The iOS application hides web checkout, Team seat-purchase prompts,
   subscription-pass entry, and web discount promotions. Existing usage, API
   keys, Team membership, and provider subscription management remain available.
 
@@ -64,6 +65,48 @@ The US external-checkout link is a separate rollout and is not offered by this
 change, even if its server flag is enabled. Questions about App Review's
 treatment of existing Team access, credit-funded usage, and issued passes remain
 product/review decisions; hiding purchase controls does not settle those issues.
+
+## One-time credit packs
+
+Open **Settings → API & credits → Credits** on a paid plan. The usage screen
+and limit prompt link here when billing offers packs. A purchase adds extra
+usage after plan credits run out. Credits never expire and require an active
+plan to spend. The selected plan, renewal date and payment provider stay intact.
+Free accounts keep the upgrade path. Android remains balance-only and web
+and desktop retain their separate checkout.
+
+| Product suffix | Credits | US configuration target |
+| --- | ---: | ---: |
+| `.credits.20000` | 20,000 | $23 |
+| `.credits.40000` | 40,000 | $46 |
+| `.credits.100000` | 100,000 | $114.99 |
+| `.credits.400000` | 400,000 | $459.99 |
+
+Use the compiled bundle ID as the prefix. The US prices apply a 15% increase
+to the regular rate, rounded to the nearest available Apple price. App Store
+Connect offers $114.99 and $459.99 for the two larger packs, one cent below
+each calculated amount. Other storefronts use Apple's localized prices.
+The screen displays the quantity and localized StoreKit price together. It never
+computes a price, offers a custom amount or presents a web payment method.
+Only unique matches between the compiled list, billing's `ios_credit_packs` and
+StoreKit consumables with valid price metadata are actionable. If an explicitly
+selected product disappears, a different pack requires a fresh selection.
+
+The release app checks the verified app transaction environment. Production
+offers are available to eligible accounts. Sandbox offers require
+`ios_sandbox_credits_enabled` for a designated App Review account. An unknown
+release environment fails closed. Maple Chat Dev uses the internal bundle and
+the Dev server's Sandbox policy. The server verifies the actual transaction
+independently. Neither a client flag nor a product listing grants credits.
+
+Each purchase is quantity one and uses the account token. Credit receipts must
+return the exact acknowledged ID and a matching `credit_purchase` with a
+bounded integer credit amount. Refunds can reduce that amount to zero.
+The client refreshes the owner's balance and usage, without adding the pack a
+second time on retries. **Retry confirmation** rechecks unfinished purchases
+without starting a new charge. Finished consumables are absent from current
+entitlements. Signing back into the same Maple account retrieves its durable
+balance.
 
 ## Validation boundaries
 
@@ -77,10 +120,12 @@ use the ordinary iOS build path. A combined Maple Dev build also needs the
 separate Dev app configuration. Record the exact source revisions, native app
 identity, compiled endpoints, and scenarios exercised.
 
-Xcode-local StoreKit transactions must not be accepted by hosted billing.
-Real sandbox purchase, restore, renewal, cancellation, refund, and notification
-processing still need the App Store/TestFlight path. A successful simulator
-build or a local acknowledgment fixture is not evidence of that integration.
+Xcode-local StoreKit transactions must never be accepted by hosted billing.
+For end-to-end Sandbox validation use a development-signed Maple Chat Dev build
+on a device, with the local StoreKit configuration disabled and the matching
+Dev billing catalog enabled. Verify a repeat purchase, delayed delivery,
+cross-account recovery, balance after relaunch and an Apple refund notification.
+The local verifier and simulator do not exercise Apple's servers.
 
 ## Account deletion
 
