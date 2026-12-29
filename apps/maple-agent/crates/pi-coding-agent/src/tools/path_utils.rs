@@ -383,17 +383,48 @@ pub(crate) fn path_comparison_key_for_platform(path: &Path, is_windows: bool) ->
         return normalize_windows_key(&full);
     }
 
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
+    let raw = path.to_string_lossy();
+    let full = if raw.starts_with('/') {
+        raw.into_owned()
     } else {
-        std::env::current_dir().unwrap_or_default().join(path)
+        let cwd = std::env::current_dir()
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if cwd.is_empty() {
+            raw.into_owned()
+        } else if cwd.ends_with('/') {
+            format!("{cwd}{raw}")
+        } else {
+            format!("{cwd}/{raw}")
+        }
     };
-    let normalized = normalize_lexically(&joined);
-    let text = normalized.to_string_lossy();
-    if text.len() > 1 {
-        text.trim_end_matches('/').to_string()
+    normalize_posix_key(&full)
+}
+
+fn normalize_posix_key(path: &str) -> String {
+    let has_root = path.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if stack.is_empty() {
+                    if !has_root {
+                        stack.push("..");
+                    }
+                } else if stack.last() == Some(&"..") {
+                    stack.push("..");
+                } else {
+                    stack.pop();
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    if has_root {
+        format!("/{}", stack.join("/"))
     } else {
-        text.into_owned()
+        stack.join("/")
     }
 }
 
@@ -829,6 +860,11 @@ mod tests {
             path_comparison_key_for_platform(Path::new("/Work/Dir/"), false),
             "/Work/Dir"
         );
+        assert_eq!(
+            path_comparison_key_for_platform(Path::new("/Work/A/../Dir/"), false),
+            "/Work/Dir"
+        );
+        assert_eq!(path_comparison_key_for_platform(Path::new("/"), false), "/");
         assert_ne!(
             path_comparison_key_for_platform(Path::new("/Work/Dir"), false),
             path_comparison_key_for_platform(Path::new("/work/dir"), false)
