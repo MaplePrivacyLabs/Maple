@@ -91,7 +91,8 @@ import {
 } from "@/services/chatThinkingLevel";
 import { ModelSelector } from "@/components/ModelSelector";
 import { useBillingState, useModelState, useSelectedProjectState } from "@/state/useLocalState";
-import { hasApiAccess, isKnownFreePlan } from "@/billing/billingAccess";
+import { Link } from "@tanstack/react-router";
+import { hasApiAccess, hasFailedRenewal, isKnownFreePlan } from "@/billing/billingAccess";
 import {
   findOpenSecretInferenceCapacityError,
   OPEN_SECRET_INFERENCE_SEND_LIMIT_HEADER,
@@ -5696,6 +5697,20 @@ export function UnifiedChat({ isVisible = true }: { isVisible?: boolean }) {
               onNewChat={handleNewChatFromHeader}
             />
           ))}
+
+        {hasFailedRenewal(billingStatus) && (
+          <div
+            role="alert"
+            className={`shrink-0 border-b border-destructive/30 bg-destructive/10 px-4 py-2 text-center text-sm text-foreground ${
+              messages.length === 0 && !isSidebarOpen ? "mt-14" : ""
+            }`}
+          >
+            Your renewal payment failed. You’re now on the Free plan.{" "}
+            <Link to="/settings/billing" className="font-medium underline underline-offset-2">
+              Review billing
+            </Link>
+          </div>
+        )}
 
         {/* Messages Area */}
         <div

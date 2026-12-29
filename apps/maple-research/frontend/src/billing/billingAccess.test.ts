@@ -3,6 +3,7 @@ import type { BillingStatus, BillingSubscription } from "./billingApi";
 import {
   accountDeletionBillingDescription,
   hasApiAccess,
+  hasFailedRenewal,
   isKnownFreePlan,
   shouldWarnBeforeAccountDeletion
 } from "./billingAccess";
@@ -237,4 +238,25 @@ describe("accountDeletionBillingDescription", () => {
       );
     }
   );
+});
+
+describe("hasFailedRenewal", () => {
+  test.each([
+    ["stripe", "past_due", true],
+    ["stripe", "unpaid", true],
+    ["apple", "billing_retry", true],
+    ["apple", "grace", false],
+    ["stripe", "canceled", false],
+    ["stripe", "incomplete", false],
+    ["apple", "expired", false]
+  ] as const)("checks %s %s against the effective plan", (provider, state, expected) => {
+    const subscriptions = [{ provider, state, plan: "Pro", renews_at: null, manage: "portal" }];
+    expect(hasFailedRenewal({ ...billingStatus("Free"), subscriptions })).toBe(expected);
+    expect(hasFailedRenewal({ ...billingStatus("Pro"), subscriptions })).toBe(false);
+  });
+
+  test("ordinary Free and missing status have no warning", () => {
+    expect(hasFailedRenewal(null)).toBe(false);
+    expect(hasFailedRenewal(billingStatus("Free"))).toBe(false);
+  });
 });

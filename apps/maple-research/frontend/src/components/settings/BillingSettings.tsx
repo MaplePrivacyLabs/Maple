@@ -2,6 +2,7 @@ import { Link } from "@tanstack/react-router";
 import { useOpenSecret } from "@mapleai/sdk";
 import { Coins, CreditCard, KeyRound, Sparkles } from "lucide-react";
 import { canBuyCredits } from "@/billing/appleCreditPacks";
+import { hasFailedRenewal } from "@/billing/billingAccess";
 import { billingPeriodDate } from "@/billing/subscriptionManagement";
 import { isTeamPlan, planDisplayName, planRank } from "@/billing/plan";
 import { useAppleBilling } from "@/billing/useAppleBilling";
@@ -22,7 +23,10 @@ export function BillingSettings() {
   const productName = planDisplayName(billingStatus) ?? "";
   // Free and the first paid plan have somewhere to go; Team is managed by seats.
   const showUpgrade =
-    !isAndroid() && !isTeamPlan(billingStatus) && (planRank(billingStatus) ?? 0) < 2;
+    !isAndroid() &&
+    !hasFailedRenewal(billingStatus) &&
+    !isTeamPlan(billingStatus) &&
+    (planRank(billingStatus) ?? 0) < 2;
 
   const periodLabel =
     billingStatus?.payment_provider === "subscription_pass" ||
@@ -42,6 +46,11 @@ export function BillingSettings() {
                 {billingStatus ? `${productName || "Current"} Plan` : "Loading plan..."}
               </p>
             </div>
+            {hasFailedRenewal(billingStatus) && (
+              <p className="mt-1.5 text-sm text-destructive">
+                Your renewal payment failed. Review your subscription below to restore paid access.
+              </p>
+            )}
             {endDate && (
               <p className="mt-1.5 text-sm text-muted-foreground">
                 {periodLabel} on {endDate}

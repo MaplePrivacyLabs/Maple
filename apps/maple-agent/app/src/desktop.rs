@@ -1516,7 +1516,7 @@ impl MapleApp {
                 let access = crate::billing::PlanAccess::from_status(&status);
                 // Only a gated guest needs its sign-in method: the dialog
                 // shows the Account ID it signs in with on the website.
-                let guest = access == crate::billing::PlanAccess::Blocked
+                let guest = access.gated(false)
                     && backend.account(&account).await.is_ok_and(|account| {
                         account.login_method == maple_agent::maple_api::MapleLoginMethod::Guest
                     });
@@ -1554,24 +1554,34 @@ impl MapleApp {
             _ => return,
         };
         match (gated, access.gated(gated)) {
-            (false, true) => self.show_plan_gate(guest, cx),
+            (false, true) => self.show_plan_gate(
+                guest,
+                access == crate::billing::PlanAccess::PaymentFailed,
+                cx,
+            ),
             (true, false) => self.close_plan_gate(cx),
             (true, true) => {
                 if let Screen::PlanGate(gate) = &self.screen {
-                    let notice =
-                        explicit.then_some(if access == crate::billing::PlanAccess::Blocked {
-                            ui::plan_gate::STILL_FREE
-                        } else {
-                            ui::plan_gate::CHECK_FAILED
-                        });
-                    gate.update(cx, |gate, cx| gate.finish_check(notice, cx));
+                    let notice = explicit.then_some(if access.gated(false) {
+                        ui::plan_gate::STILL_FREE
+                    } else {
+                        ui::plan_gate::CHECK_FAILED
+                    });
+                    gate.update(cx, |gate, cx| {
+                        if access != crate::billing::PlanAccess::Unknown {
+                            gate.set_payment_failed(
+                                access == crate::billing::PlanAccess::PaymentFailed,
+                            );
+                        }
+                        gate.finish_check(notice, cx);
+                    });
                 }
             }
             (false, false) => {}
         }
     }
 
-    fn show_plan_gate(&mut self, guest: bool, cx: &mut Context<Self>) {
+    fn show_plan_gate(&mut self, guest: bool, payment_failed: bool, cx: &mut Context<Self>) {
         // Settings closes the way its Back does, keeping what it changed.
         if let Screen::Settings(settings) = &self.screen {
             let snapshot = settings.read(cx).settings_snapshot();
@@ -1581,7 +1591,7 @@ impl MapleApp {
             chat.update(cx, |chat, cx| chat.set_visible(false, cx));
         }
         let account_id = guest.then(|| self.user_id.clone()).flatten();
-        let gate = cx.new(|cx| ui::plan_gate::PlanGate::new(account_id, cx));
+        let gate = cx.new(|cx| ui::plan_gate::PlanGate::new(account_id, payment_failed, cx));
         cx.subscribe(
             &gate,
             |app: &mut MapleApp, emitter, event: &ui::plan_gate::PlanGateEvent, cx| {
