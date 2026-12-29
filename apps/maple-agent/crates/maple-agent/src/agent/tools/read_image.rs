@@ -270,7 +270,7 @@ impl ReadImage {
             &source,
             &context,
             (image.data, image.mime_type),
-            cancel,
+            cancel.child_token(),
         )
         .await
         {
