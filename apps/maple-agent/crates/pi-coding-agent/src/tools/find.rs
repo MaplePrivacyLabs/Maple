@@ -19,7 +19,9 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::ToolContext;
-use super::path_utils::{PathLookup, find_existing, local_entry, lookup_failure, read_candidates};
+use super::path_utils::{
+    PathLookup, find_existing, local_entry, lookup_failure, try_read_candidates,
+};
 use super::truncate::{DEFAULT_MAX_BYTES, format_size, truncate_head};
 use super::walk::{relative_slash_path, run_blocking, walker};
 
@@ -283,7 +285,7 @@ impl FindTool {
     ) -> Result<AgentToolResult, ToolError> {
         let cwd = self.context.cwd().unwrap_or_else(|| self.cwd.clone());
         let path = params.path.as_deref().filter(|path| !path.is_empty());
-        let candidates = read_candidates(path.unwrap_or("."), &cwd);
+        let candidates = try_read_candidates(path.unwrap_or("."), &cwd)?;
         let lookup = if self.is_custom_ops {
             find_existing(
                 candidates,

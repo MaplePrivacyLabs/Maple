@@ -3,6 +3,9 @@ use serde_json::{Map, Value};
 const CREDIT_PER_APPEND: usize = 256;
 const CREDIT_PER_CHARACTER: usize = 8;
 const MAX_PENDING_SCALAR_LENGTH: usize = 64;
+/// Matches `serde_json`'s default recursion limit so partial snapshots never construct a
+/// recursively-dropped `serde_json::Value` deeper than strict parsing can accept.
+const MAX_NESTING_DEPTH: usize = 128;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Slot {
@@ -333,7 +336,9 @@ impl StreamingJsonParser {
     }
 
     fn open_container(&mut self, is_array: bool) {
-        let slot = self.value_slot();
+        let slot = (self.stack.len() < MAX_NESTING_DEPTH)
+            .then(|| self.value_slot())
+            .flatten();
         let attached = slot.is_some();
         let kind = if !attached {
             FrameKind::Detached { is_array }
@@ -1218,5 +1223,82 @@ mod tests {
         let finished = stream.finish().unwrap();
         assert_eq!(finished["path"], "big.txt");
         assert_eq!(finished["content"].as_str().unwrap().len(), 100_000);
+    }
+
+    #[test]
+    fn deeply_nested_streamed_arguments_do_not_overflow_stack() {
+        // Run on a constrained stack to make deep-recursion safety deterministic.
+        let handle = std::thread::Builder::new()
+            .name("deep-json-stream".into())
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                use crate::stream::{AssistantMessageAccumulator, AssistantMessageEvent};
+                use crate::types::{AssistantMessage, StopReason, Usage};
+
+                let depth = 8_000;
+                let unfinished = format!(r#"{{"deep":{}"#, "[".repeat(depth));
+                let completed = format!("{}{}}}", unfinished, "]".repeat(depth));
+
+                // 1. StreamingJsonParser: unfinished & completed deep input.
+                let mut parser = StreamingJsonParser::new();
+                for chunk in unfinished.as_bytes().chunks(64) {
+                    parser.append(std::str::from_utf8(chunk).unwrap());
+                    let _ = parser.snapshot();
+                }
+                assert!(parser.snapshot_unthrottled().is_some());
+                drop(parser);
+
+                // 2. ToolCallArgumentsStream: partial snapshots stay bounded, strict
+                // finish() rejects over-depth input cleanly with a controlled error.
+                let mut stream = ToolCallArgumentsStream::new();
+                for chunk in completed.as_bytes().chunks(128) {
+                    let _ = stream.append(std::str::from_utf8(chunk).unwrap());
+                }
+                let _ = stream.partial_unthrottled();
+                let err = stream
+                    .finish()
+                    .expect_err("strict finish must reject over-depth JSON");
+                assert!(err.contains("recursion limit exceeded"), "{err}");
+
+                // 3. AssistantMessageAccumulator: streaming deltas + drop stay safe.
+                let initial = AssistantMessage {
+                    content: Vec::new(),
+                    api: "openai-completions".into(),
+                    provider: "test".into(),
+                    model: "test".into(),
+                    response_id: None,
+                    thinking_level: None,
+                    usage: Usage::default(),
+                    stop_reason: StopReason::Stop,
+                    error_message: None,
+                    timestamp: 0,
+                };
+                let mut acc = AssistantMessageAccumulator::new(initial);
+                acc.apply(&AssistantMessageEvent::ToolCallStart {
+                    index: 0,
+                    id: "call_1".into(),
+                    name: "demo".into(),
+                });
+                for chunk in unfinished.as_bytes().chunks(128) {
+                    acc.apply(&AssistantMessageEvent::ToolCallDelta {
+                        index: 0,
+                        delta: std::str::from_utf8(chunk).unwrap().to_string(),
+                    });
+                }
+                assert_eq!(acc.into_message().content.len(), 1);
+
+                // 4. Sibling fields after closing an over-depth value still parse.
+                let with_sibling = format!(
+                    r#"{{"deep":{}{},"after":"ok"}}"#,
+                    "[".repeat(300),
+                    "]".repeat(300)
+                );
+                let mut parser = StreamingJsonParser::new();
+                parser.append(&with_sibling);
+                let snap = parser.snapshot_unthrottled().unwrap();
+                assert_eq!(snap["after"], "ok");
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 }

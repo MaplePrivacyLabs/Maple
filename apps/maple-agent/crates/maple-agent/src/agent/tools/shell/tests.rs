@@ -228,6 +228,101 @@ async fn cleanup_grace_preserves_timed_out_after_exit_on_timeout_only() {
     assert_eq!(aborted, Err(ExecError::Aborted));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn real_local_shell_preserves_timed_out_after_exit_through_bounded_shell() {
+    let wait_pid = |path: std::path::PathBuf| async move {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(pid) = fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|text| text.parse::<libc::pid_t>().ok())
+                {
+                    break pid;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("background writer records its pid")
+    };
+    let assert_terminated = |pid: libc::pid_t| async move {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                // SAFETY: signal zero only checks existence.
+                if unsafe { libc::kill(pid, 0) } != 0 {
+                    break;
+                }
+                #[cfg(target_os = "linux")]
+                if fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                    stat.rsplit_once(") ")
+                        .is_some_and(|(_, rest)| rest.starts_with("Z "))
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("background writer is terminated");
+    };
+
+    // 1. Timeout after shell exit preserves TimedOutAfterExit and kills the background writer.
+    let dir = tempfile::tempdir().unwrap();
+    let shell = bounded(LocalShellOperations::bash(None));
+    let result = shell
+        .exec(
+            "sh -c 'printf %s $$ > bg.pid; while true; do printf x; sleep 0.02; done' & exit 3",
+            dir.path(),
+            ExecOptions {
+                timeout: Some(0.3),
+                ..options()
+            },
+        )
+        .await;
+    match result {
+        Err(ExecError::TimedOutAfterExit {
+            timeout,
+            exit_code,
+            after_seconds,
+        }) => {
+            assert_eq!(timeout, 0.3);
+            assert_eq!(exit_code, 3);
+            assert!(
+                after_seconds <= 0.3,
+                "unexpected after_seconds={after_seconds}"
+            );
+        }
+        other => panic!("expected TimedOutAfterExit, got {other:?}"),
+    }
+    let bg_pid = wait_pid(dir.path().join("bg.pid")).await;
+    assert_terminated(bg_pid).await;
+
+    // 2. External user cancellation still reports Aborted and kills the background writer.
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let call = tokio::spawn({
+        let (shell, cwd, cancel) = (shell.clone(), dir.path().to_path_buf(), cancel.clone());
+        async move {
+            shell
+                .exec(
+                    "sh -c 'printf %s $$ > bg.pid; while true; do printf x; sleep 0.02; done' & exit 3",
+                    &cwd,
+                    ExecOptions {
+                        timeout: Some(30.0),
+                        cancel,
+                        ..options()
+                    },
+                )
+                .await
+        }
+    });
+    let bg_pid = wait_pid(dir.path().join("bg.pid")).await;
+    cancel.cancel();
+    assert_eq!(call.await.unwrap(), Err(ExecError::Aborted));
+    assert_terminated(bg_pid).await;
+}
+
 /// A finite, disposable substitute for a kernel file that waits indefinitely for
 /// new data. The held writer prevents EOF; neither side of the pipeline produces
 /// output, so head cannot bound its runtime.

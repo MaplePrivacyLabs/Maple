@@ -249,3 +249,44 @@ fn windows_trust_keys_match_and_replace_case_insensitively() {
     assert_eq!(data.len(), 1);
     assert_eq!(data.get(r"c:\users\me\project"), Some(&Some(true)));
 }
+
+#[test]
+fn windows_duplicate_casing_preserves_json_insertion_order() {
+    // Lowercase denial first, uppercase approval second: insertion order chooses false.
+    let deny_first: TrustFile =
+        serde_json::from_str(r#"{"c:\\repo": false, "C:\\repo": true}"#).unwrap();
+    let entry = find_nearest_trust_entry(&deny_first, Path::new(r"C:\Repo"), true).unwrap();
+    assert_eq!(entry.path, PathBuf::from(r"c:\repo"));
+    assert!(!entry.decision);
+    // Forward slashes work with Path::ancestors() on both POSIX and Windows hosts.
+    let inherited = find_nearest_trust_entry(&deny_first, Path::new("C:/Repo/Sub"), true).unwrap();
+    assert_eq!(inherited.path, PathBuf::from(r"c:\repo"));
+    assert!(!inherited.decision);
+
+    // Reversed JSON order: uppercase approval first chooses true.
+    let allow_first: TrustFile =
+        serde_json::from_str(r#"{"C:\\repo": true, "c:\\repo": false}"#).unwrap();
+    let entry = find_nearest_trust_entry(&allow_first, Path::new(r"c:\repo"), true).unwrap();
+    assert_eq!(entry.path, PathBuf::from(r"C:\repo"));
+    assert!(entry.decision);
+    let inherited = find_nearest_trust_entry(&allow_first, Path::new("c:/repo/sub"), true).unwrap();
+    assert_eq!(inherited.path, PathBuf::from(r"C:\repo"));
+    assert!(inherited.decision);
+
+    // Updating consolidates both legacy keys into the new entry.
+    let mut consolidated = deny_first;
+    apply_trust_update(
+        &mut consolidated,
+        Path::new(r"C:\Repo"),
+        r"C:\Repo",
+        Some(true),
+        true,
+    );
+    assert_eq!(consolidated.len(), 1);
+    assert_eq!(consolidated.get(r"C:\Repo"), Some(&Some(true)));
+
+    // Forgetting removes every matching case variant.
+    let mut cleared = allow_first;
+    apply_trust_update(&mut cleared, Path::new(r"c:\repo"), r"c:\repo", None, true);
+    assert!(cleared.is_empty());
+}

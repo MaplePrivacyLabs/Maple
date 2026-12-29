@@ -9,7 +9,7 @@
 //! the answer to [`Resources::load`](crate::resources::Resources::load), and load no
 //! project settings for an untrusted folder.
 
-use std::collections::BTreeMap;
+use indexmap::IndexMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -176,7 +176,7 @@ pub fn project_trust_prompt(app_name: &str, paths: &ResourcePaths, cwd: &Path) -
     )
 }
 
-type TrustFile = BTreeMap<String, Option<bool>>;
+type TrustFile = IndexMap<String, Option<bool>>;
 
 /// Trust file keys naming `path`. Usually one; several on Windows when saved with
 /// different casing.
@@ -214,7 +214,7 @@ fn apply_trust_update(
     is_windows: bool,
 ) {
     for existing_key in find_trust_file_keys(data, normalized, is_windows) {
-        data.remove(&existing_key);
+        data.shift_remove(&existing_key);
     }
     if let Some(decision) = decision {
         data.insert(key.to_string(), Some(decision));

@@ -20,9 +20,9 @@ pub type HeadersHook = Arc<
         + Sync,
 >;
 
-/// Sees each HTTP response once headers arrive, including 4xx/5xx error responses and
-/// retried attempts, before its body is consumed. Not called for transport failures or
-/// aborted requests without a response.
+/// Called after each HTTP response is received, including 4xx/5xx error responses and
+/// retried attempts. Successful responses are reported before their body stream is
+/// consumed. Not called for transport failures or aborted requests without a response.
 pub type ResponseHook = Arc<dyn Fn(ProviderResponse) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// Sees each event a provider streams, as the provider parsed it, before it is read.

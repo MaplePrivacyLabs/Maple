@@ -30,27 +30,44 @@ fn replace_unicode_spaces(path: &str) -> String {
         .collect()
 }
 
-/// `path` with `~` expanded, otherwise as written.
-pub fn expand_path(path: &str) -> PathBuf {
+/// `path` with `~` expanded and `file://` URLs converted, returning an error for
+/// invalid `file://` URLs as Node's `fileURLToPath` does.
+pub(crate) fn try_expand_path(path: &str) -> Result<PathBuf, String> {
     let mut normalized = path.to_string();
     if cfg!(windows) {
         normalized = windows_shell_path(&normalized);
     }
     if let Some(home) = std::env::home_dir() {
         if normalized == "~" {
-            return home;
+            return Ok(home);
         }
         if let Some(rest) = normalized
             .strip_prefix("~/")
             .or_else(|| normalized.strip_prefix("~\\").filter(|_| cfg!(windows)))
         {
-            return home.join(rest);
+            return Ok(home.join(rest));
         }
     }
-    if let Some(path) = file_url_path(&normalized) {
-        return path;
+    if normalized.starts_with("file://") {
+        return parse_file_url(&normalized, cfg!(windows));
     }
-    PathBuf::from(normalized)
+    Ok(PathBuf::from(normalized))
+}
+
+/// `path` with `~` expanded, otherwise as written.
+pub fn expand_path(path: &str) -> PathBuf {
+    try_expand_path(path).unwrap_or_else(|_| PathBuf::from(path))
+}
+
+/// `path` resolved against `cwd`, as written, rejecting invalid `file://` URLs.
+pub(crate) fn try_resolve_to_cwd(path: &str, cwd: &Path) -> Result<PathBuf, String> {
+    let expanded = try_expand_path(path)?;
+    let joined = if expanded.is_absolute() {
+        expanded
+    } else {
+        cwd.join(expanded)
+    };
+    Ok(normalize_lexically(&joined))
 }
 
 /// `path` resolved against `cwd`, as written, with `.` and `..` folded away.
@@ -77,11 +94,16 @@ pub(crate) struct PathCandidate {
 /// as plain ones and that path's variants. Only the given spelling is varied, never `cwd`
 /// or the home folder; a `file://` URL's decoded path is varied per segment and written
 /// back as a URL. Deduplicated by place; the first is always the path as written.
-pub(crate) fn read_candidates(file_path: &str, cwd: &Path) -> Vec<PathCandidate> {
+///
+/// Rejects invalid `file://` URLs as upstream's `fileURLToPath` does.
+pub(crate) fn try_read_candidates(
+    file_path: &str,
+    cwd: &Path,
+) -> Result<Vec<PathCandidate>, String> {
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
     for spelling in spellings(file_path) {
-        let absolute_path = resolve_to_cwd(&spelling, cwd);
+        let absolute_path = try_resolve_to_cwd(&spelling, cwd)?;
         if seen.insert(absolute_path.clone()) {
             candidates.push(PathCandidate {
                 spelling,
@@ -89,7 +111,7 @@ pub(crate) fn read_candidates(file_path: &str, cwd: &Path) -> Vec<PathCandidate>
             });
         }
     }
-    candidates
+    Ok(candidates)
 }
 
 fn spellings(file_path: &str) -> Vec<String> {
@@ -109,14 +131,14 @@ fn url_forms(href: &str) -> Vec<String> {
     let Some(after_scheme) = href.strip_prefix("file://") else {
         return Vec::new();
     };
-    let Some(slash) = after_scheme.find('/') else {
+    let (before_suffix, suffix) = match after_scheme.find(['?', '#']) {
+        Some(index) => after_scheme.split_at(index),
+        None => (after_scheme, ""),
+    };
+    let Some(slash) = before_suffix.find('/') else {
         return Vec::new();
     };
-    let (authority, rest) = after_scheme.split_at(slash);
-    let (pathname, suffix) = match rest.find(['?', '#']) {
-        Some(index) => rest.split_at(index),
-        None => (rest, ""),
-    };
+    let (authority, pathname) = before_suffix.split_at(slash);
     let mut names = Vec::new();
     for segment in pathname.split('/') {
         let Some(decoded) = percent_decode(segment) else {
@@ -328,7 +350,9 @@ pub(crate) fn lookup_failure(candidate: &PathCandidate, error: &io::Error) -> St
 /// The first place of `path` in `cwd` that names a local entry (via `lstat`, stopping on
 /// any non-`ENOENT` error so the caller's check reports it), else the path as written.
 pub async fn resolve_read_path(path: &str, cwd: &Path) -> PathBuf {
-    let candidates = read_candidates(path, cwd);
+    let Ok(candidates) = try_read_candidates(path, cwd) else {
+        return resolve_to_cwd(path, cwd);
+    };
     for candidate in &candidates {
         match tokio::fs::symlink_metadata(&candidate.absolute_path).await {
             Ok(_) => return candidate.absolute_path.clone(),
@@ -346,38 +370,102 @@ pub(crate) fn path_comparison_key(path: &Path) -> String {
     path_comparison_key_for_platform(path, cfg!(windows))
 }
 
+fn strip_windows_extended_prefix(raw: &str) -> String {
+    if let Some(unc) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn windows_root_prefix(cwd_slashes: &str) -> Option<String> {
+    let bytes = cwd_slashes.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        return Some(cwd_slashes[..2].to_string());
+    }
+    if let Some(after_unc) = cwd_slashes.strip_prefix("\\\\") {
+        let mut parts = after_unc.split('\\').filter(|s| !s.is_empty());
+        if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
+            return Some(format!("\\\\{server}\\{share}"));
+        }
+    }
+    None
+}
+
 /// Platform-parameterized version of [`path_comparison_key`] for cross-platform tests.
 pub(crate) fn path_comparison_key_for_platform(path: &Path, is_windows: bool) -> String {
+    if is_windows && cfg!(windows) {
+        let stripped = strip_windows_extended_prefix(&path.to_string_lossy());
+        if let Ok(resolved) = std::path::absolute(&stripped) {
+            let resolved_stripped = strip_windows_extended_prefix(&resolved.to_string_lossy());
+            return normalize_windows_key(&resolved_stripped.replace('/', "\\"));
+        }
+    }
+    let cwd = std::env::current_dir().ok();
+    path_comparison_key_for_platform_with_cwd(path, cwd.as_deref(), is_windows)
+}
+
+fn path_comparison_key_for_platform_with_cwd(
+    path: &Path,
+    cwd: Option<&Path>,
+    is_windows: bool,
+) -> String {
     if is_windows {
-        let raw = path.to_string_lossy();
-        let stripped = if let Some(unc) = raw
-            .strip_prefix(r"\\?\UNC\")
-            .or_else(|| raw.strip_prefix(r"\\?\unc\"))
-        {
-            format!(r"\\{unc}")
-        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-            rest.to_string()
-        } else {
-            raw.into_owned()
-        };
+        let stripped = strip_windows_extended_prefix(&path.to_string_lossy());
         let slashes = stripped.replace('/', "\\");
-        let is_drive = slashes.len() >= 2
-            && slashes.as_bytes()[0].is_ascii_alphabetic()
-            && slashes.as_bytes()[1] == b':';
+        let bytes = slashes.as_bytes();
+        let is_drive_abs = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\';
+        let is_drive_rel =
+            !is_drive_abs && bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
         let is_unc = slashes.starts_with("\\\\");
-        let is_rooted = slashes.starts_with('\\');
-        let full = if is_drive || is_unc || is_rooted {
+        let is_rooted = !is_unc && slashes.starts_with('\\');
+
+        let cwd_slashes =
+            cwd.map(|dir| strip_windows_extended_prefix(&dir.to_string_lossy()).replace('/', "\\"));
+
+        let full = if is_drive_abs || is_unc {
             slashes
-        } else {
-            let cwd = std::env::current_dir()
-                .map(|dir| dir.to_string_lossy().replace('/', "\\"))
-                .unwrap_or_default();
-            if cwd.is_empty() {
-                slashes
-            } else if cwd.ends_with('\\') {
-                format!("{cwd}{slashes}")
+        } else if is_rooted {
+            match cwd_slashes.as_deref().and_then(windows_root_prefix) {
+                Some(root) => format!("{root}{slashes}"),
+                None => slashes,
+            }
+        } else if is_drive_rel {
+            let drive = bytes[0];
+            let rel = &slashes[2..];
+            if let Some(cwd_str) = cwd_slashes.as_deref()
+                && cwd_str.len() >= 3
+                && cwd_str.as_bytes()[0].eq_ignore_ascii_case(&drive)
+                && &cwd_str.as_bytes()[1..3] == b":\\"
+            {
+                if rel.is_empty() {
+                    cwd_str.to_string()
+                } else if cwd_str.ends_with('\\') {
+                    format!("{cwd_str}{rel}")
+                } else {
+                    format!("{cwd_str}\\{rel}")
+                }
             } else {
-                format!("{cwd}\\{slashes}")
+                slashes
+            }
+        } else {
+            match cwd_slashes.as_deref() {
+                Some(cwd_str) if !cwd_str.is_empty() => {
+                    if cwd_str.ends_with('\\') {
+                        format!("{cwd_str}{slashes}")
+                    } else {
+                        format!("{cwd_str}\\{slashes}")
+                    }
+                }
+                _ => slashes,
             }
         };
         return normalize_windows_key(&full);
@@ -387,15 +475,15 @@ pub(crate) fn path_comparison_key_for_platform(path: &Path, is_windows: bool) ->
     let full = if raw.starts_with('/') {
         raw.into_owned()
     } else {
-        let cwd = std::env::current_dir()
-            .map(|dir| dir.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if cwd.is_empty() {
-            raw.into_owned()
-        } else if cwd.ends_with('/') {
-            format!("{cwd}{raw}")
-        } else {
-            format!("{cwd}/{raw}")
+        match cwd.map(|dir| dir.to_string_lossy()) {
+            Some(cwd_str) if !cwd_str.is_empty() => {
+                if cwd_str.ends_with('/') {
+                    format!("{cwd_str}{raw}")
+                } else {
+                    format!("{cwd_str}/{raw}")
+                }
+            }
+            _ => raw.into_owned(),
         }
     };
     normalize_posix_key(&full)
@@ -431,11 +519,12 @@ fn normalize_posix_key(path: &str) -> String {
 fn normalize_windows_key(path: &str) -> String {
     let bytes = path.as_bytes();
     let (prefix, rest, has_root) =
-        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":\\" {
             let drive = (bytes[0] as char).to_ascii_lowercase();
-            let after = &path[2..];
-            let rest = after.strip_prefix('\\').unwrap_or(after);
-            (format!("{drive}:\\"), rest, true)
+            (format!("{drive}:\\"), &path[3..], true)
+        } else if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let drive = (bytes[0] as char).to_ascii_lowercase();
+            (format!("{drive}:"), &path[2..], false)
         } else if let Some(after_unc) = path.strip_prefix("\\\\") {
             let mut parts = after_unc.split('\\').filter(|s| !s.is_empty());
             match (parts.next(), parts.next()) {
@@ -582,31 +671,75 @@ fn windows_shell_path(path: &str) -> String {
     }
 }
 
-/// The path of a `file://` URL, percent-decoded.
-fn file_url_path(url: &str) -> Option<PathBuf> {
-    let rest = url.strip_prefix("file://")?;
-    let slash = rest.find('/')?;
-    let (authority, pathname) = rest.split_at(slash);
-    if pathname.contains(['?', '#']) {
-        return None;
+/// Convert a `file://` URL to a filesystem path, matching Node's `fileURLToPath`:
+/// `?query` and `#fragment` are ignored, encoded path separators (`%2F`, plus `%5C` on
+/// Windows) are rejected, POSIX rejects non-local hosts, and Windows requires a drive
+/// root for local URLs or converts non-local hosts to UNC paths.
+fn parse_file_url(url: &str, is_windows: bool) -> Result<PathBuf, String> {
+    let rest = url
+        .strip_prefix("file://")
+        .ok_or_else(|| format!("Invalid file URL: {url}"))?;
+    let before_query = rest.split(['?', '#']).next().unwrap_or(rest);
+    let (authority, pathname) = match before_query.find('/') {
+        Some(slash) => before_query.split_at(slash),
+        None if !before_query.is_empty() => (before_query, "/"),
+        None => return Err(format!("Invalid file URL: {url}")),
+    };
+    if has_encoded_path_separator(pathname, is_windows) {
+        return Err(if is_windows {
+            "File URL path must not include encoded \\ or / characters".to_string()
+        } else {
+            "File URL path must not include encoded / characters".to_string()
+        });
     }
-    let decoded = percent_decode(pathname)?;
-    if cfg!(windows) {
+    let decoded = percent_decode(pathname)
+        .ok_or_else(|| format!("Invalid file URL: malformed percent-encoding in {url}"))?;
+    if is_windows {
         if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
-            return Some(PathBuf::from(format!(
+            return Ok(PathBuf::from(format!(
                 "\\\\{}{}",
                 authority,
                 decoded.replace('/', "\\")
             )));
         }
-        // file:///C:/Users becomes C:\Users.
-        let trimmed = decoded.strip_prefix('/').unwrap_or(&decoded);
-        return Some(PathBuf::from(trimmed.replace('/', "\\")));
+        let bytes = decoded.as_bytes();
+        if !(bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+            && (bytes.len() == 3 || bytes[3] == b'/'))
+        {
+            return Err("File URL path must be absolute".to_string());
+        }
+        let path = if bytes.len() == 3 {
+            format!("{}:\\", bytes[1] as char)
+        } else {
+            decoded[1..].replace('/', "\\")
+        };
+        return Ok(PathBuf::from(path));
     }
     if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
-        return None;
+        return Err("File URL host must be \"localhost\" or empty".to_string());
     }
-    Some(PathBuf::from(decoded))
+    Ok(PathBuf::from(decoded))
+}
+
+fn has_encoded_path_separator(pathname: &str, is_windows: bool) -> bool {
+    let bytes = pathname.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = bytes[i + 1].to_ascii_lowercase();
+            let lo = bytes[i + 2].to_ascii_lowercase();
+            if (hi == b'2' && lo == b'f') || (is_windows && hi == b'5' && lo == b'c') {
+                return true;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 fn percent_decode(text: &str) -> Option<String> {
@@ -706,7 +839,7 @@ mod tests {
     #[test]
     fn read_candidates_keep_written_first_and_never_vary_cwd() {
         let cwd = Path::new("/work/with\u{00A0}space/caf\u{00E9}");
-        let candidates = read_candidates("Screenshot 10.00.00 AM.png", cwd);
+        let candidates = try_read_candidates("Screenshot 10.00.00 AM.png", cwd).unwrap();
         assert_eq!(candidates[0].spelling, "Screenshot 10.00.00 AM.png");
         assert_eq!(
             candidates[0].absolute_path,
@@ -719,10 +852,10 @@ mod tests {
         }
 
         // Plain path with nothing to vary has only one candidate.
-        assert_eq!(read_candidates("plain.txt", cwd).len(), 1);
+        assert_eq!(try_read_candidates("plain.txt", cwd).unwrap().len(), 1);
 
         // Unicode spaces stay first, plain-space variant follows.
-        let unicode = read_candidates("a\u{3000}b.txt", cwd);
+        let unicode = try_read_candidates("a\u{3000}b.txt", cwd).unwrap();
         assert_eq!(unicode[0].spelling, "a\u{3000}b.txt");
         assert_eq!(unicode[1].spelling, "a b.txt");
     }
@@ -732,7 +865,7 @@ mod tests {
     fn file_url_forms_round_trip_per_segment() {
         let cwd = Path::new("/work");
         let href = "file:///tmp/100%25%20%231%3Fx%20AM.png";
-        let candidates = read_candidates(href, cwd);
+        let candidates = try_read_candidates(href, cwd).unwrap();
         assert_eq!(candidates[0].spelling, href);
         assert_eq!(
             candidates[0].absolute_path,
@@ -747,13 +880,69 @@ mod tests {
             PathBuf::from("/tmp/100% #1?x\u{202F}AM.png")
         );
 
+        // Queries and fragments are ignored when converting to filesystem paths.
+        let with_frag = try_read_candidates("file:///tmp/report%20AM.png?v=1#sec", cwd).unwrap();
+        assert_eq!(
+            with_frag[0].absolute_path,
+            PathBuf::from("/tmp/report AM.png")
+        );
+        assert_eq!(
+            with_frag[1].absolute_path,
+            PathBuf::from("/tmp/report\u{202F}AM.png")
+        );
+
         // Drive colons stay unencoded in url_forms.
         let win_forms = url_forms("file:///C:/Users/100%25%20AM.png");
         assert_eq!(win_forms, ["file:///C:/Users/100%25%E2%80%AFAM.png"]);
 
-        // Malformed URL produces no extra forms.
+        // Malformed URL produces no extra forms and fails strict resolution.
         assert!(url_forms("file:///tmp/%ZZ").is_empty());
-        assert_eq!(read_candidates("file:///tmp/%ZZ", cwd).len(), 1);
+        assert!(try_read_candidates("file:///tmp/%ZZ", cwd).is_err());
+
+        // Encoded separators and non-local POSIX authorities are rejected.
+        assert!(try_read_candidates("file:///tmp/a%2Fb.txt", cwd).is_err());
+        assert!(try_read_candidates("file://otherhost/tmp/a.txt", cwd).is_err());
+        assert_eq!(
+            try_resolve_to_cwd("file://localhost/tmp/a.txt#frag", cwd).unwrap(),
+            PathBuf::from("/tmp/a.txt")
+        );
+    }
+
+    #[test]
+    fn parse_file_url_matches_node_platform_rules() {
+        // POSIX
+        assert_eq!(
+            parse_file_url("file:///tmp/report.txt#section", false).unwrap(),
+            PathBuf::from("/tmp/report.txt")
+        );
+        assert_eq!(
+            parse_file_url("file:///tmp/report.txt?q=1#s", false).unwrap(),
+            PathBuf::from("/tmp/report.txt")
+        );
+        assert_eq!(
+            parse_file_url("file://localhost/tmp/a%5Cb.txt", false).unwrap(),
+            PathBuf::from("/tmp/a\\b.txt")
+        );
+        assert!(parse_file_url("file:///tmp/a%2Fb.txt", false).is_err());
+        assert!(parse_file_url("file://otherhost/tmp/a.txt", false).is_err());
+
+        // Windows
+        assert_eq!(
+            parse_file_url("file:///C:/Users/a.txt?q=1#s", true).unwrap(),
+            PathBuf::from(r"C:\Users\a.txt")
+        );
+        assert_eq!(
+            parse_file_url("file:///C:", true).unwrap(),
+            PathBuf::from(r"C:\")
+        );
+        assert_eq!(
+            parse_file_url("file://server/share/a.txt#frag", true).unwrap(),
+            PathBuf::from(r"\\server\share\a.txt")
+        );
+        assert!(parse_file_url("file:///tmp/report.txt", true).is_err());
+        assert!(parse_file_url("file:///C:/Users/a%2Fb.txt", true).is_err());
+        assert!(parse_file_url("file:///C:/Users/a%5Cb.txt", true).is_err());
+        assert!(parse_file_url("file:///C:relative.txt", true).is_err());
     }
 
     #[tokio::test]
@@ -779,7 +968,7 @@ mod tests {
     #[tokio::test]
     async fn find_existing_advances_only_on_enoent_and_respects_abort() {
         let cwd = Path::new("/work");
-        let candidates = read_candidates("Screenshot 10.00.00 AM.png", cwd);
+        let candidates = try_read_candidates("Screenshot 10.00.00 AM.png", cwd).unwrap();
         assert!(candidates.len() >= 2);
 
         // ENOTDIR / PermissionDenied stops immediately with Failed.
@@ -879,6 +1068,47 @@ mod tests {
             Path::new("/workspace/a"),
             false
         ));
+
+        // Windows drive-relative vs drive-rooted vs current-drive-rooted paths.
+        let win_c = Some(Path::new(r"C:\Users\Alice"));
+        let win_d = Some(Path::new(r"D:\Work"));
+        let win_unc = Some(Path::new(r"\\Server\Share\Dir"));
+        assert_eq!(
+            path_comparison_key_for_platform_with_cwd(Path::new("C:notes.txt"), win_c, true),
+            r"c:\users\alice\notes.txt"
+        );
+        assert_ne!(
+            path_comparison_key_for_platform_with_cwd(Path::new("C:notes.txt"), win_c, true),
+            path_comparison_key_for_platform_with_cwd(Path::new(r"C:\notes.txt"), win_c, true)
+        );
+        assert_ne!(
+            path_comparison_key_for_platform_with_cwd(Path::new("C:notes.txt"), win_d, true),
+            path_comparison_key_for_platform_with_cwd(Path::new(r"C:\notes.txt"), win_d, true)
+        );
+        assert_eq!(
+            path_comparison_key_for_platform_with_cwd(Path::new("C:"), win_c, true),
+            r"c:\users\alice"
+        );
+        assert_eq!(
+            path_comparison_key_for_platform_with_cwd(Path::new(r"\work"), win_d, true),
+            r"d:\work"
+        );
+        assert_eq!(
+            path_comparison_key_for_platform_with_cwd(Path::new(r"\work"), win_unc, true),
+            r"\\server\share\work"
+        );
+        assert_eq!(
+            path_comparison_key_for_platform_with_cwd(
+                Path::new(r"\\?\UNC\Server\Share\A\..\B"),
+                win_d,
+                true
+            ),
+            r"\\server\share\b"
+        );
+        assert_eq!(
+            path_comparison_key_for_platform_with_cwd(Path::new(r"C:\a\..\..\b"), win_c, true),
+            r"c:\b"
+        );
     }
 
     #[test]

@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::image::{ImageResizeOptions, detect_supported_image_mime_type_from_file, process_image};
 use super::output::decode_available;
-use super::path_utils::{FileLookup, find_file, read_candidates};
+use super::path_utils::{FileLookup, find_file, try_read_candidates};
 use super::truncate::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncatedBy, TruncationResult, format_size, truncate_head,
 };
@@ -342,7 +342,7 @@ impl ReadTool {
         cancel: &CancellationToken,
     ) -> Result<AgentToolResult, ToolError> {
         let cwd = self.context.cwd().unwrap_or_else(|| self.cwd.clone());
-        let candidates = read_candidates(&params.path, &cwd);
+        let candidates = try_read_candidates(&params.path, &cwd)?;
         let lookup = find_file(
             candidates,
             |candidate| {

@@ -14,7 +14,7 @@ use super::edit_diff::{
     normalize_to_lf, split_bom,
 };
 use super::mutation_queue::with_file_mutation_queues;
-use super::path_utils::{FileLookup, PathCandidate, find_file, read_candidates};
+use super::path_utils::{FileLookup, PathCandidate, find_file, try_read_candidates};
 use super::{PREFER_STRICT, ToolContext};
 
 pub const EDIT_SNIPPET: &str = "Make precise file edits with exact text replacement, including multiple disjoint edits in one call";
@@ -275,7 +275,7 @@ impl AgentTool for EditTool {
             })
             .collect();
         let cwd = self.context.cwd().unwrap_or_else(|| self.cwd.clone());
-        let candidates = read_candidates(&params.path, &cwd);
+        let candidates = try_read_candidates(&params.path, &cwd)?;
         let candidate_paths: Vec<PathBuf> = candidates
             .iter()
             .map(|candidate| candidate.absolute_path.clone())
@@ -285,5 +285,6 @@ impl AgentTool for EditTool {
             self.edit(candidates, &edits, &invocation.cancel),
         )
         .await
+        .map_err(|error| ToolError::from(error.to_string()))?
     }
 }

@@ -170,17 +170,22 @@ impl BashOperations for LocalShellOperations {
             return Err(ExecError::Aborted);
         }
         let (config, shell_name, command) = match &self.shell {
-            LocalShell::Bash { shell_path } => (
-                self.shell_cache
-                    .resolve(|| shell_config(shell_path.as_deref()))
-                    .map_err(ExecError::Failed)?,
-                "bash",
-                command.to_string(),
-            ),
+            LocalShell::Bash { shell_path } => {
+                let shell_path = shell_path.clone();
+                (
+                    self.shell_cache
+                        .resolve_async(move || shell_config(shell_path.as_deref()))
+                        .await
+                        .map_err(ExecError::Failed)?,
+                    "bash",
+                    command.to_string(),
+                )
+            }
             LocalShell::PowerShell => {
                 let config = self
                     .shell_cache
-                    .resolve(powershell_config)
+                    .resolve_async(powershell_config)
+                    .await
                     .map_err(ExecError::Failed)?;
                 let command = powershell_command(&config.shell, command);
                 options.env = Some(with_powershell_telemetry_optout(options.env));

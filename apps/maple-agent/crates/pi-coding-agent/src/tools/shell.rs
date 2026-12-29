@@ -78,6 +78,18 @@ impl CachedShellConfig {
         self.resolve_for_platform(cfg!(windows), shell_path_exists, resolver)
     }
 
+    /// Resolve without blocking a Tokio worker thread or holding the cache mutex across
+    /// filesystem/subprocess discovery.
+    pub(crate) async fn resolve_async(
+        &self,
+        resolver: impl FnOnce() -> Result<ShellConfig, String> + Send + 'static,
+    ) -> Result<ShellConfig, String> {
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || cache.resolve(resolver))
+            .await
+            .map_err(|error| format!("Shell discovery task failed: {error}"))?
+    }
+
     fn resolve_for_platform(
         &self,
         is_windows: bool,
@@ -87,17 +99,21 @@ impl CachedShellConfig {
         if !is_windows {
             return resolver();
         }
-        let mut slot = self
+        let cached = self
             .cached
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if let Some(config) = slot.as_ref()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(config) = cached
             && exists(&config.shell)
         {
-            return Ok(config.clone());
+            return Ok(config);
         }
         let resolved = resolver()?;
-        *slot = Some(resolved.clone());
+        *self
+            .cached
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(resolved.clone());
         Ok(resolved)
     }
 }
@@ -193,12 +209,19 @@ fn git_bash_from_git_shell_path(stdout: &str) -> Option<PathBuf> {
     Some(PathBuf::from(format!("{root}bin\\bash.exe")))
 }
 
-/// Find Git Bash of the Git for Windows installation whose `git.exe` is on PATH.
-fn find_git_bash_of_git_on_path() -> Option<PathBuf> {
-    let git = find_executable_on_path("git.exe")?;
-    let mut command = std::process::Command::new(git);
+const GIT_SHELL_PATH_TIMEOUT: Duration = Duration::from_secs(5);
+const GIT_SHELL_PATH_MAX_STDOUT_BYTES: usize = 1024 * 1024;
+
+/// Run `command` and capture stdout within a single shared `timeout` and byte cap.
+/// Drains stdout concurrently so large output cannot deadlock on the pipe buffer, and
+/// bounds stdout collection to the same deadline so a descendant inheriting stdout
+/// cannot block discovery indefinitely.
+fn run_capture_stdout_with_timeout(
+    mut command: std::process::Command,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<String> {
     command
-        .args(["var", "GIT_SHELL_PATH"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
@@ -208,8 +231,54 @@ fn find_git_bash_of_git_on_path() -> Option<PathBuf> {
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     let mut child = command.spawn().ok()?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, ()>>();
+    let reader_spawned = std::thread::Builder::new()
+        .name("shell-discovery-stdout".into())
+        .spawn(move || {
+            use std::io::Read;
+            let mut reader = stdout;
+            let mut captured = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => {
+                        let _ = tx.send(Ok(captured));
+                        break;
+                    }
+                    Ok(read) => {
+                        if captured.len().saturating_add(read) > max_bytes {
+                            let _ = tx.send(Err(()));
+                            break;
+                        }
+                        captured.extend_from_slice(&chunk[..read]);
+                    }
+                    Err(_) => {
+                        let _ = tx.send(Err(()));
+                        break;
+                    }
+                }
+            }
+        });
+    if reader_spawned.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut reader_result: Option<Result<Vec<u8>, ()>> = None;
     let status = loop {
+        if reader_result.is_none()
+            && let Ok(result) = rx.try_recv()
+        {
+            if result.is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            reader_result = Some(result);
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
@@ -217,18 +286,41 @@ fn find_git_bash_of_git_on_path() -> Option<PathBuf> {
                 let _ = child.wait();
                 return None;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(_) => return None,
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(Duration::from_millis(10).min(remaining));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         }
     };
     if !status.success() {
         return None;
     }
-    let mut stdout = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        use std::io::Read;
-        let _ = out.read_to_string(&mut stdout);
-    }
+    let bytes = match reader_result {
+        Some(Ok(bytes)) => bytes,
+        Some(Err(())) => return None,
+        None => match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(())) | Err(_) => return None,
+        },
+    };
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Find Git Bash of the Git for Windows installation whose `git.exe` is on PATH.
+fn find_git_bash_of_git_on_path() -> Option<PathBuf> {
+    let git = find_executable_on_path("git.exe")?;
+    let mut command = std::process::Command::new(git);
+    command.args(["var", "GIT_SHELL_PATH"]);
+    let stdout = run_capture_stdout_with_timeout(
+        command,
+        GIT_SHELL_PATH_TIMEOUT,
+        GIT_SHELL_PATH_MAX_STDOUT_BYTES,
+    )?;
     let bash = git_bash_from_git_shell_path(&stdout)?;
     shell_path_exists(&bash).then_some(bash)
 }
@@ -610,5 +702,79 @@ mod tests {
         if cfg!(windows) {
             assert_eq!(env.len(), 1);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_stdout_bounds_hanging_descendant_and_excessive_output_without_deadlock() {
+        // 1. Hanging process is killed at the deadline.
+        let mut hang = std::process::Command::new("/bin/sh");
+        hang.args(["-c", "sleep 5"]);
+        let start = Instant::now();
+        assert_eq!(
+            run_capture_stdout_with_timeout(hang, Duration::from_millis(120), 1024),
+            None
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        // 2. Process exits immediately while a background descendant keeps stdout open:
+        // stdout collection must still stop at the shared deadline rather than hang.
+        let mut inherited = std::process::Command::new("/bin/sh");
+        inherited.args(["-c", "(sleep 2) & exit 0"]);
+        let start = Instant::now();
+        assert_eq!(
+            run_capture_stdout_with_timeout(inherited, Duration::from_millis(120), 1024),
+            None
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+
+        // 3. Large output within max_bytes (> 64 KiB pipe buffer) drains without deadlock.
+        let mut large_ok = std::process::Command::new("/bin/sh");
+        large_ok.args([
+            "-c",
+            "dd if=/dev/zero bs=1024 count=96 2>/dev/null | tr '\\0' 'a'",
+        ]);
+        let output = run_capture_stdout_with_timeout(large_ok, Duration::from_secs(3), 256 * 1024)
+            .expect("96 KiB output within 256 KiB cap must succeed");
+        assert_eq!(output.len(), 96 * 1024);
+
+        // 4. Excessive output beyond max_bytes returns None promptly.
+        let mut overflow = std::process::Command::new("/bin/sh");
+        overflow.args([
+            "-c",
+            "dd if=/dev/zero bs=1024 count=64 2>/dev/null | tr '\\0' 'a'",
+        ]);
+        assert_eq!(
+            run_capture_stdout_with_timeout(overflow, Duration::from_secs(3), 1024),
+            None
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn resolve_async_does_not_block_tokio_worker_thread() {
+        let cache = CachedShellConfig::new();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let discovery = tokio::spawn({
+            let cache = cache.clone();
+            async move {
+                cache
+                    .resolve_async(move || {
+                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                        Ok(ShellConfig {
+                            shell: PathBuf::from("/bin/sh"),
+                            args: vec!["-c".to_string()],
+                            transport: CommandTransport::Argv,
+                        })
+                    })
+                    .await
+            }
+        });
+
+        // On a current_thread runtime, this sleep + release can only progress if
+        // resolve_async runs off the executor thread.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release_tx.send(()).unwrap();
+        let resolved = discovery.await.unwrap().unwrap();
+        assert_eq!(resolved.shell, PathBuf::from("/bin/sh"));
     }
 }

@@ -384,7 +384,7 @@ fn parse_answers(
 
 /// Usage from `{ input_tokens, output_tokens }`, priced at the model's costs, as Pi reads
 /// it; none when neither is given. `input_tokens_details.{cached_tokens, cache_write_tokens}`
-/// (and Maple's top-level `cached_tokens`) count among `input_tokens` and are split out
+/// (and a top-level `cached_tokens` fallback) count among `input_tokens` and are split out
 /// as cache reads and cache writes, clamped to `input_tokens`.
 fn parse_usage(model: &ClassifierModel, value: &Value) -> Option<Usage> {
     let usage = value.as_object()?;

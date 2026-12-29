@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::ToolContext;
 use super::path_utils::{
-    PathLookup, find_existing, is_absence, local_entry, lookup_failure, read_candidates,
+    PathLookup, find_existing, is_absence, local_entry, lookup_failure, try_read_candidates,
 };
 use super::truncate::{
     DEFAULT_MAX_BYTES, GREP_MAX_LINE_LENGTH, format_size, truncate_head, truncate_line,
@@ -376,7 +376,7 @@ impl GrepTool {
     ) -> Result<AgentToolResult, ToolError> {
         let cwd = self.context.cwd().unwrap_or_else(|| self.cwd.clone());
         let path = params.path.as_deref().filter(|path| !path.is_empty());
-        let candidates = read_candidates(path.unwrap_or("."), &cwd);
+        let candidates = try_read_candidates(path.unwrap_or("."), &cwd)?;
         let lookup = if self.is_custom_ops {
             find_existing(
                 candidates,
