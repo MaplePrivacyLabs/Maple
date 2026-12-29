@@ -110,13 +110,15 @@ struct SideRequest<'a> {
     timeout: Duration,
 }
 
-/// The side model's answer, or why there is none. A timeout cancels the
-/// request and waits for it to end, so nothing it started outlives it.
+/// The side model's answer, or why there is none. A timeout cancels only
+/// this request via a child token and waits for it to end, so nothing it
+/// started outlives it and a timeout never cancels the caller's token.
 async fn ask_side_model(
     models: &ModelRegistry,
     request: SideRequest<'_>,
     cancel: CancellationToken,
 ) -> Result<String, String> {
+    let request_cancel = cancel.child_token();
     let has_image = request.image.is_some();
     // Both unlisted internal tiers prefer non-thinking output. Advertise
     // optional reasoning so Off reaches the backend as an explicit
@@ -153,7 +155,7 @@ async fn ask_side_model(
         reasoning: side_reasoning,
         max_tokens: Some(request.max_tokens),
         temperature: Some(request.temperature),
-        cancel: cancel.clone(),
+        cancel: request_cancel.clone(),
         // A vision model that thinks by default needs it turned off in the
         // request body, as Goose's runtime sent it.
         on_payload: has_image.then(|| {
@@ -167,7 +169,7 @@ async fn ask_side_model(
     let message = tokio::select! {
         message = &mut answer => message,
         () = tokio::time::sleep(request.timeout) => {
-            cancel.cancel();
+            request_cancel.cancel();
             let _ = answer.await;
             return Err("timed out".to_string());
         }
@@ -415,17 +417,29 @@ fn side_question_messages(
     messages
 }
 
-/// Stream a side question's answer as `SideQuestion` events, ending with
-/// `Finished` or one `Error`.
-async fn stream_side_question(
-    stream_fn: Arc<dyn pi_ai::StreamFn>,
+struct SideQuestionRequest {
     model: Model,
     context: Context,
     session_id: String,
     request_id: String,
+    timeout: Duration,
+}
+
+/// Stream a side question's answer as `SideQuestion` events, ending with
+/// `Finished` or one `Error`.
+async fn stream_side_question(
+    stream_fn: Arc<dyn pi_ai::StreamFn>,
+    request: SideQuestionRequest,
     events: AgentEventDispatcher,
     cancel: CancellationToken,
 ) {
+    let SideQuestionRequest {
+        model,
+        context,
+        session_id,
+        request_id,
+        timeout,
+    } = request;
     let emit = |event: SideQuestionEvent| {
         emit_agent_event(
             &events,
@@ -436,9 +450,10 @@ async fn stream_side_question(
             },
         );
     };
+    let request_cancel = cancel.child_token();
     let options = StreamOptions {
         session_id: Some(session_id.clone()),
-        cancel: cancel.clone(),
+        cancel: request_cancel.clone(),
         on_payload: Some(Arc::new(|payload| {
             futures_util::future::ready(without_tool_calls(payload)).boxed()
         })),
@@ -462,8 +477,8 @@ async fn stream_side_question(
     tokio::pin!(answer);
     let ending = tokio::select! {
         ending = &mut answer => ending,
-        () = tokio::time::sleep(SIDE_QUESTION_TIMEOUT) => {
-            cancel.cancel();
+        () = tokio::time::sleep(timeout) => {
+            request_cancel.cancel();
             let _ = answer.await;
             emit(SideQuestionEvent::Error("Side question timed out".to_string()));
             return;
@@ -606,10 +621,13 @@ impl AgentRuntimeHandle {
         messages.extend(side_question_messages(&model, &prior, &question));
         tokio::spawn(stream_side_question(
             runtime.attachment_models(session_id).stream_fn(),
-            model,
-            Context::from_messages(messages),
-            session_id.to_string(),
-            request_id,
+            SideQuestionRequest {
+                model,
+                context: Context::from_messages(messages),
+                session_id: session_id.to_string(),
+                request_id,
+                timeout: SIDE_QUESTION_TIMEOUT,
+            },
             self.service.host.events.clone(),
             runtime.lifetime.child_token(),
         ));

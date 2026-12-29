@@ -806,7 +806,7 @@ impl AgentTool for CuaTool {
             let models = self.models.clone();
             let session_id = self.session_id.clone();
             let tool_name = self.name.clone();
-            let cancel = invocation.cancel.clone();
+            let cancel = invocation.cancel.child_token();
             async move {
                 crate::agent::side_models::describe_screenshot(
                     &models,
