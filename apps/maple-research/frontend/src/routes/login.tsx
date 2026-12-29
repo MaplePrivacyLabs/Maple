@@ -9,7 +9,7 @@ import { AlertDestructive } from "@/components/AlertDestructive";
 import { Loader2, Github, Mail, UserCircle } from "lucide-react";
 import { Google } from "@/components/icons/Google";
 import { Apple } from "@/components/icons/Apple";
-import { AuthMain } from "@/components/AuthMain";
+import { AUTH_METHOD_BUTTON_CLASS, AuthMain } from "@/components/AuthMain";
 import { invoke } from "@tauri-apps/api/core";
 import { uuidv4 } from "@/utils/uuid";
 import type { AppleCredential } from "@/types/apple-sign-in";
@@ -45,8 +45,8 @@ const loginCanonicalUrl = appUrl("/login");
 
 function LoginPage() {
   useRouteMeta({
-    title: "Log In | Maple Research",
-    description: "Log in to Maple Research, your private AI workspace.",
+    title: "Log In | Maple Chat",
+    description: "Log in to Maple Chat, your private AI workspace.",
     canonicalUrl: loginCanonicalUrl
   });
 
@@ -375,7 +375,11 @@ function LoginPage() {
     return (
       <AuthMain title="Log In" description="Choose your preferred login method">
         {error && <AlertDestructive title="Note" description={error} />}
-        <Button onClick={() => setLoginMethod("email")} variant="primary" className="w-full">
+        <Button
+          onClick={() => setLoginMethod("email")}
+          variant="outline"
+          className={AUTH_METHOD_BUTTON_CLASS}
+        >
           <Mail className="mr-2 h-4 w-4" />
           Log in with Email
         </Button>
@@ -384,7 +388,7 @@ function LoginPage() {
           disabled={pendingProvider !== null}
           aria-busy={pendingProvider === "github"}
           variant="outline"
-          className="w-full bg-white/40 dark:bg-white/0"
+          className={AUTH_METHOD_BUTTON_CLASS}
         >
           {pendingProvider === "github" ? (
             <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
@@ -398,7 +402,7 @@ function LoginPage() {
           disabled={pendingProvider !== null}
           aria-busy={pendingProvider === "google"}
           variant="outline"
-          className="w-full bg-white/40 dark:bg-white/0"
+          className={AUTH_METHOD_BUTTON_CLASS}
         >
           {pendingProvider === "google" ? (
             <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
@@ -408,11 +412,7 @@ function LoginPage() {
           {pendingProvider === "google" ? "Signing in…" : "Log in with Google"}
         </Button>
         {isTauriEnv ? (
-          <Button
-            onClick={handleAppleLogin}
-            variant="outline"
-            className="w-full bg-white/40 dark:bg-white/0"
-          >
+          <Button onClick={handleAppleLogin} variant="outline" className={AUTH_METHOD_BUTTON_CLASS}>
             <Apple className="mr-2 h-4 w-4" />
             Log in with Apple
           </Button>
@@ -431,13 +431,13 @@ function LoginPage() {
             selectedPlan={selected_plan}
             inviteCode=""
             buttonVariant="outline"
-            className="w-full bg-white/40 dark:bg-white/0"
+            className={AUTH_METHOD_BUTTON_CLASS}
           />
         )}
         <Button
           onClick={() => setLoginMethod("guest")}
           variant="outline"
-          className="w-full bg-white/40 dark:bg-white/0"
+          className={AUTH_METHOD_BUTTON_CLASS}
         >
           <UserCircle className="mr-2 h-4 w-4" />
           Log in as Anonymous
