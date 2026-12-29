@@ -249,6 +249,9 @@ pub struct AppSettings {
     /// Last December the user tried or dismissed the Christmas invitation.
     #[serde(default, deserialize_with = "view_preference_or_default")]
     pub holiday_notice_year: Option<i32>,
+    /// Account digests for which the sidebar invite has already appeared.
+    #[serde(default, deserialize_with = "view_preference_or_default")]
+    pub referral_notice_seen: std::collections::BTreeSet<String>,
     /// Chat reading face: "system", "manrope", "geist", or "serif".
     /// Retired `"sf-pro"` values parse as `"system"`.
     #[serde(default = "default_chat_font_family")]
@@ -422,6 +425,7 @@ impl Default for AppSettings {
             light_theme: None,
             dark_theme: None,
             holiday_notice_year: None,
+            referral_notice_seen: Default::default(),
             chat_font_family: default_chat_font_family(),
             chat_font_size: default_chat_font_size(),
             tts_voice: default_tts_voice(),

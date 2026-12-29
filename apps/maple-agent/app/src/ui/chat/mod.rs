@@ -58,6 +58,7 @@ mod permission_ui_tests;
 mod project_folder;
 mod queue;
 mod recovery;
+mod referral_reminder;
 mod sending;
 mod settings_state;
 mod sidebar;
@@ -676,6 +677,7 @@ pub struct ChatScreen {
     /// Desktop notifications enabled (settings).
     notify_enabled: bool,
     invitation: holiday::Invitation,
+    referral: referral_reminder::Reminder,
     /// Local-store policy, independent of the selected execution computer.
     notify_details: bool,
     /// Mirrors `window.is_window_active()` from the last render; refreshed
@@ -1350,6 +1352,9 @@ impl ChatScreen {
         let rest = if self.sidebar_collapsed { 0. } else { 1. };
         let to = if collapsed { 0. } else { 1. };
         self.sidebar_collapsed = collapsed;
+        if collapsed {
+            self.referral.hide_if_visible();
+        }
         // Retarget the transition under way rather than starting another,
         // so a second press turns back from where the sidebar is, at the
         // speed it has.
@@ -1744,6 +1749,7 @@ impl ChatScreen {
             effort_body: Default::default(),
             notify_enabled: settings.desktop_notifications,
             invitation: holiday::Invitation::read(&settings),
+            referral: Default::default(),
             notify_details: settings.notification_details_enabled(),
             window_active: true,
             sidebar_plan: None,
@@ -3982,6 +3988,7 @@ impl ChatScreen {
         cx: &mut Context<Self>,
     ) -> Option<String> {
         self.pages.reset_for_navigation();
+        self.referral.hide_if_visible();
         if self.first_send_waiting_for_mcp {
             self.withdraw_first_send(cx);
         }
@@ -9193,7 +9200,9 @@ impl ChatScreen {
             })
             .when(expansion > 0., |column| {
                 // Keep the task list height fixed while the whole column fades.
-                let invitation = self.holiday_notice(chrono::Local::now().date_naive(), cx);
+                let invitation = self
+                    .holiday_notice(chrono::Local::now().date_naive(), cx)
+                    .or_else(|| self.referral_notice(expansion, cx));
                 column.child(
                     div()
                         .absolute()
