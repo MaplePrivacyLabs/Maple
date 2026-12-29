@@ -9,7 +9,7 @@ use oauth2::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,6 +25,10 @@ use crate::transport_v2::crypto::SessionId;
 const OAUTH_STATE_TTL: Duration = Duration::from_secs(10 * 60);
 // This limit applies independently to each configured provider.
 const OAUTH_STATE_CAPACITY: usize = 4_096;
+// Bound pending states per transport session so one unauthenticated session
+// cannot exhaust the provider-wide table while still allowing legitimate
+// retries (e.g. Back navigation or Apple popup cancel/retry) on one session.
+const OAUTH_STATE_MAX_PER_SESSION: usize = 8;
 
 pub type BasicClient =
     OAuthBasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
@@ -53,11 +57,48 @@ struct OAuthStateStore {
     inner: Arc<Mutex<OAuthStateStoreInner>>,
     ttl: Duration,
     capacity: usize,
+    max_per_session: usize,
 }
 
 #[derive(Debug, Default)]
 struct OAuthStateStoreInner {
     entries: HashMap<String, StoredOAuthState>,
+    session_counts: HashMap<SessionId, usize>,
+    expiry_index: BTreeSet<(Instant, String)>,
+}
+
+impl OAuthStateStoreInner {
+    fn session_count(&self, session_id: SessionId) -> usize {
+        self.session_counts.get(&session_id).copied().unwrap_or(0)
+    }
+
+    fn increment_session_count(&mut self, session_id: SessionId) {
+        *self.session_counts.entry(session_id).or_insert(0) += 1;
+    }
+
+    fn decrement_session_count(&mut self, session_id: SessionId) {
+        if let Some(count) = self.session_counts.get_mut(&session_id) {
+            if *count <= 1 {
+                self.session_counts.remove(&session_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        while let Some((expires_at, _)) = self.expiry_index.first() {
+            if *expires_at > now {
+                break;
+            }
+            let Some((_, csrf_token)) = self.expiry_index.pop_first() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&csrf_token) {
+                self.decrement_session_count(removed.session_id);
+            }
+        }
+    }
 }
 
 /// One pending OAuth authorization round trip.
@@ -117,15 +158,29 @@ pub struct OAuthStateCapacityError;
 
 impl OAuthStateStore {
     fn new() -> Self {
-        Self::with_limits(OAUTH_STATE_TTL, OAUTH_STATE_CAPACITY)
+        Self::with_session_limits(
+            OAUTH_STATE_TTL,
+            OAUTH_STATE_CAPACITY,
+            OAUTH_STATE_MAX_PER_SESSION,
+        )
     }
 
+    #[cfg(test)]
     fn with_limits(ttl: Duration, capacity: usize) -> Self {
+        Self::with_session_limits(ttl, capacity, capacity)
+    }
+
+    fn with_session_limits(ttl: Duration, capacity: usize, max_per_session: usize) -> Self {
         assert!(capacity > 0, "OAuth state capacity must be positive");
+        assert!(
+            max_per_session > 0,
+            "OAuth per-session state limit must be positive"
+        );
         Self {
             inner: Arc::new(Mutex::new(OAuthStateStoreInner::default())),
             ttl,
             capacity,
+            max_per_session: max_per_session.min(capacity),
         }
     }
 
@@ -149,25 +204,49 @@ impl OAuthStateStore {
         now: Instant,
     ) -> Result<(), OAuthStateCapacityError> {
         let mut inner = self.inner.lock().await;
-        inner
-            .entries
-            .retain(|_, stored_state| stored_state.expires_at > now);
+        inner.prune_expired(now);
 
-        if !inner.entries.contains_key(csrf_token) && inner.entries.len() >= self.capacity {
-            return Err(OAuthStateCapacityError);
+        let existing_session = inner
+            .entries
+            .get(csrf_token)
+            .map(|stored| stored.session_id);
+        match existing_session {
+            None => {
+                if inner.entries.len() >= self.capacity
+                    || inner.session_count(session_id) >= self.max_per_session
+                {
+                    return Err(OAuthStateCapacityError);
+                }
+            }
+            Some(old_session) => {
+                if old_session != session_id
+                    && inner.session_count(session_id) >= self.max_per_session
+                {
+                    return Err(OAuthStateCapacityError);
+                }
+            }
         }
 
-        inner.entries.insert(
-            csrf_token.to_string(),
+        let expires_at = now
+            .checked_add(self.ttl)
+            .expect("OAuth state TTL must fit in Instant");
+        let token_key = csrf_token.to_string();
+        if let Some(previous) = inner.entries.insert(
+            token_key.clone(),
             StoredOAuthState {
                 state,
                 session_id,
                 code_binding,
-                expires_at: now
-                    .checked_add(self.ttl)
-                    .expect("OAuth state TTL must fit in Instant"),
+                expires_at,
             },
-        );
+        ) {
+            inner
+                .expiry_index
+                .remove(&(previous.expires_at, token_key.clone()));
+            inner.decrement_session_count(previous.session_id);
+        }
+        inner.expiry_index.insert((expires_at, token_key));
+        inner.increment_session_count(session_id);
         Ok(())
     }
 
@@ -191,26 +270,35 @@ impl OAuthStateStore {
         now: Instant,
     ) -> Option<StoredOAuthState> {
         let mut inner = self.inner.lock().await;
-        inner
-            .entries
-            .retain(|_, stored_state| stored_state.expires_at > now);
+        inner.prune_expired(now);
 
         let matches = inner
             .entries
             .get(&state.csrf_token)
             .is_some_and(|stored| stored.state == *state && stored.session_id == session_id);
-        matches
-            .then(|| inner.entries.remove(&state.csrf_token))
-            .flatten()
+        if !matches {
+            return None;
+        }
+        let removed = inner.entries.remove(&state.csrf_token)?;
+        inner
+            .expiry_index
+            .remove(&(removed.expires_at, state.csrf_token.clone()));
+        inner.decrement_session_count(removed.session_id);
+        Some(removed)
     }
 
     #[cfg(test)]
     async fn len_at(&self, now: Instant) -> usize {
         let mut inner = self.inner.lock().await;
-        inner
-            .entries
-            .retain(|_, stored_state| stored_state.expires_at > now);
+        inner.prune_expired(now);
         inner.entries.len()
+    }
+
+    #[cfg(test)]
+    async fn session_pending_at(&self, session_id: SessionId, now: Instant) -> usize {
+        let mut inner = self.inner.lock().await;
+        inner.prune_expired(now);
+        inner.session_count(session_id)
     }
 }
 
@@ -1100,5 +1188,111 @@ mod tests {
             .count();
 
         assert_eq!(consumed, 1);
+    }
+
+    #[tokio::test]
+    async fn per_session_cap_prevents_single_session_from_exhausting_provider_store() {
+        let ttl = Duration::from_secs(60);
+        let store = OAuthStateStore::with_session_limits(ttl, 16, 2);
+        let now = Instant::now();
+        let session_a = SessionId::from_bytes([1; 16]);
+        let session_b = SessionId::from_bytes([2; 16]);
+
+        let a1 = state("a-1", 1);
+        let a2 = state("a-2", 2);
+        let a3 = state("a-3", 3);
+        let b1 = state("b-1", 4);
+
+        store
+            .store_bound_at(
+                &a1.csrf_token,
+                a1.clone(),
+                session_a,
+                new_pkce_binding().1,
+                now,
+            )
+            .await
+            .unwrap();
+        store
+            .store_bound_at(
+                &a2.csrf_token,
+                a2.clone(),
+                session_a,
+                new_pkce_binding().1,
+                now + Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+
+        // Session A hits its per-session cap without evicting live states or blocking Session B.
+        assert_eq!(
+            store
+                .store_bound_at(
+                    &a3.csrf_token,
+                    a3.clone(),
+                    session_a,
+                    new_pkce_binding().1,
+                    now + Duration::from_secs(10),
+                )
+                .await,
+            Err(OAuthStateCapacityError)
+        );
+        assert_eq!(
+            store
+                .session_pending_at(session_a, now + Duration::from_secs(10))
+                .await,
+            2
+        );
+
+        // Session B is unaffected and admitted cleanly.
+        store
+            .store_bound_at(
+                &b1.csrf_token,
+                b1.clone(),
+                session_b,
+                new_pkce_binding().1,
+                now + Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.len_at(now + Duration::from_secs(10)).await, 3);
+        assert_eq!(
+            store
+                .session_pending_at(session_b, now + Duration::from_secs(10))
+                .await,
+            1
+        );
+
+        // Consuming one of Session A's live states frees one slot immediately.
+        assert!(store
+            .take_at(&a1, session_a, now + Duration::from_secs(10))
+            .await
+            .is_some());
+        assert_eq!(
+            store
+                .session_pending_at(session_a, now + Duration::from_secs(10))
+                .await,
+            1
+        );
+        store
+            .store_bound_at(
+                &a3.csrf_token,
+                a3.clone(),
+                session_a,
+                new_pkce_binding().1,
+                now + Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+
+        // Once entries expire, both the entry map and per-session counts clean up completely.
+        let after_ttl = now + ttl + Duration::from_secs(15);
+        assert_eq!(store.len_at(after_ttl).await, 0);
+        assert_eq!(store.session_pending_at(session_a, after_ttl).await, 0);
+        assert_eq!(store.session_pending_at(session_b, after_ttl).await, 0);
+        let inner = store.inner.lock().await;
+        assert!(inner.entries.is_empty());
+        assert!(inner.expiry_index.is_empty());
+        assert!(inner.session_counts.is_empty());
     }
 }
