@@ -30,7 +30,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::HostFailure;
-use crate::hosted_oauth::{ATTEMPT_TIMEOUT, HandoffListener};
+use maple_work_auth::{ATTEMPT_TIMEOUT, HandoffListener};
 
 #[path = "deletion.rs"]
 mod deletion;

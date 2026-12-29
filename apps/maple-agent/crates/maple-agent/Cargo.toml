@@ -16,6 +16,8 @@ acp = ["dep:agent-client-protocol"]
 store-bench = []
 
 [dependencies]
+maple-work-auth = { path = "../maple-work-auth" }
+maple-work-voice = { path = "../maple-work-voice" }
 maple-agent-kdf = { path = "../maple-agent-kdf" }
 maple-code-mode = { path = "../maple-code-mode" }
 serde = { workspace = true }

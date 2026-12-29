@@ -1,0 +1,174 @@
+// !$*UTF8*$!
+{
+    archiveVersion = 1;
+    classes = {};
+    objectVersion = 77;
+    objects = {
+        A10000000000000000000001 /* generated bindings */ = {isa = PBXBuildFile; fileRef = A20000000000000000000001; };
+        A10000000000000000000002 /* Work icon */ = {isa = PBXBuildFile; fileRef = A20000000000000000000002; };
+        A20000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = maple_work_mobile.swift; path = "../target/ios/$(WORK_LANE)/bindings/maple_work_mobile.swift"; sourceTree = SOURCE_ROOT; };
+        A20000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = folder.icon; name = MapleAgent.icon; path = ../app/packaging/icon/dev/MapleAgent.icon; sourceTree = SOURCE_ROOT; };
+        A20000000000000000000003 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MapleWork.app; sourceTree = BUILT_PRODUCTS_DIR; };
+        A20000000000000000000004 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MapleWorkUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+        A20000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Simulator.xcconfig; sourceTree = "<group>"; };
+        A20000000000000000000010 = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Work.xcconfig; sourceTree = "<group>"; };
+        A20000000000000000000011 = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Dev.xcconfig; sourceTree = "<group>"; };
+        A10000000000000000000006 /* Array-Regular.otf */ = {isa = PBXBuildFile; fileRef = A20000000000000000000006; };
+        A20000000000000000000006 = {isa = PBXFileReference; lastKnownFileType = file; path = "Array-Regular.otf"; sourceTree = "<group>"; };
+        A10000000000000000000007 /* Manrope-Medium.ttf */ = {isa = PBXBuildFile; fileRef = A20000000000000000000007; };
+        A20000000000000000000007 = {isa = PBXFileReference; lastKnownFileType = file; path = "Manrope-Medium.ttf"; sourceTree = "<group>"; };
+        A10000000000000000000008 /* Manrope-SemiBold.ttf */ = {isa = PBXBuildFile; fileRef = A20000000000000000000008; };
+        A20000000000000000000008 = {isa = PBXFileReference; lastKnownFileType = file; path = "Manrope-SemiBold.ttf"; sourceTree = "<group>"; };
+        A10000000000000000000009 /* GeistMono-Regular.ttf */ = {isa = PBXBuildFile; fileRef = A20000000000000000000009; };
+        A20000000000000000000009 = {isa = PBXFileReference; lastKnownFileType = file; path = "GeistMono-Regular.ttf"; sourceTree = "<group>"; };
+        A30000000000000000000005 = {
+            isa = PBXGroup;
+            children = (A20000000000000000000006, A20000000000000000000007, A20000000000000000000008, A20000000000000000000009);
+            name = "Maple fonts";
+            path = ../app/assets/fonts;
+            sourceTree = SOURCE_ROOT;
+        };
+        A30000000000000000000001 = {
+            isa = PBXGroup;
+            children = (
+                A30000000000000000000003 /* MapleWork */,
+                A30000000000000000000004 /* UI tests */,
+                A20000000000000000000001 /* generated bindings */,
+                A20000000000000000000002 /* Work icon */,
+                A30000000000000000000005 /* Maple fonts */,
+                A20000000000000000000010 /* common settings */,
+                A20000000000000000000005 /* simulator settings */,
+                A20000000000000000000011 /* Dev settings */,
+                A30000000000000000000002 /* products */,
+            );
+            sourceTree = "<group>";
+        };
+        A30000000000000000000002 = {isa = PBXGroup; children = (A20000000000000000000003, A20000000000000000000004); name = Products; sourceTree = "<group>"; };
+        A30000000000000000000003 = {isa = PBXFileSystemSynchronizedRootGroup; path = MapleWork; sourceTree = "<group>"; };
+        A30000000000000000000004 = {isa = PBXFileSystemSynchronizedRootGroup; path = MapleWorkUITests; sourceTree = "<group>"; };
+        A40000000000000000000001 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000001); runOnlyForDeploymentPostprocessing = 0; };
+        A40000000000000000000002 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+        A40000000000000000000003 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000002, A10000000000000000000006, A10000000000000000000007, A10000000000000000000008, A10000000000000000000009); runOnlyForDeploymentPostprocessing = 0; };
+        A50000000000000000000001 /* MapleWork */ = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = A70000000000000000000002;
+            buildPhases = (A40000000000000000000001, A40000000000000000000003);
+            buildRules = ();
+            dependencies = ();
+            fileSystemSynchronizedGroups = (A30000000000000000000003);
+            name = MapleWork;
+            productName = MapleWork;
+            productReference = A20000000000000000000003;
+            productType = "com.apple.product-type.application";
+        };
+        A50000000000000000000002 /* MapleWorkUITests */ = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = A70000000000000000000003;
+            buildPhases = (A40000000000000000000002);
+            buildRules = ();
+            dependencies = (A80000000000000000000001);
+            fileSystemSynchronizedGroups = (A30000000000000000000004);
+            name = MapleWorkUITests;
+            productName = MapleWorkUITests;
+            productReference = A20000000000000000000004;
+            productType = "com.apple.product-type.bundle.ui-testing";
+        };
+        A60000000000000000000001 = {
+            isa = PBXProject;
+            attributes = {BuildIndependentTargetsInParallel = YES; LastSwiftUpdateCheck = 2710; LastUpgradeCheck = 2710; TargetAttributes = {
+                A50000000000000000000001 = {CreatedOnToolsVersion = 27.1; };
+                A50000000000000000000002 = {CreatedOnToolsVersion = 27.1; TestTargetID = A50000000000000000000001; };
+            }; };
+            buildConfigurationList = A70000000000000000000001;
+            developmentRegion = en;
+            hasScannedForEncodings = 0;
+            knownRegions = (en, es, de, ko, Base);
+            mainGroup = A30000000000000000000001;
+            productRefGroup = A30000000000000000000002;
+            preferredProjectObjectVersion = 77;
+            projectDirPath = "";
+            projectRoot = "";
+            targets = (A50000000000000000000001, A50000000000000000000002);
+        };
+        A70000000000000000000001 = {isa = XCConfigurationList; buildConfigurations = (A90000000000000000000001, A90000000000000000000011); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+        A70000000000000000000002 = {isa = XCConfigurationList; buildConfigurations = (A90000000000000000000002, A90000000000000000000012); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+        A70000000000000000000003 = {isa = XCConfigurationList; buildConfigurations = (A90000000000000000000003, A90000000000000000000013); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+        A80000000000000000000001 = {isa = PBXTargetDependency; target = A50000000000000000000001; targetProxy = A80000000000000000000002; };
+        A80000000000000000000002 = {isa = PBXContainerItemProxy; containerPortal = A60000000000000000000001; proxyType = 1; remoteGlobalIDString = A50000000000000000000001; remoteInfo = MapleWork; };
+        A90000000000000000000001 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                ALWAYS_SEARCH_USER_PATHS = NO;
+                CLANG_ENABLE_MODULES = YES;
+                CODE_SIGN_STYLE = Automatic;
+                DEBUG_INFORMATION_FORMAT = dwarf;
+                ENABLE_TESTABILITY = YES;
+                GENERATE_INFOPLIST_FILE = YES;
+                IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+                ONLY_ACTIVE_ARCH = YES;
+                SDKROOT = iphonesimulator;
+                SUPPORTED_PLATFORMS = iphonesimulator;
+                SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+                SWIFT_VERSION = 6.0;
+                TARGETED_DEVICE_FAMILY = 1;
+            };
+            name = Debug;
+        };
+        A90000000000000000000002 = {
+            isa = XCBuildConfiguration;
+            baseConfigurationReference = A20000000000000000000005;
+            buildSettings = {};
+            name = Debug;
+        };
+        A90000000000000000000003 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                ENABLE_TESTING_SEARCH_PATHS = YES;
+                PRODUCT_BUNDLE_IDENTIFIER = cloud.opensecret.maple.agent.native-simulator.uitests;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                TEST_TARGET_NAME = MapleWork;
+            };
+            name = Debug;
+        };
+        A90000000000000000000011 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                ALWAYS_SEARCH_USER_PATHS = NO;
+                CLANG_ENABLE_MODULES = YES;
+                CODE_SIGN_STYLE = Automatic;
+                COPY_PHASE_STRIP = NO;
+                DEAD_CODE_STRIPPING = YES;
+                DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+                ENABLE_NS_ASSERTIONS = NO;
+                ENABLE_TESTABILITY = NO;
+                GENERATE_INFOPLIST_FILE = YES;
+                IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+                SDKROOT = iphoneos;
+                SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+                SWIFT_COMPILATION_MODE = wholemodule;
+                SWIFT_OPTIMIZATION_LEVEL = "-O";
+                SWIFT_VERSION = 6.0;
+                TARGETED_DEVICE_FAMILY = 1;
+            };
+            name = Release;
+        };
+        A90000000000000000000012 = {
+            isa = XCBuildConfiguration;
+            baseConfigurationReference = A20000000000000000000011;
+            buildSettings = {};
+            name = Release;
+        };
+        A90000000000000000000013 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                ENABLE_TESTING_SEARCH_PATHS = YES;
+                PRODUCT_BUNDLE_IDENTIFIER = cloud.opensecret.maple.agent.native-simulator.uitests;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SUPPORTED_PLATFORMS = iphonesimulator;
+                TEST_TARGET_NAME = MapleWork;
+            };
+            name = Release;
+        };
+    };
+    rootObject = A60000000000000000000001;
+}

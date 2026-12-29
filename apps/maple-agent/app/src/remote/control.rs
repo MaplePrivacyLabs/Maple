@@ -5,7 +5,7 @@ use super::{
     streams,
     update::{
         BlockedReason, InstallCommand, PeerInfo, ProtocolInfo, RemoteInstallAuthority,
-        RemoteUpdateStatus, RunningApplication,
+        RemoteUpdateStatus, running_application,
     },
     wire,
 };
@@ -22,21 +22,8 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-async fn read_control_ack(reader: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<(), String> {
-    let accepted: Result<(), wire::Refusal> = tokio::time::timeout(
-        Duration::from_secs(10),
-        wire::read(reader, wire::MAX_PREFACE),
-    )
-    .await
-    .map_err(|_| "Remote handshake timed out")?
-    .map_err(|error| match error {
-        wire::Error::InvalidFrame | wire::Error::Incompatible => {
-            format!("Remote access ended: {error}")
-        }
-        _ => error.to_string(),
-    })?;
-    accepted.map_err(wire::Refusal::into_error)
-}
+#[cfg(test)]
+use maple_work_remote::controller::read_control_ack;
 
 pub(super) fn listen(node: Arc<Node>) {
     tokio::spawn(async move {
@@ -352,7 +339,7 @@ fn peer_information(update: Result<RemoteUpdateStatus, String>) -> Result<PeerIn
     // not the independently baked identity. Never expose its private error.
     let info = PeerInfo {
         protocol: ProtocolInfo::current(),
-        running: RunningApplication::current(),
+        running: running_application(),
         update: update.unwrap_or_else(|_| RemoteUpdateStatus {
             blocked: Some(BlockedReason::CoordinatorUnavailable),
             ..Default::default()
@@ -609,26 +596,8 @@ impl Manager {
             return Err("Remote access ended: pair this computer before connecting".into());
         }
         let (address, _) = node.destination(peer).await?;
-        let connection = tokio::time::timeout(
-            Duration::from_secs(10),
-            node.endpoint.connect(address, wire::ALPN),
-        )
-        .await
-        .map_err(|_| "Remote computer is not reachable")?
-        .map_err(|_| "Remote computer is not reachable")?;
-        if connection.remote_id() != peer {
-            return Err("Remote identity changed".into());
-        }
-        let (mut tx, mut rx) = connection
-            .open_bi()
-            .await
-            .map_err(|_| "Remote connection closed")?;
-        wire::write(&mut tx, &node.hello(wire::Mode::Control), wire::MAX_PREFACE)
-            .await
-            .map_err(|e| e.to_string())?;
-        read_control_ack(&mut rx).await?;
+        let (connection, rx) = node.scope().connect(&node.endpoint, address).await?;
         node.ensure_valid().await?;
-        tx.finish().map_err(|_| "Remote handshake closed")?;
         Ok(Link {
             node,
             peer,
@@ -821,7 +790,7 @@ mod tests {
     fn peer_info_journal_failure_keeps_baked_identity_and_blocks_installation() {
         let private_error = "journal-canary-account/private-path";
         let info = peer_information(Err(private_error.into())).unwrap();
-        assert_eq!(info.running, RunningApplication::current());
+        assert_eq!(info.running, running_application());
         assert_eq!(info.protocol, ProtocolInfo::current());
         assert_eq!(
             info.update.state,
@@ -847,7 +816,7 @@ mod tests {
         };
         let info = peer_information(Ok(status.clone())).unwrap();
         assert_eq!(info.update, status);
-        assert_eq!(info.running, RunningApplication::current());
+        assert_eq!(info.running, running_application());
     }
 
     #[tokio::test]

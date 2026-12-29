@@ -6,6 +6,10 @@ use chrono::{DateTime, Datelike, Days, Local, NaiveDate, Utc};
 
 use crate::billing::{BillingStatus, UsageDayRow, UsageModelLabels, UsageMonthRow};
 
+pub(crate) use maple_billing::rollup::{
+    Counts, Metric, Origin, RangeSummary, model_label, percent, summarize_days,
+};
+
 /// Longest date list built from server-supplied bounds.
 const MAX_DAYS: u64 = 400;
 
@@ -149,36 +153,6 @@ impl UsageRange {
     }
 }
 
-/// Where usage came from: the app that sent it, or API-key usage that named
-/// no app. An API key can run inside any app, so `Api` means only that.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Origin {
-    Chat,
-    Work,
-    Proxy,
-    Api,
-}
-
-impl Origin {
-    pub(crate) const ALL: [Self; 4] = [Self::Chat, Self::Work, Self::Proxy, Self::Api];
-
-    /// Requests from before apps reported their name count as Chat unless
-    /// they used an API key, as on the web.
-    pub(crate) fn of(source: &str, client_app: Option<&str>) -> Self {
-        match client_app {
-            Some("chat") => Self::Chat,
-            Some("work") => Self::Work,
-            Some("proxy") => Self::Proxy,
-            _ if source == "api" => Self::Api,
-            _ => Self::Chat,
-        }
-    }
-
-    pub(crate) fn index(self) -> usize {
-        self as usize
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TokenKind {
     Input,
@@ -188,17 +162,6 @@ pub(crate) enum TokenKind {
 
 impl TokenKind {
     pub(crate) const ALL: [Self; 3] = [Self::Input, Self::Cached, Self::Output];
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Metric {
-    Credits,
-    Requests,
-    Tokens,
-}
-
-impl Metric {
-    pub(crate) const ALL: [Self; 3] = [Self::Credits, Self::Requests, Self::Tokens];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -237,121 +200,6 @@ impl Split {
             Self::Model
         }
     }
-}
-
-/// Totals over any set of rows.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Counts {
-    pub(crate) credits: f64,
-    pub(crate) requests: u64,
-    pub(crate) input: u64,
-    pub(crate) cached: u64,
-    pub(crate) output: u64,
-    /// Requests that reported a cached count; 0 means "not reported".
-    pub(crate) cached_reported: u64,
-}
-
-impl Counts {
-    fn add(&mut self, counts: &crate::billing::UsageCounts) {
-        self.credits += counts.credits;
-        self.requests += counts.requests;
-        self.input += counts.uncached_input_tokens;
-        self.cached += counts.cached_input_tokens;
-        self.output += counts.output_tokens;
-        self.cached_reported += counts.cached_reported_requests;
-    }
-
-    pub(crate) fn tokens(&self) -> u64 {
-        self.input + self.cached + self.output
-    }
-
-    pub(crate) fn metric(&self, metric: Metric) -> f64 {
-        match metric {
-            Metric::Credits => self.credits,
-            Metric::Requests => self.requests as f64,
-            Metric::Tokens => self.tokens() as f64,
-        }
-    }
-}
-
-pub(crate) fn model_label(model: &str, labels: &UsageModelLabels) -> String {
-    labels
-        .get(model)
-        .and_then(|label| label.display_name.as_deref())
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or(model)
-        .to_string()
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ModelSummary {
-    pub(crate) model: String,
-    pub(crate) label: String,
-    pub(crate) counts: Counts,
-    pub(crate) origins: [f64; 4],
-    /// The top two origins of its credits as `(percent, origin)`, and how
-    /// many more there are; see [`origin_mix`].
-    pub(crate) mix: (Vec<(u32, Origin)>, usize),
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct RangeSummary {
-    pub(crate) counts: Counts,
-    /// Credits by origin.
-    pub(crate) origins: [f64; 4],
-    /// Credits through API keys in any app; overlaps `origins`.
-    pub(crate) api: f64,
-    pub(crate) plan: f64,
-    pub(crate) extra: f64,
-    /// Every model that ran, by credits (requests, then label, break ties).
-    pub(crate) by_model: Vec<ModelSummary>,
-}
-
-pub(crate) fn summarize_days(rows: &[UsageDayRow], labels: &UsageModelLabels) -> RangeSummary {
-    let mut summary = RangeSummary::default();
-    let mut models: Vec<ModelSummary> = Vec::new();
-    for row in rows {
-        let credits = row.counts.credits;
-        let origin = Origin::of(&row.source, row.client_app.as_deref());
-        summary.counts.add(&row.counts);
-        summary.origins[origin.index()] += credits;
-        if row.source == "api" {
-            summary.api += credits;
-        }
-        if row.pool == "extra" {
-            summary.extra += credits;
-        } else {
-            summary.plan += credits;
-        }
-        let model = match models.iter_mut().find(|model| model.model == row.model) {
-            Some(model) => model,
-            None => {
-                models.push(ModelSummary {
-                    model: row.model.clone(),
-                    label: model_label(&row.model, labels),
-                    counts: Counts::default(),
-                    origins: [0.0; 4],
-                    mix: (Vec::new(), 0),
-                });
-                models.last_mut().expect("just pushed")
-            }
-        };
-        model.counts.add(&row.counts);
-        model.origins[origin.index()] += credits;
-    }
-    for model in &mut models {
-        model.mix = origin_mix(&model.origins, model.counts.credits);
-    }
-    models.sort_by(|a, b| {
-        b.counts
-            .credits
-            .total_cmp(&a.counts.credits)
-            .then(b.counts.requests.cmp(&a.counts.requests))
-            .then_with(|| a.label.cmp(&b.label))
-            .then_with(|| a.model.cmp(&b.model))
-    });
-    summary.by_model = models;
-    summary
 }
 
 /// One series in a stacked chart; model indices refer to the active palette.
@@ -723,32 +571,6 @@ pub(crate) fn response_dates(
         .filter_map(|row| parse_date(&row.date))
         .fold(today, NaiveDate::max);
     date_range(start, end.min(latest))
-}
-
-/// `80% Work · 10% Proxy · 2 more`: the top two origins of a model's
-/// credits, as `(percent, origin)`, and how many more there are.
-pub(crate) fn origin_mix(origins: &[f64; 4], total: f64) -> (Vec<(u32, Origin)>, usize) {
-    let mut used: Vec<(f64, Origin)> = Origin::ALL
-        .into_iter()
-        .map(|origin| (origins[origin.index()], origin))
-        .filter(|(credits, _)| *credits > 0.0)
-        .collect();
-    used.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let more = used.len().saturating_sub(2);
-    let top = used
-        .into_iter()
-        .take(2)
-        .map(|(credits, origin)| (percent(credits, total), origin))
-        .collect();
-    (top, more)
-}
-
-pub(crate) fn percent(part: f64, whole: f64) -> u32 {
-    if whole <= 0.0 {
-        0
-    } else {
-        (part / whole * 100.0).round().max(0.0) as u32
-    }
 }
 
 /// `10,500`: whole numbers with thousands separators.

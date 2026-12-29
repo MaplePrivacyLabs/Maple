@@ -563,7 +563,7 @@ flows-mode-notice-changed d0ef5d2361608675
 flows-mode-notice-removed 81caa6b207877be5
 flows-mode-notice-rotated 6c18b6b4d95f52ec
 flows-mode-notice-set e19c4862cf492d89
-flows-oauth-close 90dabbe639ba9446
+flows-oauth-close afc447801399b447
 flows-oauth-failed bfaa5b7232f823fd
 flows-oauth-not-saved 03756c195aee641e
 flows-oauth-retry a09d3257edf87cec

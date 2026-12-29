@@ -1,4 +1,4 @@
-# Maple Work (GPUI)
+# Maple Work
 
 Maple Work is the desktop app in `apps/maple-agent/`, built with
 [GPUI](https://crates.io/crates/gpui). Its Cargo package is `maple-agent-app`
@@ -6,6 +6,10 @@ and its executable is `maple-agent`.
 
 The same binary also runs as an Agent Client Protocol (ACP) agent and as an
 OpenAI-compatible proxy. See "Command line" below.
+
+The [iPhone app](docs/iphone-controller.md) uses SwiftUI and the
+[Android app](docs/android-controller.md) uses Jetpack Compose. Both control
+paired Work hosts through the same Rust remote controller as desktop.
 
 ## Layout
 
@@ -36,6 +40,16 @@ crates/rquickjs-compat/
                       The rquickjs 0.14 API the pinned CUA driver needs, on the
                       patched 0.15 engine. Remove once CUA moves to 0.15.
 crates/store-bench/   Local store benchmarks.
+crates/maple-work-auth/
+                      Shared browser sign-in and one-use loopback return.
+crates/maple-work-remote/
+                      The remote protocol and controller shared with desktop.
+crates/maple-work-voice/
+                      Shared audio formats, spoken text and playback options.
+crates/maple-work-mobile/
+                      Mobile account, foreground session, state and actions.
+ios/                  SwiftUI views and the iPhone Xcode project.
+android/              Compose UI, Android platform services and Gradle app.
 docs/                 Architecture, UI, testing and release guides.
 scripts/              Build, packaging and verification tools.
 ```
@@ -496,6 +510,118 @@ not copy `MAPLE_FORCE_FEATURE_FLAGS`.
 This preserves isolation when Finder or a GUI driver launches the bundle without
 the shell environment. Update checks are disabled and inherited proxy keys are
 cleared. No other environment values or credentials are copied into the bundle.
+
+### Control a Mac from Maple Work Dev on Android
+
+Use the [Android build guide](docs/android-controller.md#build) to install
+Maple Work Dev on a 64-bit Android 9 or later device. Sign in to the same
+Dev account as the Mac and pair it under **Remote computers**. Work Local
+uses a separate application ID and the workspace’s loopback services.
+
+### Control a Mac from Maple Work Dev on iPhone
+
+Use **Maple Work Dev** on both devices. [Sign in or register](docs/iphone-controller.md#sign-in-or-register)
+with the same Dev account, then [pair the computer](docs/iphone-controller.md#pair-and-switch-computers).
+The phone uses the packaged Dev channel. It can connect to the installed
+Dev desktop app over the Dev relay. The computer runs the agent. See
+[Maple Work Dev on TestFlight](docs/ios-dev-testflight.md) for device
+installation, archiving and export verification.
+
+To rehearse this setup on an Apple Silicon Mac with Xcode, choose a dedicated
+iPhone simulator running iOS 18 or later and run this from `apps/maple-agent`.
+
+```sh
+nix develop --no-update-lock-file .#ios -c just ios-dev "$udid"
+```
+
+### Control a Mac from Work Local on the iPhone Simulator
+
+On an Apple Silicon Mac with full Xcode and an iPhone simulator (iOS 18
+or later), start the **Local** Maple API and billing server. From
+`apps/maple-agent`, load the workspace's Local Agent environment, then run
+the following in the optional simulator shell. Use a dedicated simulator.
+These commands replace only the Work Local test app on that device.
+
+```sh
+nix develop --no-update-lock-file .#ios-simulator
+xcrun simctl list devices available
+udid="<iPhone simulator UDID>"
+# MAPLE_API_URL must be http://127.0.0.1:<port>.
+# MAPLE_CLIENT_ID must be the same Local project UUID used by the Mac.
+# For usage, set MAPLE_BILLING_API_URL to the Local http://127.0.0.1:<port>.
+just ios-local "$udid"
+# On a signed-out simulator with the local API running
+just ios-local-test "$udid"
+```
+
+The recipe builds the [Rust core](crates/maple-work-mobile), generates its
+Swift interface, then builds and launches the [SwiftUI app](ios/MapleWork)
+with Xcode. The Local build (`cloud.opensecret.maple.agent.native-local-simulator`)
+uses loopback. Rebuild after changing either URL, the project UUID or Rust code.
+For Swift-only edits you can open `ios/MapleWork.xcodeproj` after the first
+build. The generated Swift, C header and module map stay under `target/ios`.
+
+Use test accounts with email and password. The UI tests check invalid input,
+registration confirmation, language changes and cold launch. Choose **System** for language before running
+them. Keep real credentials out of XCTest, screenshots, build
+settings and launch arguments. Stop a dedicated simulator with
+`xcrun simctl shutdown "$udid"`.
+
+After login, tap **Find computers**. A verified account on a paid plan is
+required for discovery. A free account can sign in and see the eligibility
+message. To register the Mac for this local exercise, use a separate
+[desktop profile](#check-host-ownership) with the same Local API and project,
+local billing and flags URLs and no running host. In its **desktop** shell
+from `apps/maple-agent`, keep the following settings for the entire run.
+
+```sh
+export MAPLE_REMOTE_BIND_LOOPBACK=1 MAPLE_REMOTE_RELAYS=none
+export MAPLE_DISABLE_UPDATE_CHECK=1
+unset MAPLE_REMOTE_RELAY_ONLY
+just build
+target/debug/maple-agent login
+target/debug/maple-agent remote enable
+target/debug/maple-agent remote status
+```
+
+Wait for `enabled` and `ready`. Open a project in that desktop profile.
+On the Mac, choose **Settings → Remote computers → Show pairing code**.
+On the simulator, choose **Find computers** and match the endpoint suffix
+to the one in the host’s status. Choose **Pair**, enter the eight characters
+and tap **Pair**. Keep the code out of scripts, screenshots and logs.
+
+Work Local accepts only unpackaged peers on loopback. A registration can
+outlive a stopped host. Open an existing task on that Mac or use **+** on a
+project and choose a model. To try a handoff, start a task in the desktop
+app, open it on the phone and send a follow-up. See
+[iPhone remote control](docs/iphone-controller.md) for authority, pairing
+lifetime and recovery.
+
+For cleanup, choose **Computer options → Forget computer** and confirm, then
+use **Settings → Sign out** on the phone. Revoke that device on the Mac under **Remote computers**.
+Disable access and stop only the disposable desktop profile that you started.
+
+```sh
+target/debug/maple-agent remote disable
+target/debug/maple-agent logout
+target/debug/maple-agent host stop
+```
+
+The simulator stores a rotating token pair in its own nonsynchronizing
+Keychain item, accessible while unlocked. The record is bound to the
+installation, API origin, project, build channel and user. A cold launch
+checks the account again before showing discovery. A service outage leaves
+the saved session available for retry. Sign-out removes the local record
+first and reports if the server could not confirm revocation. Sign out before
+uninstalling to revoke the server session. No desktop profile or
+simulator password is copied into the bundle.
+
+### Pair unpackaged builds over the hosted Dev relay
+
+For a separate test using the hosted Dev account service and relay, see
+[iPhone relay setup](docs/iphone-controller.md#hosted-dev-relay) or
+[Android relay setup](docs/android-controller.md#verification).
+The Local recipes stay on loopback.
 
 ### Check host ownership
 
