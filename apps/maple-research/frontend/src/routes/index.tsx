@@ -49,10 +49,10 @@ function Index() {
   const { setBillingStatus, billingStatus } = useBillingState();
 
   useRouteMeta({
-    title: os.auth.user ? "Maple Research" : "Maple Research | Private AI Workspace",
+    title: os.auth.user ? "Maple Research" : "Maple Chat | Private AI Workspace",
     description: os.auth.user
       ? "Maple Research private AI workspace."
-      : "Open Maple Research to sign up or log in to your private AI workspace.",
+      : "Open Maple Chat to sign up or log in to your private AI workspace.",
     canonicalUrl: appHomeUrl
   });
 

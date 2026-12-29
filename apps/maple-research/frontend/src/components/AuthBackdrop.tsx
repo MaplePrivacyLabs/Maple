@@ -1,8 +1,9 @@
 import { useEffect, useRef } from "react";
+import { isTauri } from "@/utils/platform";
 
 // Background for the signed-out screens: a grid of square dots under a soft, slowly drifting
-// shell of coral light. One fragment shader draws it. Without WebGL, or if the context is
-// lost, the CSS gradient on the wrapper shows instead.
+// shell of coral light. Use the CSS gradient in native WebViews and whenever the browser
+// can't run the shader or loses its context.
 
 const VERTEX = `
 attribute vec2 a_pos;
@@ -139,7 +140,9 @@ function compile(gl: WebGLRenderingContext, type: number, source: string) {
   if (!shader) return null;
   gl.shaderSource(shader, source);
   gl.compileShader(shader);
-  return gl.getShaderParameter(shader, gl.COMPILE_STATUS) ? shader : null;
+  if (gl.getShaderParameter(shader, gl.COMPILE_STATUS)) return shader;
+  gl.deleteShader(shader);
+  return null;
 }
 
 export function AuthBackdrop() {
@@ -148,19 +151,35 @@ export function AuthBackdrop() {
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const gl = canvas.getContext("webgl", { antialias: false, alpha: false });
+    const gl = canvas.getContext("webgl", {
+      antialias: false,
+      alpha: false,
+      failIfMajorPerformanceCaveat: true,
+      powerPreference: "low-power"
+    });
     if (!gl) return;
     const vertex = compile(gl, gl.VERTEX_SHADER, VERTEX);
     const fragment = compile(gl, gl.FRAGMENT_SHADER, FRAGMENT);
     const program = gl.createProgram();
-    if (!vertex || !fragment || !program) return;
+    const buffer = gl.createBuffer();
+    const dispose = () => {
+      canvas.style.visibility = "hidden";
+      gl.useProgram(null);
+      gl.deleteBuffer(buffer);
+      gl.deleteProgram(program);
+      gl.deleteShader(vertex);
+      gl.deleteShader(fragment);
+      canvas.width = 0;
+      canvas.height = 0;
+    };
+    if (!vertex || !fragment || !program || !buffer) return dispose();
     gl.attachShader(program, vertex);
     gl.attachShader(program, fragment);
     gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return;
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return dispose();
     gl.useProgram(program);
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
     const position = gl.getAttribLocation(program, "a_pos");
     gl.enableVertexAttribArray(position);
@@ -218,16 +237,18 @@ export function AuthBackdrop() {
     };
 
     const loop = (now: number) => {
+      if (lost || document.hidden || reducedMotion.matches) return;
       if (now - last >= FRAME_INTERVAL_MS - 1) draw(now);
-      if (!lost && !reducedMotion.matches && !document.hidden) raf = requestAnimationFrame(loop);
+      raf = requestAnimationFrame(loop);
     };
     // Draws now, in the caller's frame, so a resize or theme change never shows a cleared
     // buffer. With reduced motion this is the only frame.
     const restart = () => {
       cancelAnimationFrame(raf);
-      if (lost) return;
+      if (lost || document.hidden) return;
+      resize();
       draw(performance.now());
-      if (!reducedMotion.matches && !document.hidden) raf = requestAnimationFrame(loop);
+      if (!reducedMotion.matches) raf = requestAnimationFrame(loop);
     };
 
     const onMove = (event: PointerEvent) => {
@@ -239,18 +260,14 @@ export function AuthBackdrop() {
     const onLeave = () => {
       pointer.target = 0;
     };
-    const onContextLost = (event: Event) => {
-      event.preventDefault();
+    const onContextLost = () => {
       lost = true;
       cancelAnimationFrame(raf);
       // Reveal the CSS gradient behind the canvas.
       canvas.style.visibility = "hidden";
     };
 
-    const resizeObserver = new ResizeObserver(() => {
-      resize();
-      restart();
-    });
+    const resizeObserver = new ResizeObserver(restart);
     resizeObserver.observe(canvas);
     // The theme is a class on <html>.
     const themeObserver = new MutationObserver(restart);
@@ -263,7 +280,6 @@ export function AuthBackdrop() {
     document.documentElement.addEventListener("pointerleave", onLeave);
     document.addEventListener("visibilitychange", restart);
     reducedMotion.addEventListener("change", restart);
-    resize();
     restart();
 
     return () => {
@@ -275,6 +291,7 @@ export function AuthBackdrop() {
       document.documentElement.removeEventListener("pointerleave", onLeave);
       document.removeEventListener("visibilitychange", restart);
       reducedMotion.removeEventListener("change", restart);
+      dispose();
     };
   }, []);
 
@@ -283,7 +300,7 @@ export function AuthBackdrop() {
       aria-hidden="true"
       className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_center,#f5f0ec,#e7ded9)] dark:bg-[radial-gradient(ellipse_at_center,#1a0f0c,#080605)]"
     >
-      <canvas ref={canvasRef} className="invisible block h-full w-full" />
+      {!isTauri() && <canvas ref={canvasRef} className="invisible block h-full w-full" />}
     </div>
   );
 }
