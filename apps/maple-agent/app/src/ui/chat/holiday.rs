@@ -1,8 +1,8 @@
 //! The invitation is seasonal. The two palettes themselves are always available.
-use super::{ChatScreen, theme, tr, widgets};
+use super::{ChatScreen, theme};
 use crate::settings::AppSettings;
 use chrono::{Datelike, NaiveDate};
-use gpui::{Context, Div, EventEmitter, div, prelude::*, px};
+use gpui::{Context, EventEmitter};
 
 #[derive(Clone, Copy)]
 pub(crate) enum HolidayResponse {
@@ -65,7 +65,7 @@ impl Invitation {
         }
     }
 
-    fn visible(self, today: NaiveDate) -> bool {
+    pub(super) fn visible(self, today: NaiveDate) -> bool {
         today.month() == 12 && self.answered != Some(today.year()) && !self.selected
     }
 }
@@ -74,76 +74,6 @@ impl ChatScreen {
     pub(crate) fn sync_invitation(&mut self, settings: &AppSettings, cx: &mut Context<Self>) {
         self.invitation = Invitation::read(settings);
         cx.notify();
-    }
-
-    pub(super) fn holiday_notice(&self, today: NaiveDate, cx: &mut Context<Self>) -> Option<Div> {
-        if self.booting || self.update_notice().is_some() || !self.invitation.visible(today) {
-            return None;
-        }
-        Some(
-            div()
-                .mx_2()
-                .mb_2()
-                .p_2()
-                .flex_none()
-                .flex()
-                .items_center()
-                .rounded(theme::RADIUS_MD)
-                .border_1()
-                .border_color(gpui::rgb(theme::border()))
-                .bg(gpui::rgb(theme::bg_elevated()))
-                .child(
-                    widgets::ghost_button("try-christmas")
-                        .debug_selector(|| "try-christmas".to_string())
-                        .flex_1()
-                        .min_w_0()
-                        .h_auto()
-                        .rounded(theme::RADIUS_MD)
-                        .p_1()
-                        .gap_2()
-                        .justify_start()
-                        .tab_index(6)
-                        .on_key_down(Self::sidebar_button_key_down)
-                        .child(
-                            gpui::img(if theme::is_light() {
-                                "materials/christmas-light-tree.png"
-                            } else {
-                                "materials/christmas-tree.png"
-                            })
-                            .size(px(38.)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .child(gpui::text!(tr("christmas-invite")))
-                                .child(
-                                    div()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(gpui::rgb(theme::accent_ink()))
-                                        .child(gpui::text!(tr("christmas-try"))),
-                                ),
-                        )
-                        .on_click(cx.listener(|_, _, _, cx| {
-                            cx.emit(HolidayResponse::Try(theme::active().appearance));
-                        })),
-                )
-                .child(
-                    widgets::icon_button(
-                        "dismiss-christmas",
-                        "x",
-                        tr("native-dismiss"),
-                        px(14.),
-                        theme::text_muted(),
-                    )
-                    .tab_index(7)
-                    .on_key_down(Self::sidebar_button_key_down)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(HolidayResponse::Dismiss))),
-                ),
-        )
     }
 }
 

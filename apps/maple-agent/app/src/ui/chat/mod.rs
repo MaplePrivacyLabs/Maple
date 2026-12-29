@@ -61,6 +61,7 @@ mod recovery;
 mod sending;
 mod settings_state;
 mod sidebar;
+mod sidebar_notice;
 mod speech;
 mod staging;
 mod step;
@@ -682,6 +683,8 @@ pub struct ChatScreen {
     /// on activation changes because they force a redraw.
     window_active: bool,
     sidebar_plan: Option<crate::billing::PlanUsage>,
+    /// Outer None means unanswered. Older hosts may omit the reset date.
+    dismissed_usage_reset: Option<Option<String>>,
     /// When the plan was last asked for; `None` until the first request.
     plan_requested_at: Option<std::time::Instant>,
     /// Bumped per plan request, so a reply to an older one is dropped.
@@ -1747,6 +1750,7 @@ impl ChatScreen {
             notify_details: settings.notification_details_enabled(),
             window_active: true,
             sidebar_plan: None,
+            dismissed_usage_reset: None,
             plan_requested_at: None,
             plan_generation: 0,
             refused_on_credits: None,
@@ -9193,7 +9197,7 @@ impl ChatScreen {
             })
             .when(expansion > 0., |column| {
                 // Keep the task list height fixed while the whole column fades.
-                let invitation = self.holiday_notice(chrono::Local::now().date_naive(), cx);
+                let notice = self.sidebar_notice(chrono::Local::now().date_naive(), cx);
                 column.child(
                     div()
                         .absolute()
@@ -9214,7 +9218,7 @@ impl ChatScreen {
                                 .min_h_0(),
                             window.is_a11y_active(),
                         ))
-                        .children(invitation)
+                        .children(notice)
                         .child(div().h(SIDEBAR_FOOTER_HEIGHT).flex_none()),
                 )
             })
@@ -10102,6 +10106,10 @@ impl ChatScreen {
                 }
                 match result {
                     Ok(plan) => {
+                        // Without a reset date, a low reading signals a fresh allowance.
+                        if plan.as_ref().is_some_and(|plan| plan.percent_used < 80) {
+                            this.dismissed_usage_reset = None;
+                        }
                         this.sidebar_plan = plan;
                         cx.notify();
                     }

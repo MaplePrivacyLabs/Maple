@@ -1956,6 +1956,8 @@ chat-usage-unavailable-label = Nutzung nicht verfügbar. Nutzungseinstellungen �
 # Screen reader label. $percent is a number from 0 to 100. $plan is the plan name. $reset is a formatted date or a phrase such as "in 3 days".
 chat-usage-label = Nutzung, { $percent } Prozent genutzt. { $plan }, Zurücksetzung: { $reset }. Nutzungseinstellungen öffnen
 # $percent is a number from 0 to 100.
+chat-usage-reminder = Du hast { $percent } % deines Kontingents verbraucht.
+chat-usage-options = Tarif wechseln oder Guthaben kaufen
 chat-usage-percent = { $percent } % genutzt
 # $reset is a formatted date or a phrase such as "in 3 days".
 chat-usage-reset = Zurücksetzung: { $reset }
