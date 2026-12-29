@@ -63,6 +63,24 @@ function fixture() {
 }
 
 describe("StoreKit acknowledgement ordering", () => {
+  test("an unverified unfinished ID keeps recovery incomplete without blocking verified IDs", async () => {
+    const f = fixture();
+    const recovery = new StoreKitRecovery(
+      {
+        ...f.bridge,
+        getSignedTransactions: async () => ({
+          transactions: [transaction],
+          unfinishedTransactionIds: [transaction.transactionId, "77"]
+        })
+      },
+      async (_, id) => ({ acknowledged_transaction_id: id })
+    );
+    const error = await recovery.recover().catch((failure: unknown) => failure);
+    if (!(error instanceof StoreKitRecoveryError)) throw new Error("expected partial recovery");
+    expect(error.failures.map((failure) => failure.transactionId)).toEqual(["77"]);
+    expect(f.finished).toEqual([transaction.transactionId]);
+  });
+
   test("retains an unfinished purchase until billing acknowledges its exact string ID", async () => {
     const f = fixture();
     const ack = deferred<{ acknowledged_transaction_id: string; payment_provider: string }>();

@@ -1,5 +1,6 @@
 import {
   AppleBillingSessionChangedError,
+  AppleSubscriptionConflictError,
   type AppleBillingIdentity,
   type AppleBillingPurchaseResult,
   type AppleBillingSession
@@ -18,6 +19,7 @@ export interface AppleBillingLifecycleState {
   ready: boolean;
   busy: boolean;
   recoveryError: string | null;
+  creditRecoveryError: string | null;
   lastCreditPurchase?: AppleTransactionResponse["credit_purchase"];
 }
 
@@ -36,27 +38,34 @@ interface Options {
 
 const RETRY_DELAYS = [15_000, 30_000, 60_000, 120_000, 300_000];
 
-/** Bounded public messages only: never surface a JWS, native error, or response body. */
-export function appleBillingErrorMessage(error: unknown): string {
-  if (error instanceof AppleBillingSessionChangedError) {
-    return "Your account changed. Please try again.";
+function recoveryCauses(error: unknown): unknown[] {
+  if (error instanceof StoreKitRecoveryError && error.failures.length > 0) {
+    return error.failures.flatMap((failure) => recoveryCauses(failure.error));
   }
-  if (error instanceof AppleBillingApiError && error.code === "conflict") {
+  return [error];
+}
+
+/** Bounded public messages only: never surface a JWS, native error, or response body. */
+function publicMessage(causes: unknown[]): string {
+  if (causes.some((error) => error instanceof AppleBillingApiError && error.code === "conflict")) {
     return "This Apple purchase belongs to another Maple account. Sign in to that account or contact support.";
   }
-  if (error instanceof StoreKitRecoveryError && error.failures.length > 0) {
-    const conflict = error.failures.find(({ error: failure }) => hasOwnershipConflict(failure));
-    if (conflict) return appleBillingErrorMessage(conflict.error);
+  if (causes.some((error) => error instanceof AppleBillingSessionChangedError)) {
+    return "Your account changed. Please try again.";
   }
   return "We couldn't confirm your Apple purchases. Your purchases are saved by Apple; try again when you're connected.";
 }
 
-function hasOwnershipConflict(error: unknown): boolean {
-  return (
-    (error instanceof AppleBillingApiError && error.code === "conflict") ||
-    (error instanceof StoreKitRecoveryError &&
-      error.failures.some((failure) => hasOwnershipConflict(failure.error)))
+export function appleBillingErrorMessage(error: unknown): string {
+  return publicMessage(recoveryCauses(error));
+}
+
+/** A mixed recovery must still report every failure that could involve a credit pack. */
+export function appleCreditRecoveryError(error: unknown): string | null {
+  const causes = recoveryCauses(error).filter(
+    (cause) => !(cause instanceof AppleSubscriptionConflictError)
   );
+  return causes.length ? publicMessage(causes) : null;
 }
 
 /**
@@ -75,6 +84,7 @@ export class AppleBillingLifecycle {
   private retryAt: number | null = null;
   private failures = 0;
   private failureVersion = 0;
+  private creditFailureVersion = 0;
   private ownerSequence = 0;
   private retryPolicy = new AppleBillingRetryPolicy();
   private retryOwner: { userId: string; apiOrigin: string } | null = null;
@@ -83,7 +93,8 @@ export class AppleBillingLifecycle {
     ownerKey: null,
     ready: false,
     busy: false,
-    recoveryError: null
+    recoveryError: null,
+    creditRecoveryError: null
   };
 
   constructor(private readonly options: Options) {}
@@ -107,7 +118,8 @@ export class AppleBillingLifecycle {
       next.ready === this.state.ready &&
       next.busy === this.state.busy &&
       next.lastCreditPurchase === this.state.lastCreditPurchase &&
-      next.recoveryError === this.state.recoveryError
+      next.recoveryError === this.state.recoveryError &&
+      next.creditRecoveryError === this.state.creditRecoveryError
     )
       return;
     this.state = next;
@@ -163,6 +175,7 @@ export class AppleBillingLifecycle {
       ready: false,
       busy: false,
       recoveryError: null,
+      creditRecoveryError: null,
       lastCreditPurchase: undefined
     });
   }
@@ -262,12 +275,19 @@ export class AppleBillingLifecycle {
     if (!ownerKey || this.state.ownerKey !== ownerKey) throw new AppleBillingSessionChangedError();
   }
 
-  private failed(error: unknown): void {
+  private failed(error: unknown, reconciledCredits = false): void {
     this.failureVersion++;
+    const creditError = appleCreditRecoveryError(error);
+    if (creditError) this.creditFailureVersion++;
     if (shouldRetryAppleBilling(error)) {
       this.retryAt = this.now() + RETRY_DELAYS[Math.min(this.failures++, RETRY_DELAYS.length - 1)];
     }
-    this.publish({ recoveryError: appleBillingErrorMessage(error) });
+    // A single subscription update cannot clear an earlier credit failure.
+    this.publish({
+      recoveryError: appleBillingErrorMessage(error),
+      creditRecoveryError:
+        creditError ?? (reconciledCredits ? null : this.state.creditRecoveryError)
+    });
   }
 
   private async run<T>(
@@ -276,6 +296,7 @@ export class AppleBillingLifecycle {
     clearsRecovery = false
   ): Promise<T> {
     const failureVersion = this.failureVersion;
+    const creditFailureVersion = this.creditFailureVersion;
     this.operations++;
     this.publish({ busy: true });
     try {
@@ -284,11 +305,15 @@ export class AppleBillingLifecycle {
       if (clearsRecovery && this.failureVersion === failureVersion) {
         this.failures = 0;
         this.retryAt = null;
-        this.publish({ recoveryError: null });
+        this.publish({ recoveryError: null, creditRecoveryError: null });
+      } else if (clearsRecovery && this.creditFailureVersion === creditFailureVersion) {
+        this.publish({ creditRecoveryError: null });
       }
       return result;
     } catch (error) {
-      if (this.current(session)) this.failed(error);
+      if (this.current(session)) {
+        this.failed(error, clearsRecovery && this.creditFailureVersion === creditFailureVersion);
+      }
       throw error;
     } finally {
       if (this.session === session) {
@@ -330,6 +355,9 @@ export class AppleBillingLifecycle {
   purchase = async (productId: string): Promise<AppleBillingPurchaseResult> => {
     const session = this.requiredSession();
     if (this.state.busy) throw new Error("apple_billing_busy");
+    if (productId.includes(".credits.") && this.state.creditRecoveryError) {
+      throw new Error("apple_credit_recovery_incomplete");
+    }
     return this.run(session, () => session.purchase(productId));
   };
 

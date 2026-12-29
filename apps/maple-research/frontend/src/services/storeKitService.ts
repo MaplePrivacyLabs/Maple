@@ -15,6 +15,8 @@ export interface SignedStoreKitTransaction {
   transactionId: string;
   originalTransactionId: string;
   productId: string;
+  /** Only a verified StoreKit transaction can positively identify a subscription. */
+  isAutoRenewable?: boolean;
   jws: string;
 }
 
@@ -109,6 +111,7 @@ interface RevisionRequest<Acknowledgement> {
 interface ObservedRevision<Acknowledgement> {
   jws: string;
   productId: string;
+  isAutoRenewable: boolean;
   acknowledgement?: Acknowledgement;
   request?: RevisionRequest<Acknowledgement>;
 }
@@ -139,7 +142,8 @@ export class StoreKitRecovery<
     private readonly submit: (
       signedTransaction: string,
       transactionId: string,
-      productId: string
+      productId: string,
+      isAutoRenewable: boolean
     ) => Promise<Acknowledgement>
   ) {}
 
@@ -161,6 +165,7 @@ export class StoreKitRecovery<
     transactionId,
     originalTransactionId,
     productId,
+    isAutoRenewable,
     jws
   }: SignedStoreKitTransaction): Promise<Acknowledgement> {
     this.assertActive();
@@ -171,7 +176,7 @@ export class StoreKitRecovery<
     }
     let revision = recovery.revisions.get(jws);
     if (!revision) {
-      revision = { jws, productId };
+      revision = { jws, productId, isAutoRenewable: isAutoRenewable === true };
       recovery.revisions.set(jws, revision);
     }
     if (revision.request) return revision.request.promise;
@@ -195,14 +200,13 @@ export class StoreKitRecovery<
    */
   private submitInChainOrder(
     originalTransactionId: string,
-    jws: string,
     transactionId: string,
-    productId: string
+    revision: ObservedRevision<Acknowledgement>
   ): Promise<Acknowledgement> {
     const previous = this.chainSubmissions.get(originalTransactionId) ?? Promise.resolve();
     const submission = previous.then(() => {
       this.assertActive();
-      return this.submit(jws, transactionId, productId);
+      return this.submit(revision.jws, transactionId, revision.productId, revision.isAutoRenewable);
     });
     const settled = submission.then(
       () => undefined,
@@ -233,9 +237,8 @@ export class StoreKitRecovery<
           try {
             const acknowledgement = await this.submitInChainOrder(
               recovery.originalTransactionId,
-              revision.jws,
               transactionId,
-              revision.productId
+              revision
             );
             this.assertActive();
             if (acknowledgement.acknowledged_transaction_id !== transactionId) {
@@ -278,7 +281,7 @@ export class StoreKitRecovery<
 
   async recover(): Promise<Acknowledgement[]> {
     this.assertActive();
-    const { transactions } = await this.bridge.getSignedTransactions();
+    const { transactions, unfinishedTransactionIds } = await this.bridge.getSignedTransactions();
     this.assertActive();
     const candidates = [...transactions];
     const listedIds = new Set(candidates.map(({ transactionId }) => transactionId));
@@ -291,6 +294,7 @@ export class StoreKitRecovery<
             transactionId,
             originalTransactionId: recovery.originalTransactionId,
             productId: latest.productId,
+            isAutoRenewable: latest.isAutoRenewable,
             jws: latest.jws
           });
         }
@@ -310,6 +314,13 @@ export class StoreKitRecovery<
         ? [{ transactionId: candidates[index].transactionId, error: result.reason as unknown }]
         : []
     );
+    // StoreKit can report an unfinished ID without a verified payload. We
+    // cannot rule out a credit purchase or finish that ID on the user's behalf.
+    for (const transactionId of unfinishedTransactionIds) {
+      if (!listedIds.has(transactionId)) {
+        failures.push({ transactionId, error: new Error("storekit_transaction_unverified") });
+      }
+    }
     if (failures.length > 0) {
       throw new StoreKitRecoveryError(acknowledgements, failures);
     }

@@ -31,6 +31,13 @@ export class AppleBillingSessionChangedError extends Error {
   }
 }
 
+/** A verified auto-renewable transaction was rejected by billing for this owner. */
+export class AppleSubscriptionConflictError extends AppleBillingApiError {
+  constructor() {
+    super("conflict", 409);
+  }
+}
+
 export interface AppleBillingSessionOptions {
   userId: string;
   openSecretApiUrl: string;
@@ -104,7 +111,7 @@ export class AppleBillingSession {
         sync: () => this.native(() => options.bridge.sync()),
         finishTransaction: (id) => this.native(() => options.bridge.finishTransaction(id))
       },
-      async (signedTransaction, expectedTransactionId, expectedProductId) => {
+      async (signedTransaction, expectedTransactionId, expectedProductId, isAutoRenewable) => {
         this.assertCurrent();
         this.retryPolicy.assertMaySubmit(expectedTransactionId, signedTransaction);
         let response: AppleTransactionResponse;
@@ -119,8 +126,16 @@ export class AppleBillingSession {
           );
         } catch (error) {
           this.assertCurrent();
-          this.retryPolicy.failed(expectedTransactionId, signedTransaction, error);
-          throw error;
+          // Preserve the error's scope on listener delivery and cached retries alike.
+          const failure =
+            isAutoRenewable &&
+            !expectedProductId.includes(".credits.") &&
+            error instanceof AppleBillingApiError &&
+            error.code === "conflict"
+              ? new AppleSubscriptionConflictError()
+              : error;
+          this.retryPolicy.failed(expectedTransactionId, signedTransaction, failure);
+          throw failure;
         }
         this.notify(options.onAcknowledged, response);
         this.assertCurrent();

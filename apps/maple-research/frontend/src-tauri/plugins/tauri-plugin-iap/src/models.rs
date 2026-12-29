@@ -7,6 +7,8 @@ pub struct SignedTransaction {
     pub transaction_id: String,
     pub original_transaction_id: String,
     pub product_id: String,
+    #[serde(default)]
+    pub is_auto_renewable: bool,
     pub jws: String,
 }
 
@@ -99,6 +101,19 @@ mod tests {
         assert!(catalog.products[0].is_consumable);
         assert!(catalog.products[0].subscription_period.is_none());
         assert_eq!(serde_json::to_value(catalog).unwrap(), value);
+    }
+
+    #[test]
+    fn only_explicit_auto_renewable_metadata_identifies_a_subscription() {
+        let mut value = serde_json::json!({
+            "transactionId":"12", "originalTransactionId":"1", "productId":"pro", "jws":"fixture"
+        });
+        let unknown: SignedTransaction = serde_json::from_value(value.clone()).unwrap();
+        assert!(!unknown.is_auto_renewable);
+        value["isAutoRenewable"] = true.into();
+        let sub: SignedTransaction = serde_json::from_value(value.clone()).unwrap();
+        assert!(sub.is_auto_renewable);
+        assert_eq!(serde_json::to_value(sub).unwrap(), value);
     }
 
     #[test]

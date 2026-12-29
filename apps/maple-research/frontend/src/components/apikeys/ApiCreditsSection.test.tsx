@@ -121,6 +121,7 @@ describe("API credits platform policy", () => {
         ownerKey: "account-fixture-1",
         busy: false,
         recoveryError: null,
+        creditRecoveryError: null,
         purchase: async (id) => {
           purchases.push(id);
           return { status: "cancelled" };

@@ -8,6 +8,7 @@ import {
   type StoreKitPurchaseResult
 } from "@/services/storeKitService";
 import { AppleBillingApiError, type AppleTransactionResponse } from "./appleBillingApi";
+import { AppleBillingLifecycle, appleCreditRecoveryError } from "./appleBillingLifecycle";
 import { AppleBillingRetryPolicy } from "./appleBillingRetryPolicy";
 import {
   AppleBillingSession,
@@ -175,6 +176,102 @@ describe("consumable credit delivery", () => {
   const productId = "cloud.opensecret.maple.dev.credits.20000";
   const credit = { ...transaction, productId };
   const grant = { product_id: productId, credits: 20000 };
+
+  test("only verified subscription conflicts are unrelated to the credit queue", async () => {
+    for (const [tx, status, blocks] of [
+      [{ ...transaction, isAutoRenewable: true }, 409, false],
+      [{ ...transaction, isAutoRenewable: true }, 503, true],
+      [transaction, 409, true],
+      [{ ...credit, isAutoRenewable: false }, 409, true],
+      [{ ...credit, isAutoRenewable: true }, 409, true]
+    ] as const) {
+      const f = fixture();
+      f.list([]);
+      const delivered = deferred<unknown>();
+      const session = f.session({
+        fetch: async () => json({}, status),
+        onListenerError: delivered.resolve
+      });
+      await session.start();
+      f.emit(tx);
+      expect(!!appleCreditRecoveryError(await delivered.promise)).toBe(blocks);
+      const retry = await session.recover().catch((error: unknown) => error);
+      expect(retry).toBeInstanceOf(StoreKitRecoveryError);
+      expect(!!appleCreditRecoveryError(retry)).toBe(blocks);
+      expect(f.finished).toEqual([]);
+      session.dispose();
+    }
+  });
+
+  test("a subscription conflict survives a credit outage, retry and separate purchase", async () => {
+    const f = fixture();
+    const subscription = {
+      ...transaction,
+      productId: "cloud.opensecret.maple.dev.pro.monthly",
+      isAutoRenewable: true
+    };
+    const pack = {
+      ...credit,
+      transactionId: "42",
+      originalTransactionId: "42",
+      jws: "signed-credit",
+      isAutoRenewable: false
+    };
+    f.list([subscription, pack]);
+    let offline = true;
+    const lifecycle = new AppleBillingLifecycle({
+      readIdentity: f.options.readIdentity,
+      createSession: (_, onAcknowledged, onListenerError, retryPolicy, onListenerRecovered) =>
+        f.session({
+          onAcknowledged,
+          onListenerError,
+          retryPolicy,
+          onListenerRecovered,
+          fetch: async (input, init) => {
+            if (String(input).endsWith("/account-token"))
+              return json({ app_account_token: accountToken });
+            const signed = JSON.parse(init!.body as string).signed_transaction;
+            if (signed === subscription.jws) return json({}, 409);
+            if (offline) return json({}, 503);
+            return json({ ...response(signed === pack.jws ? "42" : "43"), credit_purchase: grant });
+          }
+        }),
+      onAcknowledged: (ack) => f.notifications.push(ack)
+    });
+    lifecycle.activate();
+    lifecycle.setUser(f.options.userId);
+    await expect(lifecycle.recoverAutomatically()).rejects.toBeInstanceOf(StoreKitRecoveryError);
+    expect(lifecycle.getSnapshot().recoveryError).toContain("another Maple account");
+    expect(lifecycle.getSnapshot().creditRecoveryError).toContain("couldn't confirm");
+    await expect(lifecycle.purchase(productId)).rejects.toThrow();
+    expect(f.purchases).toEqual([]);
+    expect(f.finished).toEqual([]);
+
+    // Both retained receipts still need processing even when omitted by StoreKit.
+    f.list([]);
+    offline = false;
+    await expect(lifecycle.retry()).rejects.toBeInstanceOf(StoreKitRecoveryError);
+    expect(lifecycle.getSnapshot().creditRecoveryError).toBeNull();
+    expect(lifecycle.getSnapshot().recoveryError).toContain("another Maple account");
+    expect(f.finished).toEqual(["42"]);
+    expect(f.purchases).toEqual([]);
+
+    f.result({
+      status: "success",
+      transaction: {
+        ...pack,
+        transactionId: "43",
+        originalTransactionId: "43",
+        jws: "next-credit"
+      }
+    });
+    await expect(lifecycle.purchase(productId)).resolves.toMatchObject({ status: "success" });
+    expect(f.purchases).toEqual([{ productId, token: accountToken }]);
+    expect(f.finished).toEqual(["42", "43"]);
+    expect(f.notifications.map((ack) => ack.credit_purchase)).toEqual([grant, grant]);
+    expect(lifecycle.getSnapshot().recoveryError).toContain("another Maple account");
+    lifecycle.dispose();
+  });
 
   function creditFixture(confirm: () => Response) {
     const f = fixture();
