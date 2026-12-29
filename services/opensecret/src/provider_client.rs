@@ -1420,7 +1420,7 @@ mod tests {
     }
 
     fn maple_proxy() -> ProxyConfig {
-        maple_proxy_for(MapleInstanceId::I01)
+        maple_proxy_for(MapleInstanceId::I02)
     }
 
     fn maple_proxy_for(instance: MapleInstanceId) -> ProxyConfig {
@@ -1434,7 +1434,7 @@ mod tests {
     }
 
     fn direct_target() -> AttestationTarget {
-        direct_target_for(MapleInstanceId::I01)
+        direct_target_for(MapleInstanceId::I02)
     }
 
     fn direct_target_for(instance: MapleInstanceId) -> AttestationTarget {
@@ -1558,7 +1558,6 @@ mod tests {
                 .map(|(instance, _)| *instance)
                 .collect::<Vec<_>>(),
             [
-                MapleInstanceId::I01,
                 MapleInstanceId::I02,
                 MapleInstanceId::I03,
                 MapleInstanceId::I04,
@@ -1589,42 +1588,36 @@ mod tests {
         assert_eq!(
             hosts,
             [
-                "i01.tfinf.maple.ai",
                 "i02.tfinf.maple.ai",
                 "i03.tfinf.maple.ai",
                 "i04.tfinf.maple.ai",
             ]
         );
+        // Active dedicated guests run distinct signed V3 releases:
+        // i02=1214 Fast TP4, i03=1214 Uncensored DEP4, i04=1214 Stock DEP4.
         assert_ne!(policies[0], policies[1]);
         assert_ne!(policies[0], policies[2]);
-        assert_ne!(policies[0], policies[3]);
         assert_ne!(policies[1], policies[2]);
-        // All four dedicated guests run distinct signed V3 releases:
-        // i01=Inkling Uncensored, i02=1214 Fast TP4, i03=1214 Uncensored DEP4, i04=1214 Stock DEP4.
-        assert_ne!(policies[1], policies[3]);
-        assert_ne!(policies[2], policies[3]);
-        // Retired Ergo release is not approved on any pinned guest.
+        // Retired Ergo and Inkling Uncensored releases are not approved on any pinned guest.
         let retired_ergo = "MaplePrivacyLabs/inference-ergo";
         let retired_ergo_digest =
             "8bd7f560a241347cb29753994b7ba54e01e14e5c01c1bb9b54d169bc96171d38";
+        let retired_inkling = "inference-inkling-2-small-uncensored";
+        let retired_inkling_digest =
+            "4d47b86c2632c16204a0ef29f50a0654646dd519fd7974a5a6cb8160fbcc7f3a";
         for policy in &policies {
             assert!(!policy.contains(retired_ergo) && !policy.contains(retired_ergo_digest));
+            assert!(!policy.contains(retired_inkling) && !policy.contains(retired_inkling_digest));
         }
     }
 
     #[tokio::test]
     async fn guest_without_an_approved_release_has_no_target_transport_or_readiness() {
-        let unpinned = crate::maple_inference::unpinned_endpoint_for_test();
+        let unpinned = crate::maple_inference::endpoint(MapleInstanceId::I01);
         assert!(matches!(unpinned.direct_policy(), Ok(None)));
         // Alone it yields no target; mixed with pinned guests it is left out.
         assert!(maple_direct_targets([unpinned]).unwrap().is_empty());
-        let mixed = [
-            crate::maple_inference::endpoint(MapleInstanceId::I01),
-            crate::maple_inference::endpoint(MapleInstanceId::I02),
-            crate::maple_inference::endpoint(MapleInstanceId::I03),
-            unpinned,
-        ];
-        let targets = maple_direct_targets(mixed).unwrap();
+        let targets = maple_direct_targets(crate::maple_inference::endpoints()).unwrap();
         let targeted = targets
             .iter()
             .map(|(instance, _)| *instance)
@@ -1632,9 +1625,9 @@ mod tests {
         assert_eq!(
             targeted,
             [
-                MapleInstanceId::I01,
                 MapleInstanceId::I02,
                 MapleInstanceId::I03,
+                MapleInstanceId::I04,
             ]
         );
         let unpinned = unpinned.instance;
@@ -1651,15 +1644,11 @@ mod tests {
             assert_eq!(target_instance, instance);
             assert_eq!(*host, crate::maple_inference::endpoint(*instance).host);
         }
-        let from_targets = MapleReadiness::for_test_endpoints(mixed);
-        assert!(from_targets.is_ready(MapleInstanceId::I01));
-        assert!(from_targets.is_ready(MapleInstanceId::I02));
-        assert!(from_targets.is_ready(MapleInstanceId::I03));
-        assert!(!from_targets.is_ready(unpinned));
         let all_prod = MapleReadiness::for_test_endpoints(crate::maple_inference::endpoints());
-        for instance in MapleInstanceId::ALL {
-            assert!(all_prod.is_ready(instance), "{instance:?}");
-        }
+        assert!(!all_prod.is_ready(MapleInstanceId::I01));
+        assert!(all_prod.is_ready(MapleInstanceId::I02));
+        assert!(all_prod.is_ready(MapleInstanceId::I03));
+        assert!(all_prod.is_ready(MapleInstanceId::I04));
 
         // Build the client the way the key-bearing constructor does, with
         // loopback transports in place of attestation: one per target only.
@@ -1686,10 +1675,11 @@ mod tests {
             );
         }
         let readiness = client.maple_readiness();
-        assert!(readiness.is_ready(MapleInstanceId::I01));
-        assert!(readiness.is_ready(MapleInstanceId::I02));
         assert!(!readiness.is_ready(unpinned));
         assert!(!readiness.clone().is_ready(unpinned));
+        assert!(readiness.is_ready(MapleInstanceId::I02));
+        assert!(readiness.is_ready(MapleInstanceId::I03));
+        assert!(readiness.is_ready(MapleInstanceId::I04));
 
         // A request addressed to the unpinned guest fails locally. It is never
         // sent to another guest, the shared router or an ordinary HTTP client.
@@ -1720,8 +1710,12 @@ mod tests {
 
     #[tokio::test]
     async fn direct_target_factories_keep_each_immutable_host_policy_and_shared_maple_key() {
-        let pinned_instances = MapleInstanceId::ALL;
-        assert!(crate::maple_inference::unpinned_endpoint_for_test()
+        let pinned_instances = [
+            MapleInstanceId::I02,
+            MapleInstanceId::I03,
+            MapleInstanceId::I04,
+        ];
+        assert!(crate::maple_inference::endpoint(MapleInstanceId::I01)
             .direct_policy()
             .unwrap()
             .is_none());
@@ -1782,7 +1776,7 @@ mod tests {
     async fn maple_readiness_and_recovery_are_independent_between_guests() {
         let pending = Arc::new(SecureTinfoilTransport {
             api_key: "dedicated-test-key".into(),
-            target: direct_target_for(MapleInstanceId::I01),
+            target: direct_target_for(MapleInstanceId::I02),
             client_factory: None,
             client: RwLock::new(SecureClientSlot {
                 client: None,
@@ -1799,28 +1793,28 @@ mod tests {
         let mut client = ProviderClient::for_test("http://127.0.0.1:9".to_owned()).unwrap();
         client.maple = BTreeMap::from([
             (
-                MapleInstanceId::I01,
+                MapleInstanceId::I02,
                 TinfoilTransport::Secure(Arc::clone(&pending)),
             ),
-            (MapleInstanceId::I02, ready_transport),
+            (MapleInstanceId::I03, ready_transport),
         ]);
         let readiness = client.maple_readiness();
-        assert!(!readiness.is_ready(MapleInstanceId::I01));
-        assert!(readiness.is_ready(MapleInstanceId::I02));
+        assert!(!readiness.is_ready(MapleInstanceId::I02));
+        assert!(readiness.is_ready(MapleInstanceId::I03));
         assert!(
-            !readiness.is_ready(MapleInstanceId::I03),
+            !readiness.is_ready(MapleInstanceId::I01),
             "a guest without a transport is never ready"
         );
         assert!(readiness.any_ready());
-        assert!(!readiness.clone().is_ready(MapleInstanceId::I01));
+        assert!(!readiness.clone().is_ready(MapleInstanceId::I02));
         let recovery_gate = pending.refresh_gate.lock().await;
         assert!(
-            readiness.is_ready(MapleInstanceId::I02),
-            "i01 recovery cannot lock out i02"
+            readiness.is_ready(MapleInstanceId::I03),
+            "i02 recovery cannot lock out i03"
         );
         let result = client
             .send(
-                &maple_proxy_for(MapleInstanceId::I01),
+                &maple_proxy_for(MapleInstanceId::I02),
                 ProviderRequest::new(
                     Method::POST,
                     "/v1/chat/completions",
@@ -1832,7 +1826,7 @@ mod tests {
             result,
             Err(ProviderRequestError::MapleUnavailable)
         ));
-        assert!(readiness.is_ready(MapleInstanceId::I02));
+        assert!(readiness.is_ready(MapleInstanceId::I03));
         drop(recovery_gate);
     }
 
@@ -1918,12 +1912,12 @@ mod tests {
         let transport = Arc::new(transport);
         let readiness = MapleReadiness {
             transports: BTreeMap::from([(
-                MapleInstanceId::I01,
+                MapleInstanceId::I02,
                 TinfoilTransport::Secure(Arc::clone(&transport)),
             )]),
         };
         for _ in 0..20 {
-            assert!(!readiness.clone().is_ready(MapleInstanceId::I01));
+            assert!(!readiness.clone().is_ready(MapleInstanceId::I02));
         }
         tokio::time::timeout(Duration::from_secs(1), async {
             while calls.load(Ordering::SeqCst) == 0 {
@@ -1934,7 +1928,7 @@ mod tests {
         .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(
-            !readiness.is_ready(MapleInstanceId::I01),
+            !readiness.is_ready(MapleInstanceId::I02),
             "pending attestation must not make a route eligible"
         );
         assert!(matches!(
@@ -2003,14 +1997,14 @@ mod tests {
         let transport = Arc::new(transport);
         let mut client = ProviderClient::for_test(format!("http://{address}")).unwrap();
         client.maple.insert(
-            MapleInstanceId::I01,
+            MapleInstanceId::I02,
             TinfoilTransport::Secure(Arc::clone(&transport)),
         );
         let readiness = client.maple_readiness();
         let mut provider = maple_proxy();
         provider.base_url = format!("http://{address}");
 
-        assert!(!readiness.is_ready(MapleInstanceId::I01));
+        assert!(!readiness.is_ready(MapleInstanceId::I02));
         let first = tokio::time::timeout(Duration::from_secs(1), attempt_rx.recv())
             .await
             .unwrap()
@@ -2049,7 +2043,7 @@ mod tests {
             "recovery must keep the approved host and pins"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert!(!readiness.is_ready(MapleInstanceId::I01));
+        assert!(!readiness.is_ready(MapleInstanceId::I02));
         assert!(transport.snapshot().is_none());
         assert!(matches!(
             transport.try_refresh_gate(),

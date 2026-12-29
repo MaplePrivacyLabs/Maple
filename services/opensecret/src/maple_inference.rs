@@ -65,16 +65,16 @@ pub(crate) struct MapleEndpoint {
     staged_releases: &'static [ReleasePin],
 }
 
-// i01 is a dedicated hardened Gen-2 single-use 4x B300 TP4 guest serving
-// `inkling-2-small-uncensored` (`cvm-version: 0.15.9+gpu`, FORMAT_V3
-// `Trust::EmbeddedConfig`). `dp_ranks` is `None` because TP4 shares a single
-// KV cache across all 4 GPUs.
+// i01 is unpinned as Inkling 2 Small Uncensored is retired (target 2027-01-02)
+// and the 4x B300 slice on titanium-7 is prepared for its next deployment.
+// With no approved release, it gets no verifier policy, target, transport,
+// readiness, or route.
 const I01_ENDPOINT: MapleEndpoint = MapleEndpoint {
     instance: MapleInstanceId::I01,
     host: "i01.tfinf.maple.ai",
     base_url: "https://i01.tfinf.maple.ai",
     dp_ranks: None,
-    current_release: Some(&I01_CURRENT_RELEASE),
+    current_release: None,
     staged_releases: &[],
 };
 // i02 is a dedicated hardened Gen-2 single-use 4x B300 TP4 (`--max-num-seqs 4`)
@@ -504,27 +504,10 @@ enum ReleasePin {
 }
 
 // Keep each guest's release pins independent, even while replicas run the same
-// artifact. A staged i02 update must never broaden i01's attestation policy.
-// These identify the published artifact and its launch measurement, not a
-// cached live quote. Remove retired entries after rollout completes.
+// artifact. A staged i02 update must never broaden another guest's attestation
+// policy. These identify the published artifact and its launch measurement,
+// not a cached live quote. Remove retired entries after rollout completes.
 //
-// Hardened Gen-2 single-use 4x B300 TP4 release serving Ben v4 Inkling 2 Small
-// Uncensored (`benthecarman/Inkling-2-Small-uncensored@71d34fec...`) as
-// `inkling-2-small-uncensored`
-// (`MaplePrivacyLabs/inference-inkling-2-small-uncensored@v0.14.0`,
-// `cvm-version: 0.15.9+gpu`).
-const I01_CURRENT_RELEASE: ReleasePin = ReleasePin::EmbeddedConfigV3 {
-    name: "/mapleprivacylabs/inference-inkling-2-small-uncensored/v0.14.0",
-    canonical_config: include_bytes!(
-        "maple_inference_configs/inference-inkling-2-small-uncensored-v0.14.0.canonical.json"
-    ),
-    config_digest: "4d47b86c2632c16204a0ef29f50a0654646dd519fd7974a5a6cb8160fbcc7f3a",
-    runtime_repo: "tinfoilsh/cvmimage",
-    runtime_tag: "v0.15.9",
-    runtime_digest: "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
-    snp_launch: "12d98a61423b818fe31df99ebc4b952a235e087e0c0d8bf3febb7a0aaa9b37b722589f7ac060b9d140236963553680a4",
-};
-
 // Hardened Gen-2 single-use 4x B300 TP4 (`--max-num-seqs 4`) Fast-tier release
 // on i02 (`titanium-7`) serving `deepseek-ai/DeepSeek-V4.1-Flash-1214`
 // (`MaplePrivacyLabs/inference-deepseek@v0.4.0-fast`, `cvm-version: 0.15.9+gpu`).
@@ -1241,52 +1224,60 @@ mod tests {
             } else {
                 assert_eq!(endpoint.dp_ranks, None, "{}", endpoint.host);
             }
-            assert!(endpoint.current_release.is_some(), "{}", endpoint.host);
-            let policy = endpoint
-                .direct_policy()
-                .expect("compiled current/staged pins must form a valid policy")
-                .expect("pinned guest is configured");
-            let serialized = format!("{policy:?}");
-            for pin in pins(endpoint) {
-                match pin {
-                    ReleasePin::LegacyV2 {
-                        repo,
-                        tag,
-                        digest,
-                        snp_launch,
-                    } => {
-                        assert!(serialized.contains(repo));
-                        assert!(serialized.contains(tag));
-                        assert!(serialized.contains(digest));
-                        assert!(serialized.contains(snp_launch));
-                        assert!(policy.repos().contains(repo));
+            if instance == MapleInstanceId::I01 {
+                assert!(endpoint.current_release.is_none(), "{}", endpoint.host);
+                assert!(endpoint.staged_releases.is_empty(), "{}", endpoint.host);
+                assert!(matches!(endpoint.direct_policy(), Ok(None)));
+            } else {
+                assert!(endpoint.current_release.is_some(), "{}", endpoint.host);
+                let policy = endpoint
+                    .direct_policy()
+                    .expect("compiled current/staged pins must form a valid policy")
+                    .expect("pinned guest is configured");
+                let serialized = format!("{policy:?}");
+                for pin in pins(endpoint) {
+                    match pin {
+                        ReleasePin::LegacyV2 {
+                            repo,
+                            tag,
+                            digest,
+                            snp_launch,
+                        } => {
+                            assert!(serialized.contains(repo));
+                            assert!(serialized.contains(tag));
+                            assert!(serialized.contains(digest));
+                            assert!(serialized.contains(snp_launch));
+                            assert!(policy.repos().contains(repo));
+                        }
+                        ReleasePin::EmbeddedConfigV3 {
+                            name,
+                            canonical_config,
+                            config_digest,
+                            runtime_repo,
+                            runtime_tag,
+                            runtime_digest,
+                            snp_launch,
+                        } => {
+                            assert!(serialized.contains(name));
+                            assert!(serialized.contains(config_digest));
+                            assert!(serialized.contains(runtime_repo));
+                            assert!(serialized.contains(runtime_tag));
+                            assert!(serialized.contains(runtime_digest));
+                            assert!(serialized.contains(snp_launch));
+                            assert!(
+                                serialized.contains(&format!("[{} bytes]", canonical_config.len()))
+                            );
+                            // Raw config bytes are never dumped into Debug logs.
+                            assert!(!serialized.contains("docker-compose"));
+                            assert!(policy.repos().is_empty());
+                            assert_eq!(
+                                policy.trust_modes().len(),
+                                1 + endpoint.staged_releases.len()
+                            );
+                        }
                     }
-                    ReleasePin::EmbeddedConfigV3 {
-                        name,
-                        canonical_config,
-                        config_digest,
-                        runtime_repo,
-                        runtime_tag,
-                        runtime_digest,
-                        snp_launch,
-                    } => {
-                        assert!(serialized.contains(name));
-                        assert!(serialized.contains(config_digest));
-                        assert!(serialized.contains(runtime_repo));
-                        assert!(serialized.contains(runtime_tag));
-                        assert!(serialized.contains(runtime_digest));
-                        assert!(serialized.contains(snp_launch));
-                        assert!(serialized.contains(&format!("[{} bytes]", canonical_config.len())));
-                        // Raw config bytes are never dumped into Debug logs.
-                        assert!(!serialized.contains("docker-compose"));
-                        assert!(policy.repos().is_empty());
-                        assert_eq!(
-                            policy.trust_modes().len(),
-                            1 + endpoint.staged_releases.len()
-                        );
-                    }
+                    assert!(approves(&policy, pin));
                 }
-                assert!(approves(&policy, pin));
             }
             let url = reqwest::Url::parse(endpoint.base_url).unwrap();
             assert_eq!(url.scheme(), "https");
@@ -1325,8 +1316,16 @@ mod tests {
                 assert!(!approves(&empty, pin));
             }
         }
-        // All compiled production guests have active policies.
-        for instance in MapleInstanceId::ALL {
+        // Active production guests (i02, i03, i04) have active policies; i01 is unpinned.
+        assert!(matches!(
+            endpoint(MapleInstanceId::I01).direct_policy(),
+            Ok(None)
+        ));
+        for instance in [
+            MapleInstanceId::I02,
+            MapleInstanceId::I03,
+            MapleInstanceId::I04,
+        ] {
             assert!(endpoint(instance).direct_policy().unwrap().is_some());
         }
 
@@ -1356,22 +1355,19 @@ mod tests {
     }
 
     #[test]
-    fn all_four_guests_approve_only_their_own_embedded_v3_releases_and_retired_releases_are_rejected(
-    ) {
-        let i01_policy = policy_for(endpoint(MapleInstanceId::I01));
-        assert_eq!(i01_policy.approved.len(), 1);
-        assert!(approves(&i01_policy, &I01_CURRENT_RELEASE));
-        assert!(!approves(&i01_policy, &I02_CURRENT_RELEASE));
-        assert!(!approves(&i01_policy, &I03_CURRENT_RELEASE));
-        assert!(!approves(&i01_policy, &I04_CURRENT_RELEASE));
+    fn pinned_guests_approve_only_their_own_embedded_v3_releases_and_retired_releases_are_rejected()
+    {
+        let i01 = endpoint(MapleInstanceId::I01);
+        assert!(i01.current_release.is_none());
+        assert!(i01.staged_releases.is_empty());
+        assert!(matches!(i01.direct_policy(), Ok(None)));
 
-        // Each guest pins its own signed V3 release independently:
-        // i01=Inkling Uncensored, i02=1214 Fast TP4, i03=1214 Uncensored DEP4, i04=1214 Stock DEP4.
+        // Each active guest pins its own signed V3 release independently:
+        // i02=1214 Fast TP4, i03=1214 Uncensored DEP4, i04=1214 Stock DEP4.
         let i02_policy = policy_for(endpoint(MapleInstanceId::I02));
         assert_eq!(i02_policy.approved.len(), 1);
         assert!(approves(&i02_policy, &I02_CURRENT_RELEASE));
         assert!(!approves(&i02_policy, &I04_CURRENT_RELEASE));
-        assert!(!approves(&i02_policy, &I01_CURRENT_RELEASE));
         assert!(!approves(&i02_policy, &I03_CURRENT_RELEASE));
 
         let i03_policy = policy_for(endpoint(MapleInstanceId::I03));
@@ -1379,14 +1375,12 @@ mod tests {
         assert!(approves(&i03_policy, &I03_CURRENT_RELEASE));
         assert!(!approves(&i03_policy, &I02_CURRENT_RELEASE));
         assert!(!approves(&i03_policy, &I04_CURRENT_RELEASE));
-        assert!(!approves(&i03_policy, &I01_CURRENT_RELEASE));
 
         let i04_policy = policy_for(endpoint(MapleInstanceId::I04));
         assert_eq!(i04_policy.approved.len(), 1);
         assert!(approves(&i04_policy, &I04_CURRENT_RELEASE));
         assert!(!approves(&i04_policy, &I02_CURRENT_RELEASE));
         assert!(!approves(&i04_policy, &I03_CURRENT_RELEASE));
-        assert!(!approves(&i04_policy, &I01_CURRENT_RELEASE));
 
         const RETIRED_ERGO_RELEASE: ReleasePin = ReleasePin::LegacyV2 {
             repo: "MaplePrivacyLabs/inference-ergo",
@@ -1406,7 +1400,11 @@ mod tests {
             digest: "125582e8bae4fb92151672292d0450e7c408051e5544d7bede54e958935a9959",
             snp_launch: "609994ed5c7bd6afaa95fc08eef6d8627c4830347dfa914c0612f9775c84b3795d3fc3cf952361d5ac784bb1d12be305",
         };
-        for instance in MapleInstanceId::ALL {
+        for instance in [
+            MapleInstanceId::I02,
+            MapleInstanceId::I03,
+            MapleInstanceId::I04,
+        ] {
             let policy = policy_for(endpoint(instance));
             assert!(!policy.approved.is_empty(), "{instance:?}");
             assert!(!approves(&policy, &RETIRED_ERGO_RELEASE), "{instance:?}");
@@ -2078,17 +2076,21 @@ mod tests {
             staged_releases: &[I02_TEST_STAGE],
         };
 
-        let i01 = policy_for(endpoint(MapleInstanceId::I01));
+        let i03 = policy_for(endpoint(MapleInstanceId::I03));
         let current_i02 = policy_for(endpoint(MapleInstanceId::I02));
         let staged_i02 = policy_for(&STAGED_I02_ENDPOINT);
-        assert_eq!(i01.approved.len(), 1);
+        assert!(matches!(
+            endpoint(MapleInstanceId::I01).direct_policy(),
+            Ok(None)
+        ));
+        assert_eq!(i03.approved.len(), 1);
         assert_eq!(current_i02.approved.len(), 1);
         assert_eq!(staged_i02.approved.len(), 2);
         assert_eq!(staged_i02.repos(), ["MaplePrivacyLabs/test-i02-only-stage"]);
         assert!(approves(&staged_i02, &I02_TEST_STAGE));
         assert!(approves(&staged_i02, &I02_CURRENT_RELEASE));
         assert!(!approves(&current_i02, &I02_TEST_STAGE));
-        assert!(!approves(&i01, &I02_TEST_STAGE));
+        assert!(!approves(&i03, &I02_TEST_STAGE));
     }
 
     #[test]
@@ -2129,7 +2131,6 @@ mod tests {
             "12d98a61423b818fe31df99ebc4b952a235e087e0c0d8bf3febb7a0aaa9b37b722589f7ac060b9d140236963553680a4"
         );
         assert!(policy.repos().is_empty());
-        assert!(!approves(&policy, &I01_CURRENT_RELEASE));
         assert!(!approves(&policy, &I03_CURRENT_RELEASE));
         assert!(!approves(&policy, &I04_CURRENT_RELEASE));
 
@@ -2142,77 +2143,64 @@ mod tests {
     }
 
     #[test]
-    fn inkling_uncensored_i01_approves_only_its_embedded_v3_release() {
+    fn i01_is_unpinned_and_retired_inkling_uncensored_pin_is_not_approved_anywhere() {
         let ep = endpoint(MapleInstanceId::I01);
+        assert_eq!(ep.host, "i01.tfinf.maple.ai");
         assert_eq!(ep.dp_ranks, None);
-        let policy = policy_for(ep);
-        assert_eq!(policy.approved.len(), 1);
-        let ApprovedRelease::EmbeddedConfigV3 {
-            name,
-            canonical_config,
-            config_digest,
-            runtime_repo,
-            runtime_tag,
-            runtime_digest,
-            snp_launch,
-        } = &policy.approved[0]
-        else {
-            panic!("i01 uses EmbeddedConfigV3");
-        };
-        assert_eq!(
-            *name,
-            "/mapleprivacylabs/inference-inkling-2-small-uncensored/v0.14.0"
-        );
-        assert_eq!(
-            *config_digest,
-            "4d47b86c2632c16204a0ef29f50a0654646dd519fd7974a5a6cb8160fbcc7f3a"
-        );
-        assert_eq!(
-            hex::encode(Sha256::digest(canonical_config)),
-            *config_digest
-        );
-        assert_eq!(*runtime_repo, "tinfoilsh/cvmimage");
-        assert_eq!(*runtime_tag, "v0.15.9");
-        assert_eq!(
-            *runtime_digest,
-            "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c"
-        );
-        assert_eq!(
-            snp_launch.to_string(),
-            "12d98a61423b818fe31df99ebc4b952a235e087e0c0d8bf3febb7a0aaa9b37b722589f7ac060b9d140236963553680a4"
-        );
-        assert!(policy.repos().is_empty());
-        assert_eq!(policy.trust_modes().len(), 1);
-        assert!(matches!(
-            &policy.trust_modes()[0],
-            Trust::EmbeddedConfig { name: Some(n), .. }
-                if n == "/mapleprivacylabs/inference-inkling-2-small-uncensored/v0.14.0"
-        ));
-        assert!(approves(&policy, &I01_CURRENT_RELEASE));
-        assert!(!approves(&policy, &I02_CURRENT_RELEASE));
-        assert!(!approves(&policy, &I03_CURRENT_RELEASE));
-        assert!(!approves(&policy, &I04_CURRENT_RELEASE));
+        assert!(ep.current_release.is_none());
+        assert!(ep.staged_releases.is_empty());
+        assert!(matches!(ep.direct_policy(), Ok(None)));
+
+        let retired_inkling_name = "/mapleprivacylabs/inference-inkling-2-small-uncensored/v0.14.0";
+        let retired_inkling_digest =
+            "4d47b86c2632c16204a0ef29f50a0654646dd519fd7974a5a6cb8160fbcc7f3a";
+        for instance in [
+            MapleInstanceId::I02,
+            MapleInstanceId::I03,
+            MapleInstanceId::I04,
+        ] {
+            let policy = policy_for(endpoint(instance));
+            let serialized = format!("{policy:?}");
+            assert!(!serialized.contains(retired_inkling_name), "{instance:?}");
+            assert!(!serialized.contains(retired_inkling_digest), "{instance:?}");
+        }
     }
 
     #[test]
     fn retired_releases_are_not_approved_on_either_guest() {
-        for instance in MapleInstanceId::ALL {
+        assert!(matches!(
+            endpoint(MapleInstanceId::I01).direct_policy(),
+            Ok(None)
+        ));
+        assert!(endpoint(MapleInstanceId::I01).staged_releases.is_empty());
+        for instance in [
+            MapleInstanceId::I02,
+            MapleInstanceId::I03,
+            MapleInstanceId::I04,
+        ] {
             assert!(endpoint(instance).staged_releases.is_empty());
             for approved in policy_for(endpoint(instance)).approved {
-                let (repo, tag, digest, snp_launch) = match approved {
+                let (repo, tag, digest, snp_launch, v3_name) = match approved {
                     ApprovedRelease::LegacyV2 {
                         repo,
                         tag,
                         digest,
                         snp_launch,
-                    } => (repo, tag, digest, snp_launch),
+                    } => (repo, tag, digest, snp_launch, None),
                     ApprovedRelease::EmbeddedConfigV3 {
+                        name,
                         runtime_repo,
                         runtime_tag,
                         config_digest,
                         snp_launch,
                         ..
-                    } => (runtime_repo, runtime_tag, config_digest, snp_launch),
+                    } => (
+                        runtime_repo,
+                        runtime_tag,
+                        config_digest,
+                        snp_launch,
+                        Some(name),
+                    ),
                 };
                 assert_ne!(
                     (repo, tag),
@@ -2220,6 +2208,10 @@ mod tests {
                 );
                 assert_ne!(repo, "MaplePrivacyLabs/inference-ergo");
                 assert_ne!(repo, "MaplePrivacyLabs/inference-deepseek-uncensored");
+                assert_ne!(
+                    v3_name,
+                    Some("/mapleprivacylabs/inference-inkling-2-small-uncensored/v0.14.0")
+                );
                 for retired_digest in [
                     "7f421e8aefdd63181b71b9d202ac6a3b05b976c6ecb156354a20ff691931f5be",
                     "1d92cd06f7b47179bf81612f6a41fdb0a329253affef1803f0cdeb5175cc80c4",
@@ -2231,6 +2223,7 @@ mod tests {
                     "125582e8bae4fb92151672292d0450e7c408051e5544d7bede54e958935a9959",
                     "64f6dac80d8f27e5b04876dcd3efb4176de5eb38761ae6230cc030e12d004b02",
                     "2c0e5be7128f29c4d3a815e9f934e74a80e6e231c6f03a9af5da114862848255",
+                    "4d47b86c2632c16204a0ef29f50a0654646dd519fd7974a5a6cb8160fbcc7f3a",
                 ] {
                     assert_ne!(digest, retired_digest);
                 }

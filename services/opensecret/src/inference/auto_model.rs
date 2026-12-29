@@ -606,7 +606,6 @@ mod tests {
     fn uncensored_models_are_never_auto_candidates() {
         use crate::model_config::{
             DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID, DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
-            INKLING_2_SMALL_UNCENSORED_MODEL_ID,
         };
         for (requested, resolved) in [
             (
@@ -617,10 +616,7 @@ mod tests {
                 DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
                 DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
             ),
-            (
-                INKLING_2_SMALL_UNCENSORED_MODEL_ID,
-                INKLING_2_SMALL_UNCENSORED_MODEL_ID,
-            ),
+            ("inkling-2-small-uncensored", "inkling-2-small-uncensored"),
         ] {
             for plan in [ModelPlan::Free, ModelPlan::Paid] {
                 for mode in [

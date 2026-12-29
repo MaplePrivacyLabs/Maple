@@ -811,6 +811,27 @@ mod tests {
                     RoutePlanningError::UnsupportedModel("ergo".to_string())
                 );
 
+                let inkling_uncensored_request = InferenceIntent::new(
+                    Uuid::from_u128(u128::from(bucket)),
+                    "inkling-2-small-uncensored",
+                    "inkling-2-small-uncensored",
+                    ModelPlan::Paid,
+                    surface,
+                    workload,
+                );
+                assert_eq!(
+                    plan_completion_route(
+                        &PROVIDER_REGISTRY,
+                        RoutePlanningInput {
+                            intent: &inkling_uncensored_request,
+                            configured_providers: ConfiguredProviders::all(),
+                            remembered_provider: Some(ProviderId::Maple(MapleInstanceId::I01)),
+                        },
+                    )
+                    .unwrap_err(),
+                    RoutePlanningError::UnsupportedModel("inkling-2-small-uncensored".to_string())
+                );
+
                 let kimi_request = InferenceIntent::new(
                     Uuid::from_u128(u128::from(bucket)),
                     KIMI_K3_1_PRO_MODEL_ID,
