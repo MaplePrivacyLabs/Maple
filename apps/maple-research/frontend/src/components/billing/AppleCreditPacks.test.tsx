@@ -140,6 +140,7 @@ describe("one-time Apple purchases", () => {
       ownerKey: "owner-1",
       busy: false,
       recoveryError: null,
+      creditRecoveryError: null,
       retry: async () => {
         retryCalls++;
       },
@@ -248,13 +249,34 @@ describe("one-time Apple purchases", () => {
     expect(screen.purchases).toEqual([packs[1].product_id]);
   });
 
+  test("an unrelated subscription conflict leaves credit checkout available on a paid plan", async () => {
+    for (const payment_provider of ["stripe", "apple"] as const) {
+      const screen = await mount(
+        { recoveryError: "Subscription belongs to another account" },
+        { ...paid, payment_provider }
+      );
+      expect(screen.text()).not.toContain("another account");
+      expect(screen.text()).not.toContain("Retry confirmation");
+      expect(screen.button("Buy for 22,90 €").props.disabled).toBe(false);
+      await screen.click("Buy for 22,90 €");
+      expect(screen.purchases).toEqual([packs[0].product_id]);
+      expect(screen.text()).toContain("20,000 credits added");
+    }
+  });
+
   test("prevents a second purchase until recovery finishes and lets users retry without paying", async () => {
-    const screen = await mount({ recoveryError: "Confirmation pending" });
+    const screen = await mount({
+      recoveryError: "Subscription belongs to another account",
+      creditRecoveryError: "Confirmation pending"
+    });
+    expect(screen.text()).toContain("Confirmation pending");
+    expect(screen.text()).not.toContain("another account");
     expect(screen.button("Buy for 22,90 €").props.disabled).toBe(true);
+    await screen.click("Buy for 22,90 €");
     await screen.click("Retry confirmation");
     expect(screen.retries).toBe(1);
     expect(screen.purchases).toEqual([]);
-    await screen.update({ recoveryError: null });
+    await screen.update({ creditRecoveryError: null });
     expect(screen.button("Buy for 22,90 €").props.disabled).toBe(false);
   });
 

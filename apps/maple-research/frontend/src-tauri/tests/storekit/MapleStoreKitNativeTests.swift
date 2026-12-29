@@ -142,6 +142,7 @@ final class MapleStoreKitNativeTests: XCTestCase {
         let id = "\(bundle).pro.monthly"
         let result = try await client.purchase(productId: id, appAccountToken: token.uuidString)
         guard case .success(let subscription) = result else { return XCTFail("No subscription") }
+        XCTAssertTrue(subscription.isAutoRenewable)
         try await client.finishTransaction(subscription.transactionId)
         let credits = try await purchase(smallest)
         try await client.finishTransaction(credits.transactionId)
@@ -165,6 +166,7 @@ final class MapleStoreKitNativeTests: XCTestCase {
         guard case .success(let tx) = result else { throw IapFailure.unknownPurchaseResult }
         XCTAssertEqual(tx.transactionId, tx.originalTransactionId)
         XCTAssertEqual(tx.productId, product)
+        XCTAssertFalse(tx.isAutoRenewable)
         let body = tx.jws.split(separator: ".")
         XCTAssertEqual(body.count, 3)
         let live = await client.getSignedTransactions()

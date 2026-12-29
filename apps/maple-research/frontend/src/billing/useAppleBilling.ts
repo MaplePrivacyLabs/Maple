@@ -20,6 +20,7 @@ export const AppleBillingContext = createContext<AppleBillingContextValue>({
   ready: false,
   busy: false,
   recoveryError: null,
+  creditRecoveryError: null,
   purchase: unavailable,
   restore: unavailable,
   retry: unavailable

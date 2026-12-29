@@ -6,6 +6,7 @@ struct SignedTransactionPayload: Codable, Equatable {
     let transactionId: String
     let originalTransactionId: String
     let productId: String
+    let isAutoRenewable: Bool
     let jws: String
 }
 
@@ -118,6 +119,7 @@ func signedPayload(_ result: VerificationResult<Transaction>) throws -> SignedTr
         transactionId: String(transaction.id),
         originalTransactionId: String(transaction.originalID),
         productId: transaction.productID,
+        isAutoRenewable: transaction.productType == .autoRenewable,
         jws: result.jwsRepresentation
     )
 }

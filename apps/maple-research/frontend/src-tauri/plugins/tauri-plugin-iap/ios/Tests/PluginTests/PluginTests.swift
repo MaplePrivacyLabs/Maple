@@ -26,15 +26,15 @@ final class PluginContractTests: XCTestCase {
         for value in ["01", "+1", "-1", "1.0", "1e2", " 1", "", "18446744073709551616"] {
             XCTAssertThrowsError(try parseTransactionId(value))
         }
-        let payload = SignedTransactionPayload(transactionId: "18446744073709551615", originalTransactionId: "9007199254740993", productId: "pro", jws: "fixture")
+        let payload = SignedTransactionPayload(transactionId: "18446744073709551615", originalTransactionId: "9007199254740993", productId: "pro", isAutoRenewable: true, jws: "fixture")
         let encoded = try JSONEncoder().encode(payload)
         XCTAssertEqual(try JSONDecoder().decode(SignedTransactionPayload.self, from: encoded), payload)
     }
 
     func testRecoveryDeduplicatesAndKeepsNewestSignedVersionWithoutLosingUnfinishedState() {
         var collection = SignedTransactionCollection()
-        let old = SignedTransactionPayload(transactionId: "123", originalTransactionId: "1", productId: "pro", jws: "old-fixture")
-        let new = SignedTransactionPayload(transactionId: "123", originalTransactionId: "1", productId: "pro", jws: "new-fixture")
+        let old = SignedTransactionPayload(transactionId: "123", originalTransactionId: "1", productId: "pro", isAutoRenewable: true, jws: "old-fixture")
+        let new = SignedTransactionPayload(transactionId: "123", originalTransactionId: "1", productId: "pro", isAutoRenewable: true, jws: "new-fixture")
         collection.insert(new, signedDate: Date(timeIntervalSince1970: 2), isUnfinished: false)
         collection.insert(old, signedDate: Date(timeIntervalSince1970: 1), isUnfinished: true)
         XCTAssertEqual(collection.payload.transactions, [new])

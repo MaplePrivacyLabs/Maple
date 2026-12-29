@@ -6,6 +6,7 @@ import {
 } from "./appleBillingLifecycle";
 import {
   AppleBillingSessionChangedError,
+  AppleSubscriptionConflictError,
   type AppleBillingIdentity,
   type AppleBillingPurchaseResult
 } from "./appleBillingSession";
@@ -123,6 +124,59 @@ function fixture() {
 }
 
 describe("Apple billing app lifecycle", () => {
+  test("a subscription listener cannot hide an unresolved or concurrent credit failure", async () => {
+    const f = fixture();
+    f.lifecycle.setUser("a");
+    f.starts[0].resolve([]);
+    await flush();
+    const subscription = new AppleSubscriptionConflictError();
+    const credit = new AppleBillingApiError("conflict", 409);
+    f.sessions[0].fail(subscription);
+    expect(f.lifecycle.getSnapshot().creditRecoveryError).toBeNull();
+    f.sessions[0].fail(credit);
+    f.sessions[0].fail(subscription);
+    expect(f.lifecycle.getSnapshot().creditRecoveryError).toContain("another Maple account");
+
+    const retry = f.lifecycle.retry();
+    f.sessions[0].fail(credit);
+    f.starts[1].reject(subscription);
+    await expect(retry).rejects.toBe(subscription);
+    expect(f.lifecycle.getSnapshot().creditRecoveryError).toContain("another Maple account");
+
+    const next = f.lifecycle.retry();
+    f.sessions[0].fail(subscription);
+    f.starts[2].reject(subscription);
+    await expect(next).rejects.toBe(subscription);
+    expect(f.lifecycle.getSnapshot().creditRecoveryError).toBeNull();
+    expect(f.lifecycle.getSnapshot().recoveryError).toContain("another Maple account");
+    f.lifecycle.dispose();
+  });
+
+  test("nested subscription conflicts cannot mask an unknown recovery failure", async () => {
+    const f = fixture();
+    f.lifecycle.setUser("a");
+    const nested = new StoreKitRecoveryError(
+      [],
+      [
+        { transactionId: "12", error: new AppleSubscriptionConflictError() },
+        { transactionId: "12", error: new Error("PRIVATE") }
+      ]
+    );
+    f.starts[0].reject(new StoreKitRecoveryError([], [{ transactionId: "12", error: nested }]));
+    await flush();
+    expect(f.lifecycle.getSnapshot().recoveryError).toContain("another Maple account");
+    expect(f.lifecycle.getSnapshot().creditRecoveryError).toContain("couldn't confirm");
+    expect(f.lifecycle.getSnapshot().creditRecoveryError).not.toContain("PRIVATE");
+    f.identity("b", 2);
+    f.lifecycle.setUser("b");
+    expect(f.lifecycle.getSnapshot().creditRecoveryError).toBeNull();
+    f.sessions[0].fail(nested);
+    expect(f.lifecycle.getSnapshot().creditRecoveryError).toBeNull();
+    f.starts[1].resolve([]);
+    await flush();
+    f.lifecycle.dispose();
+  });
+
   test("credit confirmations are visible only during the current account session", async () => {
     const f = fixture();
     f.lifecycle.setUser("a");

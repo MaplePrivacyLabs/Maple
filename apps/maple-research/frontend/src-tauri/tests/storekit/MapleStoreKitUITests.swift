@@ -496,6 +496,60 @@ final class MapleStoreKitUITests: XCTestCase {
         captureCheckout("Maple-credit-after-sheet")
     }
 
+    func test11CreditCheckoutWithConflictingSubscription() async throws {
+        try await requireFreshFixture()
+        // Leave a different account's expired subscription unfinished before
+        // launching the actual credit checkout and its recovery listener.
+        app.terminate()
+        let otherAccount = UUID()
+        let old = try await session.buyProduct(identifier: proMonthly, options: [.appAccountToken(otherAccount)])
+        XCTAssertEqual(old.appAccountToken, otherAccount)
+        try session.expireSubscription(productIdentifier: proMonthly)
+        app.launch()
+        XCTAssertTrue(button("Credit checkout").waitForExistence(timeout: 30))
+        button("Credit checkout").tap()
+        let pay = button("Buy for $23.00")
+        XCTAssertTrue(pay.waitForExistence(timeout: 15))
+        // Catalog loading and receipt recovery run independently.
+        var rejection: [String: Any]?
+        for _ in 0..<50 {
+            rejection = try await fixtureJSON("/__test__/status")["last_rejection"] as? [String: Any]
+            if rejection != nil { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let conflict = try XCTUnwrap(rejection)
+        XCTAssertEqual(conflict["status"] as? Int, 409)
+        XCTAssertEqual(conflict["code"] as? String, "wrong_account_token")
+        XCTAssertTrue(pay.wait(for: \.isEnabled, toEqual: true, timeout: 10))
+        XCTAssertFalse(button("Retry confirmation").exists)
+        captureCheckout("Maple-credit-subscription-conflict")
+
+        // A real credit confirmation failure must still block a second order.
+        try await fixtureMode("unavailable")
+        pay.tap()
+        let retry = button("Retry confirmation")
+        XCTAssertTrue(retry.waitForExistence(timeout: 20))
+        XCTAssertFalse(pay.isEnabled)
+        XCTAssertEqual(session.allTransactions().count, 2)
+        try await fixtureMode("ok")
+        retry.tap()
+        XCTAssertTrue(app.staticTexts["20,000"].waitForExistence(timeout: 20))
+        XCTAssertTrue(retry.waitForNonExistence(timeout: 10))
+        XCTAssertTrue(pay.isEnabled)
+        XCTAssertEqual(session.allTransactions().count, 2)
+        let records = try journalRecords(try await fixtureJSON("/__test__/status"))
+        XCTAssertEqual(records.count, 1)
+        XCTAssertEqual(records.first?["product_id"] as? String, "\(bundle).credits.20000")
+        captureCheckout("Maple-credit-recovered-with-subscription-conflict")
+
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(button("List transactions").waitForExistence(timeout: 30))
+        button("List transactions").tap()
+        assertJSON("unfinishedCount", number: 1)
+        XCTAssertEqual(storeKitStatus(app)?["unfinishedTransactionIds"] as? [String], [String(old.id)])
+    }
+
     private func captureCheckout(_ name: String) {
         let preview = XCTAttachment(screenshot: app.screenshot())
         preview.name = name

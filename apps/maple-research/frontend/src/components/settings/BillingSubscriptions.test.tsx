@@ -49,6 +49,7 @@ function recovery(overrides: Partial<AppleBillingContextValue> = {}): AppleBilli
     ready: true,
     busy: false,
     recoveryError: null,
+    creditRecoveryError: null,
     purchase: mock(async () => ({ status: "cancelled" as const })),
     restore: mock(async () => []),
     retry: mock(async () => {}),

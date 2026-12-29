@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Check, Loader2 } from "lucide-react";
-import { appleBillingErrorMessage } from "@/billing/appleBillingLifecycle";
+import {
+  appleBillingErrorMessage,
+  appleCreditRecoveryError
+} from "@/billing/appleBillingLifecycle";
 import { appleCreditPacks, creditOffers } from "@/billing/appleCreditPacks";
 import { getBillingService } from "@/billing/billingService";
 import type { AppleCreditPack } from "@/billing/billingApi";
@@ -76,8 +79,8 @@ export function AppleCreditCheckout({
   const [purchasing, setPurchasing] = useState(false);
   const inFlight = useRef(false);
   useEffect(() => {
-    if (!apple.recoveryError) setError(null);
-  }, [apple.recoveryError]);
+    if (!apple.creditRecoveryError) setError(null);
+  }, [apple.creditRecoveryError]);
   // Ask to Buy returns no transaction ID. Clear the pending message on a
   // matching account confirmation without attributing a specific order to it.
   useEffect(() => {
@@ -92,7 +95,7 @@ export function AppleCreditCheckout({
   const selected =
     selectedId === null ? offers[0] : offers.find((offer) => offer.product_id === selectedId);
   const busy = purchasing || apple.busy;
-  const disabled = busy || checking || !apple.ready || !selected || !!apple.recoveryError;
+  const disabled = busy || checking || !apple.ready || !selected || !!apple.creditRecoveryError;
   const purchase = async () => {
     if (disabled || !selected || inFlight.current) return;
     inFlight.current = true;
@@ -126,7 +129,9 @@ export function AppleCreditCheckout({
       await apple.retry();
       setFeedback("Apple purchases checked. Your balance is shown above.");
     } catch (failure) {
-      setError(appleBillingErrorMessage(failure));
+      const message = appleCreditRecoveryError(failure);
+      if (message) setError(message);
+      else setFeedback("Credit purchases checked. Your balance is shown above.");
     }
   };
   return (
@@ -199,10 +204,10 @@ export function AppleCreditCheckout({
             : "Purchase pending. If Apple approves it, credits will be added automatically."}
         </p>
       )}
-      {(apple.recoveryError || error) && (
+      {(apple.creditRecoveryError || error) && (
         <div className="space-y-2">
           <p role="alert" className="text-sm text-destructive">
-            {apple.recoveryError ?? error}
+            {apple.creditRecoveryError ?? error}
           </p>
           <Button type="button" variant="outline" disabled={busy} onClick={() => void retry()}>
             Retry confirmation
