@@ -25,6 +25,11 @@ const ROUTE_OPEN_COOLDOWN: Duration = Duration::from_secs(30);
 // bounded well below the one-hour maximum accepted from providers.
 pub(crate) const MIN_CAPACITY_COOLDOWN: Duration = Duration::from_secs(30);
 const MAX_CAPACITY_COOLDOWN: Duration = Duration::from_secs(60 * 60);
+// Bound half-open recovery ownership independently of application stream
+// execution so a stalled or slow-reading probe caller cannot pin a route in
+// ProbeInFlight indefinitely. Against the 120s streaming start timeout this
+// also caps concurrent hanging probes to at most two during a blackhole outage.
+const PROBE_LEASE_MAX_DURATION: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShadowObservationMode {
@@ -47,9 +52,9 @@ pub(crate) enum ShadowDisposition {
         remaining: Duration,
     },
     WouldProbe,
-    /// A half-open provider attempt is live. `retry_after` is only a bounded
-    /// recovery hint for callers; the lease itself has no timer and remains
-    /// live until its attempt terminalizes or its guard is dropped.
+    /// A half-open provider attempt is live. `retry_after` is a bounded
+    /// recovery hint for callers, and probe ownership expires after
+    /// `PROBE_LEASE_MAX_DURATION` without interrupting the caller's request.
     ProbeInFlight {
         retry_after: Duration,
     },
@@ -120,6 +125,7 @@ struct ShadowHealthPolicy {
     route_open_cooldown: Duration,
     minimum_capacity_cooldown: Duration,
     max_capacity_cooldown: Duration,
+    probe_lease_max_duration: Duration,
 }
 
 impl Default for ShadowHealthPolicy {
@@ -130,6 +136,7 @@ impl Default for ShadowHealthPolicy {
             route_open_cooldown: ROUTE_OPEN_COOLDOWN,
             minimum_capacity_cooldown: MIN_CAPACITY_COOLDOWN,
             max_capacity_cooldown: MAX_CAPACITY_COOLDOWN,
+            probe_lease_max_duration: PROBE_LEASE_MAX_DURATION,
         }
     }
 }
@@ -138,6 +145,7 @@ impl Default for ShadowHealthPolicy {
 struct ActiveProbe {
     lease_id: ProbeLeaseId,
     generation_at_claim: u64,
+    expires_at: Instant,
 }
 
 #[derive(Debug, Default)]
@@ -424,8 +432,14 @@ impl ShadowHealthState {
         let lease_id = next_probe_lease_id(inner);
         let mut claims = Vec::with_capacity(expired.len());
         for gate in expired {
-            let generation_at_claim = claim_probe_gate(inner, &gate, lease_id)
-                .expect("validated probe gate must remain claimable under the state lock");
+            let generation_at_claim = claim_probe_gate(
+                inner,
+                &gate,
+                lease_id,
+                now,
+                self.policy.probe_lease_max_duration,
+            )
+            .expect("validated probe gate must remain claimable under the state lock");
             claims.push(ProbeGateClaim {
                 gate,
                 generation_at_claim,
@@ -508,7 +522,7 @@ impl ShadowHealthState {
                     };
                     mutation = Mutation::None;
                 }
-            } else if is_route_health_failure(failure.kind) {
+            } else if !failure.route_health_neutral && is_route_health_failure(failure.kind) {
                 signal = ShadowSignal::RouteFailure {
                     kind: failure.kind,
                     status,
@@ -530,20 +544,29 @@ impl ShadowHealthState {
             if let Some((lease_id, claims)) = probe_claims {
                 match mutation.clone() {
                     Mutation::Completed => {
-                        resolve_probe_success(inner, lease_id, &claims);
+                        let resolved = resolve_probe_success(inner, lease_id, &claims, now);
                         if let Some(state) = inner.route_health.get_mut(&route) {
                             apply_route_success(state, now);
                         }
+                        mutated = resolved;
                     }
                     Mutation::None => {
-                        release_probe_claims(inner, lease_id, &claims);
+                        mutated = release_probe_claims(inner, lease_id, &claims);
                     }
                     mutation => {
-                        self.apply_mutation(inner, &route, mutation, now);
-                        release_probe_claims(inner, lease_id, &claims);
+                        // Once a probe lease expires or is superseded, it loses
+                        // authority over all health mutations so a late failure
+                        // cannot bump generation and strip a newer probe of its
+                        // ability to heal the route.
+                        if has_live_probe_claim(inner, lease_id, &claims, now) {
+                            self.apply_mutation(inner, &route, mutation, now);
+                            release_probe_claims(inner, lease_id, &claims);
+                            mutated = true;
+                        } else {
+                            mutated = release_probe_claims(inner, lease_id, &claims);
+                        }
                     }
                 }
-                mutated = true;
             } else if mutated {
                 self.apply_mutation(inner, &route, mutation, now);
             }
@@ -705,7 +728,7 @@ fn probe_gate_status(
         }
     };
 
-    if active_probe.is_some() {
+    if active_probe_is_live(active_probe, now) {
         return Some(ProbeGateStatus::ProbeInFlight);
     }
     match open_until {
@@ -743,6 +766,8 @@ fn claim_probe_gate(
     inner: &mut ShadowHealthInner,
     gate: &ProbeGateKey,
     lease_id: ProbeLeaseId,
+    now: Instant,
+    max_duration: Duration,
 ) -> Option<u64> {
     let (generation, active_probe) = match gate {
         ProbeGateKey::RouteHealth(route) => {
@@ -754,11 +779,12 @@ fn claim_probe_gate(
             (&mut state.generation, &mut state.active_probe)
         }
     };
-    debug_assert!(active_probe.is_none());
+    debug_assert!(!active_probe_is_live(*active_probe, now));
     advance_generation(generation);
     *active_probe = Some(ActiveProbe {
         lease_id,
         generation_at_claim: *generation,
+        expires_at: now.checked_add(max_duration).unwrap_or(now),
     });
     Some(*generation)
 }
@@ -767,7 +793,8 @@ fn release_probe_claims(
     inner: &mut ShadowHealthInner,
     lease_id: ProbeLeaseId,
     claims: &[ProbeGateClaim],
-) {
+) -> bool {
+    let mut released_any = false;
     for claim in claims {
         match &claim.gate {
             ProbeGateKey::RouteHealth(route) => {
@@ -775,6 +802,7 @@ fn release_probe_claims(
                     if active_probe_matches(state.active_probe, lease_id, claim.generation_at_claim)
                     {
                         state.active_probe = None;
+                        released_any = true;
                     }
                 }
             }
@@ -783,18 +811,38 @@ fn release_probe_claims(
                     if active_probe_matches(state.active_probe, lease_id, claim.generation_at_claim)
                     {
                         state.active_probe = None;
+                        released_any = true;
                     }
                 }
             }
         }
     }
+    released_any
+}
+
+fn has_live_probe_claim(
+    inner: &ShadowHealthInner,
+    lease_id: ProbeLeaseId,
+    claims: &[ProbeGateClaim],
+    now: Instant,
+) -> bool {
+    claims.iter().any(|claim| match &claim.gate {
+        ProbeGateKey::RouteHealth(route) => inner.route_health.get(route).is_some_and(|state| {
+            active_probe_is_live_match(state.active_probe, lease_id, claim.generation_at_claim, now)
+        }),
+        ProbeGateKey::Capacity(pool) => inner.capacity.get(pool).is_some_and(|state| {
+            active_probe_is_live_match(state.active_probe, lease_id, claim.generation_at_claim, now)
+        }),
+    })
 }
 
 fn resolve_probe_success(
     inner: &mut ShadowHealthInner,
     lease_id: ProbeLeaseId,
     claims: &[ProbeGateClaim],
-) {
+    now: Instant,
+) -> bool {
+    let mut mutated_any = false;
     for claim in claims {
         match &claim.gate {
             ProbeGateKey::RouteHealth(route) => {
@@ -804,14 +852,21 @@ fn resolve_probe_success(
                         lease_id,
                         claim.generation_at_claim,
                     );
-                    let matches = matching_active && state.generation == claim.generation_at_claim;
-                    if matches {
+                    let live_match = active_probe_is_live_match(
+                        state.active_probe,
+                        lease_id,
+                        claim.generation_at_claim,
+                        now,
+                    );
+                    if live_match && state.generation == claim.generation_at_claim {
                         state.failure_times.clear();
                         state.open_until = None;
                         state.active_probe = None;
                         advance_generation(&mut state.generation);
+                        mutated_any = true;
                     } else if matching_active {
                         state.active_probe = None;
+                        mutated_any = true;
                     }
                 }
             }
@@ -822,18 +877,43 @@ fn resolve_probe_success(
                         lease_id,
                         claim.generation_at_claim,
                     );
-                    let matches = matching_active && state.generation == claim.generation_at_claim;
-                    if matches {
+                    let live_match = active_probe_is_live_match(
+                        state.active_probe,
+                        lease_id,
+                        claim.generation_at_claim,
+                        now,
+                    );
+                    if live_match && state.generation == claim.generation_at_claim {
                         state.open_until = None;
                         state.active_probe = None;
                         advance_generation(&mut state.generation);
+                        mutated_any = true;
                     } else if matching_active {
                         state.active_probe = None;
+                        mutated_any = true;
                     }
                 }
             }
         }
     }
+    mutated_any
+}
+
+fn active_probe_is_live(active_probe: Option<ActiveProbe>, now: Instant) -> bool {
+    active_probe.is_some_and(|active| now < active.expires_at)
+}
+
+fn active_probe_is_live_match(
+    active_probe: Option<ActiveProbe>,
+    lease_id: ProbeLeaseId,
+    generation_at_claim: u64,
+    now: Instant,
+) -> bool {
+    active_probe.is_some_and(|active| {
+        active.lease_id == lease_id
+            && active.generation_at_claim == generation_at_claim
+            && now < active.expires_at
+    })
 }
 
 fn active_probe_matches(
@@ -938,7 +1018,7 @@ fn route_health_disposition(
     probe_retry_after: Duration,
     now: Instant,
 ) -> ShadowDisposition {
-    if state.active_probe.is_some() {
+    if active_probe_is_live(state.active_probe, now) {
         return ShadowDisposition::ProbeInFlight {
             retry_after: probe_retry_after,
         };
@@ -975,7 +1055,7 @@ fn capacity_disposition(
     probe_retry_after: Duration,
     now: Instant,
 ) -> ShadowDisposition {
-    if state.active_probe.is_some() {
+    if active_probe_is_live(state.active_probe, now) {
         return ShadowDisposition::ProbeInFlight {
             retry_after: probe_retry_after,
         };
@@ -1117,6 +1197,7 @@ mod tests {
             route_open_cooldown: Duration::from_secs(5),
             minimum_capacity_cooldown: Duration::from_secs(4),
             max_capacity_cooldown: Duration::from_secs(10),
+            probe_lease_max_duration: PROBE_LEASE_MAX_DURATION,
         }
     }
 
@@ -1683,12 +1764,22 @@ mod tests {
         );
         assert_eq!(
             state
-                .snapshot_at(&key, boundary + Duration::from_secs(60 * 60))
+                .snapshot_at(
+                    &key,
+                    boundary + PROBE_LEASE_MAX_DURATION - Duration::from_secs(1)
+                )
                 .unwrap()
                 .effective,
             ShadowDisposition::ProbeInFlight {
                 retry_after: Duration::from_secs(4)
             }
+        );
+        assert_eq!(
+            state
+                .snapshot_at(&key, boundary + PROBE_LEASE_MAX_DURATION)
+                .unwrap()
+                .effective,
+            ShadowDisposition::WouldProbe
         );
 
         drop(leases);
@@ -2581,6 +2672,194 @@ mod tests {
                 .snapshot_at(&routes[1].route_key(), boundary)
                 .unwrap()
                 .effective,
+            ShadowDisposition::WouldProbe
+        );
+    }
+
+    #[test]
+    fn expired_probe_lease_relinquishes_ownership_and_cannot_heal_or_poison_replacement_probe() {
+        let mut policy = test_policy();
+        policy.probe_lease_max_duration = Duration::from_secs(15);
+        let state = ShadowHealthState::with_policy(policy);
+        let start = Instant::now();
+        let k3 = route(ProviderId::Tinfoil, "kimi-k3-1-pro", "kimi-k3-1-pro");
+        let key = k3.route_key();
+
+        // Open both RouteHealth and Capacity gates so the probe is composite.
+        for _ in 0..3 {
+            state.observe_terminal_at(
+                &failed(k3.clone(), AttemptFailureKind::Connect, None, None),
+                ShadowObservationMode::Update,
+                start,
+            );
+        }
+        state.observe_terminal_at(
+            &failed(
+                k3.clone(),
+                AttemptFailureKind::CapacityRejected,
+                Some(429),
+                Some(Duration::from_secs(5)),
+            ),
+            ShadowObservationMode::Update,
+            start,
+        );
+
+        let boundary = start + Duration::from_secs(5);
+        let first_lease = expect_probe(state.try_claim_probe_at(&key, boundary));
+        assert_eq!(first_lease.claim_count(), 2);
+
+        // Before lease expiry, callers still see ProbeInFlight.
+        let before_expiry = boundary + Duration::from_secs(14);
+        assert!(matches!(
+            state.try_claim_probe_at(&key, before_expiry),
+            ProbeClaimResult::Rejected {
+                reason: ProbeRejectionReason::ProbeInFlight,
+                ..
+            }
+        ));
+
+        // At lease expiry, ownership lapses cleanly and a replacement probe can claim both gates.
+        let at_expiry = boundary + Duration::from_secs(15);
+        assert_eq!(
+            state.snapshot_at(&key, at_expiry).unwrap().effective,
+            ShadowDisposition::WouldProbe
+        );
+        let replacement_lease = expect_probe(state.try_claim_probe_at(&key, at_expiry));
+        assert_ne!(replacement_lease.lease_id, first_lease.lease_id);
+        assert_eq!(replacement_lease.claim_count(), 2);
+
+        // Late failure from the superseded first probe must not mutate gates or
+        // invalidate the active replacement probe.
+        let late_failure = state.observe_terminal_with_probe_at(
+            &failed(k3.clone(), AttemptFailureKind::StreamTimeout, None, None),
+            ShadowObservationMode::Update,
+            Some(first_lease),
+            at_expiry + Duration::from_secs(1),
+        );
+        assert!(!late_failure.mutated);
+        assert!(matches!(
+            state
+                .snapshot_at(&key, at_expiry + Duration::from_secs(1))
+                .unwrap()
+                .effective,
+            ShadowDisposition::ProbeInFlight { .. }
+        ));
+
+        // Replacement probe succeeds and heals both gates.
+        let healed = state.observe_terminal_with_probe_at(
+            &completed(k3.clone()),
+            ShadowObservationMode::Update,
+            Some(replacement_lease),
+            at_expiry + Duration::from_secs(2),
+        );
+        assert!(healed.mutated);
+        assert_eq!(
+            state
+                .snapshot_at(&key, at_expiry + Duration::from_secs(2))
+                .unwrap()
+                .effective,
+            ShadowDisposition::Healthy
+        );
+
+        // An expired probe that finishes *before* any replacement claims clears its
+        // expired slot without healing the opened gate.
+        let reopened_at = at_expiry + Duration::from_secs(3);
+        state.observe_terminal_at(
+            &failed(
+                k3.clone(),
+                AttemptFailureKind::CapacityRejected,
+                Some(429),
+                Some(Duration::from_secs(5)),
+            ),
+            ShadowObservationMode::Update,
+            reopened_at,
+        );
+        let next_boundary = reopened_at + Duration::from_secs(5);
+        let expired_unreplaced = expect_probe(state.try_claim_probe_at(&key, next_boundary));
+        let expired_complete = state.observe_terminal_with_probe_at(
+            &completed(k3),
+            ShadowObservationMode::Update,
+            Some(expired_unreplaced),
+            next_boundary + Duration::from_secs(15),
+        );
+        assert!(expired_complete.mutated);
+        assert_eq!(
+            state
+                .snapshot_at(&key, next_boundary + Duration::from_secs(15))
+                .unwrap()
+                .effective,
+            ShadowDisposition::WouldProbe
+        );
+    }
+
+    #[test]
+    fn route_health_neutral_response_start_timeout_does_not_open_circuit_or_reopen_probe() {
+        let state = ShadowHealthState::with_policy(test_policy());
+        let start = Instant::now();
+        let k3 = route(ProviderId::Tinfoil, "kimi-k3-1-pro", "kimi-k3-1-pro");
+        let key = k3.route_key();
+
+        let neutral_timeout = || AttemptTerminal::Failed {
+            attempt: InferenceExecution {
+                request_id: super::super::InferenceRequestId::new(),
+                execution_id: super::super::InferenceExecutionId::new(),
+            }
+            .begin_attempt(k3.clone()),
+            failure: AttemptFailure::new(
+                AttemptFailureKind::ResponseStartTimeout,
+                AttemptStage::AwaitingResponse,
+                ReplaySafety::NotProvenPreAcceptance,
+            )
+            .with_route_health_neutral(),
+        };
+
+        for _ in 0..5 {
+            let report =
+                state.observe_terminal_at(&neutral_timeout(), ShadowObservationMode::Update, start);
+            assert!(!report.mutated);
+            assert_eq!(
+                report.signal,
+                ShadowSignal::Neutral {
+                    kind: AttemptFailureKind::ResponseStartTimeout,
+                    status: None,
+                }
+            );
+        }
+        assert_eq!(
+            state.snapshot_at(&key, start).unwrap().effective,
+            ShadowDisposition::Healthy
+        );
+
+        // Normal streaming ResponseStartTimeout still opens the route after 3 failures.
+        for _ in 0..3 {
+            state.observe_terminal_at(
+                &failed(
+                    k3.clone(),
+                    AttemptFailureKind::ResponseStartTimeout,
+                    None,
+                    None,
+                ),
+                ShadowObservationMode::Update,
+                start,
+            );
+        }
+        assert!(matches!(
+            state.snapshot_at(&key, start).unwrap().effective,
+            ShadowDisposition::WouldOpen { .. }
+        ));
+
+        // When a probe terminates with a neutral non-streaming ResponseStartTimeout,
+        // it releases the probe cleanly without healing or extending cooldown.
+        let boundary = start + Duration::from_secs(5);
+        let lease = expect_probe(state.try_claim_probe_at(&key, boundary));
+        state.observe_terminal_with_probe_at(
+            &neutral_timeout(),
+            ShadowObservationMode::Update,
+            Some(lease),
+            boundary,
+        );
+        assert_eq!(
+            state.snapshot_at(&key, boundary).unwrap().effective,
             ShadowDisposition::WouldProbe
         );
     }

@@ -3705,7 +3705,13 @@ async fn get_chat_completion_response_with_options(
                 )
             }
             Err(err) => {
-                let failure = attempt_failure_from_provider_error(&err);
+                let mut failure = attempt_failure_from_provider_error(&err);
+                if !is_streaming && failure.kind == AttemptFailureKind::ResponseStartTimeout {
+                    // Non-streaming chat completions wait up to 300s for full
+                    // generation before headers arrive; a timeout reflects
+                    // request size and must not trip the shared route breaker.
+                    failure = failure.with_route_health_neutral();
+                }
                 error!(
                     "Completion provider attempt failed: request_id={}, execution_id={}, attempt_id={}, kind={:?}, stage={:?}",
                     attempt.request_id,
