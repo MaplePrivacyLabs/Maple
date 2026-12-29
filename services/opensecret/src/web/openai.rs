@@ -1441,6 +1441,25 @@ fn failed_completion_execution(
     }
 }
 
+fn classify_completion_provider_error(
+    error: &ProviderRequestError,
+    is_streaming: bool,
+    surface: InferenceSurface,
+) -> AttemptFailure {
+    let failure = attempt_failure_from_provider_error(error);
+    if !is_streaming
+        && surface == InferenceSurface::ChatCompletions
+        && failure.kind == AttemptFailureKind::ResponseStartTimeout
+    {
+        // Non-streaming Chat Completions wait up to 300s for full generation
+        // before headers arrive; a timeout reflects request size and must not
+        // trip the shared route breaker.
+        failure.with_route_health_neutral()
+    } else {
+        failure
+    }
+}
+
 pub(crate) fn attempt_failure_from_provider_error(error: &ProviderRequestError) -> AttemptFailure {
     match error {
         ProviderRequestError::TinfoilUnavailable | ProviderRequestError::MapleUnavailable => {
@@ -3705,13 +3724,8 @@ async fn get_chat_completion_response_with_options(
                 )
             }
             Err(err) => {
-                let mut failure = attempt_failure_from_provider_error(&err);
-                if !is_streaming && failure.kind == AttemptFailureKind::ResponseStartTimeout {
-                    // Non-streaming chat completions wait up to 300s for full
-                    // generation before headers arrive; a timeout reflects
-                    // request size and must not trip the shared route breaker.
-                    failure = failure.with_route_health_neutral();
-                }
+                let failure =
+                    classify_completion_provider_error(&err, is_streaming, pinned.intent.surface);
                 error!(
                     "Completion provider attempt failed: request_id={}, execution_id={}, attempt_id={}, kind={:?}, stage={:?}",
                     attempt.request_id,
@@ -10699,5 +10713,59 @@ mod tests {
             fresh.auto_decision().expect("decision").reason,
             AutoModelReason::Primary
         );
+    }
+
+    #[test]
+    fn non_streaming_chat_completions_start_timeout_is_route_health_neutral_and_keeps_504() {
+        let timeout_err = ProviderRequestError::Timeout(Duration::from_secs(
+            NON_STREAMING_CHAT_COMPLETION_RESPONSE_START_TIMEOUT_SECS,
+        ));
+
+        for raw_body in [
+            json!({ "model": "kimi-k3-1-pro", "messages": [] }),
+            json!({ "model": "kimi-k3-1-pro", "messages": [], "stream": false }),
+        ] {
+            let is_streaming =
+                request_policy::parse_strict_stream_flag(raw_body.as_object().unwrap()).unwrap();
+            assert!(!is_streaming);
+            let failure = classify_completion_provider_error(
+                &timeout_err,
+                is_streaming,
+                InferenceSurface::ChatCompletions,
+            );
+            assert_eq!(failure.kind, AttemptFailureKind::ResponseStartTimeout);
+            assert!(failure.route_health_neutral);
+            match public_completion_error(&timeout_err, &failure) {
+                ApiError::InferenceProvider(public) => {
+                    assert_eq!(public.status(), StatusCode::GATEWAY_TIMEOUT);
+                }
+                other => panic!("expected 504 InferenceProvider error, got {other:?}"),
+            }
+        }
+
+        // Streaming Chat Completions timeouts still penalize shared route health.
+        let streaming_body = json!({ "model": "kimi-k3-1-pro", "messages": [], "stream": true });
+        let is_streaming =
+            request_policy::parse_strict_stream_flag(streaming_body.as_object().unwrap()).unwrap();
+        assert!(is_streaming);
+        let streaming_failure = classify_completion_provider_error(
+            &timeout_err,
+            is_streaming,
+            InferenceSurface::ChatCompletions,
+        );
+        assert_eq!(
+            streaming_failure.kind,
+            AttemptFailureKind::ResponseStartTimeout
+        );
+        assert!(!streaming_failure.route_health_neutral);
+
+        // Internal non-streaming callers (e.g. Responses background title gen) remain non-neutral.
+        let internal_failure =
+            classify_completion_provider_error(&timeout_err, false, InferenceSurface::Internal);
+        assert_eq!(
+            internal_failure.kind,
+            AttemptFailureKind::ResponseStartTimeout
+        );
+        assert!(!internal_failure.route_health_neutral);
     }
 }

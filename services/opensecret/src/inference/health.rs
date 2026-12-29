@@ -27,8 +27,7 @@ pub(crate) const MIN_CAPACITY_COOLDOWN: Duration = Duration::from_secs(30);
 const MAX_CAPACITY_COOLDOWN: Duration = Duration::from_secs(60 * 60);
 // Bound half-open recovery ownership independently of application stream
 // execution so a stalled or slow-reading probe caller cannot pin a route in
-// ProbeInFlight indefinitely. Against the 120s streaming start timeout this
-// also caps concurrent hanging probes to at most two during a blackhole outage.
+// ProbeInFlight indefinitely without aborting the caller's request.
 const PROBE_LEASE_MAX_DURATION: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -544,11 +543,15 @@ impl ShadowHealthState {
             if let Some((lease_id, claims)) = probe_claims {
                 match mutation.clone() {
                     Mutation::Completed => {
-                        let resolved = resolve_probe_success(inner, lease_id, &claims, now);
-                        if let Some(state) = inner.route_health.get_mut(&route) {
-                            apply_route_success(state, now);
+                        if has_live_probe_claim(inner, lease_id, &claims, now) {
+                            let resolved = resolve_probe_success(inner, lease_id, &claims, now);
+                            if let Some(state) = inner.route_health.get_mut(&route) {
+                                apply_route_success(state, now);
+                            }
+                            mutated = resolved;
+                        } else {
+                            mutated = release_probe_claims(inner, lease_id, &claims);
                         }
-                        mutated = resolved;
                     }
                     Mutation::None => {
                         mutated = release_probe_claims(inner, lease_id, &claims);
@@ -965,9 +968,9 @@ fn is_route_health_failure(kind: AttemptFailureKind) -> bool {
 
 fn apply_route_failure(state: &mut RouteHealthState, policy: ShadowHealthPolicy, now: Instant) {
     advance_generation(&mut state.generation);
-    // Any failure while an opened route is awaiting or running its half-open
-    // probe reopens the circuit from this failure time. The probe deliberately
-    // has no timeout, so the original failure window may already have elapsed.
+    // Any failure with live health authority while an opened route is awaiting
+    // or running its half-open probe reopens the circuit from this failure
+    // time, even if the original failure window has already elapsed.
     if state.open_until.is_some() {
         extend_open_until(&mut state.open_until, now, policy.route_open_cooldown);
         return;
@@ -2861,6 +2864,135 @@ mod tests {
         assert_eq!(
             state.snapshot_at(&key, boundary).unwrap().effective,
             ShadowDisposition::WouldProbe
+        );
+    }
+
+    #[test]
+    fn expired_probe_completion_preserves_newer_watch_failures_and_generation() {
+        let mut policy = test_policy();
+        policy.probe_lease_max_duration = Duration::from_secs(15);
+        let state = ShadowHealthState::with_policy(policy);
+        let start = Instant::now();
+        let k3 = route(ProviderId::Tinfoil, "kimi-k3-1-pro", "kimi-k3-1-pro");
+        let key = k3.route_key();
+
+        // 1. Open RouteHealth and claim Probe A.
+        for _ in 0..3 {
+            state.observe_terminal_at(
+                &failed(k3.clone(), AttemptFailureKind::Connect, None, None),
+                ShadowObservationMode::Update,
+                start,
+            );
+        }
+        let boundary = start + Duration::from_secs(5);
+        let probe_a = expect_probe(state.try_claim_probe_at(&key, boundary));
+
+        // 2. Probe A expires; Probe B claims and heals the route.
+        let at_expiry = boundary + Duration::from_secs(15);
+        let probe_b = expect_probe(state.try_claim_probe_at(&key, at_expiry));
+        let healed = state.observe_terminal_with_probe_at(
+            &completed(k3.clone()),
+            ShadowObservationMode::Update,
+            Some(probe_b),
+            at_expiry + Duration::from_secs(1),
+        );
+        assert!(healed.mutated);
+        assert_eq!(
+            state
+                .snapshot_at(&key, at_expiry + Duration::from_secs(1))
+                .unwrap()
+                .effective,
+            ShadowDisposition::Healthy
+        );
+
+        // 3. Two fresh Connect failures put the healed route into Watch(2).
+        let watch_at = at_expiry + Duration::from_secs(2);
+        for _ in 0..2 {
+            state.observe_terminal_at(
+                &failed(k3.clone(), AttemptFailureKind::Connect, None, None),
+                ShadowObservationMode::Update,
+                watch_at,
+            );
+        }
+        let generation_before_stale = state.lock().route_health.get(&key).unwrap().generation;
+        assert_eq!(
+            state.snapshot_at(&key, watch_at).unwrap().effective,
+            ShadowDisposition::Watch {
+                consecutive_failures: 2
+            }
+        );
+
+        // 4. Stale Probe A completes: must NOT clear Watch(2), advance generation, or mutate.
+        let stale_report = state.observe_terminal_with_probe_at(
+            &completed(k3.clone()),
+            ShadowObservationMode::Update,
+            Some(probe_a),
+            watch_at + Duration::from_secs(1),
+        );
+        assert!(!stale_report.mutated);
+        assert_eq!(
+            state.lock().route_health.get(&key).unwrap().generation,
+            generation_before_stale
+        );
+        assert_eq!(
+            state
+                .snapshot_at(&key, watch_at + Duration::from_secs(1))
+                .unwrap()
+                .effective,
+            ShadowDisposition::Watch {
+                consecutive_failures: 2
+            }
+        );
+
+        // 5. The very next Connect failure still opens the circuit on the 3rd fault.
+        state.observe_terminal_at(
+            &failed(k3.clone(), AttemptFailureKind::Connect, None, None),
+            ShadowObservationMode::Update,
+            watch_at + Duration::from_secs(2),
+        );
+        assert!(matches!(
+            state
+                .snapshot_at(&key, watch_at + Duration::from_secs(2))
+                .unwrap()
+                .effective,
+            ShadowDisposition::WouldOpen { .. }
+        ));
+
+        // 6. Expired capacity-only probe completing before replacement clears its
+        //    expired capacity slot without erasing RouteHealth Watch(2).
+        let cap_state = ShadowHealthState::with_policy(policy);
+        cap_state.observe_terminal_at(
+            &failed(
+                k3.clone(),
+                AttemptFailureKind::CapacityRejected,
+                Some(429),
+                Some(Duration::from_secs(5)),
+            ),
+            ShadowObservationMode::Update,
+            start,
+        );
+        let cap_probe = expect_probe(cap_state.try_claim_probe_at(&key, boundary));
+        for _ in 0..2 {
+            cap_state.observe_terminal_at(
+                &failed(k3.clone(), AttemptFailureKind::Connect, None, None),
+                ShadowObservationMode::Update,
+                boundary + Duration::from_secs(14),
+            );
+        }
+        let expired_cap_complete = cap_state.observe_terminal_with_probe_at(
+            &completed(k3),
+            ShadowObservationMode::Update,
+            Some(cap_probe),
+            at_expiry,
+        );
+        assert!(expired_cap_complete.mutated);
+        let snap = cap_state.snapshot_at(&key, at_expiry).unwrap();
+        assert_eq!(snap.deployment_capacity, ShadowDisposition::WouldProbe);
+        assert_eq!(
+            snap.route_health,
+            ShadowDisposition::Watch {
+                consecutive_failures: 2
+            }
         );
     }
 }
