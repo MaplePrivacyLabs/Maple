@@ -39,6 +39,7 @@ pub(super) enum PanelState {
 }
 
 pub(super) struct Model {
+    pub phone: super::phone::Device,
     pub profile: Option<crate::Profile>,
     pub library: crate::storage::library::Library,
     pub stage: Stage,
@@ -75,6 +76,7 @@ pub(super) struct Model {
 impl Model {
     pub fn new(dev_relay: bool) -> Self {
         Self {
+            phone: Default::default(),
             profile: None,
             library: Default::default(),
             stage: Stage::Restoring,
@@ -176,7 +178,10 @@ impl Model {
                 attachments: self.files.active.iter().map(|file| file.view()).collect(),
             })
         });
+        let (phone, chat, list) = self.present_phone(chat, list);
         WorkState {
+            workspace: self.workspaces(),
+            phone,
             ticket: self.ticket,
             session_scope: self.session_scope,
             stage: self.stage,
@@ -248,6 +253,9 @@ impl Model {
     }
 
     pub fn rows(&self) -> &[TimelineItem] {
+        if let Some(rows) = self.phone.rows() {
+            return rows;
+        }
         if let Some(page) = &self.history {
             return &page.items;
         }
@@ -309,10 +317,22 @@ impl Model {
         self.panel = None;
         self.history = None;
         self.retry_at = None;
+        self.phone.cancel_shortcut();
+    }
+
+    fn detach_for_reconnect(&mut self) {
+        // Preserve the back stack for a task we can reopen. A pending
+        // project creation must never be carried over to a new link.
+        let direct = self.reopen.is_some() && self.phone.shortcut.is_some();
+        self.detach();
+        if direct {
+            self.phone.shortcut = Some(Default::default());
+        }
     }
 
     pub fn suspend(&mut self) {
-        self.detach();
+        self.detach_for_reconnect();
+        self.phone.suspend();
         self.files.interrupt();
         self.stage = Stage::Suspended;
         self.issue = None;
@@ -328,7 +348,7 @@ impl Model {
     }
 
     pub fn lose(&mut self, issue: Issue) {
-        self.detach();
+        self.detach_for_reconnect();
         self.issue = Some(issue);
         self.stage = Stage::Disconnected;
         if self
@@ -356,12 +376,19 @@ impl Model {
         self.stage = stage;
         self.issue = None;
         self.retry_at = None;
+        let expected_store = self
+            .library
+            .focus()
+            .filter(|focus| focus.host == host && focus.task == self.reopen)
+            .map(|focus| focus.store.clone());
+        let expected_store = expected_store.or_else(|| {
+            self.activity
+                .spaces
+                .get(&host)
+                .map(|(store, _)| store.clone())
+        });
         Some(Request::Remote(Action::Join {
-            expected_store: self
-                .library
-                .focus()
-                .filter(|focus| focus.host == host && focus.task == self.reopen)
-                .map(|focus| focus.store.clone()),
+            expected_store,
             host,
             code,
             reopen: self.reopen.clone(),
@@ -499,6 +526,9 @@ impl Model {
                 }
                 self.signed_in_as = Some(info.id);
                 self.account = Some(info);
+                if self.launch_phone() {
+                    return None;
+                }
                 // Keep the launch screen until we can open the saved destination
                 // or know that the user actually needs the computer picker.
                 self.stage = if self.restore_focus && self.library.focus().is_some() {
@@ -525,6 +555,9 @@ impl Model {
                         {
                             self.selected = Some(Peer::new(host, &self.peers));
                             self.reopen.clone_from(&focus.task);
+                            if focus.task.is_some() {
+                                self.phone.shortcut = Some(Default::default());
+                            }
                             return self.join_with_stage(None, Stage::Restoring);
                         }
                         if let Some(previous) = self.selected.take()
@@ -545,6 +578,7 @@ impl Model {
                 }
                 self.selected = None;
                 self.reopen = None;
+                self.phone.cancel_shortcut();
             }
             Reply::Remote(Ok(update)) => match *update {
                 Update::Connected {
@@ -568,6 +602,7 @@ impl Model {
                         }
                     }
                     self.install(state, false);
+                    return self.finish_shortcut();
                 }
                 Update::Viewed(state) => {
                     if sending
@@ -649,6 +684,9 @@ impl Model {
                     }
                 }
                 Update::Left | Update::Forgotten => {
+                    if matches!(*update, Update::Left) && self.phone.visible() {
+                        return None;
+                    }
                     if matches!(*update, Update::Forgotten)
                         && let Some(host) = &self.selected
                     {
@@ -665,6 +703,9 @@ impl Model {
                 }
             },
             Reply::Remote(Err(issue)) => {
+                if self.stage == Stage::Projects {
+                    self.phone.cancel_shortcut();
+                }
                 self.side.rejected();
                 if self.link.is_none()
                     || matches!(

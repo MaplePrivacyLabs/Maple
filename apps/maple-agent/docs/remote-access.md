@@ -1,7 +1,8 @@
 # Desktop remote access
 
-The [iPhone controller](iphone-controller.md) shares the desktop pairing
-and task protocol. The instructions below describe the desktop UI.
+The [iPhone](iphone-controller.md#pair-and-switch-computers) and
+[Android](android-controller.md#use-a-computer) apps share the desktop
+pairing and task protocol. The instructions below describe the desktop UI.
 
 Remote access is off by default. The local `maple-agent host serve` daemon owns
 its device identity, pairing records and Iroh endpoint. Desktop is a local IPC

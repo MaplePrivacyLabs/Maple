@@ -480,7 +480,7 @@ fn only_transient_disconnects_retry_and_never_more_than_three_times() {
     }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[tokio::test]
 async fn native_handle_rejects_double_taps_and_closes_the_stream() {
     // Unsupported platform storage yields a blocked state without networking.
@@ -541,6 +541,7 @@ fn matching_titles_and_task_ids_stay_separate_when_switching_computers() {
             kind: ActivityKind::Completed,
             when: std::time::Instant::now(),
         }],
+        ..Default::default()
     };
     let board = std::collections::BTreeMap::from([(a.clone(), host.clone()), (b.clone(), host)]);
     model.activity.update(board.clone());
@@ -589,6 +590,7 @@ fn replaced_requests_offline_hosts_and_sign_out_expire_notification_targets() {
                     kind: ActivityKind::Permission,
                     when: std::time::Instant::now(),
                 }],
+                ..Default::default()
             },
         )])
     };

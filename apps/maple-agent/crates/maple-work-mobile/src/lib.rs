@@ -244,6 +244,7 @@ pub enum Request {
     SignIn(Credentials),
     Browser(auth::BrowserAttempt),
     Discover,
+    PairedComputers,
     Remote(remote::Action),
     SignOut,
 }
@@ -345,6 +346,14 @@ impl Worker {
         };
         if let Some(current) = &mut self.session {
             let response = match request {
+                Request::PairedComputers => {
+                    let listing = tokio::select! {
+                        biased;
+                        _ = reply.closed() => return Reply::Blocked(Issue::Unavailable),
+                        result = current.paired_computers(&storage) => result,
+                    };
+                    Reply::Computers(listing)
+                }
                 Request::Discover => {
                     let listing = tokio::select! {
                         biased;
@@ -368,6 +377,20 @@ impl Worker {
                         response = current.perform(&storage, action) => response,
                     };
                     Reply::Remote(update.map(Box::new))
+                }
+                Request::Restore => {
+                    if let Err(issue) = current.rotation.check() {
+                        return self.sign_out(Some(issue)).await;
+                    }
+                    if current
+                        .info
+                        .services
+                        .as_ref()
+                        .is_none_or(|s| s.phone_lease().is_none())
+                    {
+                        return self.sign_out(Some(Issue::Expired)).await;
+                    }
+                    Reply::SignedIn(current.info.clone())
                 }
                 // Switching users requires an explicit sign-out.
                 _ => return Reply::SignedIn(current.info.clone()),

@@ -81,10 +81,7 @@ final class WorkStore {
   /// Apply exactly the same generated records in the simulator replay.
   /// Returning zero requests a reset after an invalid splice.
   func apply(_ frame: WorkFrame) -> UInt64 {
-    if let next = frame.state {
-      if let outgoing, !outgoing.isPending(in: next) { self.outgoing = nil }
-      state = next
-    }
+    if let next = frame.state { state = next }
     if let edit = frame.rows {
       let first = Int(edit.start)
       let end = first + Int(edit.remove)
@@ -102,6 +99,9 @@ final class WorkStore {
       }
       layout.update(rows, from: edit.reset ? 0 : first)
       rowVersion &+= 1
+    }
+    if let outgoing, let state, !outgoing.isPending(in: state, rows: rows) {
+      self.outgoing = nil
     }
     return frame.sequence
   }

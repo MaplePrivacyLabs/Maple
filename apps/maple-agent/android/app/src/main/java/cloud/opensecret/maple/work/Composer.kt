@@ -93,6 +93,16 @@ private fun SendButton(enabled: Boolean, send: () -> Unit) {
 private fun ModelButton(state: WorkState, chat: Chat, modifier: Modifier) {
     val work = LocalWork.current
     val model = chat.nextModel ?: chat.model
+    if (state.phone != null && model == null) {
+        Row(modifier.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (state.phone?.notice == null) {
+                SmallSpinner()
+                Caption(s("Loading models…"), lines = 1)
+            }
+        }
+        return
+    }
     Row(modifier.heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp))
         .clickable(enabled = !state.busy && chat.canChooseModel) { work.dispatch(state, Intent.ChooseModel(null)) }
         .testTag("next-model").padding(horizontal = 3.dp), verticalAlignment = Alignment.CenterVertically,
@@ -111,7 +121,7 @@ private fun DeliveryActions(
 ) {
     val run = chat.run
     if (run != null) {
-        if (content) {
+        if (content && state.phone == null) {
             val aside = text.trimStart().let { it.startsWith("/btw") && (it.length == 4 || it[4].isWhitespace()) }
             TextButton({ send(if (aside) Delivery.Send else Delivery.Steer(run)) }, enabled = enabled,
                 modifier = Modifier.testTag(if (aside) "ask-command" else "steer"),
@@ -145,7 +155,8 @@ internal fun Composer(
     val hasContent = !pending && (text.isNotBlank() || chat.attachments.isNotEmpty())
     val preparing = work.imports.preparing == chat.draftScope
     val ready = !state.busy && !pending && !preparing && !voice.dictating && !state.resuming
-    val canSend = hasContent && ready && chat.attachments.all { it.phase == UploadPhase.READY }
+    val phone = state.phone != null
+    val canSend = chat.canSend && hasContent && ready && chat.attachments.all { it.phase == UploadPhase.READY }
     fun edit(value: TextFieldValue) {
         if (pending || state.resuming) return
         work.edit(chat.editor, value)
@@ -155,6 +166,7 @@ internal fun Composer(
         if (canSend && work.dispatch(state, Intent.Submit(text, delivery))) focus.clearFocus()
     }
     val hint = s(when {
+        phone -> "Message Maple…"
         first -> "Ask Maple to work in this folder…"
         chat.run == null -> "Reply to Maple…"
         else -> "Send a follow-up…"
@@ -170,7 +182,8 @@ internal fun Composer(
             val iconOnly = maxWidth < 340.dp
             val inline = height < 166.dp && maxWidth >= 480.dp && !voice.dictating
             val stack = large && !inline && height >= 320.dp
-            val midTurn = chat.run != null && hasContent
+            val midTurn = !phone && chat.run != null && hasContent
+            val showMic = if (phone) !hasContent && !pending && chat.run == null else !midTurn || !narrow
             val lines = when {
                 height < 250.dp -> 1
                 height < 400.dp || large -> 3
@@ -188,7 +201,7 @@ internal fun Composer(
                 if (stack) {
                     Row(Modifier.padding(horizontal = 9.dp), verticalAlignment = Alignment.CenterVertically) {
                         ModelButton(state, chat, Modifier.weight(1f))
-                        TaskMode(state, chat, compact = iconOnly)
+                        if (!phone) TaskMode(state, chat, compact = iconOnly)
                     }
                 }
                 // Measure the same field above or beside the actions. This
@@ -211,11 +224,12 @@ internal fun Composer(
                         },
                     )
                     Row(Modifier.padding(horizontal = 3.dp, vertical = 1.dp), verticalAlignment = Alignment.CenterVertically) {
-                        AttachmentMenu(state, chat, !state.busy && !pending && !voice.dictating)
+                        if (!phone) AttachmentMenu(state, chat, !state.busy && !pending && !voice.dictating)
+                        else if (!inline) Spacer(Modifier.width(9.dp))
                         if (!stack && !midTurn && !inline) ModelButton(state, chat, Modifier.weight(1f))
                         else if (!inline) Spacer(Modifier.weight(1f))
-                        if (!stack) TaskMode(state, chat, compact = narrow || midTurn || inline)
-                        if (!midTurn || !narrow) Dictate(voice, ready)
+                        if (!stack && !phone) TaskMode(state, chat, compact = narrow || midTurn || inline)
+                        if (showMic) Dictate(voice, ready)
                         DeliveryActions(state, chat, text, hasContent, canSend, pending) { submit(it) }
                     }
                 }) { children, bounds ->

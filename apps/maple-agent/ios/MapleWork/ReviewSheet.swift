@@ -33,7 +33,10 @@ struct ReviewSheet: View {
           ScrollView {
             VStack(alignment: .leading, spacing: 20) {
               VStack(alignment: .leading, spacing: 6) {
-                if let host = state.selected {
+                if state.phone != nil {
+                  Label("This iPhone", systemImage: "iphone")
+                    .font(.subheadline).foregroundStyle(Color.quietInk)
+                } else if let host = state.selected {
                   Label {
                     Text(verbatim: host.name + " · " + host.suffix)
                   } icon: {
@@ -48,7 +51,7 @@ struct ReviewSheet: View {
               StatusMessage(state: state)
               switch review.kind {
               case .permission(let prompt):
-                ApprovalView(prompt: prompt)
+                ApprovalView(prompt: prompt, phone: state.phone != nil)
                 let actions =
                   textSize.isAccessibilitySize
                   ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 12))
@@ -119,6 +122,7 @@ struct ReviewSheet: View {
 
 private struct ApprovalView: View {
   let prompt: Approval
+  let phone: Bool
 
   var body: some View {
     Label {
@@ -128,8 +132,14 @@ private struct ApprovalView: View {
     }
     .font(.chrome(17, emphasis: true))
     VStack(alignment: .leading, spacing: 9) {
-      LabeledContent("Tool", value: prompt.tool)
-      if let mode = prompt.mode { LabeledContent("Task access") { Text(mode.label) } }
+      LabeledContent("Tool") {
+        switch (phone, prompt.tool) {
+        case (true, "web_search"): Text("Web search")
+        case (true, "open_url"): Text("Open web link")
+        default: Text(verbatim: prompt.tool)
+        }
+      }
+      if !phone, let mode = prompt.mode { LabeledContent("Task access") { Text(mode.label) } }
       if let agent = prompt.subagent { LabeledContent("Subagent", value: agent) }
       Divider()
       Text(verbatim: prompt.action).font(.workMono).textSelection(.enabled)
@@ -149,7 +159,7 @@ private struct ApprovalView: View {
           .background(
             Color.codeWell, in: RoundedRectangle(cornerRadius: 15))
       }
-    } else if !prompt.canAllow {
+    } else if !prompt.canAllow && !phone {
       Text("Open this request on the computer to see the complete action.")
     } else if prompt.tool == "write" {
       Text(
@@ -162,8 +172,13 @@ private struct ApprovalView: View {
   private var reason: LocalizedStringKey {
     switch prompt.reason {
     case "secrets": "This reads secrets or credentials."
-    case "secretsLeaving": "This could send secrets off this computer."
-    case "sendsOut": "This sends or publishes something outside this computer."
+    case "secretsLeaving":
+      phone
+        ? "This could send secrets off this iPhone." : "This could send secrets off this computer."
+    case "sendsOut":
+      phone
+        ? "Maple will send this request to the web."
+        : "This sends or publishes something outside this computer."
     case "remoteCode": "This runs code from the network."
     case "rewritesHistory": "This rewrites shared version-control history."
     case "discardsWork": "This throws away uncommitted work."

@@ -1,16 +1,16 @@
-# iPhone remote control
+# Maple Work on iPhone
 
 Choose [Maple Work Dev on iPhone](../README.md#control-a-mac-from-maple-work-dev-on-iphone)
 or [Work Local on a simulator](../README.md#control-a-mac-from-work-local-on-the-iphone-simulator).
-The SwiftUI app uses the same device directory, pairing protocol and
-remote task authority as desktop. The host owns the files, agent, tool
-processes, task history and queue. Leaving the conversation or quitting
-the phone app does not stop a run.
+Sign in to start a [chat on this iPhone](#chat-on-this-iphone) or
+[control a computer](#pair-and-switch-computers). The label at the top
+of a conversation tells you where the agent is running. Work remembers
+your last destination, including a task on a paired computer.
 
 ## Sign in or register
 
 Use **Create an account** to register with an email and password. Enter the
-verification code on the Computers screen, or use **Settings → Account**.
+verification code under **Settings → Account** or on the Computers screen.
 Verification and plan eligibility still apply before a computer can connect.
 
 In Dev you can also choose Apple, Google or GitHub from either form.
@@ -25,29 +25,96 @@ an SDK-bound target. It expires after 15 minutes. The browser hands a
 one-use grant to that listener. No provider secrets, custom URL handlers
 or clipboard steps are required. Keep browser URLs out of support logs.
 
+## Chat on this iPhone
+
+A fresh sign-in opens a new chat on **This iPhone**. You can start
+typing before a paired computer comes online. Sending a message still
+needs a network connection.
+Maple runs inference and handles web requests using your signed-in account.
+
+- Type a question or [dictate it](#dictate-and-listen). Choose a model
+  in the composer or keep the suggested one. New chats prefer the last available model you
+  used on this phone, then the Work default.
+- Ask Maple to search the web or read a public link. Expand a step to
+  inspect what it did. Review any approval requests before continuing.
+  Treat pages as untrusted and keep private details out of search queries.
+- Use Back to see **Workspaces**. **This iPhone** comes first. Tap
+  **+** beside it for a new chat or to resume an unsent first message.
+  Tap a recent title to reopen a conversation. When you have more
+  than three chats, **All chats** shows the full history and lets you
+  search titles on this device. One phone chat can run at a time.
+  To delete an idle chat, swipe left or long press it, then confirm
+  **Delete**.
+- **Stop** or leaving the app can interrupt a reply. Work saves completed
+  steps and offers **Continue** when it can resume. Returning to the app
+  never starts a model request on its own. Continuing makes a new request
+  from saved context. An unfinished step may run again.
+- To work on files, attach a document, run code or use computer integrations,
+  choose a [computer in Workspaces](#pair-and-switch-computers).
+  Phone chats, computer tasks and their drafts stay with the place
+  where you started them.
+
+### How a phone chat works
+
+The [phone host](../crates/maple-work-mobile/src/application/phone)
+provides the account, store, lifecycle and approval UI. The phone and
+desktop use the same [Work session](../crates/maple-work-session/src)
+for Pi turns, model selection, streaming, compaction, permission checks,
+web tools and transcript rendering. The phone enables only `web_search`
+and `open_url`. It has no desktop daemon, shell, Python runtime or project
+directory. The phone limits a single message to 96 KiB and each chat’s
+encrypted journal to 64 MiB.
+
+The [chat store](../crates/maple-work-mobile/src/storage/chats.rs)
+encrypts the index and Pi entries with XChaCha20-Poly1305. Each account
+and installation has its own key in the device-only Keychain, available
+while unlocked. The store excludes its directory from device backups.
+Signing out clears drafts and the saved destination. Signing back in to
+the same account on this installation restores saved chats. There is no
+history sync or recovery after deleting the app or losing the phone.
+
 ## Pair and switch computers
+
+The SwiftUI app uses the same device directory, pairing protocol and
+remote task authority as desktop. The computer owns its files, agent,
+tool processes, task history and queue. Quitting the phone app leaves
+remote tasks running.
 
 1. Sign in on both devices with the same verified, eligible account,
    project, API origin and build channel. For a TestFlight phone use the
    installed **Maple Work Dev** desktop app. Unlock its profile locally
    if necessary. Enable access under **Settings → Remote computers**.
-2. On the iPhone tap **Find computers**. Match the endpoint suffix, including
+2. On the iPhone, tap **This iPhone → Remote computers** from a chat
+   or **Remote computers** in Workspaces. If a computer is already
+   paired, use **Manage computers** in Workspaces. Tap **Find computers**.
+   Match the endpoint suffix, including
    when two computers have the same name. Generate a fresh code on that Mac,
    choose **Pair** and type or paste the eight characters. Letters are
    capitalized for you and the middle dash is optional. Each window allows one
    attempt within five minutes. If interrupted during confirmation, try
    **Finish pairing** before opening a new window.
-3. Go back from **Tasks** to **Computers** to switch. Repeat pairing for each Mac.
-   Selection follows the endpoint ID. A saved entry can be managed even
-   when the computer no longer advertises itself.
+3. Go back to **Workspaces**. Expand a computer, then a project. Tap a
+   task to open it, or **+** next to the project to create a task there.
+   Back returns straight to Workspaces. A task with unsent text on
+   this iPhone shows **Draft**. If it isn't among the recent tasks,
+   use **Resume draft** under the computer. Choose **All tasks** to open
+   the full task browser, including search, organization and host tools.
+4. Repeat pairing for each Mac. Selection follows the endpoint ID. Use
+   **Manage computers** to edit a saved entry even when the computer
+   no longer advertises itself.
 
 ## Follow work across computers
 
-Open **Activity** with the bell on Computers, Tasks or a conversation.
+Open **Activity** with the bell in Workspaces, Computers or Tasks.
+The bell also appears in a phone chat when a computer needs your attention.
+Tap **Review** on a collapsed computer to open a pending request. The
+request still needs your decision inside the task.
+
 While Work is open, each available paired computer has its own authenticated
-connection. Those connections receive task summaries. Only the foreground
-conversation receives detailed transcript updates. Looking at activity
-doesn't start an agent or confirm a pending pairing.
+connection. Workspaces shows up to five projects and four recent tasks per
+project. Only the foreground conversation receives detailed transcript
+updates. Looking at activity doesn't start an agent or confirm a pending
+pairing. With no paired computers, phone chats skip device discovery.
 
 - Each computer lists running tasks, questions and permission requests.
   The bell and a short in-app banner flag requests and completed or failed
@@ -252,7 +319,7 @@ These actions do not use the microphone or speakers on the paired computer.
 
 ## Settings on the iPhone
 
-Open the gear on **Computers**. Appearance, language, reading voice and
+Open the gear in **Workspaces**. Appearance, language, reading voice and
 speed belong to this installation. Choose **System** to follow the phone
 again. The globe on the sign-in screen also changes the app language.
 Changing languages preserves task content and host-provided names.
@@ -294,6 +361,23 @@ The system manages its own permission dialogs.
   The phone removes its temporary copy when the preview closes and clears
   leftovers at the next launch.
 
+## Test a phone chat
+
+Sign in to a disposable Work Local simulator with a test account that can
+use models. Open an empty **This iPhone** chat with no draft. From
+`apps/maple-agent` with the Local environment loaded, run
+
+```sh
+nix develop --no-update-lock-file .#ios-simulator -c just ios-local-phone-test "$udid"
+```
+
+This opt-in test sends one short question through Maple, types a follow-up
+without sending it and checks the reply and draft after backgrounding and
+a process restart. It folds **This iPhone**, opens a new chat with **+**
+and checks that returning to Workspaces reveals the saved conversation.
+It leaves the original chat and draft on that simulator.
+The signed-out tests and transcript benchmark do not send this request.
+
 ## Test a return to a conversation
 
 Use a dedicated Work Local simulator paired with an MDE host. Open a
@@ -306,7 +390,9 @@ nix develop --no-update-lock-file .#ios-simulator -c just ios-local-resume-test 
 ```
 
 The test checks the same task and unsent draft across three Home and
-return cycles and a process restart. It leaves the draft in place.
+return cycles and a process restart. It backgrounds the restored task
+once more and checks that Back returns directly to Workspaces. The
+draft stays on the simulator.
 Use a separate, signed-out simulator for `ios-local-test`.
 
 ## Measure a heavy transcript
@@ -394,8 +480,10 @@ the same Mac before cleanup.
 The [native client](../ios/MapleWork) owns layout, navigation gestures,
 the keyboard, sheets, system accessibility and scene lifecycle. The
 [application core](../crates/maple-work-mobile/src/application) decides
-which computer, task, run and request the user is controlling. The existing
-[desktop daemon](../app/src/host.rs) still owns execution and authorization.
+which phone chat or computer task the user is controlling. The
+[desktop daemon](../app/src/host.rs) owns remote execution and authorization.
+The phone host handles local actions separately. A stale tap must never
+start a request at the other destination.
 
 1. Express a new action as a typed `Intent` and add the corresponding data
    to `WorkState` if needed. Extend the [shared remote protocol](remote-access.md#adding-task-features)
@@ -410,7 +498,7 @@ which computer, task, run and request the user is controlling. The existing
    a full replacement. Native text input sends edits against the current
    editor ID without waiting for a round trip per keystroke.
 4. Exercise stale actions and reconnects in the [Rust tests](../crates/maple-work-mobile/src/application/tests.rs).
-   Run `cargo test --locked -p maple-work-mobile -p maple-work-remote` in
+   Run `cargo test --locked -p maple-work-mobile -p maple-work-remote -p maple-work-session` in
    the desktop shell, then build the app and test the affected screens.
 
 For an end-to-end check, pair two dedicated simulators independently to
@@ -446,7 +534,7 @@ permission text in each `InfoPlist.strings`. The Local UI test recipe
 extracted keys and the shared voice list, and exercises language changes
 before sign-in.
 
-## Identity and recovery
+## Remote identity and recovery
 
 The [shared controller](../crates/maple-work-remote/src) handles the
 remote protocol. The [mobile account worker](../crates/maple-work-mobile/src)
@@ -463,7 +551,7 @@ or decide whether an operation succeeded.
 
 A separate device-only Keychain record, available while unlocked, binds
 the controller key and per-host grants to this installation, server,
-project, channel and verified user. A pending send stores identifiers only.
+project, channel and verified user. A pending remote send stores identifiers only.
 Sign-out drops the session and live access. Signing in as the same verified
 account restores its saved pairings. **Forget computer** removes the local
 pairing and any pending receipt. Revoke the iPhone on the Mac to invalidate
@@ -484,7 +572,7 @@ uses the last computer, store and task identifiers saved with your
 device-only preferences. It can reopen a task only after checking the
 account, pairing and host. An unavailable task or replaced store takes
 you back to the computer's task list. Signing out clears the saved
-destination and drafts. Signing in again starts at Computers.
+destination and drafts. A fresh sign-in opens **This iPhone**.
 
 After losing the connection,
 the phone drops the old subscription, attempts a bounded reconnect and
@@ -492,6 +580,5 @@ checks host state again. If access was revoked, forget the pairing and
 open a new window on the computer. An older host without guarded task
 settings cannot accept a send through this client.
 
-The phone does not run a local agent or deliver background push
-notifications. MCP setup, system permissions and
-some desktop-only commands still require the Mac.
+Work has no background push notifications. MCP setup, system permissions
+and some desktop-only commands still require the Mac.

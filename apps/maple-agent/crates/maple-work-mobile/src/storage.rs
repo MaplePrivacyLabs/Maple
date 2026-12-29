@@ -9,6 +9,7 @@ use zeroize::Zeroizing;
 
 use super::{Issue, Profile};
 
+pub(crate) mod chats;
 pub(super) mod controller;
 pub(crate) mod library;
 pub(crate) mod updates;
@@ -147,6 +148,11 @@ pub(super) struct Rotation {
 impl Rotation {
     pub(super) fn route(&self) -> crate::Route {
         self.storage.profile.route
+    }
+
+    pub(crate) fn phone_chats(&self) -> Result<chats::Chats, Issue> {
+        self.check()?;
+        self.storage.chats(self.user)
     }
 
     pub fn attach(

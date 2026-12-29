@@ -6,6 +6,7 @@ pub mod catalog;
 mod connections;
 pub mod controls;
 pub use activity::ActivityKind;
+pub use activity::{WorkspaceProject, WorkspaceTask};
 pub use connections::Directory;
 mod display;
 pub mod features;
@@ -349,6 +350,44 @@ impl Session {
             ));
         }
         Ok(self.remote.as_mut().unwrap())
+    }
+
+    /// Only the explicit computer picker should discover unpaired devices.
+    /// For a phone without grants, never list devices or register a controller.
+    pub(super) async fn paired_computers(&mut self, storage: &Storage) -> Result<Directory, Issue> {
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        if self.remote.is_none() && !storage.has_controller(self.id)? {
+            return Ok(Directory {
+                peers: vec![],
+                inbox: tokio::sync::watch::channel(Default::default()).1,
+            });
+        }
+        let ctrl = self.controller(storage)?;
+        let mut peers = Vec::new();
+        ctrl.mark_saved(&mut peers);
+        let saved = Directory {
+            peers,
+            inbox: ctrl.connections.inbox(),
+        };
+        if !saved
+            .peers
+            .iter()
+            .any(|peer| peer.state == PairState::Paired)
+        {
+            return Ok(saved);
+        }
+        match self.directory(storage).await {
+            Ok(mut directory) => {
+                directory
+                    .peers
+                    .retain(|peer| peer.state == PairState::Paired);
+                Ok(directory)
+            }
+            // Keep the offline row and existing live subscriptions during
+            // transient discovery failures. Opening still requires a fresh lease.
+            Err(Issue::Unavailable | Issue::RateLimited) => Ok(saved),
+            Err(issue) => Err(issue),
+        }
     }
 
     pub(super) async fn directory(&mut self, storage: &Storage) -> Result<Directory, Issue> {

@@ -13,25 +13,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use pi_agent_core::AfterToolCallResult;
-use pi_ai::Content;
-use pi_coding_agent::extensions::{Extension, ExtensionContext, ToolResult, extension};
-use pi_coding_agent::tools::{truncate_middle, write_output_file_in};
+use maple_work_session::output::{
+    self, Limits, Preview, TOOL_OUTPUT_MAX_BYTES, TOOL_OUTPUT_MAX_LINES, TOOL_OUTPUT_PREVIEW_BYTES,
+    TOOL_OUTPUT_PREVIEW_LINES,
+};
+use pi_coding_agent::extensions::Extension;
+use pi_coding_agent::tools::write_output_file_in;
 use serde_json::{Value, json};
-
-/// Hard ceiling for any tool result text before the universal spiller steps in.
-/// Leaves ~2 KiB of headroom above Pi's 50 KiB built-in tools (`bash`, `read`,
-/// `grep`, `find`, `ls`) so their own notices fit without double-spilling,
-/// while still enforcing an unconditional upper bound on every tool.
-pub(crate) const TOOL_OUTPUT_MAX_BYTES: usize = 52 * 1024;
-/// Byte budget for the head+tail preview kept inline when spilling, leaving
-/// room for the header and spill-path notice inside [`TOOL_OUTPUT_MAX_BYTES`].
-pub(crate) const TOOL_OUTPUT_PREVIEW_BYTES: usize = 48 * 1024;
-/// Hard line ceiling before spilling (50 lines of headroom above Pi's 2,000-line
-/// built-in tools).
-pub(crate) const TOOL_OUTPUT_MAX_LINES: usize = 2_050;
-/// Line budget kept inline (head + tail) when spilling due to line count.
-pub(crate) const TOOL_OUTPUT_PREVIEW_LINES: usize = 2_000;
 
 const MAX_TOOL_PREFIX_CHARS: usize = 32;
 
@@ -61,51 +49,24 @@ pub(crate) fn output_spill_extension_with_limits(
     max_lines: usize,
     preview_lines: usize,
 ) -> Arc<dyn Extension> {
-    extension("maple-tool-output-spill", move |api| {
-        let output_dir = output_dir.clone();
-        api.on(move |event: ToolResult, _ctx: ExtensionContext| {
-            let output_dir = output_dir.clone();
-            async move {
-                let combined = join_text_blocks(&event.content);
-                if !exceeds_limits(&combined, max_bytes, max_lines) {
-                    return Ok(None);
-                }
-                let existing_path = existing_full_output_path(event.details.as_ref());
-                let prefix = spill_file_prefix(&event.tool_name);
-                let spilled = tokio::task::spawn_blocking(move || {
-                    bound_and_spill_text_with_limits(
-                        &combined,
-                        max_bytes,
-                        preview_bytes,
-                        max_lines,
-                        preview_lines,
-                        &prefix,
-                        Ok(output_dir.as_path()),
-                        existing_path.as_deref(),
-                    )
-                })
-                .await
-                .map_err(|error| format!("Tool output spill worker failed: {error}"))?;
-                let Some(spilled) = spilled else {
-                    return Ok(None);
-                };
-                let content = std::iter::once(Content::text(spilled.text))
-                    .chain(
-                        event
-                            .content
-                            .into_iter()
-                            .filter(|block| !matches!(block, Content::Text(_))),
-                    )
-                    .collect();
-                let details =
-                    merge_full_output_path(event.details, spilled.full_output_path.as_deref());
-                Ok(Some(AfterToolCallResult {
-                    content: Some(content),
-                    details,
-                    ..AfterToolCallResult::default()
-                }))
-            }
-        });
+    let limits = Limits {
+        max_bytes,
+        preview_bytes,
+        max_lines,
+        preview_lines,
+    };
+    output::bounded(limits, move |name, text, preview, details| {
+        let existing_path = existing_full_output_path(details.as_ref());
+        let prefix = spill_file_prefix(name);
+        let spilled = spill(
+            text,
+            preview,
+            &prefix,
+            Ok(output_dir.as_path()),
+            existing_path.as_deref(),
+        );
+        let details = merge_full_output_path(details, spilled.full_output_path.as_deref());
+        (spilled.text, details)
     })
 }
 
@@ -142,12 +103,29 @@ pub(crate) fn bound_and_spill_text_with_limits(
     output_dir: Result<&Path, &str>,
     existing_full_output_path: Option<&Path>,
 ) -> Option<SpilledText> {
-    let total_bytes = text.len();
-    let total_lines = count_lines(text);
-    if total_bytes <= max_bytes && total_lines <= max_lines {
-        return None;
+    let preview = Limits {
+        max_bytes,
+        preview_bytes,
+        max_lines,
+        preview_lines,
     }
+    .preview(text)?;
+    Some(spill(
+        text,
+        preview,
+        file_prefix,
+        output_dir,
+        existing_full_output_path,
+    ))
+}
 
+fn spill(
+    text: &str,
+    preview: Preview,
+    file_prefix: &str,
+    output_dir: Result<&Path, &str>,
+    existing_full_output_path: Option<&Path>,
+) -> SpilledText {
     // If an earlier producer (e.g. MCP or bash) already saved the original full
     // output to disk, keep that pointer instead of writing a new file that only
     // contains the already-truncated preview.
@@ -167,31 +145,15 @@ pub(crate) fn bound_and_spill_text_with_limits(
         Err(error) => format!("[Could not save the full output: {error}]"),
     };
 
-    let line_bounded;
-    let candidate = if total_lines > max_lines && preview_lines >= 2 {
-        line_bounded = truncate_middle_lines(text, preview_lines);
-        line_bounded.as_str()
+    let text = if existing_full_output_path.is_some() {
+        format!("{}\n\n{location}", preview.text)
     } else {
-        text
+        format!("{}\n\n{}\n\n{location}", preview.header, preview.text)
     };
-    let preview = if candidate.len() > preview_bytes {
-        truncate_middle(candidate, preview_bytes).content
-    } else {
-        candidate.to_string()
-    };
-
-    let formatted = if existing_full_output_path.is_some() {
-        format!("{preview}\n\n{location}")
-    } else {
-        let tokens = total_bytes.div_ceil(4);
-        format!(
-            "Warning: truncated output (original token count: {tokens})\nTotal output lines: {total_lines}\n\n{preview}\n\n{location}"
-        )
-    };
-    Some(SpilledText {
-        text: formatted,
+    SpilledText {
+        text,
         full_output_path: saved.ok(),
-    })
+    }
 }
 
 fn existing_full_output_path(details: Option<&Value>) -> Option<PathBuf> {
@@ -200,44 +162,6 @@ fn existing_full_output_path(details: Option<&Value>) -> Option<PathBuf> {
         .as_str()
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
-}
-
-fn exceeds_limits(text: &str, max_bytes: usize, max_lines: usize) -> bool {
-    text.len() > max_bytes || count_lines(text) > max_lines
-}
-
-fn count_lines(text: &str) -> usize {
-    if text.is_empty() {
-        0
-    } else {
-        text.split('\n').count()
-    }
-}
-
-/// Keep the first half and last half of lines, replacing the middle with a
-/// line-omission marker.
-fn truncate_middle_lines(text: &str, max_lines: usize) -> String {
-    let lines: Vec<&str> = text.split('\n').collect();
-    if lines.len() <= max_lines || max_lines < 2 {
-        return text.to_string();
-    }
-    let head_count = max_lines / 2;
-    let tail_count = max_lines - head_count;
-    let omitted = lines.len().saturating_sub(head_count + tail_count);
-    let head = lines[..head_count].join("\n");
-    let tail = lines[lines.len() - tail_count..].join("\n");
-    format!("{head}\n…{omitted} lines truncated…\n{tail}")
-}
-
-fn join_text_blocks(content: &[Content]) -> String {
-    content
-        .iter()
-        .filter_map(|block| match block {
-            Content::Text(text) => Some(text.text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// Sanitize a tool name into a safe spill filename prefix.
@@ -279,7 +203,9 @@ fn merge_full_output_path(details: Option<Value>, path: Option<&Path>) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maple_work_session::output::{count_lines, join_text_blocks};
     use pi_agent_core::AgentToolResult;
+    use pi_ai::Content;
     use pi_ai::faux::FauxProvider;
     use pi_ai::{Message, Tool};
     use pi_coding_agent::session::SessionManager;

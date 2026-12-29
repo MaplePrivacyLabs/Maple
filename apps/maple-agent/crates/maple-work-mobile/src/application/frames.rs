@@ -73,7 +73,17 @@ impl TranscriptRow {
             _ => item.text.as_deref().unwrap_or_default(),
         };
         let mut title = if kind == RowKind::Tool {
-            super::report::tool_title(item)
+            // The same tool can be titled "Web Search: …" or "web_search".
+            // Keep input-bearing titles for the explicit details sheet.
+            match item
+                .label
+                .as_ref()
+                .and_then(|label| label.get("name"))
+                .and_then(|name| name.as_str())
+            {
+                name @ Some("web_search" | "open_url") => name,
+                _ => super::report::tool_title(item),
+            }
         } else {
             item.title.as_deref().or(item.role.as_deref())
         };

@@ -1,7 +1,6 @@
 package cloud.opensecret.maple.work
 
 import android.content.ClipboardManager
-import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts.*
@@ -92,7 +91,7 @@ internal fun AttachmentTray(chat: Chat, state: WorkState) {
                         Caption(when (file.phase) {
                             UploadPhase.UPLOADING -> s("Uploading…")
                             UploadPhase.FAILED -> s("Upload failed. Remove and retry.")
-                            UploadPhase.READY -> s("Ready · %@", Formatter.formatShortFileSize(LocalContext.current, file.total.toLong()))
+                            UploadPhase.READY -> s("Ready · %@", LocalStrings.current.fileSize(file.total.toLong()))
                         })
                     }
                     ToolButton(Icons.Outlined.Close, s("Remove %@", file.name), Modifier.testTag("discard-file"),

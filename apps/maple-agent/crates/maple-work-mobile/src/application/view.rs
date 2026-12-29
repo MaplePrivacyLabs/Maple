@@ -55,6 +55,24 @@ pub enum Intent {
         endpoint: String,
     },
     Computers,
+    ThisPhone,
+    AllPhoneChats,
+    Workspaces,
+    OpenWorkspaceTask {
+        workspace: u64,
+        task: String,
+    },
+    NewWorkspaceTask {
+        workspace: u64,
+        project: String,
+    },
+    NewPhoneChat,
+    ContinuePhone,
+    RetryPhoneSave,
+    DeletePhoneChat {
+        id: String,
+        confirmed: bool,
+    },
     Reconnect,
     Refresh,
     Projects,
@@ -224,8 +242,41 @@ pub enum Stage {
     Suspended,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PhoneNotice {
+    Interrupted,
+    Failed,
+    Unsaved,
+    Offline,
+    Limit,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct PhoneState {
+    pub all_chats: bool,
+    pub notice: Option<PhoneNotice>,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct WorkspaceHost {
+    pub endpoint: String,
+    pub id: u64,
+    pub projects: Vec<crate::remote::WorkspaceProject>,
+    /// Task IDs with a device draft outside the recent project rows.
+    pub drafts: Vec<String>,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct WorkspaceState {
+    pub hosts: Vec<WorkspaceHost>,
+    pub compose_draft: bool,
+    pub direct: bool,
+}
+
 #[derive(Clone, uniffi::Record)]
 pub struct WorkState {
+    pub workspace: WorkspaceState,
+    pub phone: Option<PhoneState>,
     /// Single-use command target. Streaming text does not invalidate taps.
     pub ticket: u64,
     /// Reset native navigation and view-local caches on an account change.
@@ -349,7 +400,7 @@ impl TaskSummary {
     }
 }
 
-pub(super) fn project_name(name: Option<&str>, root: &str) -> String {
+pub(crate) fn project_name(name: Option<&str>, root: &str) -> String {
     name.filter(|s| !s.is_empty())
         .or_else(|| root.rsplit(['/', '\\']).find(|s| !s.is_empty()))
         .unwrap_or(root)

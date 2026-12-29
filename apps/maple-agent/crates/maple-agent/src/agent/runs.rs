@@ -13,12 +13,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use pi_ai::{Content, ImageContent, Message, StopReason};
+use pi_ai::{Content, ImageContent, Message};
 use pi_coding_agent::Delivery;
 use pi_coding_agent::extensions::CustomMessageDraft;
 use pi_coding_agent::{
-    AgentSession, AgentSessionError, AgentSessionEvent, PromptOptions, PromptOutcome,
-    SessionMessage,
+    AgentSession, AgentSessionError, AgentSessionEvent, PromptOutcome, SessionMessage,
 };
 use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -39,6 +38,8 @@ use super::{
     emit_agent_event,
 };
 
+pub(super) use maple_work_session::driver::until_stopped;
+use maple_work_session::driver::{self, Prompt};
 mod live;
 mod shell_progress;
 use live::LiveSnapshot;
@@ -51,8 +52,6 @@ const QUEUED_MESSAGE_ATTACHMENTS_ERROR: &str =
     "New attachments cannot be added while sending a queued message";
 const EMPTY_PROMPT_ERROR: &str = "Prompt cannot be empty";
 const IMAGE_ATTACHMENT_PREPARATION_ERROR: &str = "Maple could not prepare an image attachment. Your message was not sent and is being kept for retry. Remove or replace the attachment, then send it again.";
-/// How often Stop repeats its abort until the run's prompt returns.
-const STOP_REPEAT_INTERVAL: Duration = Duration::from_millis(100);
 /// How long Stop and shutdown wait for a run to end before aborting it.
 pub(super) const RUN_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -2204,12 +2203,11 @@ impl AgentRuntime {
         } = run;
         let attachments =
             AgentAttachmentStore::new(Arc::clone(self.store.store()), self.store.account());
-        let watch = RunWatch {
-            state: Arc::default(),
+        let watch = LiveRun {
             shells: ShellProgress::new(session.extension_context().cwd()),
         };
         let shell_status = watch.shells.start(events.clone());
-        let listener = session.subscribe({
+        let mut run = driver::Run::begin(&session, {
             let events = events.clone();
             let watch = watch.clone();
             let live = Mutex::new(LiveTimeline::default());
@@ -2272,18 +2270,17 @@ impl AgentRuntime {
                 let draft = last
                     .custom_draft()
                     .expect("hidden message has a custom draft");
-                until_stopped(
-                    &session,
+                run.drive(
                     &stopped,
-                    with_steering(
-                        &session,
-                        &attachments,
-                        &session_id,
-                        &mut steers,
-                        &mut deferred,
-                        &events,
-                        session.send_custom_message(draft),
-                    ),
+                    Prompt::Custom(draft),
+                    RunInbox {
+                        steers: &mut steers,
+                        deferred: &mut deferred,
+                        session: &session,
+                        attachments: &attachments,
+                        session_id: &session_id,
+                        events: &events,
+                    },
                 )
                 .await
             } else {
@@ -2321,23 +2318,20 @@ impl AgentRuntime {
                     break;
                 }
                 prompted = true;
-                let options = PromptOptions {
-                    images,
-                    expand: false,
-                    ..PromptOptions::default()
-                };
-                until_stopped(
-                    &session,
+                run.drive(
                     &stopped,
-                    with_steering(
-                        &session,
-                        &attachments,
-                        &session_id,
-                        &mut steers,
-                        &mut deferred,
-                        &events,
-                        session.prompt(&text, options),
-                    ),
+                    Prompt::User {
+                        text: &text,
+                        images,
+                    },
+                    RunInbox {
+                        steers: &mut steers,
+                        deferred: &mut deferred,
+                        session: &session,
+                        attachments: &attachments,
+                        session_id: &session_id,
+                        events: &events,
+                    },
                 )
                 .await
             };
@@ -2411,7 +2405,7 @@ impl AgentRuntime {
         if let Some(run) = self.runs.state().runs.get_mut(&run_id) {
             run.accepting = false;
         }
-        session.unsubscribe(listener);
+        let outcome = run.finish();
         shell_status.stop().await;
 
         let cancelled = stopped.is_cancelled();
@@ -2470,14 +2464,8 @@ impl AgentRuntime {
             self.remember_failure(&session_id, item.clone());
             events.publish(AgentRunEvent::Error(item));
         }
-        let terminal_state = if cancelled {
-            AgentRunTerminal::Cancelled
-        } else if failed || last_reply_failed(&session) {
-            AgentRunTerminal::Failed
-        } else {
-            AgentRunTerminal::Completed
-        };
-        if watch.retried() {
+        let terminal_state = outcome.terminal(cancelled, failed);
+        if outcome.retried {
             // Failed attempts that Pi retried left error rows behind; the
             // stored history hides them.
             events.publish(AgentRunEvent::HistoryReplaced);
@@ -2489,7 +2477,7 @@ impl AgentRuntime {
             Ok(None) => {}
             Err(error) => log::warn!("Failed to update the Agent task index: {error}"),
         }
-        let _ = usage.send(Some(watch.usage()));
+        let _ = usage.send(Some(outcome.usage));
         events.publish(AgentRunEvent::Finished(terminal_state));
         let _ = terminal.send(Some(terminal_state));
         let was_compacting = self
@@ -2573,52 +2561,29 @@ impl AgentRuntime {
     }
 }
 
-/// Poll the prompt and the run's steering inbox together. Only this future
-/// drains the inbox, so async input handlers cannot reorder accepted steers.
-async fn with_steering(
-    session: &AgentSession,
-    attachments: &AgentAttachmentStore,
-    session_id: &str,
-    steers: &mut mpsc::UnboundedReceiver<Outgoing>,
-    deferred: &mut DeferredSteering,
-    events: &RunEvents,
-    prompt: impl std::future::Future<Output = Result<PromptOutcome, AgentSessionError>>,
-) -> Result<PromptOutcome, AgentSessionError> {
-    tokio::pin!(prompt);
-    loop {
-        tokio::select! {
-            result = &mut prompt => return result,
-            Some(message) = steers.recv() => {
-                deferred.steer(message, session, attachments, session_id, events).await;
-            }
-        }
-    }
+struct RunInbox<'a> {
+    steers: &'a mut mpsc::UnboundedReceiver<Outgoing>,
+    deferred: &'a mut DeferredSteering,
+    session: &'a AgentSession,
+    attachments: &'a AgentAttachmentStore,
+    session_id: &'a str,
+    events: &'a RunEvents,
 }
-
-/// Run one prompt. Stop aborts it, and keeps aborting until the prompt
-/// returns: an abort that lands while Pi is still setting the run up would
-/// otherwise be forgotten when the run starts.
-pub(super) async fn until_stopped<T>(
-    session: &AgentSession,
-    stopped: &CancellationToken,
-    prompt: impl std::future::Future<Output = Result<T, AgentSessionError>>,
-) -> Result<T, AgentSessionError> {
-    tokio::pin!(prompt);
-    if let Some(result) = tokio::select! {
-        biased;
-        result = &mut prompt => Some(result),
-        _ = stopped.cancelled() => None,
-    } {
-        return result;
+impl driver::Steering for RunInbox<'_> {
+    type Message = Outgoing;
+    async fn recv(&mut self) -> Option<Outgoing> {
+        self.steers.recv().await
     }
-    let mut again = tokio::time::interval(STOP_REPEAT_INTERVAL);
-    loop {
-        session.abort();
-        tokio::select! {
-            biased;
-            result = &mut prompt => return result,
-            _ = again.tick() => {}
-        }
+    async fn deliver(&mut self, message: Outgoing) {
+        self.deferred
+            .steer(
+                message,
+                self.session,
+                self.attachments,
+                self.session_id,
+                self.events,
+            )
+            .await;
     }
 }
 
@@ -2658,19 +2623,6 @@ fn update_chip_text(
     Ok((updated, snapshot))
 }
 
-/// Whether the session's last reply failed.
-fn last_reply_failed(session: &AgentSession) -> bool {
-    session
-        .messages()
-        .iter()
-        .rev()
-        .find_map(|message| match message {
-            SessionMessage::Llm(Message::Assistant(reply)) => Some(reply.stop_reason),
-            _ => None,
-        })
-        .is_some_and(|reason| reason == StopReason::Error)
-}
-
 struct DrivenRun {
     run_id: String,
     session_id: String,
@@ -2683,21 +2635,13 @@ struct DrivenRun {
     steers: mpsc::UnboundedReceiver<Outgoing>,
 }
 
-/// What a run's listener saw: the usage of its replies and whether Pi
-/// retried.
+/// Host presentation of tool progress and timeline rows.
 #[derive(Clone)]
-struct RunWatch {
-    state: Arc<Mutex<RunWatchState>>,
+struct LiveRun {
     shells: Arc<ShellProgress>,
 }
 
-#[derive(Default)]
-struct RunWatchState {
-    usage: AgentRunUsage,
-    retried: bool,
-}
-
-impl RunWatch {
+impl LiveRun {
     fn observe(
         &self,
         event: &AgentSessionEvent,
@@ -2716,18 +2660,7 @@ impl RunWatch {
                 {
                     events.begin_message();
                 }
-                if let pi_agent_core::AgentEvent::MessageEnd {
-                    message: SessionMessage::Llm(Message::Assistant(reply)),
-                } = event
-                {
-                    let mut state = lock(&self.state);
-                    state.usage.input_tokens += reply.usage.input;
-                    state.usage.output_tokens += reply.usage.output;
-                    state.usage.total_tokens += reply.usage.total_tokens;
-                    state.usage.cached_read_tokens += reply.usage.cache_read;
-                    state.usage.cached_write_tokens += reply.usage.cache_write;
-                }
-                let projected = lock(live).rows(event);
+                let projected = lock(live).rows_with_user(event, super::timeline::user_item);
                 let (rows, tool, completed) = if let pi_agent_core::AgentEvent::MessageEnd {
                     message,
                 } = event
@@ -2752,7 +2685,6 @@ impl RunWatch {
                 self.shells.publish(event, rows, tool, completed, events);
             }
             AgentSessionEvent::EntryAppended { entry } => events.note_source(entry),
-            AgentSessionEvent::RetryStart { .. } => lock(&self.state).retried = true,
             AgentSessionEvent::CompactionStart { .. } => {
                 if let Some(runtime) = runtime.upgrade() {
                     runtime.set_run_compacting(run_id, true);
@@ -2780,14 +2712,6 @@ impl RunWatch {
             }
             _ => {}
         }
-    }
-
-    fn usage(&self) -> AgentRunUsage {
-        lock(&self.state).usage
-    }
-
-    fn retried(&self) -> bool {
-        lock(&self.state).retried
     }
 }
 

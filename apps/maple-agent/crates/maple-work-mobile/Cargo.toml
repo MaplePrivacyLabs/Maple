@@ -32,6 +32,13 @@ unicode-segmentation = "1"
 uniffi = { version = "=0.32.2", default-features = false }
 uuid = { version = "1", features = ["v4", "serde"] }
 zeroize.workspace = true
+async-trait.workspace = true
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc", "zeroize"] }
+pi-ai = { path = "../pi-ai", default-features = false }
+pi-coding-agent = { path = "../pi-coding-agent" }
+pi-agent-core = { path = "../pi-agent-core" }
+tokio-util.workspace = true
+maple-work-session = { path = "../maple-work-session" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.22.4"
@@ -47,5 +54,6 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+maple-work-session = { path = "../maple-work-session", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }
 uniffi = { version = "=0.32.2", default-features = false, features = ["bindgen"] }

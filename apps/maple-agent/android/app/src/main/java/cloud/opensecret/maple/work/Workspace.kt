@@ -15,10 +15,36 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import uniffi.maple_work_mobile.*
 
-private val WorkState.depth get() = when (stage) {
-    Stage.COMPUTERS -> 0
-    Stage.CONVERSATION -> 2
-    else -> 1
+/** Keep back actions on their originating page. A name or a task id alone
+ * cannot distinguish two computers, or a phone chat from a remote task. */
+internal sealed class Place(val depth: Int, val back: Intent? = Intent.Workspaces) {
+    data object Home : Place(0, null)
+    data object Computers : Place(1)
+    data object Library : Place(1)
+    data class Computer(val endpoint: String) : Place(1)
+    data class PhoneChat(val id: String, val library: Boolean) : Place(if (library) 2 else 1, Intent.Projects)
+    data class Task(val endpoint: String, val id: String, val direct: Boolean) :
+        Place(if (direct) 1 else 2, if (direct) Intent.Workspaces else Intent.Projects)
+}
+
+internal val WorkState.place: Place get() {
+    if (stage == Stage.COMPUTERS) return Place.Computers
+    val conversation = chat
+    val computer = selected
+    if (phone != null) {
+        val library = phone?.allChats == true
+        return when {
+            conversation != null -> Place.PhoneChat(conversation.id, library)
+            library -> Place.Library
+            else -> Place.Home
+        }
+    }
+    // A direct shortcut joins a host and then opens a task. Don't flash
+    // a connection screen or a project browser between these two replies.
+    if (workspace.direct && busy && conversation == null) return Place.Home
+    if (computer == null) return Place.Home
+    return if (conversation == null) Place.Computer(computer.endpoint)
+    else Place.Task(computer.endpoint, conversation.id, workspace.direct)
 }
 
 @Composable
@@ -29,8 +55,9 @@ internal fun Workspace(frame: Screen, state: WorkState) {
     var forget by remember { mutableStateOf<Peer?>(null) }
     var progress by remember { mutableStateOf(false) }
     var catalog by remember(state.sessionScope) { mutableStateOf<WorkCatalog?>(null) }
-    LaunchedEffect(state.selected != null, state.resuming) {
-        if (!state.resuming && state.selected != null && catalog == null) {
+    val hasWorkspace = state.selected != null || state.phone != null
+    LaunchedEffect(hasWorkspace, state.resuming, state.account?.services != null) {
+        if (!state.resuming && hasWorkspace && catalog == null) {
             catalog = onWorker { state.account?.services?.workCatalog() }
         }
     }
@@ -38,24 +65,25 @@ internal fun Workspace(frame: Screen, state: WorkState) {
         progress = false
         if (state.resuming) { delay(450); progress = true }
     }
-    var back by remember { mutableStateOf<Pair<String, String?>?>(null) }
-    val navigateBack: () -> Unit = {
-        state.selected?.let { back = it.endpoint to state.chat?.id }
+    val home = remember { WorkspaceListState() }
+    val place = state.place
+    LaunchedEffect(place, state.phone != null, state.list.rows) { home.update(place, state) }
+    var back by remember { mutableStateOf<Place?>(null) }
+    val navigateBack: () -> Unit = { back = place }
+    LaunchedEffect(back, place, state.ticket, state.busy, state.resuming) {
+        val from = back ?: return@LaunchedEffect
+        val intent = from.back
+        if (from != place || intent == null || (!state.busy && work.dispatch(state, intent))) back = null
     }
-    LaunchedEffect(back, state.ticket, state.busy) {
-        val place = back ?: return@LaunchedEffect
-        if (state.selected?.endpoint != place.first || state.chat?.id != place.second) back = null
-        else if (!state.busy && work.dispatch(state, if (place.second == null) Intent.Computers else Intent.Projects)) back = null
-    }
-    BackHandler(enabled = state.depth > 0) { navigateBack() }
+    BackHandler(enabled = place.back != null) { navigateBack() }
 
     Box(Modifier.fillMaxSize()) {
         CompositionLocalProvider(LocalModelNames provides catalog?.names.orEmpty(), LocalCatalog provides catalog) {
             AnimatedContent(
                 targetState = frame,
-                contentKey = { page -> page.state?.let { Triple(it.depth, it.selected?.endpoint, it.chat?.id) } },
+                contentKey = { it.state?.place },
                 transitionSpec = {
-                    val forward = (targetState.state?.depth ?: 0) > (initialState.state?.depth ?: 0)
+                    val forward = (targetState.state?.place?.depth ?: 0) >= (initialState.state?.place?.depth ?: 0)
                     val enter = slideInHorizontally(tween(210)) { if (forward) it / 3 else -it / 5 } + fadeIn(tween(150))
                     val exit = slideOutHorizontally(tween(200)) { if (forward) -it / 5 else it / 3 } + fadeOut(tween(135))
                     enter togetherWith exit
@@ -64,14 +92,16 @@ internal fun Workspace(frame: Screen, state: WorkState) {
             ) { page ->
                 val current = page.state ?: return@AnimatedContent
                 val bell: @Composable () -> Unit = { ActivityButton(current) { activity = true } }
-                when (current.stage) {
-                    Stage.COMPUTERS -> Computers(current, bell, { settings = true }, { forget = it })
-                    Stage.CONNECTING, Stage.DISCONNECTED -> Connecting(current, navigateBack) { forget = it }
-                    Stage.PROJECTS -> Projects(current, navigateBack, bell) { forget = it }
-                    Stage.CONVERSATION -> current.chat?.let {
-                        Conversation(page, current, it, current.resuming && progress, navigateBack, bell)
+                when (current.place) {
+                    Place.Home -> Workspaces(current, home, bell) { settings = true }
+                    Place.Library -> PhoneLibrary(current, home, navigateBack)
+                    Place.Computers -> Computers(current, navigateBack, bell, { settings = true }, { forget = it })
+                    is Place.Computer -> if (current.stage == Stage.PROJECTS) {
+                        Projects(current, navigateBack, bell) { forget = it }
+                    } else Connecting(current, navigateBack) { forget = it }
+                    is Place.Task, is Place.PhoneChat -> current.chat?.let {
+                        Conversation(page, current, it, current.resuming && progress, navigateBack, bell) { settings = true }
                     }
-                    else -> Unit
                 }
             }
         }
@@ -132,7 +162,7 @@ private fun Connecting(state: WorkState, back: () -> Unit, forget: (Peer) -> Uni
                 } else if (peer.pairing != PairState.NEW) {
                     Primary(s("Try again"), enabled = !state.busy) { work.dispatch(state, Intent.Reconnect) }
                 }
-                TextButton(back) { Text(s("Computers")) }
+                TextButton(back) { Text(s("Workspaces")) }
             }
         }
     }

@@ -39,10 +39,22 @@ impl From<ModelCatalogResponse> for WorkCatalog {
 #[uniffi::export]
 impl AccountServices {
     pub async fn work_catalog(&self) -> Option<WorkCatalog> {
+        self.model_catalog()
+            .await
+            .map(|catalog| WorkCatalog::from((*catalog).clone()))
+    }
+}
+
+impl AccountServices {
+    pub(crate) async fn model_catalog(&self) -> Option<std::sync::Arc<ModelCatalogResponse>> {
         self.catalog
             .get_or_try_init(|| async {
                 self.run(20, |client| async move {
-                    client.get_model_catalog().await.ok().map(WorkCatalog::from)
+                    client
+                        .get_model_catalog()
+                        .await
+                        .ok()
+                        .map(std::sync::Arc::new)
                 })
                 .await
                 .flatten()

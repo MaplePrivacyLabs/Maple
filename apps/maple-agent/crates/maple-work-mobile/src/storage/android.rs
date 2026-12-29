@@ -3,7 +3,7 @@
 //! records. It never interprets the contents or chooses their scope.
 use super::{Issue, Item, Profile, Secret};
 use jni::{EnvUnowned, objects::JObject};
-use std::sync::OnceLock;
+use std::{path::PathBuf, sync::OnceLock};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -37,11 +37,29 @@ pub trait WorkVault: Send + Sync {
 
 // Android runs one Application per process. Never substitute a different
 // adapter under a live controller or a token rotation callback.
-static VAULT: OnceLock<Box<dyn WorkVault>> = OnceLock::new();
+struct AndroidStorage {
+    vault: Box<dyn WorkVault>,
+    directory: PathBuf,
+}
 
+static STORAGE: OnceLock<AndroidStorage> = OnceLock::new();
+
+/// Set once by the Application, before starting the actor. No session,
+/// message or external intent can choose a location for phone history.
 #[uniffi::export]
-pub fn install_work_vault(vault: Box<dyn WorkVault>) -> bool {
-    VAULT.set(vault).is_ok()
+pub fn install_work_vault(vault: Box<dyn WorkVault>, no_backup_dir: String) -> bool {
+    let directory = PathBuf::from(no_backup_dir);
+    directory.is_absolute()
+        && directory.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && STORAGE.set(AndroidStorage { vault, directory }).is_ok()
+}
+
+fn storage() -> Result<&'static AndroidStorage, Issue> {
+    STORAGE.get().ok_or(Issue::Configuration)
+}
+
+pub(super) fn private_directory() -> Result<PathBuf, Issue> {
+    Ok(storage()?.directory.clone())
 }
 
 // SAFETY: This exported symbol has exactly the instance method signature of
@@ -77,18 +95,24 @@ impl Keychain {
         Self(format!("session.v1/{}", profile.keychain_scope()))
     }
 
-    pub(super) fn controller(profile: Profile, installation: Uuid, user: Uuid) -> Self {
+    pub(super) fn for_account(
+        profile: Profile,
+        installation: Uuid,
+        user: Uuid,
+        purpose: &str,
+    ) -> Self {
         Self(format!(
-            "controller.v1/{}/{installation}/{user}",
+            "{purpose}.v1/{}/{installation}/{user}",
             profile.keychain_scope()
         ))
     }
 
+    pub(super) fn controller(profile: Profile, installation: Uuid, user: Uuid) -> Self {
+        Self::for_account(profile, installation, user, "controller")
+    }
+
     pub(super) fn library(profile: Profile, installation: Uuid, user: Uuid) -> Self {
-        Self(format!(
-            "library.v1/{}/{installation}/{user}",
-            profile.keychain_scope()
-        ))
+        Self::for_account(profile, installation, user, "library")
     }
 
     pub(super) fn updates(profile: Profile, installation: Uuid, user: Uuid, host: &str) -> Self {
@@ -99,7 +123,7 @@ impl Keychain {
     }
 
     fn change(&self, operation: VaultChange, data: &[u8]) -> Result<(), Issue> {
-        let vault = VAULT.get().ok_or(Issue::Configuration)?;
+        let vault = &storage()?.vault;
         match vault.change(self.0.clone(), operation, data.to_vec()) {
             VaultResult::Done => Ok(()),
             VaultResult::Locked => Err(Issue::Locked),
@@ -110,7 +134,7 @@ impl Keychain {
 
 impl Item for Keychain {
     fn read(&self) -> Result<Option<Secret>, Issue> {
-        let vault = VAULT.get().ok_or(Issue::Configuration)?;
+        let vault = &storage()?.vault;
         match vault.read(self.0.clone()) {
             VaultRead::Present { value } => Ok(Some(Zeroizing::new(value))),
             VaultRead::Missing => Ok(None),

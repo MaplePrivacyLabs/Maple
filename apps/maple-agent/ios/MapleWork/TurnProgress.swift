@@ -152,6 +152,7 @@ extension TranscriptRow {
         case "bash", "shell", "terminal": ("terminal", Text("Run command"))
         case "find", "grep", "ls", "search": ("magnifyingglass", Text("Find files"))
         case "web_search", "web_fetch": ("globe", Text("Web search"))
+        case "open_url": ("link", Text("Open web link"))
         case "subagent", "agent": ("person.2", Text("Agent"))
         default: ("wrench.and.screwdriver", Text("Tool"))
         }

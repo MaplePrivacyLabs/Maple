@@ -131,6 +131,9 @@ impl Model {
         }
     }
     pub(super) fn persist_editor(&mut self) {
+        if self.phone.persist(&mut self.library, &self.text) {
+            return;
+        }
         if let Some((host, view)) = self.selected.as_ref().zip(self.snapshot.as_ref())
             && let Some((endpoint, store, task)) = Drafts::key(&host.endpoint, view)
         {

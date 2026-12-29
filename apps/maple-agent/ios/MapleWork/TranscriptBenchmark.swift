@@ -143,23 +143,40 @@
       user.text = "Repeat"
       let before = [user]
       guard let pending = OutgoingMessage(text: user.text, from: screen, rows: before),
-        pending.needsPreview(in: before), pending.isPending(in: screen),
+        pending.needsPreview(in: before), pending.isPending(in: screen, rows: before),
         OutgoingMessage(text: " /btw question", from: screen, rows: before) == nil
       else { throw Failure.incomplete }
       screen.ticket += 1
-      guard !pending.isPending(in: screen) else { throw Failure.incomplete }
+      guard !pending.isPending(in: screen, rows: before) else { throw Failure.incomplete }
       screen.busy = true
       user.id += "-different-occurrence"
-      guard pending.isPending(in: screen), !pending.needsPreview(in: before + [user])
+      guard pending.isPending(in: screen, rows: before), !pending.needsPreview(in: before + [user])
       else { throw Failure.incomplete }
       screen.unresolved = true
-      guard !pending.isPending(in: screen) else { throw Failure.incomplete }
+      guard !pending.isPending(in: screen, rows: before) else { throw Failure.incomplete }
       screen.unresolved = false
       screen.chat?.editor += 1
-      guard !pending.isPending(in: screen) else { throw Failure.incomplete }
+      guard !pending.isPending(in: screen, rows: before) else { throw Failure.incomplete }
       screen.chat = chat
       screen.selected?.endpoint = "other"
-      guard !pending.isPending(in: screen) else { throw Failure.incomplete }
+      guard !pending.isPending(in: screen, rows: before) else { throw Failure.incomplete }
+
+      // A phone chat can have the same ID and editor as a remote task.
+      // Neither optimistic bubble may follow a switch to the other one.
+      var local = screen
+      local.selected = nil
+      local.phone = PhoneState(allChats: false, notice: nil)
+      guard !pending.isPending(in: local, rows: before),
+        let preview = OutgoingMessage(text: "/plain text", from: local, rows: before),
+        preview.isPending(in: local, rows: before), !preview.isPending(in: screen, rows: before),
+        !preview.needsPreview(in: before + [user])
+      else { throw Failure.incomplete }
+      local.chat?.editor += 1
+      guard !preview.isPending(in: local, rows: before) else { throw Failure.incomplete }
+      local.chat?.run = "first-paint"
+      guard preview.isPending(in: local, rows: before),
+        !preview.isPending(in: local, rows: before + [user])
+      else { throw Failure.incomplete }
     }
 
     private func checkNavigation() throws {
@@ -186,7 +203,7 @@
       // Another Back before the first response must not surface the list twice.
       nav.pop(to: [], from: chat)
       nav.reconcile(projects, ticket: 4, busy: false) { intent in
-        guard case .computers = intent else { return false }
+        guard case .workspaces = intent else { return false }
         return accept(intent)
       }
       guard attempts == 2, nav.visible(projects).isEmpty else { throw Failure.incomplete }
@@ -196,6 +213,27 @@
       nav.reconcile(chat, ticket: 6, busy: false, dispatch: accept)
       nav.reconcile(chat, ticket: 8, busy: false, dispatch: accept)
       guard nav.visible(chat) == chat, attempts == 3 else { throw Failure.incomplete }
+
+      // Local back never opens the computer picker.
+      let phone = [WorkNavigation.Page.phoneChat("one")]
+      nav.pop(to: [], from: phone)
+      nav.reconcile(phone, ticket: 9, busy: false) { intent in
+        guard case .projects = intent else { return false }
+        return accept(intent)
+      }
+      guard attempts == 4, nav.visible(phone).isEmpty, nav.visible(chat) == chat else {
+        throw Failure.incomplete
+      }
+      for direct: [WorkNavigation.Page] in [[.task("a", "one")], [.directory]] {
+        nav.reconcile([], ticket: 10, busy: false, dispatch: accept)
+        nav.pop(to: [], from: direct)
+        nav.reconcile(direct, ticket: 11, busy: false) { intent in
+          guard case .workspaces = intent else { return false }
+          return accept(intent)
+        }
+        guard nav.visible(direct).isEmpty else { throw Failure.incomplete }
+      }
+      guard attempts == 6 else { throw Failure.incomplete }
     }
 
     @objc private func pulse() {

@@ -17,9 +17,16 @@ struct RemoteRoot: View {
   private typealias Page = WorkNavigation.Page
 
   private var hostPath: [Page] {
-    guard let peer = state.selected, state.stage != .computers else { return [] }
-    var pages: [Page] = [.computer(peer.endpoint)]
-    if let chat = state.chat { pages.append(.task(peer.endpoint, chat.id)) }
+    if state.stage == .computers { return [.directory] }
+    // Do not push a project page for the brief interval between joining
+    // a host and opening the selected task (or creating an empty one).
+    if state.workspace.direct {
+      if let chat = state.conversationPage { return [chat] }
+      if state.busy { return [] }
+    }
+    var pages: [Page] = state.phone?.allChats == true ? [.phoneLibrary] : []
+    if let peer = state.selected { pages.append(.computer(peer.endpoint)) }
+    if let chat = state.conversationPage { pages.append(chat) }
     return pages
   }
 
@@ -47,9 +54,11 @@ struct RemoteRoot: View {
           reconcile()
         })
     ) {
-      computerList
+      Workspaces(state: state, settings: $settings)
         .navigationDestination(for: Page.self) { page in
-          Destination(page: page, departure: $departure, forget: $forget, showResume: $showResume)
+          Destination(
+            page: page, departure: $departure, forget: $forget, showResume: $showResume,
+            settings: $settings, pairing: $pairing, nickname: $nickname)
         }
     }
     // A pop can complete during a send or an authority refresh, when
@@ -60,8 +69,9 @@ struct RemoteRoot: View {
     .environment(\.workNames, names)
     // UniFFI creates a new Swift wrapper for the same account on each
     // frame. Load once on entering work, independent of frame identities.
-    .task(id: state.selected != nil) {
-      if state.selected != nil, names.isEmpty, let service = state.account?.services,
+    .task(id: state.selected != nil || state.phone != nil) {
+      if state.selected != nil || state.phone != nil, names.isEmpty,
+        let service = state.account?.services,
         let catalog = await service.workCatalog(),
         !Task.isCancelled
       {
@@ -81,7 +91,7 @@ struct RemoteRoot: View {
           .accessibilityIdentifier("resume-progress")
           .allowsHitTesting(false)
         }
-      } else {
+      } else if state.phone == nil {
         ActivityBanner(state: state)
       }
     }
@@ -145,19 +155,29 @@ struct RemoteRoot: View {
     @Binding var departure: Departure?
     @Binding var forget: Peer?
     @Binding var showResume: Bool
+    @Binding var settings: Bool
+    @Binding var pairing: Peer?
+    @Binding var nickname: NameChange?
     @Environment(WorkStore.self) private var store
 
     var body: some View {
       let exiting = departure?.page == page ? departure?.snapshot : nil
       CurrentWork { state in
         switch page {
+        case .phoneLibrary:
+          PhoneLibrary(state: state)
+        case .directory:
+          ComputerDirectory(
+            state: state, settings: $settings, pairing: $pairing, forget: $forget, nickname: $nickname)
         case .computer(let endpoint):
           if let peer = state.selected, peer.endpoint == endpoint {
             ComputerView(state: state, peer: peer, forget: $forget)
           }
-        case .task(let endpoint, let id):
-          if state.selected?.endpoint == endpoint, let chat = state.chat, chat.id == id {
-            ConversationView(state: state, chat: chat, reconnecting: state.resuming && showResume)
+        case .task, .phoneChat:
+          if state.conversationPage == page, let chat = state.chat {
+            ConversationView(
+              state: state, chat: chat, reconnecting: state.resuming && showResume,
+              settings: $settings)
           }
         }
       }
@@ -167,7 +187,17 @@ struct RemoteRoot: View {
     }
   }
 
-  private var computerList: some View {
+}
+
+private struct ComputerDirectory: View {
+  let state: WorkState
+  @Binding var settings: Bool
+  @Binding var pairing: Peer?
+  @Binding var forget: Peer?
+  @Binding var nickname: NameChange?
+  @Environment(WorkStore.self) private var store
+
+  var body: some View {
     let paired = state.computers.contains(where: { $0.pairing == .paired })
     return List {
       if !paired {
@@ -223,14 +253,9 @@ struct RemoteRoot: View {
     .navigationBarTitleDisplayMode(.inline)
     .toolbar {
       ToolbarItem(placement: .principal) { Wordmark() }
-      ToolbarItem(placement: .topBarLeading) {
-        Button("Settings", systemImage: "gearshape") { settings = true }
-          .foregroundStyle(Color.ink)
-          .tint(Color.ink)
-          .accessibilityIdentifier("settings").disabled(state.account?.services == nil)
-      }
       ToolbarItem(placement: .topBarTrailing) {
         if paired { ActivityButton(state: state) }
+        else { PhoneSettingsButton(state: state, settings: $settings) }
       }
     }
   }

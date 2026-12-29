@@ -31,7 +31,7 @@ internal fun Peer.displayName() = name.ifBlank { s("Saved computer") }
 
 @Composable
 internal fun Computers(
-    state: WorkState, activity: @Composable () -> Unit, settings: () -> Unit, forget: (Peer) -> Unit,
+    state: WorkState, back: () -> Unit, activity: @Composable () -> Unit, settings: () -> Unit, forget: (Peer) -> Unit,
 ) {
     val work = LocalWork.current
     val paired = state.computers.any { it.pairing == PairState.PAIRED }
@@ -39,10 +39,9 @@ internal fun Computers(
     var rename by remember { mutableStateOf<Peer?>(null) }
     var query by remember { mutableStateOf(state.matches?.text.orEmpty()) }
     Column(Modifier.fillMaxSize().background(ink.sidebar)) {
-        Box(Modifier.fillMaxWidth().heightIn(min = 62.dp).padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
-            MapleLogo()
-            ToolButton(Icons.Outlined.Settings, s("Settings"), Modifier.align(Alignment.CenterStart)) { settings() }
-            if (paired) Box(Modifier.align(Alignment.CenterEnd)) { activity() }
+        Header(up = back) {
+            if (paired) activity()
+            ToolButton(Icons.Outlined.Settings, s("Settings"), action = settings)
         }
         LazyColumn(
             Modifier.fillMaxWidth().weight(1f), contentPadding = PaddingValues(18.dp, 10.dp, 18.dp, 42.dp),

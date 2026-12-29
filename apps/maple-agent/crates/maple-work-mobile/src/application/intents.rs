@@ -27,6 +27,14 @@ impl Model {
     }
 
     pub(super) fn command(&mut self, intent: Intent) -> Result<Option<Request>, Issue> {
+        if matches!(intent, Intent::Workspaces) {
+            return self.show_workspaces();
+        }
+        if !matches!(intent, Intent::SignOut)
+            && (self.phone.visible() || matches!(intent, Intent::ThisPhone))
+        {
+            return self.on_phone(intent);
+        }
         if let Some(result) = self.builtin(&intent) {
             return result;
         }

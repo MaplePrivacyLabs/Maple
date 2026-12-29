@@ -99,6 +99,10 @@ fn deployed_v7_pages_and_events_decode_without_an_agent_runtime() {
 #[test]
 fn group_continuations_keep_the_pin_scope_and_host_root() {
     let mut f = fixture();
+    assert_eq!(
+        recent_project_groups(ACCOUNT).params,
+        json!([ACCOUNT, {"limitGroups":5, "perProject":4, "cursor":null}])
+    );
     let groups = list_project_groups(ACCOUNT, None);
     assert_eq!(
         groups.params,

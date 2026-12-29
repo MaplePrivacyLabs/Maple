@@ -16,6 +16,7 @@ acp = ["dep:agent-client-protocol"]
 store-bench = []
 
 [dependencies]
+maple-work-session = { path = "../maple-work-session" }
 maple-work-auth = { path = "../maple-work-auth" }
 maple-work-voice = { path = "../maple-work-voice" }
 maple-agent-kdf = { path = "../maple-agent-kdf" }
@@ -94,6 +95,7 @@ zbus = { version = "5.19", default-features = false, features = ["blocking-api",
 cua-driver-sdk = { git = "https://github.com/trycua/cua.git", rev = "28c5b9f4aa92bc3195cc85cfcfd1ed844c2def6f", package = "cua-driver-sdk", features = ["portal-input"] }
 
 [dev-dependencies]
+maple-work-session = { path = "../maple-work-session", features = ["test-support"] }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 hkdf = "0.12"
 axum = "0.8"
