@@ -8,6 +8,9 @@ struct SignedTransactionPayload: Codable, Equatable {
     let productId: String
     let isAutoRenewable: Bool
     let jws: String
+    // Only a verified consumable may look up a committed delivery. Never
+    // infer the transaction environment from the build or the storefront.
+    var creditEnvironment: String?
 }
 
 struct SignedTransactionsPayload: Encodable {
@@ -120,7 +123,9 @@ func signedPayload(_ result: VerificationResult<Transaction>) throws -> SignedTr
         originalTransactionId: String(transaction.originalID),
         productId: transaction.productID,
         isAutoRenewable: transaction.productType == .autoRenewable,
-        jws: result.jwsRepresentation
+        jws: result.jwsRepresentation,
+        creditEnvironment: transaction.productType == .consumable && transaction.revocationDate == nil
+            ? transaction.environment.rawValue : nil
     )
 }
 

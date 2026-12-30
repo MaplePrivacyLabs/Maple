@@ -10,7 +10,9 @@ import {
 } from "@/services/storeKitService";
 import {
   AppleBillingApiError,
+  AppleIncompleteResponseError,
   fetchAppleAccountToken,
+  fetchAppleCreditDelivery,
   submitAppleTransaction,
   type AppleBillingRequestOptions,
   type AppleTransactionResponse
@@ -33,9 +35,9 @@ export class AppleBillingSessionChangedError extends Error {
 }
 
 /** A verified auto-renewable transaction was rejected by billing for this owner. */
-export class AppleSubscriptionConflictError extends AppleBillingApiError {
-  constructor() {
-    super("conflict", 409);
+export class AppleSubscriptionRejectionError extends AppleBillingApiError {
+  constructor(error: AppleBillingApiError) {
+    super(error.code, error.status);
   }
 }
 
@@ -64,7 +66,7 @@ export interface AppleBillingSessionOptions {
 }
 
 export type AppleBillingPurchaseResult =
-  | { status: "pending" | "cancelled" }
+  | { status: "pending" | "cancelled" | "reconciled" }
   | { status: "success"; acknowledgement: AppleTransactionResponse };
 
 /**
@@ -119,13 +121,19 @@ export class AppleBillingSession {
         sync: () => this.native(() => options.bridge.sync()),
         finishTransaction: (id) => this.native(() => options.bridge.finishTransaction(id))
       },
-      async (signedTransaction, expectedTransactionId, expectedProductId, isAutoRenewable) => {
+      async (
+        signedTransaction,
+        expectedTransactionId,
+        expectedProductId,
+        isAutoRenewable,
+        creditEnvironment
+      ) => {
         this.assertCurrent();
-        this.retryPolicy.assertMaySubmit(expectedTransactionId, signedTransaction);
         let response: AppleTransactionResponse;
         try {
-          const submit = (timeoutMs?: number) =>
-            this.request((request) =>
+          const submit = (timeoutMs?: number) => {
+            this.retryPolicy.assertMaySubmit(expectedTransactionId, signedTransaction);
+            return this.request((request) =>
               submitAppleTransaction({
                 ...request,
                 signedTransaction,
@@ -134,9 +142,16 @@ export class AppleBillingSession {
                 timeoutMs
               })
             );
+          };
           response =
             !isAutoRenewable && expectedProductId.includes(".credits.")
-              ? await this.confirmCredit(submit)
+              ? await this.confirmCredit(
+                  submit,
+                  signedTransaction,
+                  expectedTransactionId,
+                  expectedProductId,
+                  creditEnvironment
+                )
               : await submit();
         } catch (error) {
           this.assertCurrent();
@@ -145,8 +160,8 @@ export class AppleBillingSession {
             isAutoRenewable &&
             !expectedProductId.includes(".credits.") &&
             error instanceof AppleBillingApiError &&
-            error.code === "conflict"
-              ? new AppleSubscriptionConflictError()
+            (error.code === "conflict" || error.code === "invalid_transaction")
+              ? new AppleSubscriptionRejectionError(error)
               : error;
           this.retryPolicy.failed(expectedTransactionId, signedTransaction, failure);
           throw failure;
@@ -159,21 +174,68 @@ export class AppleBillingSession {
   }
 
   private async confirmCredit(
-    submit: (timeoutMs?: number) => Promise<AppleTransactionResponse>
+    submit: (timeoutMs?: number) => Promise<AppleTransactionResponse>,
+    signedTransaction: string,
+    transactionId: string,
+    productId: string,
+    environment?: string
   ): Promise<AppleTransactionResponse> {
-    // The webhook or the first POST can have committed before the response is
-    // available. Replay only the same signed revision, inside StoreKitRecovery's
-    // single flight. Never start a second StoreKit purchase or infer a grant.
-    try {
-      return await submit();
-    } catch (error) {
-      this.assertCurrent();
-      if (!temporaryConfirmationFailure(error)) throw error;
-      // A deadline or rate limit already warrants the lifecycle's longer backoff.
-      if (error.status === 429 || (error.code === "unavailable" && error.status === null)) {
-        throw new StoreKitCreditPendingError();
+    const canCheck = environment === "Sandbox" || environment === "Production";
+    // A rejected device revision cannot be resubmitted, but Apple's separate
+    // notification may already have committed this exact order for this user.
+    // Keep that read-only check inside the receipt's single flight.
+    let lookupOnly = false;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt) await this.waitForDelivery(lookupOnly ? 1_800 : 1_000);
+      if (!lookupOnly) {
+        try {
+          return await submit(attempt ? 5_000 : undefined);
+        } catch (error) {
+          this.assertCurrent();
+          if (
+            canCheck &&
+            error instanceof AppleBillingApiError &&
+            (error.code === "invalid_transaction" || error instanceof AppleIncompleteResponseError)
+          ) {
+            this.retryPolicy.failed(transactionId, signedTransaction, error);
+            lookupOnly = true;
+          } else if (!temporaryConfirmationFailure(error)) {
+            // Never reinterpret an ownership conflict, wrong ID or invalid grant.
+            throw error;
+          } else if (
+            error.status === 429 ||
+            (error.code === "unavailable" && error.status === null)
+          ) {
+            throw new StoreKitCreditPendingError();
+          }
+        }
+      }
+      if (canCheck) {
+        try {
+          const delivery = await this.request((request) =>
+            fetchAppleCreditDelivery(
+              { ...request, timeoutMs: 3_000 },
+              transactionId,
+              productId,
+              environment
+            )
+          );
+          if (delivery) return delivery;
+        } catch (error) {
+          this.assertCurrent();
+          // An older server may not have the lookup route yet.
+          if (!(error instanceof AppleBillingApiError && error.status === 404)) {
+            if (!temporaryConfirmationFailure(error)) throw error;
+            if (error.status === 429 || (error.code === "unavailable" && error.status === null))
+              break;
+          }
+        }
       }
     }
+    throw new StoreKitCreditPendingError();
+  }
+
+  private async waitForDelivery(delay: number): Promise<void> {
     const { signal } = this.abort;
     await new Promise<void>((resolve) => {
       const resume = () => {
@@ -181,17 +243,10 @@ export class AppleBillingSession {
         signal.removeEventListener("abort", resume);
         resolve();
       };
-      const timer = setTimeout(resume, 1_000);
+      const timer = setTimeout(resume, delay);
       signal.addEventListener("abort", resume, { once: true });
     });
     this.assertCurrent();
-    try {
-      return await submit(5_000);
-    } catch (error) {
-      this.assertCurrent();
-      if (!temporaryConfirmationFailure(error)) throw error;
-      throw new StoreKitCreditPendingError();
-    }
   }
 
   /** Also use immediately before publishing results returned by this session. */
@@ -324,7 +379,22 @@ export class AppleBillingSession {
     if (productId.includes(".credits.") && this.recovery.hasPendingCredit) {
       throw new StoreKitCreditPendingError();
     }
-    const result = await this.native(() => this.options.bridge.purchase(productId, token));
+    let result;
+    try {
+      result = await this.native(() => this.options.bridge.purchase(productId, token));
+    } catch (error) {
+      this.assertCurrent();
+      if (!productId.includes(".credits.")) throw error;
+      // IPC can fail after StoreKit accepted payment. Read unfinished, verified
+      // receipts, never open a second sheet. Without a returned order ID only
+      // report that reconciliation happened, never attribute a specific sale.
+      const recovered = await this.recovery.recover(undefined, "credits");
+      this.assertCurrent();
+      if (recovered.some((ack) => ack.credit_purchase?.product_id === productId)) {
+        return { status: "reconciled" };
+      }
+      throw error;
+    }
     if (result.status !== "success") return result;
     if (result.transaction.productId !== productId) {
       throw new AppleBillingApiError("transaction_mismatch");

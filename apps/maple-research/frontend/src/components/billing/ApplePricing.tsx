@@ -307,11 +307,10 @@ export function ApplePricing(props: ApplePricingProps) {
                       if (isCurrent()) setPending({ plan, size });
                       return "Your purchase is awaiting Apple's approval. Maple will update when it is approved; do not purchase again.";
                     }
-                    return (
-                      size
+                    return "is_subscribed" in result.acknowledgement &&
+                      (size
                         ? currentAppleSize(result.acknowledgement, size)
-                        : currentApplePlan(result.acknowledgement, plan)
-                    )
+                        : currentApplePlan(result.acknowledgement, plan))
                       ? `Purchase confirmed. Maple ${label} is your current plan.`
                       : "Purchase confirmed. Review billing to see your current plan and manage your subscriptions.";
                   });

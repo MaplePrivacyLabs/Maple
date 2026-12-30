@@ -6,7 +6,7 @@ import {
 } from "./appleBillingLifecycle";
 import {
   AppleBillingSessionChangedError,
-  AppleSubscriptionConflictError,
+  AppleSubscriptionRejectionError,
   type AppleBillingIdentity,
   type AppleBillingPurchaseResult
 } from "./appleBillingSession";
@@ -127,6 +127,30 @@ function fixture() {
 }
 
 describe("Apple billing app lifecycle", () => {
+  test("foregrounding a payment sheet defers repeated scans until its confirmation finishes", async () => {
+    const f = fixture();
+    f.lifecycle.setUser("a");
+    f.starts[0].resolve([]);
+    await flush();
+    const pack = "cloud.opensecret.maple.dev.credits.20000";
+    const purchase = f.lifecycle.purchase(pack);
+    const resumed = [f.lifecycle.recoverAutomatically(), f.lifecycle.recoverAutomatically()];
+    await flush();
+    expect(f.starts).toHaveLength(1);
+    const receipt = { ...acknowledgement, credit_purchase: { product_id: pack, credits: 20000 } };
+    f.purchases[0].resolve({ status: "success", acknowledgement: receipt });
+    await purchase;
+    await flush();
+    expect(f.starts).toHaveLength(2);
+    f.starts[1].resolve([]);
+    await Promise.all(resumed);
+    expect(f.lifecycle.getSnapshot()).toMatchObject({
+      creditRecoveryError: null,
+      creditBusy: false
+    });
+    f.lifecycle.dispose();
+  });
+
   test("a subscription finishing during checkout cannot release the active purchase lock", async () => {
     const f = fixture();
     const pack = "cloud.opensecret.maple.dev.credits.20000";
@@ -156,7 +180,9 @@ describe("Apple billing app lifecycle", () => {
     f.lifecycle.setUser("a");
     f.starts[0].resolve([]);
     await flush();
-    const subscription = new AppleSubscriptionConflictError();
+    const subscription = new AppleSubscriptionRejectionError(
+      new AppleBillingApiError("conflict", 409)
+    );
     const credit = new AppleBillingApiError("conflict", 409);
     f.sessions[0].fail(subscription);
     expect(f.lifecycle.getSnapshot().creditRecoveryError).toBeNull();
@@ -185,7 +211,10 @@ describe("Apple billing app lifecycle", () => {
     const nested = new StoreKitRecoveryError(
       [],
       [
-        { transactionId: "12", error: new AppleSubscriptionConflictError() },
+        {
+          transactionId: "12",
+          error: new AppleSubscriptionRejectionError(new AppleBillingApiError("conflict", 409))
+        },
         { transactionId: "12", error: new Error("PRIVATE") }
       ]
     );
@@ -481,7 +510,7 @@ describe("Apple billing app lifecycle", () => {
     f.sessions[0].ack(acknowledgement);
     f.restores[0].resolve([acknowledgement]);
     await expect(restore).resolves.toEqual([acknowledgement]);
-    expect(f.published[0].status.payment_provider).toBe("stripe");
+    expect(f.published[0].status).toMatchObject({ payment_provider: "stripe" });
     f.lifecycle.dispose();
   });
 

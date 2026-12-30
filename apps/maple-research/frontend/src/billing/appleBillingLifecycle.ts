@@ -1,6 +1,6 @@
 import {
   AppleBillingSessionChangedError,
-  AppleSubscriptionConflictError,
+  AppleSubscriptionRejectionError,
   type AppleBillingIdentity,
   type AppleBillingPurchaseResult,
   type AppleBillingSession
@@ -72,7 +72,7 @@ export function appleBillingErrorMessage(error: unknown): string {
 /** A mixed recovery must still report every failure that could involve a credit pack. */
 export function appleCreditRecoveryError(error: unknown): string | null {
   const causes = recoveryCauses(error).filter(
-    (cause) => !(cause instanceof AppleSubscriptionConflictError)
+    (cause) => !(cause instanceof AppleSubscriptionRejectionError)
   );
   return causes.length ? publicMessage(causes) : null;
 }
@@ -90,6 +90,8 @@ export class AppleBillingLifecycle {
   private readonly suspensions = new Map<string, number>();
   private operations = 0;
   private creditBlockers = 0;
+  private purchasing = false;
+  private scanAfterPurchase = false;
   private recovering: Promise<AppleTransactionResponse[]> | null = null;
   private retryAt: number | null = null;
   private failures = 0;
@@ -181,6 +183,8 @@ export class AppleBillingLifecycle {
     this.identity = null;
     this.operations = 0;
     this.creditBlockers = 0;
+    this.purchasing = false;
+    this.scanAfterPurchase = false;
     this.recovering = null;
     this.retryAt = null;
     this.failures = 0;
@@ -241,7 +245,12 @@ export class AppleBillingLifecycle {
       } catch {
         this.revoke();
       }
-    } else if (this.retryAt !== null && this.now() >= this.retryAt && !this.recovering) {
+    } else if (
+      !this.purchasing &&
+      this.retryAt !== null &&
+      this.now() >= this.retryAt &&
+      !this.recovering
+    ) {
       void this.recover().catch(() => {});
     }
   };
@@ -392,6 +401,13 @@ export class AppleBillingLifecycle {
   recoverAutomatically = async (): Promise<void> => {
     this.requiredSession();
     if (this.retryAt !== null && this.now() < this.retryAt) return;
+    // Dismissing the system sheet can fire focus, pageshow and visibilitychange
+    // before purchase() has delivered its verified transaction. Avoid racing
+    // that callback with a partial queue snapshot. The listener stays active.
+    if (this.purchasing) {
+      this.scanAfterPurchase = true;
+      return;
+    }
     await this.recover();
   };
 
@@ -405,7 +421,18 @@ export class AppleBillingLifecycle {
     if (credit && this.state.creditRecoveryError) {
       throw new Error("apple_credit_recovery_incomplete");
     }
-    return this.run(session, () => session.purchase(productId, beforeSheet));
+    this.purchasing = true;
+    try {
+      return await this.run(session, () => session.purchase(productId, beforeSheet));
+    } finally {
+      if (this.current(session)) {
+        this.purchasing = false;
+        if (this.scanAfterPurchase) {
+          this.scanAfterPurchase = false;
+          void this.recoverAutomatically().catch(() => {});
+        }
+      }
+    }
   };
 
   restore = async (): Promise<AppleTransactionResponse[]> => {

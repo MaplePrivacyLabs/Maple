@@ -50,7 +50,8 @@ JSON request bodies are limited to 64 KiB. The fixed fixture account token is
 | --- | --- | --- |
 | `GET /v1/maple/subscription/apple/account-token` | None | `{ "app_account_token": "11111111-1111-4111-8111-111111111111" }` |
 | `POST /v1/maple/subscription/apple/transactions` | `{ "signed_transaction": "<JWS>" }` | `{ "acknowledged_transaction_id": "<exact string ID>", "payment_provider": "stripe", "fixture_only": true }` |
-| `POST /__test__/mode` | `{ "mode": "unavailable" }`, `{ "mode": "fail_after_credit_commit" }`, `{ "mode": "hold_account_conflict" }` or `{ "mode": "ok" }` | Fail before verification, fail once per credit order after the durable journal write, delay wrong-account responses for up to 25 seconds until the mode changes, or respond normally |
+| `POST /v1/maple/subscription/apple/credit-delivery` | `environment`, `transaction_id`, `product_id` | Returns the matching recorded credit delivery or `{"delivery":null}` |
+| `POST /__test__/mode` | One `mode` field with `unavailable`, `fail_after_credit_commit`, `webhook_only`, `hold_account_conflict` or `ok` | Fail before verification, fail once after the durable journal write, simulate delayed independent delivery, hold wrong-account responses for up to 25 seconds or respond normally |
 | `GET /__test__/status` | None | Fixture mode and acknowledged transaction metadata |
 
 Control routes additionally require `X-Maple-Fixture-Control: storekit-harness`
@@ -68,7 +69,14 @@ verified original transaction ID is already in this fixture's durable journal.
 Null, invalid, or nonmatching values always return `409 wrong_account_token`,
 even for a known original ID.
 
-The fixture only accepts `environment: "Xcode"`. Its default bundle is
+In `webhook_only` mode the fixture verifies and journals each Xcode test
+purchase, returns 400 to the submitting device, then exposes the matching
+delivery on the second lookup. This simulates an independent server
+notification. The lab maps Xcode to Sandbox only for the lookup selector.
+In `fail_after_credit_commit` mode the lookup stays empty so the test must
+recover through a signed replay. Neither mode accepts IDs as proof of purchase.
+
+The signed transaction verifier only accepts `environment: "Xcode"`. Its default bundle is
 `cloud.opensecret.maple`. With `--dev` the bundle and every product prefix below
 become `cloud.opensecret.maple.dev`. Use the same flag on the runner and a
 manual fixture, with a separate journal per variant. Host status includes the

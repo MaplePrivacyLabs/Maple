@@ -222,6 +222,10 @@ export function createFixtureServer({
   const journal = new AcknowledgementJournal(journalPath, selected);
   let mode = 'ok';
   let lastRejection = null;
+  const deliveryChecks = new Map();
+  const balance = () => [...journal.records.values()].reduce(
+    (total, row) => total + (selected.credits.get(row.product_id) ?? 0), 0,
+  );
   const heldConflicts = new Set();
   const server = createServer(async (request, response) => {
     const send = (status, body) => {
@@ -256,7 +260,7 @@ export function createFixtureServer({
         if (request.method === 'POST' && request.url === '/__test__/mode') {
           const body = await readJson(request);
           rejectUnless(Object.keys(body).length === 1
-            && ['ok', 'unavailable', 'fail_after_credit_commit', 'hold_account_conflict'].includes(body.mode), 'invalid_mode');
+            && ['ok', 'unavailable', 'fail_after_credit_commit', 'hold_account_conflict', 'webhook_only'].includes(body.mode), 'invalid_mode');
           mode = body.mode;
           if (mode !== 'hold_account_conflict') {
             for (const release of heldConflicts) release();
@@ -267,12 +271,34 @@ export function createFixtureServer({
         if (request.method === 'GET' && request.url === '/__test__/status') {
           send(200, { fixture_only: true, bundle_id: bundleId, bootstrap_only: bootstrapOnly, mode,
             ...(mode === 'hold_account_conflict' && { held_conflicts: heldConflicts.size }),
+            ...(mode === 'webhook_only' && { delivery_checks: [...deliveryChecks.values()] }),
             acknowledged_transactions: [...journal.records.values()], last_rejection: lastRejection });
           return;
         }
       }
       if (request.method === 'GET' && request.url === '/v1/maple/subscription/apple/account-token') {
         send(200, { app_account_token: FIXTURE_ACCOUNT_TOKEN });
+        return;
+      }
+      if (request.method === 'POST' && request.url === '/v1/maple/subscription/apple/credit-delivery') {
+        rejectUnless(verify !== undefined, 'fixture_certificate_not_configured', 503);
+        rejectUnless(mode !== 'unavailable', 'fixture_temporarily_unavailable', 503);
+        const body = await readJson(request);
+        rejectUnless(Object.keys(body).length === 3 && body.environment === 'Sandbox'
+          && typeof body.transaction_id === 'string' && selected.credits.has(body.product_id), 'invalid_delivery');
+        const record = journal.records.get(body.transaction_id);
+        if (!record || record.product_id !== body.product_id || mode === 'fail_after_credit_commit') {
+          send(200, { delivery: null });
+          return;
+        }
+        const checks = (deliveryChecks.get(record.transaction_id) ?? 0) + 1;
+        deliveryChecks.set(record.transaction_id, checks);
+        // The notification may commit between the first and second lookups.
+        send(200, { delivery: mode === 'webhook_only' && checks === 1 ? null : {
+          acknowledged_transaction_id: record.transaction_id, environment: 'Sandbox',
+          credit_purchase: { product_id: record.product_id, credits: selected.credits.get(record.product_id) },
+          api_credit_balance: balance(),
+        } });
         return;
       }
       if (request.method === 'POST' && request.url === '/v1/maple/subscription/apple/transactions') {
@@ -288,15 +314,13 @@ export function createFixtureServer({
         const ack = { acknowledged_transaction_id: record.transaction_id, payment_provider: 'stripe', fixture_only: true };
         const credits = selected.credits.get(record.product_id);
         if (credits) {
+          rejectUnless(mode !== 'webhook_only', 'device_receipt_rejected', 400);
           // Mirror a durable credit grant followed by a failed status response.
           // Only a replay of that same receipt can acknowledge this purchase.
           rejectUnless(mode !== 'fail_after_credit_commit' || replay, 'credit_response_unavailable', 503);
           // Only the fixture's durable, unique transaction IDs contribute to this simulated balance.
-          const balance = [...journal.records.values()].reduce(
-            (total, row) => total + (selected.credits.get(row.product_id) ?? 0), 0,
-          );
           send(200, {
-            ...ack, credit_purchase: { product_id: record.product_id, credits }, api_credit_balance: balance,
+            ...ack, credit_purchase: { product_id: record.product_id, credits }, api_credit_balance: balance(),
             is_subscribed: true, product_id: 'fixture-pro', product_name: 'Pro', subscription_status: 'active',
             current_period_end: null, can_chat: true, chats_remaining: null, total_tokens: null,
             used_tokens: null, usage_reset_date: null,

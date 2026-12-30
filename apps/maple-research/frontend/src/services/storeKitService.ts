@@ -17,6 +17,8 @@ export interface SignedStoreKitTransaction {
   productId: string;
   /** Only a verified StoreKit transaction can positively identify a subscription. */
   isAutoRenewable?: boolean;
+  /** Only present for a verified, non-revoked consumable. */
+  creditEnvironment?: string;
   jws: string;
 }
 
@@ -119,6 +121,7 @@ interface ObservedRevision<Acknowledgement> {
   jws: string;
   productId: string;
   isAutoRenewable: boolean;
+  creditEnvironment?: string;
   acknowledgement?: Acknowledgement;
   request?: RevisionRequest<Acknowledgement>;
 }
@@ -150,7 +153,8 @@ export class StoreKitRecovery<
       signedTransaction: string,
       transactionId: string,
       productId: string,
-      isAutoRenewable: boolean
+      isAutoRenewable: boolean,
+      creditEnvironment?: string
     ) => Promise<Acknowledgement>
   ) {}
 
@@ -173,6 +177,7 @@ export class StoreKitRecovery<
     originalTransactionId,
     productId,
     isAutoRenewable,
+    creditEnvironment,
     jws
   }: SignedStoreKitTransaction): Promise<Acknowledgement> {
     this.assertActive();
@@ -183,7 +188,7 @@ export class StoreKitRecovery<
     }
     let revision = recovery.revisions.get(jws);
     if (!revision) {
-      revision = { jws, productId, isAutoRenewable: isAutoRenewable === true };
+      revision = { jws, productId, isAutoRenewable: isAutoRenewable === true, creditEnvironment };
       recovery.revisions.set(jws, revision);
     }
     if (revision.request) return revision.request.promise;
@@ -213,7 +218,13 @@ export class StoreKitRecovery<
     const previous = this.chainSubmissions.get(originalTransactionId) ?? Promise.resolve();
     const submission = previous.then(() => {
       this.assertActive();
-      return this.submit(revision.jws, transactionId, revision.productId, revision.isAutoRenewable);
+      return this.submit(
+        revision.jws,
+        transactionId,
+        revision.productId,
+        revision.isAutoRenewable,
+        revision.creditEnvironment
+      );
     });
     const settled = submission.then(
       () => undefined,
@@ -308,7 +319,10 @@ export class StoreKitRecovery<
     return false;
   }
 
-  async recover(onCreditScan?: (clear: boolean) => void): Promise<Acknowledgement[]> {
+  async recover(
+    onCreditScan?: (clear: boolean) => void,
+    scope: "all" | "credits" = "all"
+  ): Promise<Acknowledgement[]> {
     this.assertActive();
     const { transactions, unfinishedTransactionIds } = await this.bridge.getSignedTransactions();
     this.assertActive();
@@ -324,6 +338,7 @@ export class StoreKitRecovery<
             originalTransactionId: recovery.originalTransactionId,
             productId: latest.productId,
             isAutoRenewable: latest.isAutoRenewable,
+            creditEnvironment: latest.creditEnvironment,
             jws: latest.jws
           });
         }
@@ -331,7 +346,15 @@ export class StoreKitRecovery<
     }
     // Register every observed revision before waiting. A slow or conflicting
     // transaction must not prevent another subscription from submitting and finishing.
-    const requests = candidates.map(async (candidate) => this.acknowledgeRevision(candidate));
+    // A missing credit checkout callback should not wait on a separate
+    // subscription. Keep unknown types and unverified IDs fail-closed.
+    const queue =
+      scope === "all"
+        ? candidates
+        : candidates.filter(
+            (tx) => tx.isAutoRenewable !== true || tx.productId.includes(".credits.")
+          );
+    const requests = queue.map(async (candidate) => this.acknowledgeRevision(candidate));
     // Don't hold a separate credit purchase behind network calls for verified
     // subscriptions. An unverified ID still has to fail closed below.
     onCreditScan?.(
@@ -344,7 +367,7 @@ export class StoreKitRecovery<
     );
     const failures = results.flatMap((result, index) =>
       result.status === "rejected"
-        ? [{ transactionId: candidates[index].transactionId, error: result.reason as unknown }]
+        ? [{ transactionId: queue[index].transactionId, error: result.reason as unknown }]
         : []
     );
     // StoreKit can report an unfinished ID without a verified payload. We

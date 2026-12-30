@@ -30,6 +30,27 @@ const productIds = [
 ];
 const fixtureOrigin = "http://127.0.0.1:38863";
 
+// Only this loopback lab simulates Sandbox delivery for a local Xcode order.
+// The original signed Xcode transaction still has to pass fixture verification.
+function fixtureTransaction(tx: SignedStoreKitTransaction) {
+  return tx.creditEnvironment === "Xcode" ? { ...tx, creditEnvironment: "Sandbox" } : tx;
+}
+
+const fixtureBridge: typeof storeKit = {
+  ...storeKit,
+  async purchase(id, token) {
+    const result = await storeKit.purchase(id, token);
+    return result.status === "success"
+      ? { ...result, transaction: fixtureTransaction(result.transaction) }
+      : result;
+  },
+  async getSignedTransactions() {
+    const result = await storeKit.getSignedTransactions();
+    return { ...result, transactions: result.transactions.map(fixtureTransaction) };
+  },
+  onTransaction: (receive) => storeKit.onTransaction((tx) => receive(fixtureTransaction(tx)))
+};
+
 function localSigningMetadata(
   transaction: SignedStoreKitTransaction,
   certificateSource: "verified_purchase" | "verified_recovery"
@@ -71,13 +92,17 @@ async function fixtureRequest<T>(path: string, body?: unknown): Promise<T> {
 
 /** A fixture-only screen loaded by main.tsx after the native simulator guard. */
 export default function StoreKitLab() {
-  const [checkout, setCheckout] = useState(false);
-  return checkout ? <FixtureCheckout /> : <Diagnostics onCheckout={() => setCheckout(true)} />;
+  const [checkout, setCheckout] = useState<"normal" | "dropReply" | null>(null);
+  return checkout ? (
+    <FixtureCheckout dropReply={checkout === "dropReply"} />
+  ) : (
+    <Diagnostics onCheckout={setCheckout} />
+  );
 }
 
 // Exercise the shipped checkout, account lifecycle and strict billing response
 // parser against only the loopback verifier. No SDK credentials enter the lab.
-function FixtureCheckout() {
+function FixtureCheckout({ dropReply }: { dropReply: boolean }) {
   const [balance, setBalance] = useState(0);
   const catalog = useStoreKitCatalog(creditIds);
   const offers = creditPacks.flatMap((pack) => {
@@ -99,7 +124,16 @@ function FixtureCheckout() {
           billingUrl: fixtureOrigin,
           allowInsecureLoopback: true,
           readIdentity,
-          bridge: storeKit,
+          bridge: dropReply
+            ? {
+                ...fixtureBridge,
+                async purchase(id, token) {
+                  const result = await fixtureBridge.purchase(id, token);
+                  if (result.status === "success") throw new Error("fixture_native_reply_dropped");
+                  return result;
+                }
+              }
+            : fixtureBridge,
           auth: { generateThirdPartyToken: async () => ({ token: "fixture-only" }) },
           fetch: async (input, init) => {
             if (new URL(String(input)).origin !== fixtureOrigin) throw new Error("fixture_origin");
@@ -118,7 +152,7 @@ function FixtureCheckout() {
         if (ack.api_credit_balance !== undefined) setBalance(ack.api_credit_balance);
       }
     });
-  }, []);
+  }, [dropReply]);
   return (
     <AppleBillingRuntime lifecycle={lifecycle} userId={userId} onAccountChange={reset}>
       <main className="h-dvh space-y-4 overflow-y-auto bg-background px-4 pb-8 pt-16 text-foreground">
@@ -132,7 +166,7 @@ function FixtureCheckout() {
   );
 }
 
-function Diagnostics({ onCheckout }: { onCheckout: () => void }) {
+function Diagnostics({ onCheckout }: { onCheckout: (mode: "normal" | "dropReply") => void }) {
   const [products, setProducts] = useState<StoreKitProduct[]>([]);
   const [busy, setBusy] = useState(false);
   const [showCertificate, setShowCertificate] = useState(false);
@@ -399,8 +433,11 @@ function Diagnostics({ onCheckout }: { onCheckout: () => void }) {
         >
           Purchase credits
         </button>
-        <button className={buttonClass} disabled={busy} onClick={onCheckout}>
+        <button className={buttonClass} disabled={busy} onClick={() => onCheckout("normal")}>
           Credit checkout
+        </button>
+        <button className={buttonClass} disabled={busy} onClick={() => onCheckout("dropReply")}>
+          Drop checkout reply
         </button>
       </div>
       {products.map((product) => (

@@ -10,6 +10,8 @@ pub struct SignedTransaction {
     #[serde(default)]
     pub is_auto_renewable: bool,
     pub jws: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_environment: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -101,6 +103,21 @@ mod tests {
         assert!(catalog.products[0].is_consumable);
         assert!(catalog.products[0].subscription_period.is_none());
         assert_eq!(serde_json::to_value(catalog).unwrap(), value);
+    }
+
+    #[test]
+    fn carries_verified_credit_environment_and_exact_id_across_ios_ipc() {
+        let transaction = serde_json::json!({
+            "transactionId":"18446744073709551615", "originalTransactionId":"18446744073709551615",
+            "productId":"cloud.opensecret.maple.dev.credits.20000", "isAutoRenewable":false,
+            "creditEnvironment":"Sandbox", "jws":"fixture"
+        });
+        let sale = serde_json::json!({"status":"success","transaction":transaction});
+        let parsed: PurchaseOutcome = serde_json::from_value(sale.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), sale);
+        let queue = serde_json::json!({"transactions":[transaction],"unfinishedTransactionIds":["18446744073709551615"]});
+        let parsed: SignedTransactionsResponse = serde_json::from_value(queue.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), queue);
     }
 
     #[test]

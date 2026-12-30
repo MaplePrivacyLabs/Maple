@@ -123,6 +123,7 @@ final class MapleStoreKitNativeTests: XCTestCase {
     func testAllPacksLeaveNoEntitlementAfterAcknowledgement() async throws {
         for size in [20000, 40000, 100000, 400000] {
             let tx = try await purchase("\(bundle).credits.\(size)")
+            XCTAssertEqual(tx.creditEnvironment, "Xcode")
             guard case .verified(let transaction) = await Transaction.latest(for: tx.productId) else {
                 return XCTFail("Missing signed purchase price")
             }

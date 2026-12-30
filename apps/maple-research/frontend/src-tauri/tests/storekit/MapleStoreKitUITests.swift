@@ -441,6 +441,7 @@ final class MapleStoreKitUITests: XCTestCase {
     // exact product details before interacting with either system dialog.
     func test10CreditPaymentSheet() async throws {
         try await requireFreshFixture()
+        try await fixtureMode("webhook_only")
         session.disableDialogs = false
         XCTAssertFalse(session.disableDialogs)
         button("Credit checkout").tap()
@@ -490,9 +491,13 @@ final class MapleStoreKitUITests: XCTestCase {
         dismiss.tap()
         XCTAssertTrue(app.staticTexts["20,000"].waitForExistence(timeout: 20))
         assertText("20,000 credits added")
-        let records = try journalRecords(try await fixtureJSON("/__test__/status"))
+        XCTAssertFalse(button("Retry confirmation").exists)
+        let state = try await fixtureJSON("/__test__/status")
+        XCTAssertEqual(state["delivery_checks"] as? [Int], [2])
+        let records = try journalRecords(state)
         XCTAssertEqual(records.count, 1)
         XCTAssertEqual(records.first?["product_id"] as? String, "\(bundle).credits.20000")
+        XCTAssertEqual(session.allTransactions().count, 1)
         captureCheckout("Maple-credit-after-sheet")
     }
 
@@ -643,6 +648,65 @@ final class MapleStoreKitUITests: XCTestCase {
         XCTAssertEqual(records.count, 1)
         XCTAssertEqual(records.first?["product_id"] as? String, "\(bundle).credits.20000")
         XCTAssertEqual(session.allTransactions().count, 1)
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(button("List transactions").waitForExistence(timeout: 30))
+        button("List transactions").tap()
+        assertJSON("unfinishedCount", number: 0)
+    }
+
+    func test15CreditDeliveryAfterRejectedReceipt() async throws {
+        try await requireFreshFixture()
+        try await fixtureMode("webhook_only")
+        button("Credit checkout").tap()
+        let pay = button("Buy for $23.00")
+        XCTAssertTrue(pay.waitForExistence(timeout: 15))
+        for (index, balance) in ["20,000", "40,000"].enumerated() {
+            pay.tap()
+            guard app.staticTexts[balance].waitForExistence(timeout: 12) else {
+                captureCheckout("Maple-credit-unconfirmed")
+                XCTFail("A committed order never reached the balance")
+                return
+            }
+            assertText("20,000 credits added")
+            XCTAssertFalse(button("Retry confirmation").exists)
+            XCTAssertTrue(pay.isEnabled)
+            let status = try await fixtureJSON("/__test__/status")
+            let error = try XCTUnwrap(status["last_rejection"] as? [String: Any])
+            XCTAssertEqual(error["status"] as? Int, 400)
+            XCTAssertEqual(status["delivery_checks"] as? [Int], Array(repeating: 2, count: index + 1))
+            let records = try journalRecords(status)
+            let payments = session.allTransactions()
+            XCTAssertEqual(payments.count, index + 1)
+            XCTAssertEqual(records.count, payments.count)
+            XCTAssertEqual(Set(records.compactMap { $0["transaction_id"] as? String }),
+                           Set(payments.map { String($0.identifier) }))
+        }
+        captureCheckout("Maple-credit-delivered")
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(button("List transactions").waitForExistence(timeout: 30))
+        button("List transactions").tap()
+        assertJSON("unfinishedCount", number: 0)
+    }
+
+    func test16CreditMissingNativeReply() async throws {
+        try await requireFreshFixture()
+        try await fixtureMode("webhook_only")
+        button("Drop checkout reply").tap()
+        let pay = button("Buy for $23.00")
+        XCTAssertTrue(pay.waitForExistence(timeout: 15))
+        pay.tap()
+        XCTAssertTrue(app.staticTexts["20,000"].waitForExistence(timeout: 15))
+        assertText("Apple purchases checked")
+        XCTAssertFalse(button("Retry confirmation").exists)
+        XCTAssertTrue(pay.isEnabled)
+        let records = try journalRecords(try await fixtureJSON("/__test__/status"))
+        let payments = session.allTransactions()
+        XCTAssertEqual(records.count, 1)
+        XCTAssertEqual(payments.count, 1)
+        let id = try XCTUnwrap(payments.first?.identifier)
+        XCTAssertEqual(records.first?["transaction_id"] as? String, String(id))
         app.terminate()
         app.launch()
         XCTAssertTrue(button("List transactions").waitForExistence(timeout: 30))
