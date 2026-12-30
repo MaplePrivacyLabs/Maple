@@ -96,6 +96,15 @@ Only unique matches between the compiled list, billing's `ios_credit_packs` and
 StoreKit consumables with valid price metadata are actionable. If an explicitly
 selected product disappears, a different pack requires a fresh selection.
 
+Price loading runs alongside the balance query. Customers can select a pack
+while StoreKit checks unfinished purchases. A tap during enumeration or a
+billing refresh waits for the existing checks before presenting a payment
+sheet. An unresolved credit or unverified transaction discards that tap.
+Network confirmation of a verified subscription can continue in the
+background. Leaving the screen, a changed offer or a late credit approval
+cancels a tap before the sheet opens. Once Apple opens the sheet, a paid
+receipt still goes through confirmation even if the customer navigates away.
+
 The release app checks the verified app transaction environment. Production
 offers are available to eligible accounts. Sandbox offers require
 `ios_sandbox_credits_enabled` for a designated App Review account. An unknown

@@ -50,7 +50,7 @@ JSON request bodies are limited to 64 KiB. The fixed fixture account token is
 | --- | --- | --- |
 | `GET /v1/maple/subscription/apple/account-token` | None | `{ "app_account_token": "11111111-1111-4111-8111-111111111111" }` |
 | `POST /v1/maple/subscription/apple/transactions` | `{ "signed_transaction": "<JWS>" }` | `{ "acknowledged_transaction_id": "<exact string ID>", "payment_provider": "stripe", "fixture_only": true }` |
-| `POST /__test__/mode` | `{ "mode": "unavailable" }`, `{ "mode": "fail_after_credit_commit" }` or `{ "mode": "ok" }` | Fail before verification, fail once per credit order after the durable journal write, or respond normally |
+| `POST /__test__/mode` | `{ "mode": "unavailable" }`, `{ "mode": "fail_after_credit_commit" }`, `{ "mode": "hold_account_conflict" }` or `{ "mode": "ok" }` | Fail before verification, fail once per credit order after the durable journal write, delay wrong-account responses for up to 25 seconds until the mode changes, or respond normally |
 | `GET /__test__/status` | None | Fixture mode and acknowledged transaction metadata |
 
 Control routes additionally require `X-Maple-Fixture-Control: storekit-harness`

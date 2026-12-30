@@ -45,6 +45,9 @@ export function refreshAppleCreditBalance(
   balance: number | undefined
 ) {
   const queryKey = ["apiCreditBalance", owner];
+  // A first load has no cached data. Invalidation alone would join the
+  // pre-purchase request and let its old balance overwrite the grant.
+  void queryClient.cancelQueries({ queryKey, exact: true });
   if (balance !== undefined && Number.isSafeInteger(balance)) {
     queryClient.setQueryData<ApiCreditBalance>(queryKey, (current) =>
       current ? { ...current, balance } : undefined

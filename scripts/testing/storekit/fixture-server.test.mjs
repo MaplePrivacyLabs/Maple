@@ -482,6 +482,34 @@ test('consumables require a token and unique purchase identity, never a subscrip
   assert.equal(readFileSync(fixture.journalPath, 'utf8').trim().split('\n').length, 2);
 });
 
+test('a held account conflict leaves the credit endpoint available until the host releases it', async (t) => {
+  const fixture = await runningFixture(t);
+  const changeMode = (mode) => fixture.request('/__test__/mode', {
+    method: 'POST', headers: controlHeaders, body: { mode },
+  });
+  const status = async () => (await fixture.request('/__test__/status', { headers: controlHeaders })).body;
+  const submit = (changes) => fixture.request(transactionRoute, {
+    method: 'POST', body: { signed_transaction: signedTransaction(changes) },
+  });
+  assert.equal((await changeMode('hold_account_conflict')).status, 200);
+  const old = submit({ appAccountToken: '22222222-2222-4222-8222-222222222222' });
+  try {
+    for (let i = 0; i < 50 && !(await status()).held_conflicts; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal((await status()).held_conflicts, 1);
+    const credit = await submit({ type: 'Consumable', quantity: 1, productId: FIXTURE_PRODUCTS[3],
+      transactionId: '3200', originalTransactionId: '3200' });
+    assert.equal(credit.status, 200);
+    assert.equal(credit.body.api_credit_balance, 20000);
+    assert.equal((await status()).held_conflicts, 1);
+  } finally {
+    await changeMode('ok');
+  }
+  assert.equal((await old).status, 409);
+  assert.equal((await status()).acknowledged_transactions.length, 1);
+});
+
 test('post-commit failure requires the same receipt and grants each order once', async (t) => {
   const fixture = await runningFixture(t);
   const mode = await fixture.request('/__test__/mode', {

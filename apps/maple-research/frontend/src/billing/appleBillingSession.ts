@@ -311,8 +311,19 @@ export class AppleBillingSession {
     return request;
   }
 
-  async purchase(productId: string): Promise<AppleBillingPurchaseResult> {
+  async purchase(
+    productId: string,
+    beforeSheet?: AbortSignal
+  ): Promise<AppleBillingPurchaseResult> {
     const token = await this.getAccountToken();
+    // Cancellation is only valid before invoking StoreKit. Once the sheet is
+    // presented, any successful transaction must be reconciled even offscreen.
+    if (beforeSheet?.aborted) return { status: "cancelled" };
+    // A StoreKit update (e.g. Ask to Buy approval) can arrive after the scan
+    // or while fetching the account token. Check again before opening a sheet.
+    if (productId.includes(".credits.") && this.recovery.hasPendingCredit) {
+      throw new StoreKitCreditPendingError();
+    }
     const result = await this.native(() => this.options.bridge.purchase(productId, token));
     if (result.status !== "success") return result;
     if (result.transaction.productId !== productId) {
@@ -343,7 +354,7 @@ export class AppleBillingSession {
   }
 
   /** Register before initial enumeration so launch-time delivery cannot race it. */
-  async start(): Promise<AppleTransactionResponse[]> {
+  async start(onCreditScan?: (clear: boolean) => void): Promise<AppleTransactionResponse[]> {
     this.assertCurrent();
     if (!this.listenerRequest) {
       const request = this.listen();
@@ -354,7 +365,7 @@ export class AppleBillingSession {
     }
     await this.listenerRequest;
     this.assertCurrent();
-    return this.recover();
+    return this.recovery.recover(onCreditScan);
   }
 
   private async listen(): Promise<void> {

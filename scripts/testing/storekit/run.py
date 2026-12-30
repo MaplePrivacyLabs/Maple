@@ -33,6 +33,8 @@ SUITE_ORDER = (
     "MapleStoreKitUITests/test09CreditApprovalAndRecovery",
     "MapleStoreKitUITests/test11CreditCheckoutWithConflictingSubscription",
     "MapleStoreKitUITests/test12CreditConfirmationAfterCommit",
+    "MapleStoreKitUITests/test13CreditCheckoutDuringSlowSubscription",
+    "MapleStoreKitUITests/test14CreditRecoveryWithoutAnotherTap",
 )
 # The system payment sheet depends on the simulator's OS and language.
 PAYMENT_SHEET = "MapleStoreKitUITests/test10CreditPaymentSheet"

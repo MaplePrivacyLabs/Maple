@@ -130,9 +130,9 @@ export function AppleBillingRuntime({
       lifecycle.assertOwner(state.ownerKey);
     };
     return {
-      purchase: async (productId: string) => {
+      purchase: async (productId: string, beforeSheet?: AbortSignal) => {
         assertOwner();
-        return lifecycle.purchase(productId);
+        return lifecycle.purchase(productId, beforeSheet);
       },
       restore: async () => {
         assertOwner();

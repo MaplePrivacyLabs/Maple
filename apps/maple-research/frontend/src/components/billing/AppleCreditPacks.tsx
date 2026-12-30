@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Check, Loader2 } from "lucide-react";
 import {
@@ -8,7 +8,7 @@ import {
 } from "@/billing/appleBillingLifecycle";
 import { appleCreditPacks, creditOffers } from "@/billing/appleCreditPacks";
 import { getBillingService } from "@/billing/billingService";
-import type { AppleCreditPack } from "@/billing/billingApi";
+import type { AppleCreditPack, BillingStatus } from "@/billing/billingApi";
 import { useAppleBilling } from "@/billing/useAppleBilling";
 import { useStoreKitCatalog } from "@/billing/useAppleProducts";
 import { assertChatAccountCredential } from "@/services/chatAccountCredential";
@@ -39,7 +39,16 @@ export function AppleCreditPacks({ userId, isGuest }: { userId: string; isGuest:
       packs={packs}
       sandboxEnabled={status.data?.ios_sandbox_credits_enabled === true}
       isGuest={isGuest}
-      checking={status.isFetching}
+      refresh={
+        status.isFetching
+          ? async () => {
+              // Join the settings page's existing request only on a deliberate tap.
+              // A revoked pack or plan must not reach the payment sheet.
+              const latest = await status.refetch({ cancelRefetch: false });
+              return latest.isSuccess ? latest.data : undefined;
+            }
+          : undefined
+      }
     />
   );
 }
@@ -48,17 +57,33 @@ function CreditStore({
   packs,
   sandboxEnabled,
   isGuest,
-  checking
+  refresh
 }: {
   packs: AppleCreditPack[];
   sandboxEnabled: boolean;
   isGuest: boolean;
-  checking: boolean;
+  refresh?: () => Promise<BillingStatus | undefined>;
 }) {
   const catalog = useStoreKitCatalog(packs.map((pack) => pack.product_id));
   const offers = creditOffers(packs, catalog.products, sandboxEnabled);
   return (
-    <AppleCreditCheckout catalog={catalog} offers={offers} isGuest={isGuest} checking={checking} />
+    <AppleCreditCheckout
+      catalog={catalog}
+      offers={offers}
+      isGuest={isGuest}
+      checkOffer={
+        refresh
+          ? async (productId) => {
+              const current = await refresh();
+              return creditOffers(
+                appleCreditPacks(current),
+                catalog.products,
+                current?.ios_sandbox_credits_enabled === true
+              ).some((pack) => pack.product_id === productId);
+            }
+          : undefined
+      }
+    />
   );
 }
 
@@ -66,19 +91,19 @@ export function AppleCreditCheckout({
   catalog,
   offers,
   isGuest,
-  checking
+  checkOffer
 }: {
   catalog: Pick<ReturnType<typeof useStoreKitCatalog>, "loading" | "error" | "retry">;
   offers: ReturnType<typeof creditOffers>;
   isGuest: boolean;
-  checking: boolean;
+  checkOffer?: (productId: string) => Promise<boolean>;
 }) {
   const apple = useAppleBilling();
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | { pendingProduct: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [purchasing, setPurchasing] = useState(false);
-  const inFlight = useRef(false);
+  const inFlight = useRef<AbortController | null>(null);
   useEffect(() => {
     if (!apple.creditRecoveryError) setError(null);
   }, [apple.creditRecoveryError]);
@@ -95,18 +120,37 @@ export function AppleCreditCheckout({
   }, [apple.lastCreditPurchase]);
   const selected =
     selectedId === null ? offers[0] : offers.find((offer) => offer.product_id === selectedId);
-  const busy = purchasing || apple.busy;
+  // Cancel a deferred tap on navigation, a price or owner change, or a late
+  // approval of an earlier order. Never cancel delivery of a paid receipt.
+  useLayoutEffect(
+    () => () => inFlight.current?.abort(),
+    [selected?.product_id, selected?.price, apple.lastCreditPurchase, apple.creditRecoveryError]
+  );
   const issue = apple.creditRecoveryError ?? error;
   const confirming = issue === CREDIT_CONFIRMATION_PENDING;
-  const disabled = busy || checking || !apple.ready || !selected || !!apple.creditRecoveryError;
+  const disabled =
+    purchasing ||
+    (apple.creditBusy && !apple.creditScan) ||
+    !apple.ready ||
+    !selected ||
+    !!apple.creditRecoveryError;
   const purchase = async () => {
     if (disabled || !selected || inFlight.current) return;
-    inFlight.current = true;
+    const tap = new AbortController();
+    inFlight.current = tap;
     setPurchasing(true);
     setFeedback(null);
     setError(null);
     try {
-      const result = await apple.purchase(selected.product_id);
+      if (apple.creditScan || checkOffer) {
+        const [clear, allowed] = await Promise.all([
+          apple.creditScan ?? true,
+          checkOffer?.(selected.product_id) ?? true
+        ]);
+        if (!clear || !allowed) return;
+      }
+      if (tap.signal.aborted) return;
+      const result = await apple.purchase(selected.product_id, tap.signal);
       if (result.status === "pending") {
         setFeedback({ pendingProduct: selected.product_id });
       } else if (result.status === "success") {
@@ -122,7 +166,7 @@ export function AppleCreditCheckout({
     } catch (failure) {
       setError(appleBillingErrorMessage(failure));
     } finally {
-      inFlight.current = false;
+      inFlight.current = null;
       setPurchasing(false);
     }
   };
@@ -164,7 +208,7 @@ export function AppleCreditCheckout({
                   key={offer.product_id}
                   type="button"
                   aria-pressed={chosen}
-                  disabled={busy}
+                  disabled={purchasing}
                   className={`flex min-h-12 w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-sm transition-colors disabled:opacity-60 ${chosen ? "border-primary bg-primary/10 font-medium" : "border-border"}`}
                   onClick={() => {
                     setSelectedId(offer.product_id);
@@ -215,7 +259,12 @@ export function AppleCreditCheckout({
           >
             {issue}
           </p>
-          <Button type="button" variant="outline" disabled={busy} onClick={() => void retry()}>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={purchasing || apple.busy}
+            onClick={() => void retry()}
+          >
             Retry confirmation
           </Button>
         </div>

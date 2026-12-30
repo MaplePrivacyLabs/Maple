@@ -222,6 +222,7 @@ export function createFixtureServer({
   const journal = new AcknowledgementJournal(journalPath, selected);
   let mode = 'ok';
   let lastRejection = null;
+  const heldConflicts = new Set();
   const server = createServer(async (request, response) => {
     const send = (status, body) => {
       response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -255,13 +256,17 @@ export function createFixtureServer({
         if (request.method === 'POST' && request.url === '/__test__/mode') {
           const body = await readJson(request);
           rejectUnless(Object.keys(body).length === 1
-            && ['ok', 'unavailable', 'fail_after_credit_commit'].includes(body.mode), 'invalid_mode');
+            && ['ok', 'unavailable', 'fail_after_credit_commit', 'hold_account_conflict'].includes(body.mode), 'invalid_mode');
           mode = body.mode;
+          if (mode !== 'hold_account_conflict') {
+            for (const release of heldConflicts) release();
+          }
           send(200, { mode });
           return;
         }
         if (request.method === 'GET' && request.url === '/__test__/status') {
           send(200, { fixture_only: true, bundle_id: bundleId, bootstrap_only: bootstrapOnly, mode,
+            ...(mode === 'hold_account_conflict' && { held_conflicts: heldConflicts.size }),
             acknowledged_transactions: [...journal.records.values()], last_rejection: lastRejection });
           return;
         }
@@ -309,6 +314,21 @@ export function createFixtureServer({
         // Only fixed fixture error codes reach host diagnostics, never error
         // messages, request bodies, signed transactions, tokens, or headers.
         lastRejection = { status, code };
+        if (mode === 'hold_account_conflict' && code === 'wrong_account_token') {
+          // The host can prove checkout finished before the stale subscription
+          // response arrived. Always bound the wait if a test exits early.
+          await new Promise((resolve) => {
+            const release = () => {
+              clearTimeout(timeout);
+              heldConflicts.delete(release);
+              response.off('close', release);
+              resolve();
+            };
+            const timeout = setTimeout(release, 25_000);
+            heldConflicts.add(release);
+            response.once('close', release);
+          });
+        }
       }
       send(status, { error: code });
     }

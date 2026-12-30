@@ -206,33 +206,33 @@ export function ApiCreditsSection({ showSuccessMessage = false }: ApiCreditsSect
     }
   };
 
-  if (isLoadingBalance) {
-    return (
-      <Card className="p-4">
-        <div className="flex items-center justify-center py-4">
-          <Loader2 className="h-6 w-6 animate-spin" />
-        </div>
-      </Card>
-    );
-  }
+  const balanceNotice = isLoadingBalance ? (
+    <Card className="p-4">
+      <div
+        role="status"
+        aria-label="Loading credit balance"
+        className="flex items-center justify-center py-4"
+      >
+        <Loader2 className="h-6 w-6 animate-spin" />
+      </div>
+    </Card>
+  ) : balanceError && !creditBalance ? (
+    <Card className="space-y-2 p-4">
+      <p className="text-sm text-destructive">Failed to load credit balance</p>
+      <Button type="button" variant="outline" onClick={() => void refetchBalance()}>
+        Retry balance
+      </Button>
+    </Card>
+  ) : null;
 
-  if (balanceError && !creditBalance) {
-    return (
-      <Card className="space-y-2 p-4">
-        <p className="text-sm text-destructive">Failed to load credit balance</p>
-        <Button type="button" variant="outline" onClick={() => void refetchBalance()}>
-          Retry balance
-        </Button>
-      </Card>
-    );
-  }
-
-  if (isMobile()) {
+  if (isMobilePlatform) {
     const user = auth.user?.user;
+    // Price loading and receipt recovery can run alongside the balance query.
+    // Keep the checkout mounted so its selection survives the first response.
     return (
       <div className="space-y-4">
-        <CreditBalanceCard balance={creditBalance?.balance ?? 0} />
-        {balanceError && (
+        {balanceNotice ?? <CreditBalanceCard balance={creditBalance?.balance ?? 0} />}
+        {balanceError && creditBalance && (
           <Button type="button" variant="outline" onClick={() => void refetchBalance()}>
             Refresh last known balance
           </Button>
@@ -243,6 +243,8 @@ export function ApiCreditsSection({ showSuccessMessage = false }: ApiCreditsSect
       </div>
     );
   }
+
+  if (balanceNotice) return balanceNotice;
 
   return (
     <div className="space-y-4">

@@ -30,7 +30,8 @@ describe("API credits platform policy", () => {
   const productId = nativeCallbackScheme(mapleAppVariant()) + ".credits.20000";
   async function mount(
     platformName: "ios" | "android" | "web" | "desktop",
-    apple?: AppleBillingContextValue
+    apple?: AppleBillingContextValue,
+    pendingBalance?: Promise<{ balance: number }>
   ) {
     const iosSpy = spyOn(platform, "isIOS").mockReturnValue(platformName === "ios");
     const androidSpy = spyOn(platform, "isAndroid").mockReturnValue(platformName === "android");
@@ -56,7 +57,12 @@ describe("API credits platform policy", () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: 0 } }
     });
-    client.setQueryData(["apiCreditBalance", "account-fixture"], { balance: 12345 });
+    const queryKey = ["apiCreditBalance", "account-fixture"];
+    if (pendingBalance) {
+      void client.prefetchQuery({ queryKey, queryFn: () => pendingBalance });
+    } else {
+      client.setQueryData(queryKey, { balance: 12345 });
+    }
     client.setQueryData(["billingStatus", "account-fixture"], {
       plan_group: "individual",
       is_subscribed: true,
@@ -115,19 +121,36 @@ describe("API credits platform policy", () => {
         () => listener.mockRestore()
       );
       const purchases: string[] = [];
-      await mount(platformName, {
-        available: true,
-        ready: true,
-        ownerKey: "account-fixture-1",
-        busy: false,
-        recoveryError: null,
-        creditRecoveryError: null,
-        purchase: async (id) => {
-          purchases.push(id);
-          return { status: "cancelled" };
+      let deliver!: (value: { balance: number }) => void;
+      const balance = new Promise<{ balance: number }>((resolve) => {
+        deliver = resolve;
+      });
+      await mount(
+        platformName,
+        {
+          available: true,
+          ready: true,
+          ownerKey: "account-fixture-1",
+          busy: false,
+          creditBusy: false,
+          recoveryError: null,
+          creditRecoveryError: null,
+          purchase: async (id) => {
+            purchases.push(id);
+            return { status: "cancelled" };
+          },
+          retry: async () => {},
+          restore: async () => []
         },
-        retry: async () => {},
-        restore: async () => []
+        balance
+      );
+      expect(textContent(renderer!.root)).not.toContain("Extra Credit Balance");
+      expect(textContent(renderer!.root).includes("20,000 credits for $23.00")).toBe(
+        platformName === "ios"
+      );
+      await act(async () => {
+        deliver({ balance: 12345 });
+        await new Promise((resolve) => setTimeout(resolve, 5));
       });
       const content = textContent(renderer!.root);
       expect(content).toContain("12,345");

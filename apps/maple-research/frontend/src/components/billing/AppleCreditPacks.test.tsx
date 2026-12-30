@@ -140,6 +140,7 @@ describe("one-time Apple purchases", () => {
       ready: true,
       ownerKey: "owner-1",
       busy: false,
+      creditBusy: false,
       recoveryError: null,
       creditRecoveryError: null,
       retry: async () => {
@@ -180,6 +181,7 @@ describe("one-time Apple purchases", () => {
     const button = (label: string) =>
       renderer.root.findAllByType("button").find((b) => content(b) === label)!;
     return {
+      client,
       button,
       alerts: () => renderer.root.findAllByProps({ role: "alert" }),
       purchases,
@@ -225,6 +227,83 @@ describe("one-time Apple purchases", () => {
     expect(screen.text()).not.toContain("credits added");
     expect(screen.button("Buy for 22,90 €").props.disabled).toBe(false);
   });
+
+  for (const clear of [false, true]) {
+    test(`accepts a tap during the StoreKit scan and never queues it behind another payment (clear=${clear})`, async () => {
+      let scanned!: (result: boolean) => void;
+      const creditScan = new Promise<boolean>((resolve) => {
+        scanned = resolve;
+      });
+      const screen = await mount({ busy: true, creditBusy: true, creditScan });
+      await screen.click("40,000 credits for 45,99 €");
+      const buy = "Buy for 45,99 €";
+      expect(screen.button(buy).props.disabled).toBe(false);
+      await screen.click(buy);
+      await screen.click(buy);
+      expect(screen.purchases).toEqual([]);
+      await act(async () => {
+        scanned(clear);
+      });
+      await screen.update({ busy: false, creditBusy: false, creditScan: undefined });
+      expect(screen.purchases).toEqual(clear ? [packs[1].product_id] : []);
+    });
+  }
+
+  test("selects packs during recovery and buys while only a subscription check remains", async () => {
+    const screen = await mount({ busy: true, creditBusy: true });
+    const pack = "40,000 credits for 45,99 €";
+    expect(screen.button(pack).props.disabled).toBe(false);
+    await screen.click(pack);
+    const buy = "Buy for 45,99 €";
+    expect(screen.button(buy).props.disabled).toBe(true);
+    await screen.click(buy);
+    expect(screen.purchases).toEqual([]);
+    await screen.update({ busy: true, creditBusy: false });
+    expect(screen.button(buy).props.disabled).toBe(false);
+    await screen.click(buy);
+    expect(screen.purchases).toEqual([packs[1].product_id]);
+  });
+
+  for (const result of [
+    "eligible",
+    "revoked",
+    "new owner",
+    "different storefront",
+    "late credit"
+  ] as const) {
+    test(`accepts a tap during a billing refresh and checks the final offer (${result})`, async () => {
+      const screen = await mount();
+      let resolve!: (status: BillingStatus) => void;
+      const pending = new Promise<BillingStatus>((done) => {
+        resolve = done;
+      });
+      let refresh!: Promise<BillingStatus>;
+      await act(async () => {
+        refresh = screen.client.fetchQuery({
+          queryKey: ["billingStatus", "owner"],
+          staleTime: 0,
+          queryFn: () => pending
+        });
+        await new Promise((done) => setTimeout(done, 0));
+      });
+      expect(screen.button("40,000 credits for 45,99 €").props.disabled).toBe(false);
+      await screen.click("40,000 credits for 45,99 €");
+      const buy = "Buy for 45,99 €";
+      expect(screen.button(buy).props.disabled).toBe(false);
+      await screen.click(buy);
+      await screen.click(buy);
+      expect(screen.purchases).toEqual([]);
+      if (result === "new owner") await screen.update({ ownerKey: "owner-2" });
+      if (result === "late credit") await screen.update({ lastCreditPurchase: packs[1] });
+      if (result === "different storefront") await screen.refresh([first, product(1, "CA$61")]);
+      await act(async () => {
+        resolve(result === "revoked" ? { ...paid, ios_credit_packs: [packs[0]] } : paid);
+        await refresh;
+        await new Promise((done) => setTimeout(done, 0));
+      });
+      expect(screen.purchases).toEqual(result === "eligible" ? [packs[1].product_id] : []);
+    });
+  }
 
   test("removes a stale price on storefront change and handles an empty catalog", async () => {
     const screen = await mount();

@@ -126,7 +126,7 @@ function FixtureCheckout() {
           Local StoreKit test · No real charges
         </p>
         <CreditBalanceCard balance={balance} />
-        <AppleCreditCheckout catalog={catalog} offers={offers} isGuest={false} checking={false} />
+        <AppleCreditCheckout catalog={catalog} offers={offers} isGuest={false} />
       </main>
     </AppleBillingRuntime>
   );
