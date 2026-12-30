@@ -144,7 +144,7 @@ class SDKPublishingWorkflowTests(unittest.TestCase):
 
         build_steps = jobs["build"]["steps"]
         maturin_steps = [step for step in build_steps if "maturin build" in step.get("run", "")]
-        self.assertEqual(len(maturin_steps), 2)
+        self.assertEqual(len(maturin_steps), 1)
         for step in maturin_steps:
             self.assertRegex(step["run"], r"maturin build\b[^\n]*(?:\\\n[^\n]*)*--auditwheel check\b")
 
@@ -385,20 +385,17 @@ class PyPIPublishScriptTests(unittest.TestCase):
             text=True,
         )
 
-    def test_pypi_non_musl_build_passes_auditwheel_check_for_every_target(self):
+    def test_pypi_build_passes_auditwheel_check_for_every_target(self):
         build_job = workflow("pypi")["jobs"]["build"]
-        non_musl_rows = [
-            row for row in build_job["strategy"]["matrix"]["include"]
-            if row.get("compatibility") != "musllinux_1_2"
-        ]
-        self.assertEqual(len(non_musl_rows), 5)
+        matrix_rows = build_job["strategy"]["matrix"]["include"]
+        self.assertEqual(len(matrix_rows), 7)
         build_step = next(
             step for step in build_job["steps"]
-            if step.get("if") == "matrix.compatibility != 'musllinux_1_2'" and "maturin build" in step.get("run", "")
+            if "maturin build" in step.get("run", "")
         )
         bash = shutil.which("bash") or "bash"
 
-        for row in non_musl_rows:
+        for row in matrix_rows:
             with self.subTest(target=row["target"]), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 tools = root / "bin"
