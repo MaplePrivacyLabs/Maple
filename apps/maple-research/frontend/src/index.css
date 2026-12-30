@@ -531,3 +531,27 @@
     background-color: hsl(var(--sidebar-scrollbar-thumb-hover));
   }
 }
+
+@media (prefers-reduced-motion: no-preference) {
+  .referral-icon {
+    position: relative;
+    overflow: hidden;
+  }
+
+  .referral-icon::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(110deg, transparent 25%, #ffffff80, transparent 75%);
+    animation: referral-shine 950ms ease-in-out both;
+  }
+}
+
+@keyframes referral-shine {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}

@@ -1,6 +1,6 @@
 use super::{ChatScreen, theme, tr, widgets};
 use crate::settings;
-use gpui::{Context, Div, div, prelude::*, px};
+use gpui::{Animation, AnimationExt, Context, Div, div, prelude::*, px};
 use sha2::{Digest, Sha256};
 
 #[derive(Default)]
@@ -47,6 +47,35 @@ impl Reminder {
 
 fn account_key(user: &str) -> String {
     format!("{:x}", Sha256::digest(user.as_bytes()))
+}
+
+fn referral_icon(reduce_motion: bool) -> Div {
+    div()
+        .relative()
+        .flex_none()
+        .size(px(32.))
+        .rounded(theme::RADIUS_MD)
+        .overflow_hidden()
+        .bg(gpui::rgb(0xff9771))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(!reduce_motion, |badge| {
+            badge.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .h_full()
+                    .w(px(10.))
+                    .bg(gpui::rgba(0xffffff55))
+                    .with_animation(
+                        "referral-shine",
+                        Animation::new(crate::ui::motion::REFERRAL_SHINE),
+                        |shine, progress| shine.left(px(42. * progress - 10.)),
+                    ),
+            )
+        })
+        .child(crate::ui::icons::icon("users", px(18.), 0x321a12))
 }
 
 impl ChatScreen {
@@ -127,9 +156,30 @@ impl ChatScreen {
                         .justify_start()
                         .tab_index(6)
                         .on_key_down(Self::sidebar_button_key_down)
-                        .text_sm()
-                        .child(gpui::text!(tr("settings-billing-invite-friends")))
-                        .child(widgets::external_mark(theme::text_muted()))
+                        .child(referral_icon(cx.reduce_motion()))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(gpui::rgb(theme::text_primary()))
+                                        .child(gpui::text!(tr("chat-referral-title")))
+                                        .child(widgets::external_mark(theme::text_muted())),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .child(gpui::text!(tr("chat-referral-reward"))),
+                                ),
+                        )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.referral.hide_if_visible();
                             if let Err(error) = crate::backend::open_invite_page_presented() {

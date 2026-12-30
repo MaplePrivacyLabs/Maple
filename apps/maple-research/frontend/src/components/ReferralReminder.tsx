@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ExternalLink, Gift, X } from "lucide-react";
+import { ExternalLink, Users, X } from "lucide-react";
 import { billingPortalReturnOrigin } from "@/billing/returnOrigin";
 import { FEATURE_FLAGS } from "@/services/flags";
 import { useFeatureFlag } from "@/services/useFeatureFlag";
@@ -39,15 +39,27 @@ function ReferralCard({ userId, desktop }: { userId: string; desktop: boolean })
   if (!visible) return null;
   const content = (
     <>
-      <Gift className="size-4 shrink-0" aria-hidden />
-      Refer a friend
-      <ExternalLink className="size-3" aria-hidden />
+      <span
+        className="referral-icon grid size-8 shrink-0 place-items-center rounded-lg bg-[hsl(var(--maple-primary))] text-[#321a12]"
+        aria-hidden
+      >
+        <Users size={18} />
+      </span>
+      <span className="flex min-w-0 flex-col gap-1 text-left">
+        <span className="flex items-center gap-1 font-semibold">
+          Refer a friend <ExternalLink className="size-3 text-muted-foreground" aria-hidden />
+        </span>
+        <span className="text-xs text-muted-foreground">
+          Get <strong className="text-foreground">$10 in extra usage</strong> after their second
+          paid month.
+        </span>
+      </span>
     </>
   );
   const action =
     "flex min-w-0 flex-1 items-center gap-2 rounded-md p-2 text-sm font-medium hover:bg-muted";
   return (
-    <div className="mx-3 mb-2 flex shrink-0 items-center rounded-xl border bg-card p-1">
+    <div className="mx-3 mb-2 flex shrink-0 items-center rounded-xl border border-[hsl(var(--maple-primary)/0.5)] bg-card p-1">
       {desktop ? (
         <button
           type="button"
