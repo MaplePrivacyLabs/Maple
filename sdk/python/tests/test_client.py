@@ -87,6 +87,7 @@ def test_loopback_requires_opt_in(host):
         "http://0x7f000001",
         "http://[::ffff:127.0.0.1]",
         "http://%6cocalhost",
+        "https://enclave.trymaple.ai:\\",
         "ftp://localhost",
         f"https://{KEY}@example.invalid",
         f"https://example.invalid?key={KEY}",
@@ -173,6 +174,17 @@ def test_invalid_timeout_is_config(client, seconds):
     with pytest.raises(MapleError) as exc:
         send(client, request_timeout_s=seconds)
     assert exc.value.kind == "Config"
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["", " ", "key ", "key\n", "key\t", "key\x7f", "k\u00e9y", "x" * (16 * 1024 + 1)],
+)
+def test_invalid_api_key_is_config_before_handshake(client, key):
+    with pytest.raises(MapleError) as exc:
+        client.request("POST", PATH, [], b"{}", key)
+    assert exc.value.kind == "Config"
+    assert "api_key" in exc.value.message
 
 
 def test_connection_refused_is_network():
@@ -561,6 +573,44 @@ if pid == 0:
         os._exit(2)
     except MapleError as exc:
         os._exit(0 if exc.kind == "Config" and "fork" in exc.message else 3)
+_, status = os.waitpid(pid, 0)
+assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"child status={status}"
+""",
+            server.url,
+        ],
+        check=True,
+        timeout=10,
+    )
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork only")
+def test_fork_with_open_response_fails_fast_and_drops_safely(server):
+    # Keep the stream open after the first buffered chunk, so the child inherits it.
+    server.after_first.release.clear()
+    # Run in a single-threaded subprocess so pytest's threads are never forked.
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            """
+import os, sys
+from maple_sdk import MapleClient, MapleError
+
+url = sys.argv[1]
+client = MapleClient(url, "development", allow_insecure_loopback=True)
+response = client.request("POST", "/v1/chat/completions", [], b"{}", "canary")
+assert next(response) == b"one"
+
+pid = os.fork()
+if pid == 0:
+    try:
+        next(response)
+        os._exit(2)
+    except MapleError as exc:
+        ok = exc.kind == "Config" and "fork" in exc.message
+    del response
+    os._exit(0 if ok else 3)
 _, status = os.waitpid(pid, 0)
 assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"child status={status}"
 """,

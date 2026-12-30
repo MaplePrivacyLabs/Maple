@@ -1,6 +1,7 @@
 //! PyO3 bindings for the Maple Rust SDK. Stream attested, encrypted inference
 //! responses with request deadlines, idle timeouts and cancellation.
 
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant as StdInstant};
@@ -15,11 +16,14 @@ use maple_sdk::{
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const SIGNAL_INTERVAL: Duration = Duration::from_millis(150);
+const MAX_API_KEY_BYTES: usize = 16 * 1024;
 const MAX_TIMEOUT_S: f64 = 2_592_000.0; // 30 days; avoids Duration/Instant overflow
 // Mirror the Rust SDK's private is_allowed_inference_endpoint check.
 const ALLOWED_PATHS: &[(&str, &str)] = &[
@@ -32,26 +36,43 @@ const ALLOWED_PATHS: &[(&str, &str)] = &[
     ("POST", "/v1/audio/transcriptions"),
 ];
 
-static RUNTIME: OnceLock<(u32, tokio::runtime::Runtime)> = OnceLock::new();
+type PreparedResponse = (
+    u16,
+    Vec<(String, String)>,
+    OpenSecretResponseBody,
+    bool,
+    Instant,
+    Option<StdInstant>,
+);
+type PreparedResult = Result<PreparedResponse, (&'static str, String)>;
+
+static RUNTIME: OnceLock<Result<(u32, Runtime), String>> = OnceLock::new();
 static PROD_VERIFIER: OnceLock<Result<ReleaseVerifier, String>> = OnceLock::new();
 static DEV_VERIFIER: OnceLock<Result<ReleaseVerifier, String>> = OnceLock::new();
 
-fn runtime() -> PyResult<&'static tokio::runtime::Runtime> {
+fn fork_error() -> PyErr {
+    py_err(
+        "Config",
+        "maple_sdk runtime cannot be used after os.fork(); use spawn or forkserver",
+    )
+}
+
+fn runtime() -> PyResult<&'static Runtime> {
     let pid = std::process::id();
-    let (owner_pid, rt) = RUNTIME.get_or_init(|| {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("maple-sdk")
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
-        (pid, rt)
-    });
+    let (owner_pid, rt) = RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("maple-sdk")
+                .enable_all()
+                .build()
+                .map(|rt| (pid, rt))
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|_| py_err("Config", "maple_sdk runtime unavailable"))?;
     if *owner_pid != pid {
-        return Err(py_err(
-            "Config",
-            "maple_sdk runtime cannot be used after os.fork(); use spawn or forkserver",
-        ));
+        return Err(fork_error());
     }
     Ok(rt)
 }
@@ -160,16 +181,25 @@ struct MapleResponse {
     status: u16,
     #[pyo3(get)]
     headers: Vec<(String, String)>,
-    // Take the receiver on the first terminal read, even if it raises.
-    rx: Mutex<Option<mpsc::Receiver<StreamMsg>>>,
-    token: Arc<CancelState>,
-    abort: AbortHandle,
+    // Manually dropped: a forked child must never touch inherited Tokio state.
+    rx: ManuallyDrop<Mutex<Option<mpsc::Receiver<StreamMsg>>>>,
+    token: ManuallyDrop<Arc<CancelState>>,
+    abort: ManuallyDrop<AbortHandle>,
     timed_out: Arc<AtomicBool>,
     closed: AtomicBool,
     non_sse_deadline: Option<StdInstant>,
+    owner_pid: u32,
 }
 
 impl MapleResponse {
+    fn check_pid(&self) -> PyResult<()> {
+        if self.owner_pid != std::process::id() {
+            Err(fork_error())
+        } else {
+            Ok(())
+        }
+    }
+
     fn interruption(&self) -> Option<StreamMsg> {
         if self.token.is_cancelled() || self.closed.load(Ordering::SeqCst) {
             return Some(StreamMsg::Error("Cancelled", "request cancelled".into()));
@@ -193,30 +223,60 @@ impl MapleResponse {
         None
     }
 
-    fn receive(&self) -> StreamMsg {
+    fn poll_receive(&self) -> Option<StreamMsg> {
         let mut guard = self.rx.lock().unwrap_or_else(|p| p.into_inner());
         let Some(rx) = guard.as_mut() else {
-            return StreamMsg::End;
+            return Some(StreamMsg::End);
         };
-        let msg = self.interruption().unwrap_or_else(|| {
-            let next = rx.blocking_recv();
-            self.interruption().or(next).unwrap_or_else(|| {
-                StreamMsg::Error(
-                    "Protocol",
-                    "stream ended without authenticated finality".into(),
-                )
-            })
-        });
-        if !matches!(msg, StreamMsg::Chunk(_)) {
+        if let Some(msg) = self.interruption() {
             *guard = None;
+            return Some(msg);
         }
-        msg
+        match rx.try_recv() {
+            Ok(msg) => {
+                if !matches!(msg, StreamMsg::Chunk(_)) {
+                    *guard = None;
+                }
+                Some(msg)
+            }
+            Err(mpsc::error::TryRecvError::Empty) => None,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                *guard = None;
+                if self.timed_out.load(Ordering::SeqCst) {
+                    Some(StreamMsg::Error(
+                        "Timeout",
+                        "stream deadline exceeded".into(),
+                    ))
+                } else {
+                    Some(StreamMsg::Error(
+                        "Protocol",
+                        "stream ended without authenticated finality".into(),
+                    ))
+                }
+            }
+        }
+    }
+
+    fn finish_on_signal(&self) {
+        self.abort.abort();
+        let mut guard = self.rx.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = None;
     }
 }
 
 impl Drop for MapleResponse {
     fn drop(&mut self) {
+        if self.owner_pid != std::process::id() {
+            // Leak the inherited handles without locking or touching Tokio.
+            return;
+        }
         self.abort.abort();
+        // SAFETY: each field is dropped exactly once, only in the owning process.
+        unsafe {
+            ManuallyDrop::drop(&mut self.rx);
+            ManuallyDrop::drop(&mut self.abort);
+            ManuallyDrop::drop(&mut self.token);
+        }
     }
 }
 
@@ -230,8 +290,8 @@ impl MapleResponse {
         _exc_type: &Bound<'_, PyAny>,
         _exc_value: &Bound<'_, PyAny>,
         _traceback: &Bound<'_, PyAny>,
-    ) {
-        self.close();
+    ) -> PyResult<()> {
+        self.close()
     }
     fn iter_chunks(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
@@ -240,34 +300,43 @@ impl MapleResponse {
         slf
     }
     fn __next__(&self, py: Python<'_>) -> PyResult<Option<Py<PyBytes>>> {
-        match py.detach(|| self.receive()) {
-            StreamMsg::Chunk(bytes) => Ok(Some(PyBytes::new(py, &bytes).unbind())),
-            StreamMsg::Error(kind, msg) => Err(py_err(kind, msg)),
-            StreamMsg::End => Ok(None),
+        self.check_pid()?;
+        loop {
+            if let Some(msg) = self.poll_receive() {
+                return match msg {
+                    StreamMsg::Chunk(bytes) => Ok(Some(PyBytes::new(py, &bytes).unbind())),
+                    StreamMsg::Error(kind, msg) => Err(py_err(kind, msg)),
+                    StreamMsg::End => Ok(None),
+                };
+            }
+            if let Err(err) = py.check_signals() {
+                self.finish_on_signal();
+                return Err(err);
+            }
+            py.detach(|| std::thread::sleep(Duration::from_millis(10)));
         }
     }
-    fn cancel(&self) {
+    fn cancel(&self) -> PyResult<()> {
+        self.check_pid()?;
         self.token.cancel();
+        Ok(())
     }
-    fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        self.abort.abort();
-        if let Ok(mut guard) = self.rx.try_lock()
-            && let Some(rx) = guard.as_mut()
-        {
+    fn close(&self) -> PyResult<()> {
+        self.check_pid()?;
+        let mut guard = self.rx.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(rx) = guard.as_mut() {
+            self.closed.store(true, Ordering::SeqCst);
+            self.abort.abort();
             rx.close();
             while rx.try_recv().is_ok() {}
         }
+        Ok(())
     }
 }
 
 fn parse_base_url(raw: &str, allow_insecure_loopback: bool) -> Result<String, &'static str> {
     let raw = raw.trim();
-    if raw.contains('@')
-        || raw.contains('?')
-        || raw.contains('#')
-        || raw.chars().any(char::is_whitespace)
-    {
+    if raw.contains(['@', '?', '#', '\\']) || raw.chars().any(char::is_whitespace) {
         return Err("invalid base_url");
     }
     let (rest, https) = if let Some(rest) = raw.strip_prefix("https://") {
@@ -431,6 +500,16 @@ impl MapleClient {
         stream_idle_timeout_s: f64,
         cancel_token: Option<Py<CancelToken>>,
     ) -> PyResult<MapleResponse> {
+        // Match Transport V2's credential limits before starting a handshake.
+        if api_key.is_empty()
+            || api_key.len() > MAX_API_KEY_BYTES
+            || !api_key.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(py_err(
+                "Config",
+                "api_key must contain 1 to 16384 printable ASCII characters without spaces",
+            ));
+        }
         if !request_timeout_s.is_finite() || !(0.0..=MAX_TIMEOUT_S).contains(&request_timeout_s) {
             return Err(py_err(
                 "Config",
@@ -482,9 +561,9 @@ impl MapleClient {
         let inner = Arc::clone(&self.inner);
         let token_for_task = Arc::clone(&token);
         let token_for_send = Arc::clone(&token);
-
-        let prepared = py.detach(|| {
-            rt.block_on(async move {
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+        let task = rt.spawn(async move {
+            let result: PreparedResult = async {
                 let deadline = Instant::now()
                     .checked_add(request_timeout)
                     .ok_or(("Config", "request deadline overflow".to_string()))?;
@@ -510,12 +589,17 @@ impl MapleClient {
                 let headers: Vec<(String, String)> = parts
                     .headers
                     .iter()
-                    .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+                    .map(|(k, v)| {
+                        (
+                            k.as_str().to_string(),
+                            std::str::from_utf8(v.as_bytes()).unwrap_or("").to_string(),
+                        )
+                    })
                     .collect();
                 let sse = parts
                     .headers
                     .get("content-type")
-                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
                     .map(|v| {
                         v.split(';')
                             .next()
@@ -525,10 +609,36 @@ impl MapleClient {
                     })
                     .unwrap_or(false);
                 let non_sse_deadline = if sse { None } else { Some(deadline.into_std()) };
-                Ok::<_, (&'static str, String)>((status, headers, body, sse, deadline, non_sse_deadline))
-            })
-        }).map_err(|(kind, message)| py_err(kind, message))?;
-
+                Ok((status, headers, body, sse, deadline, non_sse_deadline))
+            }
+            .await;
+            let _ = done_tx.send(result);
+        });
+        let prepared = loop {
+            let wait = py.detach(|| {
+                rt.block_on(async { tokio::time::timeout(SIGNAL_INTERVAL, &mut done_rx).await })
+            });
+            match wait {
+                Ok(Ok(result)) => {
+                    let prepared = result.map_err(|(kind, message)| py_err(kind, message))?;
+                    if let Err(err) = py.check_signals() {
+                        task.abort();
+                        return Err(err);
+                    }
+                    break prepared;
+                }
+                Ok(Err(_)) => {
+                    task.abort();
+                    return Err(py_err("Protocol", "request task ended without a response"));
+                }
+                Err(_) => {
+                    if let Err(err) = py.check_signals() {
+                        task.abort();
+                        return Err(err);
+                    }
+                }
+            }
+        };
         let (status, headers, body, sse, request_deadline, non_sse_deadline) = prepared;
         let (tx, rx) = mpsc::channel::<StreamMsg>(8);
         let timed_out = Arc::new(AtomicBool::new(false));
@@ -545,12 +655,13 @@ impl MapleClient {
         Ok(MapleResponse {
             status,
             headers,
-            rx: Mutex::new(Some(rx)),
-            token,
-            abort,
+            rx: ManuallyDrop::new(Mutex::new(Some(rx))),
+            token: ManuallyDrop::new(token),
+            abort: ManuallyDrop::new(abort),
             timed_out,
             closed: AtomicBool::new(false),
             non_sse_deadline,
+            owner_pid: std::process::id(),
         })
     }
 }
