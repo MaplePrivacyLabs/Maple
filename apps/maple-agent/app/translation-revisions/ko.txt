@@ -67,6 +67,11 @@ chat-delete-selected-tasks-title fb619289e3c15901
 chat-delete-task c34f60d6df892bcc
 chat-delete-title 6050693f1a848384
 chat-dictate 2178ffdb2c070d39
+chat-dictate-local 06ae2661d6f733ad
+chat-dictate-whisper 1c729b97fabc68a1
+chat-dictation-failed a052c569a34ec6ea
+chat-dictation-loading 5d539785df365b15
+chat-dictation-ready bc8d2fda660afc22
 chat-effort e1d2b8e59dd08a77
 chat-effort-deeper ef4f0e96b38fc7b4
 chat-effort-faster 24e0efa5f4fa8a8c
@@ -2435,6 +2440,8 @@ settings-voice-nl-female a0a9d0ee11a901ee
 settings-voice-nl-male 1a76ac24fb4d9e3e
 settings-voice-pt-female 75fbf17eb11d84cd
 settings-voice-pt-male 7a0be4bc8188bac7
+settings-whisper 74909b961ec0a2ff
+settings-whisper-description 56a75a3c159efb69
 update-confirmation-detail d4822f0f7bc49ce7
 update-confirmation-later fcd8444c158bd73a
 update-confirmation-restart 5481a04b50d65ecc

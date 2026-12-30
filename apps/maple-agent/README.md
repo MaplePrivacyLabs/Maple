@@ -135,9 +135,13 @@ agent runtime; its desktop Agent page points users to Maple Work.
   running turn or in a turn Maple starts. Three skills, `/handoff`, `/committee`,
   and `/advisor`, teach the task when and how to delegate. See
   [`docs/external-agents.md`](docs/external-agents.md).
-- Voice: dictate a message with the microphone button, and read any
-  message aloud. Both use Maple's speech models; the voice and speed
-  are settings.
+- The microphone previews English dictation on this computer with
+  [TinyASR](https://github.com/dkaraush/tinyasr). First use downloads
+  about 34 MiB from GitHub into the system cache. Click again when ready
+  to start. Stop to insert the final text into your editable draft.
+  Audio stays on this computer. To send recordings to Maple for transcription,
+  enable **Settings → General → Use Whisper for dictation**. This applies to
+  your next recording. Read Aloud still uses Maple's voice and speed settings.
 - The composer spell checks as you type; right-click a word for
   suggestions or to add it to your dictionary.
 - Message queue: Enter during a run queues the message for the next turn by

@@ -1,5 +1,5 @@
 //! Voice input and output for the chat screen: microphone capture that
-//! routes through Whisper, and text-to-speech playback of messages.
+//! uses TinyASR or Whisper, and text-to-speech playback of messages.
 
 use crate::ui::motion::HoverBg as _;
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use crate::ui::icons::{icon, spinner};
 use crate::ui::theme;
 
 impl ChatScreen {
-    // ----- Voice: microphone to Whisper -----
+    // ----- Voice: microphone to editable draft -----
 
     /// Mic button: start a recording, or stop it and transcribe.
     pub(super) fn toggle_recording(&mut self, cx: &mut Context<Self>) {
@@ -41,6 +41,10 @@ impl ChatScreen {
             origin_queue_edit: self.queue_edit.as_ref().map(|edit| edit.queue_id.clone()),
         };
         self.composer_view.dictation_session = Some(session.clone());
+        if !self.whisper_dictation {
+            self.begin_local_dictation(session, cx);
+            return;
+        }
         let audio = Arc::clone(&self.audio);
         let bridge = cx.spawn(async move |this, cx| {
             let result = audio.start_recording().await;
@@ -72,10 +76,85 @@ impl ChatScreen {
         crate::ui::task::retain(&self.bridged_tasks, bridge);
     }
 
+    fn begin_local_dictation(
+        &mut self,
+        session: super::action_intents::DictationSession,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::audio::local::{self, Error, Outcome};
+        let (stop, receiver) = std::sync::mpsc::channel();
+        let (preview, mut updates) = tokio::sync::watch::channel(None);
+        self.local_stop = Some(stop);
+        cx.notify();
+        let backend = self.backend.clone();
+        let bridge = cx.spawn(async move |this, cx| {
+            let worker = backend.spawn(local::dictate(receiver, preview));
+            while updates.changed().await.is_ok() {
+                let Some(text) = updates.borrow_and_update().clone() else {
+                    continue;
+                };
+                this.update(cx, |this, cx| {
+                    if this.local_stop.is_none() || this.transcribing {
+                        return;
+                    }
+                    if this.recording_starting {
+                        this.recording_starting = false;
+                        this.recording = true;
+                        this.composer_view.recording_since = Some(crate::ui::motion::now());
+                    }
+                    this.dictation_preview = text;
+                    cx.notify();
+                })
+                .ok();
+            }
+            let result = worker.await.unwrap_or(Err(Error::Model));
+            this.update(cx, |this, cx| {
+                if this
+                    .composer_view
+                    .dictation_session
+                    .as_ref()
+                    .map(|s| s.op_id)
+                    != Some(session.op_id)
+                {
+                    return;
+                }
+                this.local_stop = None;
+                this.dictation_preview.clear();
+                this.recording_starting = false;
+                this.recording = false;
+                this.transcribing = false;
+                this.composer_view.recording_since = None;
+                this.composer_view.dictation_session = None;
+                match result {
+                    Ok(Outcome::Installed) => {
+                        this.notice = Some(UiText::key("chat-dictation-ready"))
+                    }
+                    Ok(Outcome::Transcript(text)) if text.is_empty() => {
+                        this.notice = Some(UiText::key("chat-no-speech"))
+                    }
+                    Ok(Outcome::Transcript(text)) => {
+                        this.insert_transcript_for_session(Some(&session), &text, cx)
+                    }
+                    Err(Error::Model) => this.notice = Some(UiText::key("chat-dictation-failed")),
+                    Err(Error::Microphone(message)) => this.notice = Some(message.into()),
+                    Err(Error::Cancelled) => {}
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        crate::ui::task::retain(&self.bridged_tasks, bridge);
+    }
+
     fn finish_recording(&mut self, cx: &mut Context<Self>) {
         self.recording = false;
         self.composer_view.recording_since = None;
         self.transcribing = true;
+        if let Some(stop) = &self.local_stop {
+            let _ = stop.send(());
+            cx.notify();
+            return;
+        }
         let session = self.composer_view.dictation_session.clone();
         cx.notify();
         let audio = Arc::clone(&self.audio);
@@ -106,6 +185,8 @@ impl ChatScreen {
                     == session.as_ref().map(|active| active.op_id)
                 {
                     this.composer_view.dictation_session = None;
+                } else {
+                    return;
                 }
                 match result {
                     Ok(text) if text.is_empty() => {

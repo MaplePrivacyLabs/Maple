@@ -2893,3 +2893,11 @@ settings-command-line-error-task-failed = Die Änderung der Befehlszeile konnte 
 settings-billing-invite-friends = Freunde einladen
 settings-billing-invite-friends-description = Teile deinen Einladungslink und verfolge Prämien im Web.
 settings-billing-opened-the-invite-page-in-your-browser = Die Einladungsseite wurde im Browser geöffnet.
+
+settings-whisper = Whisper zum Diktieren verwenden
+settings-whisper-description = Aufnahmen zur Transkription an Maple senden. Zum Live-Diktieren auf Englisch auf diesem Gerät deaktivieren (34 MiB Download).
+chat-dictate-local = Auf diesem Gerät auf Englisch diktieren
+chat-dictate-whisper = Mit Whisper über Maple diktieren
+chat-dictation-loading = Englisches Diktat wird auf diesem Gerät vorbereitet… Beim ersten Mal werden 34 MiB heruntergeladen.
+chat-dictation-ready = Englisches Diktat ist bereit. Klicke zum Starten erneut auf das Mikrofon.
+chat-dictation-failed = Englisches Diktat konnte nicht geladen werden. Prüfe deine Verbindung oder wähle Whisper unter Einstellungen → Allgemein.

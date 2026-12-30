@@ -2812,3 +2812,11 @@ settings-command-line-error-task-failed = 명령줄 변경을 완료할 수 없�
 settings-billing-invite-friends = 친구 초대
 settings-billing-invite-friends-description = 웹에서 초대 링크를 공유하고 리워드를 확인하세요.
 settings-billing-opened-the-invite-page-in-your-browser = 브라우저에서 초대 페이지를 열었습니다.
+
+settings-whisper = 받아쓰기에 Whisper 사용
+settings-whisper-description = 녹음을 Maple로 보내 텍스트로 변환합니다. 끄면 이 기기에서 실시간 영어 받아쓰기를 사용합니다(34 MiB 다운로드).
+chat-dictate-local = 이 기기에서 영어로 받아쓰기
+chat-dictate-whisper = Maple을 통해 Whisper로 받아쓰기
+chat-dictation-loading = 기기에서 영어 받아쓰기 준비 중… 처음 사용할 때 34 MiB를 다운로드합니다.
+chat-dictation-ready = 영어 받아쓰기가 준비되었습니다. 마이크를 다시 클릭하여 시작하세요.
+chat-dictation-failed = 영어 받아쓰기를 불러올 수 없습니다. 연결을 확인하거나 설정 → 일반에서 Whisper를 선택하세요.

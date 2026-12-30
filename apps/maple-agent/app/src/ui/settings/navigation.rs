@@ -38,6 +38,7 @@ pub(super) enum GeneralTarget {
     PasswordNotificationDetails,
     ComposerVim,
     ApplicationVim,
+    Whisper,
     Voice,
     SpeechSpeed,
     CommandLine,
@@ -212,6 +213,7 @@ impl SettingsScreen {
                 GeneralTarget::PasswordNotificationDetails,
                 GeneralTarget::ComposerVim,
                 GeneralTarget::ApplicationVim,
+                GeneralTarget::Whisper,
                 GeneralTarget::Voice,
                 GeneralTarget::SpeechSpeed,
             ]
@@ -598,6 +600,7 @@ impl SettingsScreen {
                 let enabled = !self.settings.application_vim_enabled;
                 self.set_application_vim_enabled(enabled, cx);
             }
+            GeneralTarget::Whisper => self.toggle_whisper(cx),
             GeneralTarget::Voice => self.toggle_setting_menu(SettingMenu::Voice, cx),
             GeneralTarget::SpeechSpeed => self.toggle_setting_menu(SettingMenu::SpeechSpeed, cx),
             GeneralTarget::CommandLine => self.run_command_line_action(cx),

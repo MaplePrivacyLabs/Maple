@@ -2932,3 +2932,11 @@ settings-command-line-error-task-failed = Could not finish the command line chan
 settings-billing-invite-friends = Invite friends
 settings-billing-invite-friends-description = Share your invite link and track rewards on the web.
 settings-billing-opened-the-invite-page-in-your-browser = Opened the invite page in your browser.
+
+settings-whisper = Use Whisper for dictation
+settings-whisper-description = Send recordings to Maple for transcription. Turn off for live English dictation on this device (34 MiB download).
+chat-dictate-local = Dictate in English on this device
+chat-dictate-whisper = Dictate with Whisper via Maple
+chat-dictation-loading = Preparing on-device English dictation… First use downloads 34 MiB.
+chat-dictation-ready = English dictation is ready. Click the microphone again to start.
+chat-dictation-failed = Could not load English dictation. Check your connection or choose Whisper in Settings → General.

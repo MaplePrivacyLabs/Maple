@@ -5,6 +5,11 @@ use crate::ui::theme::{ActiveTheme as _, Mode, Preference};
 use gpui::BoxShadow;
 
 impl SettingsScreen {
+    pub(super) fn toggle_whisper(&mut self, cx: &mut Context<Self>) {
+        let enabled = !self.settings.whisper_dictation;
+        self.edit_setting(move |settings| settings.whisper_dictation = enabled, cx);
+    }
+
     pub(super) fn render_general(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let defaults_rows = vec![
             self.application_target(
@@ -84,6 +89,16 @@ impl SettingsScreen {
             ),
         ];
         let voice_rows = vec![
+            self.application_target(
+                || SettingsTarget::General(GeneralTarget::Whisper),
+                localized_toggle_row(
+                    "whisper-dictation",
+                    &tr("settings-whisper"),
+                    &tr("settings-whisper-description"),
+                    self.settings.whisper_dictation,
+                    cx.listener(|this, _event, _window, cx| this.toggle_whisper(cx)),
+                ),
+            ),
             self.application_target(
                 || SettingsTarget::General(GeneralTarget::Voice),
                 self.setting_menu_row(

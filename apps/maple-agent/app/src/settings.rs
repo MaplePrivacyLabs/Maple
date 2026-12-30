@@ -256,6 +256,9 @@ pub struct AppSettings {
     /// Chat reading size in px, clamped to 13–18.
     #[serde(default = "default_chat_font_size")]
     pub chat_font_size: u8,
+    /// Remote audio transcription requires explicit opt-in.
+    #[serde(default)]
+    pub whisper_dictation: bool,
     /// Text-to-speech voice id; see [`TTS_VOICES`].
     #[serde(default = "default_tts_voice")]
     pub tts_voice: String,
@@ -424,6 +427,7 @@ impl Default for AppSettings {
             holiday_notice_year: None,
             chat_font_family: default_chat_font_family(),
             chat_font_size: default_chat_font_size(),
+            whisper_dictation: false,
             tts_voice: default_tts_voice(),
             tts_speed: default_tts_speed(),
         }
@@ -1545,6 +1549,17 @@ mod tests {
         );
         let json = serde_json::to_value(&settings).expect("serialize");
         assert!(json.get("default_permission_mode").is_none());
+    }
+
+    #[test]
+    fn dictation_is_local_until_whisper_is_explicitly_enabled() {
+        assert!(!AppSettings::default().whisper_dictation);
+        let mut old: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!old.whisper_dictation);
+        old.whisper_dictation = true;
+        let saved: AppSettings =
+            serde_json::from_value(serde_json::to_value(old).unwrap()).unwrap();
+        assert!(saved.whisper_dictation);
     }
 
     #[test]

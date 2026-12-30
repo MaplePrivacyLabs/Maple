@@ -1,9 +1,10 @@
 //! Microphone capture and speech playback.
 //!
-//! One thread owns the audio devices. `cpal` and `rodio` streams are not
-//! `Send` on every platform, so the UI and backend never touch them; they
-//! send commands here and await the replies. Recordings come back as 16 kHz
-//! mono 16-bit WAV, the format the Maple web app sends to Whisper.
+//! Each stream stays on its owning thread because CPAL and rodio streams
+//! are not Send everywhere. Local dictation feeds PCM to its own decoder.
+//! The shared audio thread handles playback and 16 kHz mono WAV for Whisper.
+
+pub(crate) mod local;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::io::Cursor;

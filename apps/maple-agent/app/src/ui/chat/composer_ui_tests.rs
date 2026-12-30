@@ -676,3 +676,42 @@ fn btw_with_attachments_is_blocked_and_partial_slash_command_runs_during_active_
         assert_eq!(controls.primary, PrimaryAction::Send);
     });
 }
+
+#[gpui::test]
+fn local_dictation_preview_stays_in_its_composer_without_remote_speech(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (chat, cx) = open_composer_window(cx, |this, _| {
+        this.whisper_dictation = false;
+        this.audio_caps.transcription = false;
+    });
+    chat.update(cx, |this, cx| {
+        assert_eq!(
+            this.derived_composer_controls(cx).primary,
+            PrimaryAction::Dictate
+        );
+        this.composer_view.dictation_session = Some(action_intents::DictationSession {
+            op_id: 1,
+            origin_session: this.selected_session.clone(),
+            origin_queue_edit: None,
+        });
+        this.recording = true;
+        this.dictation_preview = "Call Sarah".into();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("dictation-preview").is_some());
+    chat.update(cx, |this, cx| {
+        assert!(
+            this.composer
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .text_ref()
+                .is_empty()
+        );
+        this.selected_session = Some("s2".into());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("dictation-preview").is_none());
+}

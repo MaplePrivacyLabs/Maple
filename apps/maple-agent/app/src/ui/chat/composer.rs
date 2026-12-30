@@ -641,7 +641,7 @@ impl ChatScreen {
         );
         let queue_pill_width = (queue_text_width + px(24.)).ceil().max(px(72.));
         let (selector, label): (&'static str, Option<SharedString>) = match action {
-            PrimaryAction::Dictate => ("record-voice", Some(tr("chat-dictate"))),
+            PrimaryAction::Dictate => ("record-voice", Some(self.dictation_label())),
             PrimaryAction::Recording => ("record-voice", Some(tr("chat-stop-recording"))),
             PrimaryAction::Send => ("send-message", Some(tr("chat-send"))),
             PrimaryAction::Steer => ("send-message", Some(tr("chat-steer-current-run"))),
@@ -960,13 +960,13 @@ impl ChatScreen {
         let button = if shown {
             frame
                 .role(gpui::Role::Button)
-                .aria_label(tr("chat-dictate"))
+                .aria_label(self.dictation_label())
                 .tab_index(0)
                 // It has no fill at rest; the ring's own would cover the glyph.
                 .focus_visible(widgets::focus_ring_on(gpui::rgb(theme::bg_sidebar_pill())))
                 .on_key_down(ChatScreen::sidebar_button_key_down)
                 .hover(|style| style.cursor_pointer())
-                .tooltip(widgets::tooltip(tr("chat-dictate"), None))
+                .tooltip(widgets::tooltip(self.dictation_label(), None))
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.toggle_recording(cx);
                 }))
@@ -989,6 +989,14 @@ impl ChatScreen {
                 ),
             selected && shown,
         )
+    }
+
+    fn dictation_label(&self) -> SharedString {
+        if self.whisper_dictation {
+            tr("chat-dictate-whisper")
+        } else {
+            tr("chat-dictate-local")
+        }
     }
 
     /// Dictation's row, in place of `+` and the model while it listens: a
@@ -1941,7 +1949,7 @@ impl ChatScreen {
             ];
             self.reveal_composer_controls(controls)
         };
-        let aside = self.audio_caps.transcription.then(|| {
+        let aside = (!self.whisper_dictation || self.audio_caps.transcription).then(|| {
             self.render_mic_aside(
                 derived.mic_aside_shown,
                 selected_control == Some(ComposerControl::Dictate),
@@ -1967,6 +1975,42 @@ impl ChatScreen {
             .flex_col()
             .relative()
             .debug_selector(|| "composer-box".to_string())
+            .when(
+                self.recording_starting && self.local_stop.is_some(),
+                |container| {
+                    container.child(
+                        div()
+                            .px_3()
+                            .pt_2()
+                            .text_xs()
+                            .text_color(gpui::rgb(theme::text_secondary()))
+                            .child(tr("chat-dictation-loading")),
+                    )
+                },
+            )
+            .when(
+                !self.dictation_preview.is_empty()
+                    && self
+                        .composer_view
+                        .dictation_session
+                        .as_ref()
+                        .is_some_and(|s| {
+                            s.origin_session == self.selected_session
+                                && s.origin_queue_edit
+                                    == self.queue_edit.as_ref().map(|q| q.queue_id.clone())
+                        }),
+                |container| {
+                    container.child(
+                        div()
+                            .px_3()
+                            .pt_2()
+                            .text_sm()
+                            .text_color(gpui::rgb(theme::text_secondary()))
+                            .debug_selector(|| "dictation-preview".to_string())
+                            .child(self.dictation_preview.clone()),
+                    )
+                },
+            )
             .when(fills, |container| container.flex_1().min_h_0())
             .map(|container| theme::plate(container, theme::RADIUS_XL))
             .bg(gpui::rgb(theme::bg_input()))

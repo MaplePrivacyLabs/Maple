@@ -175,35 +175,6 @@ fn notification_body(
     }
 }
 
-#[cfg(test)]
-mod notification_policy_tests {
-    use super::notification_body;
-
-    #[test]
-    fn private_notifications_never_evaluate_sensitive_content() {
-        assert_eq!(
-            notification_body(false, "Open Maple to respond.", || {
-                panic!("question text must not be read for a private notification")
-            }),
-            "Open Maple to respond."
-        );
-        assert_eq!(
-            notification_body(false, "A task finished.", || {
-                panic!("task title must not be read for a private notification")
-            }),
-            "A task finished."
-        );
-    }
-
-    #[test]
-    fn opted_in_notifications_use_the_detailed_body() {
-        assert_eq!(
-            notification_body(true, "A task finished.", || "“Example” finished".into()),
-            "“Example” finished"
-        );
-    }
-}
-
 /// How long a notice stays before it clears itself.
 const NOTICE_TTL: std::time::Duration = std::time::Duration::from_secs(8);
 /// How long the plan card stays after its last item is checked off live,
@@ -1020,7 +991,11 @@ pub struct ChatScreen {
     /// The microphone is being opened; set before the async start so a
     /// second click cannot start a second recording.
     recording_starting: bool,
-    /// A recording is at Whisper.
+    whisper_dictation: bool,
+    /// Present for the lifetime of a local capture, independent of settings changes.
+    local_stop: Option<std::sync::mpsc::Sender<()>>,
+    dictation_preview: String,
+    /// Finalizing a transcript.
     transcribing: bool,
     /// Text-to-speech in progress.
     speech: Option<SpeechState>,
@@ -1906,6 +1881,9 @@ impl ChatScreen {
             speech: None,
             bridged_tasks: std::cell::RefCell::new(Vec::new()),
             speech_generation: 0,
+            whisper_dictation: settings.whisper_dictation,
+            local_stop: None,
+            dictation_preview: String::new(),
             tts_voice: settings.tts_voice,
             tts_speed: settings.tts_speed,
         }
@@ -3840,6 +3818,7 @@ impl ChatScreen {
         // handoff is intentionally cross-mode: Application Vim returns to its
         // proxy, while Standard mode returns to the composer.
         self.screen_focus_pending = true;
+        self.whisper_dictation = settings.whisper_dictation;
         self.tts_voice.clone_from(&settings.tts_voice);
         self.tts_speed = settings.tts_speed;
         // Servers may have been added or removed in settings.
@@ -4900,7 +4879,7 @@ impl ChatScreen {
             side_thread_open: self.btw.is_some(),
             editing_queue_id: self.queue_edit.as_ref().map(|edit| edit.queue_id.clone()),
             steer_active_run_messages: self.steer_active_run_messages,
-            audio_transcription_available: self.audio_caps.transcription,
+            audio_transcription_available: !self.whisper_dictation || self.audio_caps.transcription,
             recording: self.recording,
             recording_op_id: self
                 .composer_view
@@ -7259,7 +7238,11 @@ impl ChatScreen {
         self.unresolved_sends.clear();
         self.sending_previews.clear();
         self.stop_speech(cx);
-        if self.recording {
+        self.local_stop = None;
+        self.dictation_preview.clear();
+        self.composer_view.dictation_session = None;
+        if self.recording || self.recording_starting {
+            self.recording_starting = false;
             self.recording = false;
             self.audio.cancel_recording();
         }
@@ -10206,4 +10189,33 @@ fn section_label(text: impl Into<SharedString>) -> Div {
         .text_sm()
         .text_color(gpui::rgb(theme::text_muted()))
         .child(text)
+}
+
+#[cfg(test)]
+mod notification_policy_tests {
+    use super::notification_body;
+
+    #[test]
+    fn private_notifications_never_evaluate_sensitive_content() {
+        assert_eq!(
+            notification_body(false, "Open Maple to respond.", || {
+                panic!("question text must not be read for a private notification")
+            }),
+            "Open Maple to respond."
+        );
+        assert_eq!(
+            notification_body(false, "A task finished.", || {
+                panic!("task title must not be read for a private notification")
+            }),
+            "A task finished."
+        );
+    }
+
+    #[test]
+    fn opted_in_notifications_use_the_detailed_body() {
+        assert_eq!(
+            notification_body(true, "A task finished.", || "“Example” finished".into()),
+            "“Example” finished"
+        );
+    }
 }

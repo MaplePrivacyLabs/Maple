@@ -32,7 +32,8 @@ approved development stack. Check [effective destinations](../README.md#configur
 | C2 | Steering | Ctrl/Cmd+Enter during a run | The message lands inside the current turn |
 | C3 | Stop and resume | Stop a long shell command, then send a follow-up | The stopped notice shows, no orphaned declined pair, and the follow-up runs |
 | C4 | Attachments | Attach an image by picker and by paste, then send | The model sees the image (vision model) or a `read_image` reference (text model) |
-| C5 | Voice input | Dictate a message | The transcript of the dictation lands in the composer |
+| C5 | Voice input | Click the mic with an empty model cache, then click again when ready. Dictate in English over a draft and stop | Setup alone leaves the mic closed. Live words appear above the draft. The final transcript appends once and remains editable. Repeat offline with cached models |
+| C5a | Dictation choice | Enable Whisper in General, restart and dictate. Disable it and retry with a missing model offline | Whisper transcribes after stop when available. Local setup reports an error without uploading audio |
 | C6 | Per-task pickers | Switch the model and an integration on the draft, then send | The created task carries both choices |
 | C7 | Switch models mid-task | In a task with history, pick another model and send; reopen the task after a restart | The reply comes from the new model with the earlier context, the transcript shows "Switched to …", and the task reopens on the new model (**automated**: `a_run_wakes_a_settled_task_and_a_started_task_switches_models`) |
 | C8 | Narrow window | In a compacting task with integrations on and Full access, narrow the window with the sidebar open, then widen it | The strip drops the integrations' word, then the mode's name, never overlapping the Compacting status, and they come back as it widens (**automated**: `the_strip_fits_a_narrow_window`) |
