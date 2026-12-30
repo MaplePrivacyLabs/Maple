@@ -261,7 +261,6 @@ fn primary_button_target_identity_guards_stop_vs_dictate_and_run1_vs_run2(cx: &m
     cx.update(|cx| cx.set_reduce_motion(true));
     let (chat, cx) = open_composer_window(cx, |this, _| {
         this.replace_timeline(vec![user_row("u1", "hi")]);
-        this.audio_caps.transcription = true;
         this.active_runs.insert("s1".into(), "run-1".into());
     });
 
@@ -680,10 +679,7 @@ fn btw_with_attachments_is_blocked_and_partial_slash_command_runs_during_active_
 #[gpui::test]
 fn local_dictation_preview_stays_in_its_composer_without_remote_speech(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
-    let (chat, cx) = open_composer_window(cx, |this, _| {
-        this.whisper_dictation = false;
-        this.audio_caps.transcription = false;
-    });
+    let (chat, cx) = open_composer_window(cx, |_, _| {});
     chat.update(cx, |this, cx| {
         assert_eq!(
             this.derived_composer_controls(cx).primary,
@@ -868,35 +864,27 @@ fn dictation_correction_cancels_and_rejects_late_results(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn dictation_enter_waits_for_local_and_whisper(cx: &mut TestAppContext) {
-    for local in [true, false] {
-        let (chat, cx) = open_composer_window(cx, |_, _| {});
-        chat.update(cx, |this, cx| {
-            recording_session(this);
-            this.whisper_dictation = !local;
-            let (stop, stopped) = std::sync::mpsc::channel();
-            if local {
-                this.local_stop = Some(stop);
-            }
-            this.composer
-                .clone()
-                .unwrap()
-                .update(cx, |input, cx| input.set_text("Typed", cx));
-            if local {
-                this.preview_dictation(9, "Partial", cx);
-            }
-            this.send_text(this.composer_text(cx).unwrap(), cx);
-            if local {
-                stopped.try_recv().unwrap();
-            }
-            assert!(!this.recording && this.transcribing);
-            this.send_text("Too early".into(), cx);
-            assert!(this.sending_previews.is_empty());
-            this.complete_dictation(9, Ok("Final".into()), cx);
-            assert_eq!(this.sending_previews.len(), 1);
-            assert!(!this.transcribing);
-        });
-    }
+fn dictation_enter_waits_for_final_words(cx: &mut TestAppContext) {
+    let (chat, cx) = open_composer_window(cx, |_, _| {});
+    chat.update(cx, |this, cx| {
+        recording_session(this);
+
+        let (stop, stopped) = std::sync::mpsc::channel();
+        this.local_stop = Some(stop);
+        this.composer
+            .clone()
+            .unwrap()
+            .update(cx, |input, cx| input.set_text("Typed", cx));
+        this.preview_dictation(9, "Partial", cx);
+        this.send_text(this.composer_text(cx).unwrap(), cx);
+        stopped.try_recv().unwrap();
+        assert!(!this.recording && this.transcribing);
+        this.send_text("Too early".into(), cx);
+        assert!(this.sending_previews.is_empty());
+        this.complete_dictation(9, Ok("Final".into()), cx);
+        assert_eq!(this.sending_previews.len(), 1);
+        assert!(!this.transcribing);
+    });
 }
 
 #[gpui::test]

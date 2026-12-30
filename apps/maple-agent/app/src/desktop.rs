@@ -206,6 +206,8 @@ struct MapleApp {
     /// The chat screen is parked while settings is open so Back returns to
     /// it with its state intact.
     parked_chat: Option<Entity<ChatScreen>>,
+    // Keep a language download alive when returning to chat.
+    dictation_setup: Option<gpui::Task<()>>,
     local_chat: Option<Entity<ChatScreen>>,
     selected_host: Option<String>,
     remote_computers: std::collections::BTreeMap<String, RemoteComputer>,
@@ -1416,6 +1418,7 @@ impl MapleApp {
     /// is reported twice (Settings button, then the backend) keeps the
     /// form the user may already be typing in.
     fn show_login(&mut self, cx: &mut Context<Self>) {
+        self.dictation_setup = None;
         if let Some(user_id) = self.user_id.take() {
             crate::settings::retire_sidebar_account(&user_id);
         }
@@ -2362,6 +2365,9 @@ impl MapleApp {
             },
         )
         .detach();
+        screen.update(cx, |settings, _| {
+            settings.dictation_setup = self.dictation_setup.take();
+        });
         self.parked_chat = Some(chat.clone());
         self.screen = Screen::Settings(screen);
         cx.notify();
@@ -2524,6 +2530,10 @@ impl MapleApp {
             chat.update(cx, |chat, cx| chat.apply_defaults(&self.settings, cx));
         }
         if let Some(chat) = self.parked_chat.take() {
+            if let Screen::Settings(screen) = &self.screen {
+                self.dictation_setup =
+                    screen.update(cx, |settings, _| settings.dictation_setup.take());
+            }
             chat.update(cx, |chat, cx| chat.set_visible(true, cx));
             self.screen = Screen::Chat(chat);
         }
@@ -5023,6 +5033,7 @@ pub fn run() {
                             prefetched_bootstrap,
                             user_id: None,
                             parked_chat: None,
+                            dictation_setup: None,
                             local_chat: None,
                             selected_host: None,
                             remote_computers: Default::default(),
@@ -6892,6 +6903,7 @@ mod tests {
                 prefetched_bootstrap: None,
                 user_id: Some("user".into()),
                 parked_chat: None,
+                dictation_setup: None,
                 local_chat: Some(local),
                 selected_host: None,
                 remote_computers: [

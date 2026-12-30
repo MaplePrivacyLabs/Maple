@@ -32,12 +32,13 @@ approved development stack. Check [effective destinations](../README.md#configur
 | C2 | Steering | Ctrl/Cmd+Enter during a run | The message lands inside the current turn |
 | C3 | Stop and resume | Stop a long shell command, then send a follow-up | The stopped notice shows, no orphaned declined pair, and the follow-up runs |
 | C4 | Attachments | Attach an image by picker and by paste, then send | The model sees the image (vision model) or a `read_image` reference (text model) |
-| C5 | Voice input | Click the mic with an empty model cache, then click again when ready. Dictate in English over a draft and stop | Setup alone leaves the mic closed. Live words follow the typed text in the same input. Expand and collapse while talking. The final transcript appears once and remains editable. Repeat offline with cached models |
+| C5 | Voice input | Click the mic with an empty model cache, then click again when ready. Dictate in the system language over a draft and stop | Setup alone leaves the mic closed. Live words follow the typed text in the same input. Expand and collapse while talking. The final transcript appears once and remains editable. Repeat offline with cached models |
 | C5b | Stop and send | Dictate past three lines, then click the arrow. Repeat with the square and with an empty recording | Compact mode follows the latest three lines. The arrow submits the completed transcript with the draft and the square leaves it editable. Silence never sends |
-| C5a | Dictation choice | Enable Whisper in General, restart and dictate. Disable it and retry with a missing model offline | Whisper transcribes after stop when available. Local setup reports an error without uploading audio |
+| C5a | Dictation choice | Change the interface language, choose a different dictation language, close Settings, restart and dictate. Switch back to System | The override persists independently. Setup keeps the mic closed and finishes after closing Settings. System follows the OS locale with an English fallback |
 | C5c | First download | Send a typed draft during setup, switch tasks and cancel the download | Sending stays available, cancellation leaves the mic closed and retry works |
-| C5d | Keyboard dictation | Try Enter and the steer shortcut with both engines during an active run | Both wait for final words. The shortcut steers even when the default is to queue |
+| C5d | Keyboard dictation | Try Enter and the steer shortcut during an active run | Both wait for final words. The shortcut steers even when the default is to queue |
 | C5e | Live corrections | Type outside the transcript with Vim or an IME, then correct a live word | Outside edits survive revisions. Correcting a live word stops capture and preserves the edit |
+| C5f | Local models | Switch between Spanish and Italian, then try an uncached pack offline | The shared pack works offline. Missing models report a setup error. No audio leaves this computer, even on a remote task |
 | C6 | Per-task pickers | Switch the model and an integration on the draft, then send | The created task carries both choices |
 | C7 | Switch models mid-task | In a task with history, pick another model and send; reopen the task after a restart | The reply comes from the new model with the earlier context, the transcript shows "Switched to …", and the task reopens on the new model (**automated**: `a_run_wakes_a_settled_task_and_a_started_task_switches_models`) |
 | C8 | Narrow window | In a compacting task with integrations on and Full access, narrow the window with the sidebar open, then widen it | The strip drops the integrations' word, then the mode's name, never overlapping the Compacting status, and they come back as it widens (**automated**: `the_strip_fits_a_narrow_window`) |
@@ -134,3 +135,13 @@ before launching.
 | D6 | Appearance, fonts, motion, Vim | Change each setting | Each applies live |
 | D8 | Compaction after a switch to a smaller window | A long task on a large-window model, then a model whose window it exceeds | The task compacts before the next reply, summarized by the previous model (log line "summarized by"), and the reply comes from the new one (**automated**: `a_switch_to_a_smaller_window_compacts_with_the_previous_model`) |
 | D7 | Tasks from a Goose build | Open the app on an account with tasks a Goose build saved | The app starts and runs new tasks; the old ones are not listed, since the Pi runtime reads no Goose-era data |
+
+
+### Validate the TinyASR catalog
+
+Point `MAPLE_TINYASR_PACKS` at the compressed recognition packs and voice
+detector from the pinned upstream models directory. From `apps/maple-agent`,
+run `cargo test --locked -p maple-agent-app --bin maple-agent audio::local::validate_dictation_packs -- --ignored --exact`.
+This checks sizes and digests, loads each pack, and starts and finishes a
+session for each decoder using silence. Check recognition quality separately
+with speech samples.

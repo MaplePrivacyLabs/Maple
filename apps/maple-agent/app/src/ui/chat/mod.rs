@@ -992,7 +992,7 @@ pub struct ChatScreen {
     /// second click cannot start a second recording.
     recording_starting: bool,
     dictation_downloading: bool,
-    whisper_dictation: bool,
+    dictation_language: crate::audio::local::catalog::Language,
     /// Present for the lifetime of a local capture, independent of settings changes.
     local_stop: Option<std::sync::mpsc::Sender<()>>,
     /// Finalizing a transcript.
@@ -1887,7 +1887,9 @@ impl ChatScreen {
             speech: None,
             bridged_tasks: std::cell::RefCell::new(Vec::new()),
             speech_generation: 0,
-            whisper_dictation: settings.whisper_dictation,
+            dictation_language: crate::audio::local::catalog::selected(
+                settings.dictation_language.as_deref(),
+            ),
             local_stop: None,
             tts_voice: settings.tts_voice,
             tts_speed: settings.tts_speed,
@@ -3823,7 +3825,8 @@ impl ChatScreen {
         // handoff is intentionally cross-mode: Application Vim returns to its
         // proxy, while Standard mode returns to the composer.
         self.screen_focus_pending = true;
-        self.whisper_dictation = settings.whisper_dictation;
+        self.dictation_language =
+            crate::audio::local::catalog::selected(settings.dictation_language.as_deref());
         self.tts_voice.clone_from(&settings.tts_voice);
         self.tts_speed = settings.tts_speed;
         // Servers may have been added or removed in settings.
@@ -4884,9 +4887,7 @@ impl ChatScreen {
             side_thread_open: self.btw.is_some(),
             editing_queue_id: self.queue_edit.as_ref().map(|edit| edit.queue_id.clone()),
             steer_active_run_messages: self.steer_active_run_messages,
-            audio_transcription_available: !self.recording_starting
-                && !self.transcribing
-                && (!self.whisper_dictation || self.audio_caps.transcription),
+            audio_transcription_available: !self.recording_starting && !self.transcribing,
             recording: self.recording,
             recording_op_id: self
                 .composer_view

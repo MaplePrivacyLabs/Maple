@@ -1,5 +1,5 @@
 //! Voice input and output for the chat screen: microphone capture that
-//! uses TinyASR or Whisper, and text-to-speech playback of messages.
+//! uses on-device TinyASR, and text-to-speech playback of messages.
 
 use crate::ui::motion::HoverBg as _;
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use crate::ui::icons::{icon, spinner};
 use crate::ui::theme;
 
 // Only send the draft the user saw when pressing the arrow. A change
-// during finalization (especially a slow Whisper response) leaves it editable.
+// during finalization leaves it editable.
 #[derive(PartialEq)]
 pub(super) struct DictationSend {
     op_id: u64,
@@ -135,9 +135,6 @@ impl ChatScreen {
     }
 
     pub(super) fn cancel_dictation(&mut self, cx: &mut Context<Self>) {
-        if self.local_stop.is_none() && (self.recording || self.recording_starting) {
-            self.audio.cancel_recording();
-        }
         self.reset_recording();
         self.composer_view.dictation_session = None;
         self.composer_view.dictation_send = None;
@@ -172,46 +169,7 @@ impl ChatScreen {
             origin_queue_edit: self.queue_edit.as_ref().map(|edit| edit.queue_id.clone()),
         };
         self.composer_view.dictation_session = Some(session.clone());
-        if !self.whisper_dictation {
-            self.begin_local_dictation(session, cx);
-            return;
-        }
-        let audio = Arc::clone(&self.audio);
-        let bridge = cx.spawn(async move |this, cx| {
-            if this.read_with(cx, |this, _| this.dictation_op_id()).ok()
-                != Some(Some(session.op_id))
-            {
-                return;
-            }
-            let result = audio.start_recording().await;
-            this.update(cx, |this, cx| {
-                if this.dictation_op_id() != Some(session.op_id) {
-                    return;
-                }
-                this.recording_starting = false;
-                match result {
-                    Ok(()) => {
-                        this.recording = true;
-                        this.composer_view.recording_since = Some(crate::ui::motion::now());
-                    }
-                    Err(message) => {
-                        this.composer_view.dictation_session = None;
-                        this.composer_view.recording_since = None;
-                        this.notice = Some(message.into());
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        });
-        crate::ui::task::retain(&self.bridged_tasks, bridge);
-    }
-
-    fn begin_local_dictation(
-        &mut self,
-        session: super::action_intents::DictationSession,
-        cx: &mut Context<Self>,
-    ) {
+        let language = self.dictation_language;
         use crate::audio::local::{self, Error, Outcome, Progress};
         let (stop, receiver) = std::sync::mpsc::channel();
         let (preview, mut updates) = tokio::sync::watch::channel(Progress::Preparing);
@@ -219,7 +177,7 @@ impl ChatScreen {
         cx.notify();
         let backend = self.backend.clone();
         let bridge = cx.spawn(async move |this, cx| {
-            let worker = backend.spawn(local::dictate(receiver, preview));
+            let worker = backend.spawn(local::dictate(language, receiver, preview));
             while updates.changed().await.is_ok() {
                 let update = updates.borrow_and_update().clone();
                 this.update(cx, |this, cx| {
@@ -267,38 +225,8 @@ impl ChatScreen {
         self.transcribing = true;
         if let Some(stop) = &self.local_stop {
             let _ = stop.send(());
-            cx.notify();
-            return;
         }
-        let session = self.composer_view.dictation_session.clone();
         cx.notify();
-        let audio = Arc::clone(&self.audio);
-        let backend = self.backend.clone();
-        let user_id = self.user_id.clone();
-        let bridge = cx.spawn(async move |this, cx| {
-            let result = match audio.stop_recording().await {
-                Ok(wav) => {
-                    let task_backend = backend.clone();
-                    crate::ui::task::completion(
-                        backend
-                            .spawn(
-                                async move { task_backend.transcribe_audio(&user_id, wav).await },
-                            )
-                            .await,
-                        "chat-transcription-cancelled",
-                    )
-                }
-                Err(message) => Err(crate::ui::task::Failure::Backend(message)),
-            };
-            this.update(cx, |this, cx| {
-                if let Some(session) = session {
-                    this.complete_dictation(session.op_id, result.map_err(Into::into), cx);
-                }
-                cx.notify();
-            })
-            .ok();
-        });
-        crate::ui::task::retain(&self.bridged_tasks, bridge);
     }
 
     /// Schedule one 1-second repaint while recording so the listening elapsed

@@ -5,9 +5,45 @@ use crate::ui::theme::{ActiveTheme as _, Mode, Preference};
 use gpui::BoxShadow;
 
 impl SettingsScreen {
-    pub(super) fn toggle_whisper(&mut self, cx: &mut Context<Self>) {
-        let enabled = !self.settings.whisper_dictation;
-        self.edit_setting(move |settings| settings.whisper_dictation = enabled, cx);
+    pub(super) fn system_dictation_label() -> String {
+        let language = crate::audio::local::catalog::selected(None);
+        crate::ui::i18n::tr_args(
+            "settings-language-system",
+            [("language", language.name.into())],
+        )
+        .to_string()
+    }
+
+    pub(super) fn choose_dictation_language(&mut self, index: usize, cx: &mut Context<Self>) {
+        use crate::audio::local::{self, catalog};
+        let language = if index == 0 {
+            catalog::selected(None)
+        } else if let Some(language) = catalog::LANGUAGES.get(index - 1) {
+            *language
+        } else {
+            return;
+        };
+        let code = (index != 0).then(|| language.code.to_owned());
+        self.edit_setting(move |settings| settings.dictation_language = code, cx);
+        // Dropping the old bridge closes its cancellation channel. Never let
+        // an earlier choice replace the status of the new selection.
+        self.dictation_setup = None;
+        self.dictation_status = Some("chat-dictation-loading");
+        let (cancel, rx) = tokio::sync::oneshot::channel();
+        let worker = self.backend.spawn(local::install(language, rx));
+        self.dictation_setup = Some(cx.spawn(async move |this, cx| {
+            let result = worker.await;
+            drop(cancel);
+            this.update(cx, |this, cx| {
+                this.dictation_status = Some(if matches!(result, Ok(Ok(()))) {
+                    "settings-dictation-ready"
+                } else {
+                    "chat-dictation-failed"
+                });
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     pub(super) fn render_general(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -90,14 +126,17 @@ impl SettingsScreen {
         ];
         let voice_rows = vec![
             self.application_target(
-                || SettingsTarget::General(GeneralTarget::Whisper),
-                localized_toggle_row(
-                    "whisper-dictation",
-                    &tr("settings-whisper"),
-                    &tr("settings-whisper-description"),
-                    self.settings.whisper_dictation,
-                    cx.listener(|this, _event, _window, cx| this.toggle_whisper(cx)),
-                ),
+                || SettingsTarget::General(GeneralTarget::DictationLanguage),
+                self.setting_menu_row(
+                    &tr("settings-dictation-language"),
+                    &tr(self
+                        .dictation_status
+                        .unwrap_or("settings-dictation-description")),
+                    SettingMenu::DictationLanguage,
+                    window,
+                    cx,
+                )
+                .into_any_element(),
             ),
             self.application_target(
                 || SettingsTarget::General(GeneralTarget::Voice),

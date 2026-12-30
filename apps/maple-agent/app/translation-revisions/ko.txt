@@ -67,11 +67,10 @@ chat-delete-selected-tasks-title fb619289e3c15901
 chat-delete-task c34f60d6df892bcc
 chat-delete-title 6050693f1a848384
 chat-dictate 2178ffdb2c070d39
-chat-dictate-local 06ae2661d6f733ad
-chat-dictate-whisper 1c729b97fabc68a1
-chat-dictation-failed a052c569a34ec6ea
-chat-dictation-loading 5d539785df365b15
-chat-dictation-ready bc8d2fda660afc22
+chat-dictate-local 0c6fd9903f2c5d41
+chat-dictation-failed d58cd0ed7efb0086
+chat-dictation-loading ccb579b898504a18
+chat-dictation-ready 2f2576befbabe04e
 chat-effort e1d2b8e59dd08a77
 chat-effort-deeper ef4f0e96b38fc7b4
 chat-effort-faster 24e0efa5f4fa8a8c
@@ -1380,6 +1379,9 @@ settings-diagnostics-log 0d0ebcbfa3f59c80
 settings-diagnostics-log-description f454d7e11afdf5cc
 settings-diagnostics-log-missing 15d78ee3ec602e3b
 settings-diagnostics-show-log 3f71961c5f2e8960
+settings-dictation-description 4a9822b0c70bd34b
+settings-dictation-language a6edd784c8fee89b
+settings-dictation-ready b0603c1270102206
 settings-editing 6ad2627778d26148
 settings-execution-computer 4250222636729e74
 settings-filter-empty 1fc8d4598b784b50
@@ -2441,8 +2443,6 @@ settings-voice-nl-female a0a9d0ee11a901ee
 settings-voice-nl-male 1a76ac24fb4d9e3e
 settings-voice-pt-female 75fbf17eb11d84cd
 settings-voice-pt-male 7a0be4bc8188bac7
-settings-whisper 74909b961ec0a2ff
-settings-whisper-description 56a75a3c159efb69
 update-confirmation-detail d4822f0f7bc49ce7
 update-confirmation-later fcd8444c158bd73a
 update-confirmation-restart 5481a04b50d65ecc

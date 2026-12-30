@@ -2933,11 +2933,12 @@ settings-billing-invite-friends = Invite friends
 settings-billing-invite-friends-description = Share your invite link and track rewards on the web.
 settings-billing-opened-the-invite-page-in-your-browser = Opened the invite page in your browser.
 
-settings-whisper = Use Whisper for dictation
-settings-whisper-description = Send recordings to Maple for transcription. Turn off for live English dictation on this device (34 MiB download).
-chat-dictate-local = Dictate in English on this device
-chat-dictate-whisper = Dictate with Whisper via Maple
-chat-dictation-loading = Preparing on-device English dictation… First use downloads 34 MiB.
-chat-dictation-ready = English dictation is ready. Click the microphone again to start.
-chat-dictation-failed = Could not load English dictation. Check your connection or choose Whisper in Settings → General.
+settings-dictation-language = Dictation language
+settings-dictation-description = Audio stays on this device. Each new language pack downloads about 30–40 MiB.
+settings-dictation-ready = Ready for on-device dictation.
+# $language is the native name of the selected dictation language.
+chat-dictate-local = Dictate on this device ({ $language })
+chat-dictation-loading = Preparing on-device dictation…
+chat-dictation-ready = Dictation is ready. Click the microphone again to start.
+chat-dictation-failed = Could not load the dictation pack. Check your connection and try again.
 chat-stop-and-send = Stop recording and send

@@ -2,7 +2,7 @@
 //!
 //! Each stream stays on its owning thread because CPAL and rodio streams
 //! are not Send everywhere. Local dictation feeds PCM to its own decoder.
-//! The shared audio thread handles playback and 16 kHz mono WAV for Whisper.
+//! The shared audio thread handles playback only.
 
 pub(crate) mod local;
 
@@ -13,19 +13,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-/// Sample rate of the WAV handed to transcription.
-const RECORDING_SAMPLE_RATE: u32 = 16_000;
-
-/// Longest recording kept, so a forgotten microphone cannot grow without
-/// bound. Whisper requests carry the whole file in one body.
+/// Bound recording time even as the worker drains the stream.
 const MAX_RECORDING: Duration = Duration::from_secs(10 * 60);
 
 enum Command {
-    StartRecording(oneshot::Sender<Result<(), String>>),
-    /// Stop and return the recording as WAV bytes.
-    StopRecording(oneshot::Sender<Result<Vec<u8>, String>>),
-    /// Stop and discard the recording.
-    CancelRecording,
     /// Queue one WAV clip. A new generation replaces what is playing.
     Play {
         generation: u64,
@@ -39,9 +30,7 @@ enum Command {
         reply: oneshot::Sender<()>,
     },
     /// Stop playback and refuse clips older than `generation`.
-    StopPlayback {
-        generation: u64,
-    },
+    StopPlayback { generation: u64 },
 }
 
 /// Handle to the audio thread. Cheap to clone through an `Arc`.
@@ -67,24 +56,6 @@ impl AudioEngine {
         if tx.send(command).is_err() {
             log::error!("audio thread is gone");
         }
-    }
-
-    pub async fn start_recording(&self) -> Result<(), String> {
-        let (reply, rx) = oneshot::channel();
-        self.send(Command::StartRecording(reply));
-        rx.await
-            .unwrap_or_else(|_| Err("The audio thread stopped".to_string()))
-    }
-
-    pub async fn stop_recording(&self) -> Result<Vec<u8>, String> {
-        let (reply, rx) = oneshot::channel();
-        self.send(Command::StopRecording(reply));
-        rx.await
-            .unwrap_or_else(|_| Err("The audio thread stopped".to_string()))
-    }
-
-    pub fn cancel_recording(&self) {
-        self.send(Command::CancelRecording);
     }
 
     pub async fn play(&self, generation: u64, wav: Vec<u8>) -> Result<(), String> {
@@ -128,7 +99,6 @@ struct Playback {
 
 #[derive(Default)]
 struct AudioThread {
-    recording: Option<Recording>,
     playback: Option<Playback>,
     /// Callers waiting for a generation to finish playing.
     idle_waiters: Vec<(u64, oneshot::Sender<()>)>,
@@ -170,42 +140,6 @@ impl AudioThread {
 
     fn handle(&mut self, command: Command) {
         match command {
-            Command::StartRecording(reply) => {
-                let result = if self.recording.is_some() {
-                    Err("A recording is already running".to_string())
-                } else {
-                    start_recording().map(|recording| {
-                        self.recording = Some(recording);
-                    })
-                };
-                reply.send(result).ok();
-            }
-            Command::StopRecording(reply) => {
-                let result = match self.recording.take() {
-                    Some(recording) => {
-                        drop(recording._stream);
-                        let samples = std::mem::take(
-                            &mut *recording
-                                .samples
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-                        );
-                        let mono = downmix(&samples, recording.channels);
-                        let resampled =
-                            resample(&mono, recording.sample_rate, RECORDING_SAMPLE_RATE);
-                        if resampled.len() < RECORDING_SAMPLE_RATE as usize / 4 {
-                            Err("The recording is too short".to_string())
-                        } else {
-                            Ok(encode_wav(&resampled, RECORDING_SAMPLE_RATE))
-                        }
-                    }
-                    None => Err("No recording is running".to_string()),
-                };
-                reply.send(result).ok();
-            }
-            Command::CancelRecording => {
-                self.recording = None;
-            }
             Command::Play {
                 generation,
                 wav,
@@ -386,7 +320,8 @@ fn downmix(samples: &[f32], channels: u16) -> Vec<f32> {
         .collect()
 }
 
-/// Linear-interpolation resample. Speech to Whisper does not need better.
+/// Whole-buffer reference for the streaming resampler.
+#[cfg(test)]
 fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to || samples.is_empty() || from == 0 {
         return samples.to_vec();
@@ -403,30 +338,6 @@ fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
             current + (next - current) * fraction
         })
         .collect()
-}
-
-/// 16-bit PCM mono WAV.
-fn encode_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
-    let data_len = (samples.len() * 2) as u32;
-    let mut out = Vec::with_capacity(44 + data_len as usize);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + data_len).to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    out.extend_from_slice(&1u16.to_le_bytes()); // mono
-    out.extend_from_slice(&sample_rate.to_le_bytes());
-    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes()); // block align
-    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_len.to_le_bytes());
-    for sample in samples {
-        let value = (sample.clamp(-1., 1.) * i16::MAX as f32) as i16;
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-    out
 }
 
 #[cfg(test)]
@@ -461,21 +372,5 @@ mod tests {
     #[test]
     fn resample_keeps_the_same_rate() {
         assert_eq!(resample(&[0.1, 0.2], 16_000, 16_000), vec![0.1, 0.2]);
-    }
-
-    #[test]
-    fn wav_header_describes_mono_pcm() {
-        let wav = encode_wav(&[0., 1., -1.], 16_000);
-        assert_eq!(&wav[0..4], b"RIFF");
-        assert_eq!(&wav[8..12], b"WAVE");
-        assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 1);
-        assert_eq!(
-            u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]),
-            16_000
-        );
-        assert_eq!(u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]), 6);
-        assert_eq!(wav.len(), 50);
-        assert_eq!(i16::from_le_bytes([wav[46], wav[47]]), i16::MAX);
-        assert_eq!(i16::from_le_bytes([wav[48], wav[49]]), -i16::MAX);
     }
 }

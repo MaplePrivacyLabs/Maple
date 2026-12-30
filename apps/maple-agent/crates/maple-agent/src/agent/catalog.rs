@@ -10,8 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::config::{account_store, load_agent_config_inner, save_agent_config_inner, unix_ms};
 use super::provider::{CatalogEntry, catalog_entry};
 use super::types::{
-    TRANSCRIPTION_MODEL, TTS_MODEL, audio_error_message, selectable_agent_model_id,
-    speech_audio_from_body,
+    TTS_MODEL, audio_error_message, selectable_agent_model_id, speech_audio_from_body,
 };
 use super::{
     AgentPathLayout, AgentRuntimeHandle, AudioCapabilities, DEFAULT_AGENT_MODEL,
@@ -442,12 +441,8 @@ impl AgentRuntimeHandle {
             .ok_or_else(|| "The model catalog is unavailable".to_string())?;
         self.verify_generation().await?;
         let audio = catalog.audio.unwrap_or_default();
-        let available = |endpoint: Option<&maple_sdk::CatalogAudioEndpoint>| {
-            endpoint.is_some_and(|endpoint| endpoint.available)
-        };
         Ok(AudioCapabilities {
-            transcription: available(audio.transcription.as_ref()),
-            speech: available(audio.speech.as_ref()),
+            speech: audio.speech.is_some_and(|endpoint| endpoint.available),
         })
     }
 
@@ -484,43 +479,6 @@ impl AgentRuntimeHandle {
             return Err(message);
         }
         speech_audio_from_body(response.body)
-    }
-
-    /// Transcribe WAV audio with Maple's Whisper model.
-    pub async fn transcribe_audio(&self, wav: Vec<u8>) -> Result<String, String> {
-        use base64::Engine;
-
-        let body = serde_json::to_vec(&serde_json::json!({
-            "file": base64::engine::general_purpose::STANDARD.encode(&wav),
-            "filename": "recording.wav",
-            "content_type": "audio/wav",
-            "model": TRANSCRIPTION_MODEL,
-        }))
-        .map_err(|error| error.to_string())?;
-        let started = std::time::Instant::now();
-        let response = self
-            .api()
-            .await?
-            .audio_request("/v1/audio/transcriptions", "application/json", body)
-            .await?;
-        log::info!(
-            "transcription: HTTP {} ({} bytes) after {:?}",
-            response.status,
-            response.body.len(),
-            started.elapsed()
-        );
-        if let Some(message) = audio_error_message(&response) {
-            log::warn!("transcription failed: {message}");
-            return Err(message);
-        }
-        let parsed: serde_json::Value = serde_json::from_slice(&response.body)
-            .map_err(|error| format!("Transcription returned invalid JSON: {error}"))?;
-        Ok(parsed
-            .get("text")
-            .and_then(|text| text.as_str())
-            .unwrap_or_default()
-            .trim()
-            .to_string())
     }
 }
 

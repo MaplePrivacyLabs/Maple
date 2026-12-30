@@ -1,13 +1,16 @@
-//! Native English dictation. Only the two public model files use the network.
+//! Native on-device dictation. Only public model downloads use the network.
 //! The worker owns its CPAL stream and decoder. Dropping the stop sender
 //! cancels capture without committing a transcript.
 use super::{MAX_RECORDING, downmix, start_recording};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 use tinyasr::{Event, Files, Models, SAMPLE_RATE, Session, Word};
-use tokio::sync::{OnceCell, watch};
+use tokio::sync::{Mutex, watch};
+pub mod catalog;
+use catalog::Language;
 
 struct Asset {
     name: &'static str,
@@ -15,11 +18,6 @@ struct Asset {
     sha256: &'static str,
 }
 
-const ENGLISH: Asset = Asset {
-    name: "en-ru-uk.tzf.gz",
-    bytes: 33_400_935,
-    sha256: "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53",
-};
 const VAD: Asset = Asset {
     name: "silero_vad.onnx.gz",
     bytes: 1_936_861,
@@ -154,21 +152,45 @@ fn inflate(data: Vec<u8>) -> Result<Vec<u8>, Error> {
     Ok(output)
 }
 
-// Share only immutable weights. Decoder state and audio belong to each session.
-static MODELS: OnceCell<Models> = OnceCell::const_new();
+// Hold one loaded pack, never the per-recording audio or decoder. A running
+// session retains its own reference if Settings switches packs mid-sentence.
+struct Loaded {
+    sha256: &'static str,
+    models: Arc<Models>,
+}
+static MODELS: Mutex<Option<Loaded>> = Mutex::const_new(None);
 
 async fn prepare(
+    language: Language,
     progress: &watch::Sender<Progress>,
-    installed: &mut bool,
-) -> Result<Models, Error> {
+) -> Result<(Arc<Models>, bool), Error> {
+    let mut installed = false;
+    // Serialize cache fills from Settings and the mic. A click that had to
+    // wait for another download must not unexpectedly open a mic later.
+    let mut cache = match MODELS.try_lock() {
+        Ok(cache) => cache,
+        Err(_) => {
+            progress
+                .send(Progress::Downloading)
+                .map_err(|_| Error::Cancelled)?;
+            installed = true;
+            MODELS.lock().await
+        }
+    };
+    if let Some(loaded) = cache.as_ref()
+        && loaded.sha256 == language.pack.sha256
+    {
+        check_decoder(&loaded.models, language)?;
+        return Ok((loaded.models.clone(), installed));
+    }
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(60))
         .build()
         .map_err(network_error)?;
-    let asr = ENGLISH.get(&client, progress, installed).await?;
-    let vad = VAD.get(&client, progress, installed).await?;
-    blocking(move || {
+    let asr = language.pack.get(&client, progress, &mut installed).await?;
+    let vad = VAD.get(&client, progress, &mut installed).await?;
+    let models = blocking(move || {
         Models::load(Files {
             asr: &inflate(asr)?,
             vad: &inflate(vad)?,
@@ -178,16 +200,44 @@ async fn prepare(
             Error::Model
         })
     })
-    .await
+    .await?;
+    check_decoder(&models, language)?;
+    let models = Arc::new(models);
+    *cache = Some(Loaded {
+        sha256: language.pack.sha256,
+        models: models.clone(),
+    });
+    Ok((models, installed))
+}
+
+// Session::new silently falls back to another decoder for unknown codes.
+fn check_decoder(models: &Models, language: Language) -> Result<(), Error> {
+    if !models.langs().contains(&language.code) {
+        log::warn!("TinyASR decoder missing from pinned pack");
+        return Err(Error::Model);
+    }
+    Ok(())
+}
+
+/// Settings can prepare weights but never start recording.
+pub async fn install(
+    language: Language,
+    cancel: tokio::sync::oneshot::Receiver<()>,
+) -> Result<(), Error> {
+    let (progress, _updates) = watch::channel(Progress::Preparing);
+    tokio::select! {
+        _ = cancel => Err(Error::Cancelled),
+        result = prepare(language,&progress) => result.map(|_| ()),
+    }
 }
 
 pub async fn dictate(
+    language: Language,
     stop: Receiver<()>,
     preview: watch::Sender<Progress>,
 ) -> Result<Outcome, Error> {
-    let mut installed = false;
-    let models = {
-        let ready = MODELS.get_or_try_init(|| prepare(&preview, &mut installed));
+    let (models, installed) = {
+        let ready = prepare(language, &preview);
         tokio::pin!(ready);
         // The same synchronous stop channel wakes the blocking CPAL loop.
         // Drop the pending HTTP future even if a server is stalled mid-read.
@@ -206,7 +256,7 @@ pub async fn dictate(
         // A slow download must never open the mic later without a fresh click.
         return Ok(Outcome::Installed);
     }
-    blocking(move || capture(models, stop, preview)).await
+    blocking(move || capture(&models, language.code, stop, preview)).await
 }
 
 #[derive(Default)]
@@ -294,10 +344,11 @@ impl Resampler {
 
 fn capture(
     models: &Models,
+    code: &str,
     stop: Receiver<()>,
     preview: watch::Sender<Progress>,
 ) -> Result<Outcome, Error> {
-    let mut decoder = Session::new(models, &["en"], Default::default());
+    let mut decoder = Session::new(models, &[code], Default::default());
     let mut transcript = Transcript::default();
     if !matches!(stop.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
         return Err(Error::Cancelled);
@@ -434,5 +485,43 @@ mod tests {
         assert!(asset.valid(b"abc"));
         assert!(!asset.valid(b"abd"));
         assert!(!asset.valid(b"ab"));
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the pinned compressed models in MAPLE_TINYASR_PACKS"]
+fn validate_dictation_packs() {
+    let root = std::path::PathBuf::from(std::env::var_os("MAPLE_TINYASR_PACKS").unwrap());
+    let load = |asset: &Asset| {
+        let bytes = std::fs::read(root.join(asset.name)).unwrap();
+        assert!(asset.valid(&bytes), "{}", asset.name);
+        inflate(bytes).ok().unwrap()
+    };
+    let vad = load(&VAD);
+    let mut seen = std::collections::HashSet::new();
+    for pack in catalog::LANGUAGES.iter().map(|l| l.pack) {
+        if !seen.insert(pack.name) {
+            continue;
+        }
+        let models = Models::load(Files {
+            asr: &load(pack),
+            vad: &vad,
+        })
+        .unwrap();
+        for language in catalog::LANGUAGES
+            .iter()
+            .filter(|l| l.pack.name == pack.name)
+        {
+            assert!(
+                check_decoder(&models, *language).is_ok(),
+                "{}",
+                language.code
+            );
+            let mut session = Session::new(&models, &[language.code], Default::default());
+            assert_eq!(session.lang(), language.code);
+            session.push(&[0.; 1600]);
+            session.finish();
+        }
     }
 }

@@ -5844,15 +5844,13 @@ mod state_tests {
         });
     }
 
-    /// With Whisper selected but unavailable, the idle action is Send. It becomes Stop
+    /// The idle action is Dictate. It becomes Stop
     /// only while a run is active and nothing is waiting to go out. A draft
     /// turns it back into Send, including an image that is still encoding.
     /// The runtime's starting spinner stays Send too.
     #[gpui::test]
     fn test_the_composer_button_is_send_or_stop(cx: &mut TestAppContext) {
-        let (chat, cx) = chat_window(cx, |this, _| {
-            this.whisper_dictation = true;
-        });
+        let (chat, cx) = chat_window(cx, |_, _| {});
         let composer = chat.update(cx, |this, _| this.composer.clone().unwrap());
 
         fn shown(cx: &mut gpui::VisualTestContext) -> &'static str {
@@ -5875,7 +5873,8 @@ mod state_tests {
             }
         }
 
-        assert_eq!(shown(cx), "send", "an idle empty composer offers Send");
+        assert_eq!(shown(cx), "neither");
+        assert!(cx.debug_bounds("record-voice").is_some());
 
         chat.update(cx, |this, cx| {
             this.active_runs
@@ -15455,8 +15454,6 @@ mod state_tests {
         use super::super::composer::ComposerControl;
         use crate::ui::chat::navigation::ChatRegion;
         let (chat, cx) = chat_window(cx, |chat, cx| {
-            // Exercise the remote capability change below with Whisper enabled.
-            chat.whisper_dictation = true;
             chat.selected_session = None;
             chat.composer_vim_enabled = true;
             if let Some(composer) = chat.composer.clone() {
@@ -15497,8 +15494,8 @@ mod state_tests {
             )
         );
 
-        // A counted `l` walks right (Add -> Model -> Integrations -> Mode), and `h` back.
-        cx.simulate_keystrokes("3 l");
+        // A counted `l` walks right (Add -> Model -> Dictate -> Integrations -> Mode), and `h` back.
+        cx.simulate_keystrokes("4 l");
         assert_eq!(row(cx).1, Some(ComposerControl::Mode));
         cx.simulate_keystrokes("h");
         assert_eq!(row(cx).1, Some(ComposerControl::Integrations));
@@ -15537,12 +15534,7 @@ mod state_tests {
             )
         );
 
-        // Dictation joins the row (between Model and Integrations) when
-        // transcription is available, derived purely without render side effects.
-        chat.update(cx, |chat, cx| {
-            chat.audio_caps.transcription = true;
-            cx.notify();
-        });
+        // Dictation is always between Model and Integrations.
         cx.simulate_keystrokes("g g 2 l");
         assert_eq!(row(cx).1, Some(ComposerControl::Dictate));
     }

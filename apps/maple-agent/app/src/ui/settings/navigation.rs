@@ -38,7 +38,7 @@ pub(super) enum GeneralTarget {
     PasswordNotificationDetails,
     ComposerVim,
     ApplicationVim,
-    Whisper,
+    DictationLanguage,
     Voice,
     SpeechSpeed,
     CommandLine,
@@ -213,7 +213,7 @@ impl SettingsScreen {
                 GeneralTarget::PasswordNotificationDetails,
                 GeneralTarget::ComposerVim,
                 GeneralTarget::ApplicationVim,
-                GeneralTarget::Whisper,
+                GeneralTarget::DictationLanguage,
                 GeneralTarget::Voice,
                 GeneralTarget::SpeechSpeed,
             ]
@@ -600,7 +600,9 @@ impl SettingsScreen {
                 let enabled = !self.settings.application_vim_enabled;
                 self.set_application_vim_enabled(enabled, cx);
             }
-            GeneralTarget::Whisper => self.toggle_whisper(cx),
+            GeneralTarget::DictationLanguage => {
+                self.toggle_setting_menu(SettingMenu::DictationLanguage, cx)
+            }
             GeneralTarget::Voice => self.toggle_setting_menu(SettingMenu::Voice, cx),
             GeneralTarget::SpeechSpeed => self.toggle_setting_menu(SettingMenu::SpeechSpeed, cx),
             GeneralTarget::CommandLine => self.run_command_line_action(cx),
@@ -1870,6 +1872,41 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    fn dictation_menu_is_independent_of_interface_language(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        let (settings, cx) = dropdown_window(cx, false);
+        settings.update(cx, |this, cx| {
+            let menu = SettingMenu::DictationLanguage;
+            this.settings.locale = Some("de".into());
+            this.settings.dictation_language = None;
+            let options = this.menu_options(menu);
+            assert_eq!(
+                options.len(),
+                crate::audio::local::catalog::LANGUAGES.len() + 1
+            );
+            assert!(options[0].current);
+            assert_eq!(this.menu_value(menu), options[0].label);
+            this.settings.dictation_language = Some("es".into());
+            assert_eq!(this.menu_value(menu), "Español");
+            assert_eq!(this.menu_value(SettingMenu::Language), "Deutsch");
+            this.toggle_setting_menu(menu, cx);
+        });
+        cx.run_until_parked();
+        settings.update(cx, |this, _| {
+            let menu = SettingMenu::DictationLanguage;
+            let index = this
+                .menu_options(menu)
+                .iter()
+                .position(|item| item.current)
+                .unwrap();
+            assert_eq!(
+                this.popup.highlighted().cloned(),
+                Some(option_id(menu, index).into())
+            );
+        });
     }
 
     #[gpui::test]

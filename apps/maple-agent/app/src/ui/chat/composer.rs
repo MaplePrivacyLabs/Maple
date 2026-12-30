@@ -1004,11 +1004,10 @@ impl ChatScreen {
     }
 
     fn dictation_label(&self) -> SharedString {
-        if self.whisper_dictation {
-            tr("chat-dictate-whisper")
-        } else {
-            tr("chat-dictate-local")
-        }
+        crate::ui::i18n::tr_args(
+            "chat-dictate-local",
+            [("language", self.dictation_language.name.into())],
+        )
     }
 
     /// Dictation's row, in place of `+` and the model while it listens: a
@@ -1961,14 +1960,12 @@ impl ChatScreen {
             ];
             self.reveal_composer_controls(controls)
         };
-        let aside = (!self.whisper_dictation || self.audio_caps.transcription).then(|| {
-            self.render_mic_aside(
-                derived.mic_aside_shown,
-                selected_control == Some(ComposerControl::Dictate),
-                window,
-                cx,
-            )
-        });
+        let aside = self.render_mic_aside(
+            derived.mic_aside_shown,
+            selected_control == Some(ComposerControl::Dictate),
+            window,
+            cx,
+        );
         let primary_button = self.render_primary(
             &derived,
             selected_control == Some(ComposerControl::Dictate),
@@ -2205,7 +2202,7 @@ impl ChatScreen {
                         )
                     })
                     .child(div().flex_1())
-                    .children(aside)
+                    .child(aside)
                     .child(primary_button)
                     .when_some(
                         self.current_dictation().filter(|_| self.recording),

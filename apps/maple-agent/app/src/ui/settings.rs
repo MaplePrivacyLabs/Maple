@@ -259,6 +259,7 @@ impl Section {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SettingMenu {
     Language,
+    DictationLanguage,
     ChatFont,
     ChatSize,
     Voice,
@@ -272,6 +273,7 @@ impl SettingMenu {
     fn id(self) -> &'static str {
         match self {
             Self::Language => "language",
+            Self::DictationLanguage => "dictation-language",
             Self::ChatFont => "chat-font",
             Self::ChatSize => "chat-size",
             Self::Voice => "voice",
@@ -287,6 +289,8 @@ fn option_id(menu: SettingMenu, index: usize) -> gpui::SharedString {
 }
 
 pub struct SettingsScreen {
+    pub(crate) dictation_setup: Option<gpui::Task<()>>,
+    dictation_status: Option<&'static str>,
     locale: unic_langid::LanguageIdentifier,
     messages: super::i18n::MessageCache,
     /// Backend-call bridges retained for thread-affinity; see
@@ -695,6 +699,8 @@ impl SettingsScreen {
             locale: super::i18n::current_locale(),
             messages: Default::default(),
             bridged_tasks: std::cell::RefCell::new(Vec::new()),
+            dictation_setup: None,
+            dictation_status: None,
             backend,
             integrations_backend,
             remote_screen,
@@ -1323,6 +1329,23 @@ impl SettingsScreen {
     /// share this order, so an index means the same option in both.
     fn menu_options(&self, menu: SettingMenu) -> Vec<SettingOption> {
         match menu {
+            SettingMenu::DictationLanguage => {
+                use crate::audio::local::catalog;
+                let selected = self
+                    .settings
+                    .dictation_language
+                    .as_deref()
+                    .and_then(catalog::find);
+                std::iter::once(SettingOption {
+                    label: Self::system_dictation_label(),
+                    current: selected.is_none(),
+                })
+                .chain(catalog::LANGUAGES.iter().map(|l| SettingOption {
+                    label: l.name.to_owned(),
+                    current: selected.is_some_and(|s| s.code == l.code),
+                }))
+                .collect()
+            }
             SettingMenu::Language => super::i18n::LANGUAGES
                 .iter()
                 .map(|locale| SettingOption {
@@ -1369,6 +1392,13 @@ impl SettingsScreen {
     /// The saved value shown on the dropdown's trigger button.
     fn menu_value(&self, menu: SettingMenu) -> String {
         match menu {
+            SettingMenu::DictationLanguage => self
+                .settings
+                .dictation_language
+                .as_deref()
+                .and_then(crate::audio::local::catalog::find)
+                .map(|l| l.name.to_owned())
+                .unwrap_or_else(Self::system_dictation_label),
             SettingMenu::Language => {
                 super::i18n::preference_label(self.settings.locale.as_deref()).to_string()
             }
@@ -1413,6 +1443,7 @@ impl SettingsScreen {
         cx: &mut Context<Self>,
     ) {
         match menu {
+            SettingMenu::DictationLanguage => self.choose_dictation_language(index, cx),
             SettingMenu::Language => {
                 let Some(locale) = super::i18n::LANGUAGES.get(index) else {
                     return;
@@ -1611,11 +1642,13 @@ impl SettingsScreen {
             let options = self.menu_options(menu);
             let dropdown = Menu::new(
                 gpui::SharedString::from(format!("setting-menu-{}", menu.id())),
-                px(if menu == SettingMenu::Voice {
-                    360.
-                } else {
-                    260.
-                }),
+                px(
+                    if matches!(menu, SettingMenu::Voice | SettingMenu::DictationLanguage) {
+                        360.
+                    } else {
+                        260.
+                    },
+                ),
             )
             .label(title.to_string())
             .max_height(px(320.))
@@ -1641,6 +1674,7 @@ impl SettingsScreen {
         });
         let slug = match menu {
             SettingMenu::Language => "language",
+            SettingMenu::DictationLanguage => "dictation-language",
             SettingMenu::ChatFont => "chat-font",
             SettingMenu::ChatSize => "text-size",
             SettingMenu::Voice => "speech-voice",

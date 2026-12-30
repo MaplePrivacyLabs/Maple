@@ -499,12 +499,10 @@ pub struct AgentMcpConnectionError {
 }
 
 pub(super) const TTS_MODEL: &str = "voxtral-tts";
-pub(super) const TRANSCRIPTION_MODEL: &str = "whisper-large-v3";
 
 /// Voice endpoints the signed-in account can use.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioCapabilities {
-    pub transcription: bool,
     pub speech: bool,
 }
 
