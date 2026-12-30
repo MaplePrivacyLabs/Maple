@@ -486,7 +486,6 @@ mod tests {
             "save_settings",
             "update_settings",
             "remote_pair",
-            "transcribe_audio",
             "synthesize_speech",
             "store_status",
             "host_status",

@@ -1875,6 +1875,42 @@ mod tests {
     }
 
     #[gpui::test]
+    fn dictation_setup_survives_reopening_settings(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        for success in [true, false] {
+            let (finish, result) = tokio::sync::oneshot::channel();
+            let old = dropdown_screen(cx, false);
+            let setup = old.update(cx, |screen, cx| {
+                screen.start_dictation_setup(async move { result.await.unwrap() }, cx);
+                screen.dictation_setup.take()
+            });
+            drop(old);
+            cx.run_until_parked();
+            let reopened = dropdown_screen(cx, false);
+            reopened.update(cx, |screen, cx| {
+                screen.attach_dictation_setup(setup, cx);
+                assert_eq!(screen.dictation_description(cx), "chat-dictation-loading");
+            });
+            finish.send(success).unwrap();
+            cx.run_until_parked();
+            let expected = if success {
+                "settings-dictation-ready"
+            } else {
+                "chat-dictation-failed"
+            };
+            let setup = reopened.update(cx, |screen, cx| {
+                assert_eq!(screen.dictation_description(cx), expected);
+                screen.dictation_setup.take()
+            });
+            drop(reopened);
+            dropdown_screen(cx, false).update(cx, |screen, cx| {
+                screen.attach_dictation_setup(setup, cx);
+                assert_eq!(screen.dictation_description(cx), expected);
+            });
+        }
+    }
+
+    #[gpui::test]
     fn dictation_menu_is_independent_of_interface_language(cx: &mut TestAppContext) {
         let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
         let (settings, cx) = dropdown_window(cx, false);

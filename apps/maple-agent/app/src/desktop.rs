@@ -207,7 +207,7 @@ struct MapleApp {
     /// it with its state intact.
     parked_chat: Option<Entity<ChatScreen>>,
     // Keep a language download alive when returning to chat.
-    dictation_setup: Option<gpui::Task<()>>,
+    dictation_setup: Option<ui::settings::DictationSetup>,
     local_chat: Option<Entity<ChatScreen>>,
     selected_host: Option<String>,
     remote_computers: std::collections::BTreeMap<String, RemoteComputer>,
@@ -2365,8 +2365,8 @@ impl MapleApp {
             },
         )
         .detach();
-        screen.update(cx, |settings, _| {
-            settings.dictation_setup = self.dictation_setup.take();
+        screen.update(cx, |settings, cx| {
+            settings.attach_dictation_setup(self.dictation_setup.take(), cx);
         });
         self.parked_chat = Some(chat.clone());
         self.screen = Screen::Settings(screen);

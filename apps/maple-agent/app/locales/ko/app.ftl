@@ -2814,10 +2814,10 @@ settings-billing-invite-friends-description = 웹에서 초대 링크를 공유�
 settings-billing-opened-the-invite-page-in-your-browser = 브라우저에서 초대 페이지를 열었습니다.
 
 settings-dictation-language = 받아쓰기 언어
-settings-dictation-description = 오디오는 이 기기에서만 처리돼요. 새 언어 팩마다 약 30~40 MiB를 다운로드해요.
-settings-dictation-ready = 이 기기에서 받아쓸 준비가 됐어요.
+settings-dictation-description = 오디오는 이 기기에서만 처리됩니다. 새 언어 팩마다 약 30~40 MiB를 다운로드합니다.
+settings-dictation-ready = 이 기기에서 받아쓸 준비가 되었습니다.
 chat-dictate-local = 이 기기에서 받아쓰기 ({ $language })
 chat-dictation-loading = 기기에서 받아쓰기 준비 중…
-chat-dictation-ready = 받아쓰기 준비가 됐어요. 마이크를 다시 눌러 시작하세요.
-chat-dictation-failed = 받아쓰기 언어 팩을 불러올 수 없어요. 연결을 확인하고 다시 시도하세요.
+chat-dictation-ready = 받아쓰기 준비가 되었습니다. 마이크를 다시 눌러 시작하세요.
+chat-dictation-failed = 받아쓰기 언어 팩을 불러올 수 없습니다. 연결을 확인하고 다시 시도하세요.
 chat-stop-and-send = 녹음 중지 및 전송

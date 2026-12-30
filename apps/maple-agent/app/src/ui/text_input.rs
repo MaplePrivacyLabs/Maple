@@ -616,7 +616,16 @@ impl TextInput {
             if words.is_empty() {
                 return;
             }
-            self.record_edit(false);
+            // Vim commits the original snapshot on Escape. An intermediate
+            // snapshot here would put the newer text below it in undo history.
+            if !self.vim.as_ref().is_some_and(|vim| {
+                matches!(
+                    vim.transaction_status(),
+                    vim::TransactionStatus::Active { .. }
+                )
+            }) {
+                self.record_edit(false);
+            }
             self.last_edit = None;
             self.content.len()..self.content.len()
         };
@@ -4461,6 +4470,40 @@ mod tests {
 
         cx.simulate_keystrokes("escape");
         assert_eq!(leaves.get(), 1);
+    }
+
+    #[gpui::test]
+    fn dictation_during_vim_insert_is_one_undo_step(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let input = cx.new(|cx| {
+            crate::desktop::register_key_bindings(cx);
+            let mut input = TextInput::new("", cx).composer_vim(true).multiline(8);
+            input.set_text("Tea", cx);
+            input
+        });
+        let (_host, cx) = cx.add_window_view(|_window, _cx| InputHost {
+            input: input.clone(),
+        });
+        cx.simulate_resize(gpui::size(px(500.), px(240.)));
+        let focus = cx.update(|_window, app| input.read(app).focus_handle(app));
+        cx.update(|window, app| window.focus(&focus, app));
+
+        cx.simulate_keystrokes("0 i");
+        cx.simulate_input("A ");
+        cx.update(|_, app| {
+            input.update(app, |input, cx| {
+                input.update_dictation("to", false, cx);
+                input.update_dictation("today", true, cx);
+            })
+        });
+        cx.simulate_keystrokes("escape");
+        assert_eq!(cx.update(|_, app| input.read(app).text()), "A Tea today");
+        for _ in 0..2 {
+            cx.simulate_keystrokes("u");
+            assert_eq!(cx.update(|_, app| input.read(app).text()), "Tea");
+        }
+        cx.simulate_keystrokes("ctrl-r");
+        assert_eq!(cx.update(|_, app| input.read(app).text()), "A Tea today");
     }
 
     #[gpui::test]

@@ -288,9 +288,14 @@ fn option_id(menu: SettingMenu, index: usize) -> gpui::SharedString {
     gpui::SharedString::from(format!("setting-menu-{}-{index}", menu.id()))
 }
 
+// The download and its result travel together while Settings is closed.
+pub(crate) struct DictationSetup {
+    status: Entity<&'static str>,
+    _task: gpui::Task<()>,
+}
+
 pub struct SettingsScreen {
-    pub(crate) dictation_setup: Option<gpui::Task<()>>,
-    dictation_status: Option<&'static str>,
+    pub(crate) dictation_setup: Option<DictationSetup>,
     locale: unic_langid::LanguageIdentifier,
     messages: super::i18n::MessageCache,
     /// Backend-call bridges retained for thread-affinity; see
@@ -700,7 +705,6 @@ impl SettingsScreen {
             messages: Default::default(),
             bridged_tasks: std::cell::RefCell::new(Vec::new()),
             dictation_setup: None,
-            dictation_status: None,
             backend,
             integrations_backend,
             remote_screen,

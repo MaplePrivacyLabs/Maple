@@ -305,12 +305,12 @@ pub fn find(code: &str) -> Option<Language> {
 
 // Unlike the interface locale, do not restrict OS matching to translated UI languages.
 fn resolve(locale: &str) -> Language {
+    let locale = locale.to_ascii_lowercase();
     let tag = locale
         .split(['.', '@'])
         .next()
         .unwrap_or_default()
-        .replace('_', "-")
-        .to_ascii_lowercase();
+        .replace('_', "-");
     let mut parts = tag.split('-');
     let base = parts.next().unwrap_or_default();
     let has = |part: &str| parts.clone().take_while(|p| p.len() > 1).any(|p| p == part);
@@ -364,6 +364,8 @@ mod tests {
             ("zh_TW", "zh-Hant"),
             ("zh-Hans-HK", "zh-Hans"),
             ("sr-Latn-RS", "sr_latn"),
+            ("sr_RS.UTF-8@Latin", "sr_latn"),
+            ("uz_UZ@CYRILLIC", "uz-Cyrl"),
             ("ar-EG", "ar-EG"),
             ("uz-Cyrl", "uz-Cyrl"),
             ("nb-NO", "no-Bokmål"),

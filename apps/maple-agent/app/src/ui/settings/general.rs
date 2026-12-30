@@ -25,25 +25,68 @@ impl SettingsScreen {
         };
         let code = (index != 0).then(|| language.code.to_owned());
         self.edit_setting(move |settings| settings.dictation_language = code, cx);
-        // Dropping the old bridge closes its cancellation channel. Never let
-        // an earlier choice replace the status of the new selection.
-        self.dictation_setup = None;
-        self.dictation_status = Some("chat-dictation-loading");
         let (cancel, rx) = tokio::sync::oneshot::channel();
         let worker = self.backend.spawn(local::install(language, rx));
-        self.dictation_setup = Some(cx.spawn(async move |this, cx| {
-            let result = worker.await;
-            drop(cancel);
-            this.update(cx, |this, cx| {
-                this.dictation_status = Some(if matches!(result, Ok(Ok(()))) {
+        self.start_dictation_setup(
+            async move {
+                let result = worker.await;
+                drop(cancel);
+                matches!(result, Ok(Ok(())))
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn start_dictation_setup(
+        &mut self,
+        ready: impl Future<Output = bool> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        // Each choice owns a distinct status. Dropping its task closes the
+        // cancellation channel and late results cannot change another choice.
+        let status = cx.new(|_| "chat-dictation-loading");
+        let task = status.update(cx, |_, cx| {
+            cx.spawn(async move |status, cx| {
+                let key = if ready.await {
                     "settings-dictation-ready"
                 } else {
                     "chat-dictation-failed"
-                });
-                cx.notify();
+                };
+                status
+                    .update(cx, |value, cx| {
+                        *value = key;
+                        cx.notify();
+                    })
+                    .ok();
             })
-            .ok();
-        }));
+        });
+        self.attach_dictation_setup(
+            Some(DictationSetup {
+                status,
+                _task: task,
+            }),
+            cx,
+        );
+    }
+
+    pub(crate) fn attach_dictation_setup(
+        &mut self,
+        setup: Option<DictationSetup>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(setup) = &setup {
+            cx.observe(&setup.status, |_, _, cx| cx.notify()).detach();
+        }
+        self.dictation_setup = setup;
+        cx.notify();
+    }
+
+    pub(super) fn dictation_description(&self, cx: &gpui::App) -> &'static str {
+        self.dictation_setup
+            .as_ref()
+            .map_or("settings-dictation-description", |setup| {
+                *setup.status.read(cx)
+            })
     }
 
     pub(super) fn render_general(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -129,9 +172,7 @@ impl SettingsScreen {
                 || SettingsTarget::General(GeneralTarget::DictationLanguage),
                 self.setting_menu_row(
                     &tr("settings-dictation-language"),
-                    &tr(self
-                        .dictation_status
-                        .unwrap_or("settings-dictation-description")),
+                    &tr(self.dictation_description(cx)),
                     SettingMenu::DictationLanguage,
                     window,
                     cx,
