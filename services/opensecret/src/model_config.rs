@@ -383,6 +383,13 @@ impl SamplingConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ModelFastVariantSpec {
+    model_id: &'static str,
+    speed_multiplier: f32,
+    speed_label: &'static str,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ModelConfigEntry {
     id: &'static str,
@@ -404,6 +411,12 @@ struct ModelConfigEntry {
     available_in_agent: bool,
     /// The model picker section the model lists under.
     group: Option<ModelGroup>,
+    /// Fast-tier variant of this base model, advertised in `/v1/models/catalog`.
+    fast_variant: Option<ModelFastVariantSpec>,
+    /// Base model ID when this entry is a variant (e.g. a fast tier).
+    variant_of: Option<&'static str>,
+    /// Variant role when `variant_of` is set (e.g. `"fast"`).
+    variant_kind: Option<&'static str>,
     enabled: bool,
     deprecated: bool,
     sort_order: u16,
@@ -453,13 +466,19 @@ impl ModelGroup {
 pub enum ModelAccessTier {
     Free,
     Pro,
+    Max,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum ModelPlan {
     #[default]
     Free,
+    /// Pro (or generic paid when exact plan key is unavailable).
     Paid,
+    /// Max and Max+ individual plans.
+    Max,
+    /// Team plan (paid, excludes Max-only tiers and personal Max upsells).
+    Team,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -652,6 +671,9 @@ impl ModelConfigEntry {
             api_listed: listed,
             available_in_agent: listed,
             group: None,
+            fast_variant: None,
+            variant_of: None,
+            variant_kind: None,
             enabled,
             deprecated,
             sort_order,
@@ -699,6 +721,9 @@ impl ModelConfigEntry {
             api_listed: true,
             available_in_agent: false,
             group: None,
+            fast_variant: None,
+            variant_of: None,
+            variant_kind: None,
             enabled,
             deprecated,
             sort_order,
@@ -764,6 +789,31 @@ impl ModelConfigEntry {
         self
     }
 
+    /// Advertise a first-class fast-tier variant on this base model in
+    /// `/v1/models/catalog`.
+    const fn with_fast_variant(
+        mut self,
+        model_id: &'static str,
+        speed_multiplier: f32,
+        speed_label: &'static str,
+    ) -> Self {
+        self.fast_variant = Some(ModelFastVariantSpec {
+            model_id,
+            speed_multiplier,
+            speed_label,
+        });
+        self
+    }
+
+    /// Mark this entry as a fast-tier variant of `base_model_id` so updated
+    /// clients can hide it from model dropdowns and bind it to a composer toggle
+    /// while remaining backwards-compatible with older clients.
+    const fn as_fast_variant_of(mut self, base_model_id: &'static str) -> Self {
+        self.variant_of = Some(base_model_id);
+        self.variant_kind = Some("fast");
+        self
+    }
+
     /// Keep a model out of `/v1/models` and `/v1/models/catalog` while retaining
     /// its internal metadata for Auto-tier fallback routing.
     const fn unlisted_internal_fallback(mut self) -> Self {
@@ -788,7 +838,7 @@ impl ModelConfigEntry {
         }
     }
 
-    fn catalog_json(self) -> Value {
+    fn catalog_json(self, plan: ModelPlan) -> Value {
         let mut value = json!({
             "id": self.id,
             "object": "model",
@@ -824,6 +874,34 @@ impl ModelConfigEntry {
             if let Some(active_parameter_size) = metadata.active_parameter_size {
                 value["active_parameter_size"] = json!(active_parameter_size);
             }
+        }
+
+        if let Some(spec) = self.fast_variant {
+            if let Some(fast_entry) = model_entry(spec.model_id) {
+                if fast_entry.listed && fast_entry.enabled {
+                    let available = fast_entry.access.is_available_to(plan);
+                    let show_upsell = matches!(fast_entry.access, ModelAccessTier::Max)
+                        && plan.shows_max_upsell();
+                    if available || show_upsell {
+                        value["fast_variant"] = json!({
+                            "model_id": spec.model_id,
+                            "available": available,
+                            "speed_multiplier": spec.speed_multiplier,
+                            "speed_label": spec.speed_label,
+                            "required_plan": fast_entry.access.required_plan_str(),
+                            "experimental": fast_entry.badges.contains(&"Experimental"),
+                            "badges": fast_entry.badges,
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(base_id) = self.variant_of {
+            value["variant_of"] = json!(base_id);
+        }
+        if let Some(kind) = self.variant_kind {
+            value["variant_kind"] = json!(kind);
         }
 
         value
@@ -874,29 +952,66 @@ impl ModelCatalogMetadata {
 }
 
 impl ModelAccessTier {
+    /// Legacy wire access tier for installed clients (`"free" | "pro"`).
+    /// Max-tier models are omitted from `data[]` for non-Max callers and carry
+    /// their exact plan requirement in `fast_variant.required_plan`.
     const fn as_str(self) -> &'static str {
         match self {
             Self::Free => "free",
+            Self::Pro | Self::Max => "pro",
+        }
+    }
+
+    const fn required_plan_str(self) -> &'static str {
+        match self {
+            Self::Free => "free",
             Self::Pro => "pro",
+            Self::Max => "max",
         }
     }
 
     const fn is_available_to(self, plan: ModelPlan) -> bool {
-        matches!(self, Self::Free) || matches!(plan, ModelPlan::Paid)
+        match self {
+            Self::Free => true,
+            Self::Pro => plan.is_paid(),
+            Self::Max => plan.is_max(),
+        }
     }
 }
 
 impl ModelPlan {
-    pub(crate) const fn from_is_paid(is_paid: bool) -> Self {
-        if is_paid {
-            Self::Paid
-        } else {
-            Self::Free
+    pub(crate) const fn from_billing_access(
+        access: Option<crate::billing::ChatBillingAccess>,
+    ) -> Self {
+        let Some(access) = access else {
+            return Self::Free;
+        };
+        if !access.is_paid() {
+            return Self::Free;
+        }
+        match access.plan_key() {
+            Some(crate::billing::BillingPlanKey::Max | crate::billing::BillingPlanKey::MaxPlus) => {
+                Self::Max
+            }
+            Some(crate::billing::BillingPlanKey::Team) => Self::Team,
+            Some(crate::billing::BillingPlanKey::Free) => Self::Free,
+            Some(crate::billing::BillingPlanKey::Pro | crate::billing::BillingPlanKey::Unknown)
+            | None => Self::Paid,
         }
     }
 
     pub(crate) const fn is_paid(self) -> bool {
-        matches!(self, Self::Paid)
+        matches!(self, Self::Paid | Self::Max | Self::Team)
+    }
+
+    pub(crate) const fn is_max(self) -> bool {
+        matches!(self, Self::Max)
+    }
+
+    /// Individual Free and Pro plans can upgrade to Max to unlock Fast mode;
+    /// Team accounts cannot individually upgrade and omit the locked upsell.
+    pub(crate) const fn shows_max_upsell(self) -> bool {
+        matches!(self, Self::Free | Self::Paid)
     }
 
     pub(crate) fn allows_model(self, model: &str) -> bool {
@@ -926,9 +1041,10 @@ impl ModelAliasTargets {
     /// Fixed alias targets for the account plan. Resolving an alias does not
     /// grant access to its target model.
     pub(crate) const fn for_plan(plan: ModelPlan) -> Self {
-        match plan {
-            ModelPlan::Free => FREE_MODEL_ALIAS_TARGETS,
-            ModelPlan::Paid => PAID_MODEL_ALIAS_TARGETS,
+        if plan.is_paid() {
+            PAID_MODEL_ALIAS_TARGETS
+        } else {
+            FREE_MODEL_ALIAS_TARGETS
         }
     }
 
@@ -1318,6 +1434,7 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
     )
     .with_reasoning(DEEPSEEK_V4_1_FLASH_REASONING)
     .in_group(ModelGroup::Fast)
+    .with_fast_variant(DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID, 3.0, "~3x")
     .with_catalog_provider("maple", DEEPSEEK_V4_1_FLASH_1214_MODEL_ID)
     .with_catalog_metadata(ModelCatalogMetadata::new(
         &["text", "image"],
@@ -1327,14 +1444,13 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
     )),
     // Dedicated ultra-low-latency TP4 Fast-tier serving of
     // `deepseek-ai/DeepSeek-V4.1-Flash-1214` on hardened Gen-2 single-use 4x B300
-    // guest i02 (`titanium-7`). Account-gated behind `deepseek_1214_fast` while
-    // evaluating experimental fast-tier capacity and pricing.
+    // guest i02 (`titanium-7`). Available on Max and Max+ individual plans.
     ModelConfigEntry::new(
         DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID,
         "DeepSeek V4.1 Flash 1214 Fast",
         "DeepSeek 1214 Fast",
         "Experimental ultra-low-latency DeepSeek 1214 on dedicated hardware.",
-        ModelAccessTier::Pro,
+        ModelAccessTier::Max,
         ModelCapabilities::chat(true, true),
         &["Experimental"],
         true,
@@ -1346,6 +1462,7 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
     )
     .with_reasoning(DEEPSEEK_V4_1_FLASH_REASONING)
     .in_group(ModelGroup::Fast)
+    .as_fast_variant_of(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID)
     .with_catalog_provider("maple", DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID)
     .with_catalog_metadata(ModelCatalogMetadata::new(
         &["text", "image"],
@@ -1572,31 +1689,24 @@ pub(crate) fn alias_reasoning(alias: &str, plan: ModelPlan) -> Option<ModelReaso
     Some(reasoning)
 }
 
-/// Experimental Fast-tier discovery requires the same account flag as
-/// execution. Provider readiness remains a routing concern, independent of
-/// account authorization.
-pub(crate) fn model_feature_visible(model: &str, deepseek_1214_fast_enabled: bool) -> bool {
-    model != DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID || deepseek_1214_fast_enabled
+/// Max-tier models (such as Fast tiers) appear in `/v1/models` only for Max
+/// and Max+ callers. Ordinary Free and Pro models remain discoverable.
+pub(crate) fn model_visible_in_openai_list(model: &str, plan: ModelPlan) -> bool {
+    model_entry(model)
+        .is_none_or(|entry| !matches!(entry.access, ModelAccessTier::Max) || plan.is_max())
 }
 
 /// Listed models remain discoverable on every plan unless marked paid-only or
-/// gated behind an account feature flag. Their access metadata and completion
-/// authorization enforce the existing Free/Pro boundary.
-#[cfg(test)]
+/// gated to Max/Max+. Base models with a fast variant advertise `fast_variant`
+/// (with `available: true` on Max/Max+, `available: false` on Free/Pro upsell,
+/// and omitted on Team).
 pub(crate) fn model_catalog_response(plan: ModelPlan) -> Value {
-    model_catalog_response_with_flags(plan, false)
-}
-
-pub(crate) fn model_catalog_response_with_flags(
-    plan: ModelPlan,
-    deepseek_1214_fast_enabled: bool,
-) -> Value {
     let data = MODEL_CONFIGS
         .iter()
         .filter(|entry| {
             entry.listed
                 && (plan.is_paid() || !entry.paid_catalog_only)
-                && model_feature_visible(entry.id, deepseek_1214_fast_enabled)
+                && (!matches!(entry.access, ModelAccessTier::Max) || plan.is_max())
         })
         .collect::<Vec<_>>();
     // Only the sections this plan's catalog has a model in.
@@ -1607,7 +1717,7 @@ pub(crate) fn model_catalog_response_with_flags(
         .collect::<Vec<_>>();
     let data = data
         .into_iter()
-        .map(|entry| entry.catalog_json())
+        .map(|entry| entry.catalog_json(plan))
         .collect::<Vec<_>>();
     let aliases = MODEL_ALIAS_ENTRIES
         .iter()
@@ -1643,16 +1753,14 @@ pub(crate) fn model_catalog_response_with_flags(
 /// identity and listing behavior as Research.
 #[cfg(test)]
 pub fn openai_models_response() -> Value {
-    openai_models_response_with_flags(false)
+    openai_models_response_for_plan(ModelPlan::Free)
 }
 
-pub fn openai_models_response_with_flags(deepseek_1214_fast_enabled: bool) -> Value {
+pub fn openai_models_response_for_plan(plan: ModelPlan) -> Value {
     let mut data = MODEL_CONFIGS
         .iter()
         .filter(|entry| {
-            entry.api_listed
-                && entry.enabled
-                && model_feature_visible(entry.id, deepseek_1214_fast_enabled)
+            entry.api_listed && entry.enabled && model_visible_in_openai_list(entry.id, plan)
         })
         .map(|entry| entry.openai_model_json())
         .collect::<Vec<_>>();
@@ -2614,54 +2722,105 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_1214_fast_catalog_is_account_gated_experimental_and_pro() {
+    fn deepseek_1214_fast_catalog_is_max_gated_with_first_class_fast_variant_metadata() {
+        let base_id = DEEPSEEK_V4_1_FLASH_1214_MODEL_ID;
         let id = DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID;
+
+        // Free and Pro omit `1214-fast` from `data[]` (no legacy client leakage)
+        // while advertising a locked Max upsell on the base model.
         for plan in [ModelPlan::Free, ModelPlan::Paid] {
-            let off = model_catalog_response_with_flags(plan, false);
-            let mut on = model_catalog_response_with_flags(plan, true);
-            assert!(!has_model(&off, id));
-            let fast = catalog_model(&on, id);
-            assert_eq!(fast["provider"], "maple");
-            assert_eq!(fast["provider_id"], id);
-            assert_eq!(fast["display_name"], "DeepSeek V4.1 Flash 1214 Fast");
-            assert_eq!(fast["short_name"], "DeepSeek 1214 Fast");
-            assert_eq!(fast["group"], "fast");
-            assert_eq!(fast["badges"], json!(["Experimental"]));
-            assert_eq!(fast["access"], "pro");
-            assert_eq!(fast["context_window"], 1_048_576);
-            assert_eq!(fast["max_completion_tokens"], MAX_COMPLETION_TOKENS_CEILING);
-            assert_eq!(fast["input_modalities"], json!(["text", "image"]));
-            assert_eq!(fast["output_modalities"], json!(["text"]));
-            assert_eq!(fast["parameter_size"], "552B");
-            assert_eq!(fast["active_parameter_size"], "16B");
-            assert_eq!(fast["available_in_agent"], true);
-            assert_eq!(fast["capabilities"]["vision"], true);
-            assert_eq!(fast["capabilities"]["reasoning"], true);
-            assert_eq!(fast["capabilities"]["tool_use"], true);
+            let catalog = model_catalog_response(plan);
+            assert!(!has_model(&catalog, id));
+            let base = catalog_model(&catalog, base_id);
             assert_eq!(
-                model_ids_with_badge(&on, "Experimental"),
-                vec![id.to_string()]
+                base["fast_variant"],
+                json!({
+                    "model_id": id,
+                    "available": false,
+                    "speed_multiplier": 3.0,
+                    "speed_label": "~3x",
+                    "required_plan": "max",
+                    "experimental": true,
+                    "badges": ["Experimental"],
+                })
             );
-            on["data"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|model| model["id"] != id);
-            assert_eq!(on, off);
         }
 
-        let openai_off = openai_models_response_with_flags(false);
-        let openai_on = openai_models_response_with_flags(true);
-        assert!(!has_model(&openai_off, id));
-        let fast = catalog_model(&openai_on, id);
-        assert_eq!(fast["access"], "pro");
-        assert_eq!(fast["badges"], json!(["Experimental"]));
+        // Team omits both `1214-fast` from `data[]` and `fast_variant` upsell.
+        let team_catalog = model_catalog_response(ModelPlan::Team);
+        assert!(!has_model(&team_catalog, id));
+        assert!(catalog_model(&team_catalog, base_id)
+            .get("fast_variant")
+            .is_none());
+
+        // Max & Max+ include `1214-fast` in `data[]` with `variant_of`/`variant_kind`
+        // and advertise `fast_variant.available = true` on the base model.
+        let max_catalog = model_catalog_response(ModelPlan::Max);
+        let base = catalog_model(&max_catalog, base_id);
         assert_eq!(
-            model_ids_with_badge(&openai_on, "Experimental"),
+            base["fast_variant"],
+            json!({
+                "model_id": id,
+                "available": true,
+                "speed_multiplier": 3.0,
+                "speed_label": "~3x",
+                "required_plan": "max",
+                "experimental": true,
+                "badges": ["Experimental"],
+            })
+        );
+        let fast = catalog_model(&max_catalog, id);
+        assert_eq!(fast["provider"], "maple");
+        assert_eq!(fast["provider_id"], id);
+        assert_eq!(fast["display_name"], "DeepSeek V4.1 Flash 1214 Fast");
+        assert_eq!(fast["short_name"], "DeepSeek 1214 Fast");
+        assert_eq!(fast["group"], "fast");
+        assert_eq!(fast["badges"], json!(["Experimental"]));
+        assert_eq!(fast["access"], "pro");
+        assert_eq!(fast["variant_of"], base_id);
+        assert_eq!(fast["variant_kind"], "fast");
+        assert_eq!(fast["context_window"], 1_048_576);
+        assert_eq!(fast["max_completion_tokens"], MAX_COMPLETION_TOKENS_CEILING);
+        assert_eq!(fast["input_modalities"], json!(["text", "image"]));
+        assert_eq!(fast["output_modalities"], json!(["text"]));
+        assert_eq!(fast["parameter_size"], "552B");
+        assert_eq!(fast["active_parameter_size"], "16B");
+        assert_eq!(fast["available_in_agent"], true);
+        assert_eq!(fast["capabilities"]["vision"], true);
+        assert_eq!(fast["capabilities"]["reasoning"], true);
+        assert_eq!(fast["capabilities"]["tool_use"], true);
+        assert_eq!(
+            model_ids_with_badge(&max_catalog, "Experimental"),
+            vec![id.to_string()]
+        );
+
+        // OpenAI `/v1/models` schema stays untouched (no `fast_variant` / `variant_of`)
+        // and lists `1214-fast` only for Max/Max+.
+        for plan in [ModelPlan::Free, ModelPlan::Paid, ModelPlan::Team] {
+            let openai = openai_models_response_for_plan(plan);
+            assert!(!has_model(&openai, id));
+            assert!(catalog_model(&openai, base_id)
+                .get("fast_variant")
+                .is_none());
+        }
+        let openai_max = openai_models_response_for_plan(ModelPlan::Max);
+        let openai_fast = catalog_model(&openai_max, id);
+        assert_eq!(openai_fast["access"], "pro");
+        assert_eq!(openai_fast["badges"], json!(["Experimental"]));
+        assert!(openai_fast.get("variant_of").is_none());
+        assert!(openai_fast.get("variant_kind").is_none());
+        assert!(catalog_model(&openai_max, base_id)
+            .get("fast_variant")
+            .is_none());
+        assert_eq!(
+            model_ids_with_badge(&openai_max, "Experimental"),
             vec![id.to_string()]
         );
         assert_eq!(resolve_public_model_id(id), Some(id));
         assert!(!ModelPlan::Free.allows_model(id));
-        assert!(ModelPlan::Paid.allows_model(id));
+        assert!(!ModelPlan::Paid.allows_model(id));
+        assert!(!ModelPlan::Team.allows_model(id));
+        assert!(ModelPlan::Max.allows_model(id));
     }
 
     #[test]
@@ -2837,7 +2996,7 @@ mod tests {
             ("llama3-3-70b", false, false, None, None),
         ];
         assert_eq!(expected.len(), MODEL_CONFIGS.len());
-        let models = openai_models_response_with_flags(true);
+        let models = openai_models_response_for_plan(ModelPlan::Max);
 
         for (model, mandatory, default_enabled, supported, default_effort) in expected {
             let entry = model_entry(model).expect("catalog model");

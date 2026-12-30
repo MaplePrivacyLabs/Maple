@@ -32,6 +32,8 @@ export type {
   ModelReasoning,
   ModelReasoningMetadata,
   ModelListItem,
+  ModelVariantKind,
+  ModelFastVariant,
   ModelCatalogItem,
   ModelGroup,
   ModelAlias,

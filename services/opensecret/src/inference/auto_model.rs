@@ -75,15 +75,15 @@ pub(crate) fn auto_model_candidates(
 ) -> Option<Vec<&'static str>> {
     let selector = mode.alias()?;
     let preferred = ModelAliasTargets::for_plan(plan).resolve(selector);
-    let alternates = match (mode, plan) {
-        (ModelSelectionMode::AutoQuick, ModelPlan::Paid) => PAID_QUICK_ALTERNATES,
-        (ModelSelectionMode::AutoQuick, ModelPlan::Free) => FREE_QUICK_ALTERNATES,
-        (ModelSelectionMode::AutoPowerful, ModelPlan::Paid) => PAID_POWERFUL_ALTERNATES,
-        (ModelSelectionMode::AutoPowerful, ModelPlan::Free) => FREE_POWERFUL_ALTERNATES,
-        (ModelSelectionMode::AutoUtility, ModelPlan::Paid) => PAID_UTILITY_ALTERNATES,
-        (ModelSelectionMode::AutoUtility, ModelPlan::Free) => FREE_UTILITY_ALTERNATES,
-        (ModelSelectionMode::AutoVision, ModelPlan::Paid) => PAID_VISION_ALTERNATES,
-        (ModelSelectionMode::AutoVision, ModelPlan::Free) => FREE_VISION_ALTERNATES,
+    let alternates = match (mode, plan.is_paid()) {
+        (ModelSelectionMode::AutoQuick, true) => PAID_QUICK_ALTERNATES,
+        (ModelSelectionMode::AutoQuick, false) => FREE_QUICK_ALTERNATES,
+        (ModelSelectionMode::AutoPowerful, true) => PAID_POWERFUL_ALTERNATES,
+        (ModelSelectionMode::AutoPowerful, false) => FREE_POWERFUL_ALTERNATES,
+        (ModelSelectionMode::AutoUtility, true) => PAID_UTILITY_ALTERNATES,
+        (ModelSelectionMode::AutoUtility, false) => FREE_UTILITY_ALTERNATES,
+        (ModelSelectionMode::AutoVision, true) => PAID_VISION_ALTERNATES,
+        (ModelSelectionMode::AutoVision, false) => FREE_VISION_ALTERNATES,
         (ModelSelectionMode::Explicit, _) => return None,
     };
     let mut candidates = Vec::with_capacity(1 + alternates.len());
@@ -276,7 +276,7 @@ pub(crate) fn select_auto_model(
     // while healthy, then the preferred model, then the remaining alternates.
     let excluded_model = input.excluded.map(|excluded| excluded.model_id.as_str());
     if input.mode == ModelSelectionMode::AutoQuick
-        && input.plan == ModelPlan::Paid
+        && input.plan.is_paid()
         && input.requirements.thinking_off
     {
         for &compat_model in PAID_QUICK_THINKING_OFF_MODEL_IDS {
