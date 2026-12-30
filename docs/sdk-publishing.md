@@ -186,16 +186,20 @@ history (including non-three-part releases such as `0.1` or `0.2` and
 post-releases). A project lookup returning HTTP 404 allows a first release. The
 workflow builds seven `abi3` wheels only (no sdist) targeting CPython 3.11–3.14
 with the GIL enabled: macOS 11.0+ (`arm64` and `x86_64`), `manylinux_2_28` and
-`musllinux_1_2` (`x86_64` and `aarch64`), plus Windows `x86_64`. It installs
-each wheel on Python 3.11 and 3.14, runs the loopback tests, and attests the
+`musllinux_1_2` (`x86_64` and `aarch64`), plus Windows `x86_64`, enforcing
+`--auditwheel check` on every target. Each target hashes its built wheel before
+running metadata checks and loopback tests on Python 3.11 and 3.14, confirms
+the wheel digest is unchanged afterward, and `attest` downloads each target
+artifact separately to verify 1:1 target-to-wheel identity before attesting the
 complete seven-wheel set with exact platform tags.
 
 For an authorized publication, use `just publish-pypi VERSION false`. Review
 the source SHA and seven wheel checksums in that run's summary. After approval,
-a fresh job verifies the bundle from the same run attempt, uploads the attested
-wheels to PyPI, and confirms read-only against PyPI's JSON API that all seven
-uploaded filenames and SHA-256 digests match. After a partial upload, check the
-files already on PyPI before deciding how to recover.
+a fresh job verifies the bundle from the same run attempt, re-checks the PEP 440
+PyPI release history without checking out source, uploads the attested wheels to
+PyPI, and confirms read-only against PyPI's JSON API that all seven uploaded
+filenames and SHA-256 digests match. After a partial upload, check the files
+already on PyPI before deciding how to recover.
 
 ## Proxy crate
 
