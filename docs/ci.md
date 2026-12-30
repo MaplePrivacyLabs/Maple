@@ -132,8 +132,9 @@ updates a test account’s verification records. A separate checkout or
 workspace port allocation does not isolate these connections.
 
 Run locally only on a host with a disposable database and exclusive use of
-both ports. For ordinary SDK checks use `just lane sdk-ts` or
-`just lane sdk-rust`. For migration tests alone use the
+both ports. For ordinary SDK checks use `just lane sdk-ts`,
+`just lane sdk-rust` or `just lane sdk-python`. The Python lane installs the
+wheel and exercises an encrypted loopback peer. For migration tests alone use the
 [disposable database helper](../.agents/skills/validate-opensecret/references/checks.md#tier-2-prove-migrations-and-database-backed-tests).
 
 ## Add or change a lane

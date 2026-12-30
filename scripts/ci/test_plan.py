@@ -520,6 +520,25 @@ class AgentLaneTests(unittest.TestCase):
 class ClientLaneTests(unittest.TestCase):
     """The SDK, proxy, Research and service lanes."""
 
+    def test_python_sdk_builds_the_binding_and_its_in_tree_rust_dependency(self):
+        for event in (PR, QUEUE, PUSH):
+            for path in ("Cargo.toml", "Cargo.lock"):
+                with self.subTest(event=event, path=path):
+                    self.assertEqual(selected(["sdk/python/" + path], event), {"sdk-python", "deps-sdk"})
+            for path in ("pyproject.toml", "rust-toolchain.toml", "src/lib.rs",
+                         "python/maple_sdk/__init__.py", "python/maple_sdk/py.typed",
+                         "python/maple_sdk/_native.pyi", "scripts/generate-third-party-notices.py",
+                         "tests/test_client.py", "tests/check-wheel.sh"):
+                with self.subTest(event=event, path=path):
+                    self.assertEqual(selected(["sdk/python/" + path], event), {"sdk-python"})
+            for path in ("sdk/rust/src/client.rs", "sdk/rust/Cargo.toml", "sdk/justfile", "flake.lock"):
+                self.assertIn("sdk-python", selected([path], event))
+            self.assertNotIn("sdk-python", selected(["sdk/rust/tests/client.rs"], event))
+            self.assertEqual(selected([".github/workflows/sdk-publish-pypi.yml"], event), {"repo"})
+        self.assertIn("sdk-python", selected([], labels=["ci:full"]))
+        self.assertIn("sdk-python", active(NIGHTLY))
+        self.assertIn("sdk-python", active(DISPATCH))
+
     def test_component_inputs_select_their_lanes(self):
         for path, pr, push in (
             ("sdk/rust/tests/x.rs", {"sdk-rust", "os-sdk-e2e"}, {"sdk-rust", "os-sdk-e2e"}),
@@ -559,7 +578,8 @@ class ClientLaneTests(unittest.TestCase):
                                      "services/opensecret/deny.toml")),
                 ("deps-research", ("apps/maple-research/frontend/src-tauri/Cargo.lock",
                                    "apps/maple-research/deny.toml", "sdk/rust/Cargo.toml")),
-                ("deps-sdk", ("sdk/rust/Cargo.lock", "sdk/deny.toml")),
+                ("deps-sdk", ("sdk/rust/Cargo.lock", "sdk/deny.toml",
+                              "sdk/python/Cargo.toml", "sdk/python/Cargo.lock")),
                 ("deps-proxy", ("proxy/Cargo.lock", "proxy/deny.toml"))):
             for path in paths:
                 with self.subTest(lane=lane, path=path):
@@ -829,6 +849,27 @@ class PlannerTests(unittest.TestCase):
         with mock.patch.object(plan.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
             run.return_value.returncode = 11
             self.assertEqual(plan.run("repo"), 11)
+
+    def test_sdk_audit_checks_both_manifests_and_propagates_either_failure(self):
+        lane = next(lane for lane in lanes.LANES if lane.id == "deps-sdk")
+        stub = """
+        nix() {
+            echo "$*"
+            case "$*" in
+                *sdk/rust/Cargo.toml*) return "$RUST_EXIT" ;;
+                *sdk/python/Cargo.toml*) return "$PYTHON_EXIT" ;;
+                *) return 99 ;;
+            esac
+        }
+        """
+        for rust, python in ((0, 0), (7, 0), (0, 11), (7, 11)):
+            with self.subTest(rust=rust, python=python):
+                result = subprocess.run(["bash", "-euo", "pipefail", "-c", stub + lane.run],
+                                        env={**os.environ, "RUST_EXIT": str(rust), "PYTHON_EXIT": str(python)},
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, rust == python == 0, result.stderr)
+                for sdk in ("rust", "python"):
+                    self.assertIn(f"--manifest-path sdk/{sdk}/Cargo.toml", result.stdout)
 
     def test_repo_lane_requires_the_signing_tests_after_root_checks(self):
         lane = next(lane for lane in lanes.LANES if lane.id == "repo")

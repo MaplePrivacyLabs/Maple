@@ -1,9 +1,8 @@
 # Maple SDKs
 
-This directory contains the TypeScript/React and Rust clients used by Maple and
-internal OpenSecret applications. Both clients establish attested,
-end-to-end encrypted sessions with an OpenSecret backend and expose the API
-surface needed by those applications.
+This directory contains the TypeScript/React, Rust and Python clients for
+Maple. They establish attested, end-to-end encrypted sessions with an
+OpenSecret backend.
 
 The developer/platform API remains part of the TypeScript SDK for internal
 OpenSecret workflows. This repository does not maintain or deploy a separate
@@ -16,9 +15,11 @@ and tests.
   client, attestation policy, model/conversation APIs, and internal developer
   platform client.
 - `rust/` — the `maple-sdk` crate, imported as `maple_sdk` by native clients.
+- `python/` — the `maple-sdk` Python distribution, imported as `maple_sdk`.
+  Its native extension builds the Rust SDK from `rust/`.
 - `docs/PLATFORM.md` — internal developer/platform API notes.
-- the `sdk-ts`, `sdk-rust`, and `deps-sdk` lanes in the root
-  `scripts/ci/lanes.py` — TypeScript, Rust, and supply-chain validation for
+- the `sdk-ts`, `sdk-rust`, `sdk-python` and `deps-sdk` lanes in the root
+  `scripts/ci/lanes.py` — SDK and supply-chain validation for
   this directory, run by the root `ci.yml` workflow.
 
 Research native clients, Maple Work and the standalone proxy build `sdk/rust`.
@@ -84,7 +85,7 @@ hint, because their web views look like ordinary browsers.
 
 ## Package identity migration
 
-The package names are `@mapleai/sdk` and `maple-sdk`, first published at
+The npm and crates.io names are `@mapleai/sdk` and `maple-sdk`, first published at
 TypeScript version 3.5.2 and Rust version 3.6.2. Their versions and publication
 remain independent of Maple application releases.
 
@@ -96,13 +97,13 @@ and encrypted transport retain their existing contracts. Existing published
 
 ## Version 4 upgrade
 
-Both SDKs use Transport V2 starting at `4.0.0`. Version 4 requires a backend
-with Transport V2 support and does not fall back to V1. Applications
+The TypeScript and Rust SDKs use Transport V2 starting at `4.0.0`. Version 4
+requires a backend with Transport V2 support and does not fall back to V1. Applications
 upgrading from V1 must establish a new session and ask existing users to sign in
 again. Native authentication and hosted OAuth callbacks must use the matching
 V2 flows; updating only one side of that handoff is insufficient.
 
-The TypeScript SDK, Rust SDK, and Maple app are published independently.
+The TypeScript, Rust and Python SDKs and the Maple app publish independently.
 [`package.json`](https://github.com/MaplePrivacyLabs/Maple/blob/master/sdk/package.json) and
 [`rust/Cargo.toml`](https://github.com/MaplePrivacyLabs/Maple/blob/master/sdk/rust/Cargo.toml)
 declare the in-tree SDK versions. Check each consumer's manifest and lockfile
@@ -111,7 +112,7 @@ selected package. See the [publishing guide](https://github.com/MaplePrivacyLabs
 
 ## Security model
 
-For non-local endpoints, both SDKs require HTTPS, verify AWS Nitro attestation,
+For non-local endpoints, all three SDKs require HTTPS, verify AWS Nitro attestation,
 and enforce an environment-scoped PCR0 trust policy before completing key
 exchange. The SDKs bundle environment-specific PCR0 trust roots and the
 verification key used to authenticate signed remote history entries.
@@ -444,10 +445,25 @@ version committed in `rust/Cargo.toml` on `master`:
 just publish-cargo VERSION
 ```
 
-This defaults to a dry run. Both recipes only dispatch GitHub Actions; they do
+This defaults to a dry run. These recipes only dispatch GitHub Actions and do
 not build or publish packages locally. Each SDK has its own workflow and
 version, independent of Maple application releases. Follow the
 [SDK publishing guide](https://github.com/MaplePrivacyLabs/Maple/blob/master/docs/sdk-publishing.md) to publish.
+
+## Python SDK
+
+The [Python SDK](https://github.com/MaplePrivacyLabs/Maple/blob/master/sdk/python/README.md)
+provides `MapleClient` for inference requests and streaming responses on CPython
+3.11–3.14 with the GIL enabled. PyPI distributes prebuilt wheels only (no sdist);
+each wheel includes the native extension and inline type stubs and needs no
+additional Python packages. Install it with `python -m pip install maple-sdk`
+and import `MapleClient` from `maple_sdk`.
+
+From the repository root, run `nix develop --no-update-lock-file .#ci -c just lane sdk-python`
+to build a local wheel and test it against an encrypted loopback peer on the
+`.#ci` shell's Python interpreter. From `sdk/`, `just publish-pypi VERSION`
+dispatches a dry run for the Python version committed on `master`, building and
+testing all seven release wheels on CPython 3.11 and 3.14.
 
 ## Release verification header fixtures
 
@@ -473,7 +489,7 @@ these files on ordinary test runs.
   PCR policy changes as security-sensitive.
 - Update source comments and focused tests with behavior changes instead of
   regenerating a standalone documentation site.
-- Validate the built npm package and Rust crate boundary before publishing a
+- Validate the built npm package, Rust crate and Python wheels before publishing a
   release.
 
 ## License

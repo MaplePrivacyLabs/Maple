@@ -63,6 +63,7 @@ OIDC_JOBS = frozenset({
     *(("release.yml", job) for job in ("build-tauri", "build-windows", "build-android", "build-ios", "build-web",
                                        "publish-proxy-release-artifacts", "update-latest-json",
                                        "publish-release-verification-guide")),
+    ("sdk-publish-pypi.yml", "attest"), ("sdk-publish-pypi.yml", "publish"),
     ("sdk-publish-npm.yml", "publish"), ("sdk-publish-rust.yml", "publish"), ("web-build.yml", "build-web-master"),
 })
 # The EIF builders that warm FlakeHub for opensecret-eif-release.yml.
@@ -93,6 +94,7 @@ CONSUMERS = {
     ("release.yml", "build-android"): "android-signing",
     ("release.yml", "build-ios"): "apple-signing",
     ("sdk-publish-npm.yml", "publish"): "sdk-npm",
+    ("sdk-publish-pypi.yml", "publish"): "sdk-pypi",
     ("sdk-publish-rust.yml", "publish"): "sdk-crates",
     **{("signing-credentials-check.yml", name): name for name in (
         "desktop-signing", "apple-signing", "android-signing", "windows-signing")},

@@ -1,0 +1,513 @@
+name: Publish Python SDK
+
+run-name: Python SDK ${{ inputs.version }} (${{ inputs.dry_run && 'dry run' || 'trusted' }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable X.Y.Z already committed in sdk/python on master
+        type: string
+        required: true
+      dry_run:
+        description: Build, test and attest only. Uncheck to request PyPI publication.
+        type: boolean
+        default: true
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdk-pypi-publish
+  cancel-in-progress: false
+
+env:
+  SDK_VERSION: ${{ inputs.version }}
+
+jobs:
+  validate:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'MaplePrivacyLabs/Maple' &&
+      github.repository_id == '923138240' &&
+      github.repository_owner_id == '322649754' &&
+      github.ref == 'refs/heads/master' &&
+      github.ref_protected &&
+      github.workflow_sha == github.sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
+
+      - name: Verify the committed version and PyPI release history
+        working-directory: sdk/python
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/sdk-publish-pypi.yml@refs/heads/master"
+          uv run --isolated --no-project --no-build --with packaging==26.4 --python 3.11 python -I - <<'PY'
+          import json, os, re, tomllib, urllib.error, urllib.request
+          from pathlib import Path
+          from packaging.version import InvalidVersion, Version
+
+          version = os.environ["SDK_VERSION"]
+          stable = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
+          project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
+          crate = tomllib.loads(Path("Cargo.toml").read_text())["package"]
+          if not (stable.fullmatch(version) and project["name"] == "maple-sdk"
+                  and crate["name"] == "maple-sdk-python"
+                  and version == project["version"] == crate["version"]):
+              raise SystemExit("Expected the stable maple-sdk version committed in both manifests")
+
+          requested = Version(version)
+          try:
+              with urllib.request.urlopen("https://pypi.org/pypi/maple-sdk/json", timeout=30) as response:
+                  data = json.load(response)
+                  if (
+                      not isinstance(data, dict)
+                      or not isinstance(data.get("info"), dict)
+                      or data["info"].get("name") != "maple-sdk"
+                      or not isinstance(data.get("releases"), dict)
+                  ):
+                      raise SystemExit("Unexpected PyPI project metadata")
+                  releases = data["releases"]
+          except urllib.error.HTTPError as error:
+              if error.code != 404:
+                  raise
+              releases = {}  # First release via a pending PyPI trusted publisher.
+          for release in releases:
+              try:
+                  existing = Version(release)
+              except InvalidVersion as error:
+                  raise SystemExit(f"Unsupported non-PEP-440 PyPI release {release!r}") from error
+              if existing == requested:
+                  raise SystemExit(f"PyPI already has equivalent release {release!r}")
+              if not existing.is_prerelease and not existing.is_devrelease and existing >= requested:
+                  raise SystemExit(f"Version {version!r} must advance latest stable PyPI release {release!r}")
+          PY
+
+  build:
+    needs: validate
+    name: Build and test ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            target: aarch64-apple-darwin
+            macosx_deployment_target: "11.0"
+          - runner: macos-26-intel
+            target: x86_64-apple-darwin
+            macosx_deployment_target: "11.0"
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            compatibility: manylinux_2_28
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            compatibility: manylinux_2_28
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            compatibility: musllinux_1_2
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            compatibility: musllinux_1_2
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+    defaults:
+      run:
+        shell: bash
+        working-directory: sdk/python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable action
+        if: matrix.compatibility != 'musllinux_1_2'
+        id: rust
+        with:
+          toolchain: 1.94.1
+          targets: ${{ matrix.target }}
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
+
+      - name: Build on Alpine with the runner's native architecture
+        if: matrix.compatibility == 'musllinux_1_2'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir dist
+          docker run --rm -i -v "$GITHUB_WORKSPACE:/src:ro" -v "$PWD/dist:/dist" \
+            -e TARGET -e CARGO_TARGET_DIR=/tmp/target -e RUSTFLAGS="-C target-feature=-crt-static" \
+            rust:1.94.1-alpine3.23@sha256:77237dd363a0b127bb5ef532c2d64c0deb380b738e43a9c4bdac73398d6d0a08 sh -eu <<'SH'
+          apk add --no-cache build-base cmake linux-headers perl python3-dev py3-pip
+          python3 -I -m venv /tmp/build
+          /tmp/build/bin/pip install --only-binary=:all: maturin==1.17.0
+          # Select the target toolchain installed in the Alpine image.
+          RUSTUP_TOOLCHAIN=$(rustup show active-toolchain | cut -d' ' -f1)
+          export RUSTUP_TOOLCHAIN
+          cd /src/sdk/python
+          /tmp/build/bin/maturin build --release --locked --target "$TARGET" --out /dist \
+            -i /tmp/build/bin/python --compatibility musllinux_1_2 --auditwheel check
+          SH
+
+      - name: Build on macOS, Windows or glibc Linux
+        if: matrix.compatibility != 'musllinux_1_2'
+        env:
+          # Use the exact toolchain with the target installed above.
+          RUSTUP_TOOLCHAIN: ${{ steps.rust.outputs.name }}
+          TARGET: ${{ matrix.target }}
+          COMPATIBILITY: ${{ matrix.compatibility }}
+          MACOS_MIN: ${{ matrix.macosx_deployment_target }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$MACOS_MIN" ]]; then
+            export MACOSX_DEPLOYMENT_TARGET="$MACOS_MIN"
+          fi
+          uv venv --python 3.11 .venv
+          export PATH="$PWD/.venv/bin:$PWD/.venv/Scripts:$PATH"
+          uv pip install --only-binary :all: maturin==1.17.0
+          args=(-i python)
+          if [[ -n "$COMPATIBILITY" ]]; then
+            uv pip install --only-binary :all: ziglang==0.15.2
+            args=(-i python3.11 --zig --compatibility "$COMPATIBILITY")
+          fi
+          maturin build --release --locked --target "$TARGET" --out dist "${args[@]}" --auditwheel check
+
+      - name: Record the built wheel digest before checks
+        id: built_wheel
+        run: |
+          set -euo pipefail
+          uv run --isolated --no-project --no-build --python 3.11 python -I - <<'PY'
+          import hashlib, os, re
+          from pathlib import Path
+
+          entries = list(Path("dist").iterdir())
+          prefix = f"maple_sdk-{os.environ['SDK_VERSION']}-cp311-abi3-"
+          if (
+              len(entries) != 1
+              or entries[0].is_symlink()
+              or not entries[0].is_file()
+              or not entries[0].name.startswith(prefix)
+              or not re.fullmatch(r"[A-Za-z0-9._-]+\.whl", entries[0].name)
+          ):
+              raise SystemExit(f"Expected one built wheel matching {prefix}*.whl, found {[e.name for e in entries]}")
+          wheel = entries[0]
+          digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8", newline="\n") as out:
+              out.write(f"wheel={wheel.name}\nsha256={digest}\n")
+          print(f"{digest}  {wheel.name}")
+          PY
+
+      - name: Check wheel metadata
+        env:
+          WHEEL: ${{ steps.built_wheel.outputs.wheel }}
+        run: |
+          set -euo pipefail
+          uvx --isolated --no-build --python 3.11 --from twine==7.0.0 twine check --strict "dist/$WHEEL"
+
+      - name: Install without dependencies, import and run the full loopback suite
+        env:
+          COMPATIBILITY: ${{ matrix.compatibility }}
+          WHEEL: ${{ steps.built_wheel.outputs.wheel }}
+        run: |
+          set -euo pipefail
+          for py in 3.11 3.14; do
+            if [[ "$COMPATIBILITY" == musllinux* ]]; then
+              case "$py" in
+                3.11) digest=6dbb9ee738280a4da363983bce9e5ceb5a80311ad06fcfad6e5d12b105781129 ;;
+                3.14) digest=1c27a79f3dc2ff69be3df0ebc56ece6a417f6ff4b8af0235af081761a7015cd6 ;;
+              esac
+              docker run --rm -v "$PWD:/work:ro" -w /work \
+                "ghcr.io/astral-sh/uv:0.14.0-python$py-alpine@sha256:$digest" sh tests/check-wheel.sh "$py" "dist/$WHEEL"
+            else
+              sh tests/check-wheel.sh "$py" "dist/$WHEEL"
+            fi
+          done
+
+      - name: Confirm the built wheel digest is unchanged after testing
+        env:
+          EXPECTED_WHEEL: ${{ steps.built_wheel.outputs.wheel }}
+          EXPECTED_SHA256: ${{ steps.built_wheel.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          uv run --isolated --no-project --no-build --python 3.11 python -I - <<'PY'
+          import hashlib, os, re
+          from pathlib import Path
+
+          expected_wheel = os.environ["EXPECTED_WHEEL"]
+          expected_sha256 = os.environ["EXPECTED_SHA256"]
+          if not expected_wheel or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+              raise SystemExit("Missing pre-test wheel digest")
+          entries = list(Path("dist").iterdir())
+          if (
+              len(entries) != 1
+              or entries[0].name != expected_wheel
+              or entries[0].is_symlink()
+              or not entries[0].is_file()
+          ):
+              raise SystemExit(f"dist/ changed during testing: {[e.name for e in entries]}")
+          actual = hashlib.sha256(entries[0].read_bytes()).hexdigest()
+          if actual != expected_sha256:
+              raise SystemExit(f"Wheel digest changed during testing: expected {expected_sha256}, got {actual}")
+          PY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdk-wheel-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}
+          path: sdk/python/dist/${{ steps.built_wheel.outputs.wheel }}
+          if-no-files-found: error
+          retention-days: 7
+
+  # Neither of the OIDC jobs checks out source or runs wheel code.
+  attest:
+    needs: build
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'MaplePrivacyLabs/Maple' &&
+      github.repository_id == '923138240' &&
+      github.repository_owner_id == '322649754' &&
+      github.ref == 'refs/heads/master' &&
+      github.ref_protected &&
+      github.workflow_sha == github.sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      artifact_id: ${{ steps.bundle.outputs.artifact-id }}
+      digest: ${{ steps.verify.outputs.digest }}
+      attempt: ${{ github.run_attempt }}
+    steps:
+      - name: Download each target wheel artifact separately
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: sdk-wheel-${{ github.run_id }}-${{ github.run_attempt }}-*
+          merge-multiple: false
+          path: artifacts
+
+      - name: Verify all seven target artifacts and record the tested wheel digests
+        id: verify
+        env:
+          LC_ALL: C
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import hashlib, os
+          from pathlib import Path
+
+          artifacts = Path("artifacts")
+          dist = Path("dist")
+          if artifacts.is_symlink() or not artifacts.is_dir():
+              raise SystemExit("Missing downloaded artifacts directory")
+          if dist.exists():
+              raise SystemExit("Unexpected pre-existing dist/ directory")
+          dist.mkdir()
+
+          run_prefix = f"sdk-wheel-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}-"
+          wheel_prefix = f"maple_sdk-{os.environ['SDK_VERSION']}-cp311-abi3-"
+          expected_targets = {
+              "aarch64-apple-darwin": "macosx_11_0_arm64",
+              "x86_64-apple-darwin": "macosx_11_0_x86_64",
+              "x86_64-pc-windows-msvc": "win_amd64",
+              "x86_64-unknown-linux-gnu": "manylinux_2_28_x86_64",
+              "aarch64-unknown-linux-gnu": "manylinux_2_28_aarch64",
+              "x86_64-unknown-linux-musl": "musllinux_1_2_x86_64",
+              "aarch64-unknown-linux-musl": "musllinux_1_2_aarch64",
+          }
+          actual_dirs = sorted(p.name for p in artifacts.iterdir())
+          expected_dirs = sorted(f"{run_prefix}{target}" for target in expected_targets)
+          if actual_dirs != expected_dirs:
+              raise SystemExit(f"Expected exact target artifact set {expected_dirs}, got {actual_dirs}")
+          for target, platform in expected_targets.items():
+              artifact_dir = artifacts / f"{run_prefix}{target}"
+              if artifact_dir.is_symlink() or not artifact_dir.is_dir():
+                  raise SystemExit(f"Artifact entry for {target} is not a directory")
+              entries = list(artifact_dir.iterdir())
+              expected_name = f"{wheel_prefix}{platform}.whl"
+              if (
+                  len(entries) != 1
+                  or entries[0].name != expected_name
+                  or entries[0].is_symlink()
+                  or not entries[0].is_file()
+              ):
+                  raise SystemExit(
+                      f"Target {target} artifact must contain only {expected_name}, got {[e.name for e in entries]}"
+                  )
+              data = entries[0].read_bytes()
+              target_path = dist / expected_name
+              with target_path.open("xb") as out:
+                  out.write(data)
+              if hashlib.sha256(target_path.read_bytes()).hexdigest() != hashlib.sha256(data).hexdigest():
+                  raise SystemExit(f"Staged wheel digest mismatch for {expected_name}")
+          if len(list(dist.iterdir())) != len(expected_targets):
+              raise SystemExit("Expected exactly seven staged wheels in dist/")
+          PY
+          echo "### maple-sdk $SDK_VERSION from $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          sha256sum dist/*.whl | tee wheels.sha256 >> "$GITHUB_STEP_SUMMARY"
+          echo "digest=$(sha256sum wheels.sha256 | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: wheels.sha256
+
+      - name: Bundle the attested wheels for review
+        id: bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdk-pypi-wheels-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: attest
+    if: >-
+      !inputs.dry_run &&
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'MaplePrivacyLabs/Maple' &&
+      github.repository_id == '923138240' &&
+      github.repository_owner_id == '322649754' &&
+      github.ref == 'refs/heads/master' &&
+      github.ref_protected &&
+      github.workflow_sha == github.sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: sdk-pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.attest.outputs.artifact_id }}
+          merge-multiple: true
+          path: dist
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
+
+      - name: Verify the exact bundle and re-check PyPI release history
+        env:
+          LC_ALL: C
+          EXPECTED_DIGEST: ${{ needs.attest.outputs.digest }}
+          ATTEMPT: ${{ needs.attest.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          test "$ATTEMPT" = "$GITHUB_RUN_ATTEMPT"
+          test -n "$EXPECTED_DIGEST"
+          test "$EXPECTED_DIGEST" = "$(sha256sum dist/* | sha256sum | cut -d' ' -f1)"
+          uv run --isolated --no-project --no-build --with packaging==26.4 --python 3.11 python -I - <<'PY'
+          import json, os, re, urllib.error, urllib.request
+          from packaging.version import InvalidVersion, Version
+
+          version = os.environ["SDK_VERSION"]
+          stable = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
+          if not stable.fullmatch(version):
+              raise SystemExit(f"Expected a stable X.Y.Z version, got {version!r}")
+
+          requested = Version(version)
+          try:
+              with urllib.request.urlopen("https://pypi.org/pypi/maple-sdk/json", timeout=30) as response:
+                  data = json.load(response)
+                  if (
+                      not isinstance(data, dict)
+                      or not isinstance(data.get("info"), dict)
+                      or data["info"].get("name") != "maple-sdk"
+                      or not isinstance(data.get("releases"), dict)
+                  ):
+                      raise SystemExit("Unexpected PyPI project metadata")
+                  releases = data["releases"]
+          except urllib.error.HTTPError as error:
+              if error.code != 404:
+                  raise
+              releases = {}  # First release via a pending PyPI trusted publisher.
+          for release in releases:
+              try:
+                  existing = Version(release)
+              except InvalidVersion as error:
+                  raise SystemExit(f"Unsupported non-PEP-440 PyPI release {release!r}") from error
+              if existing == requested:
+                  raise SystemExit(f"PyPI already has equivalent release {release!r}")
+              if not existing.is_prerelease and not existing.is_devrelease and existing >= requested:
+                  raise SystemExit(f"Version {version!r} must advance latest stable PyPI release {release!r}")
+          PY
+          test "$EXPECTED_DIGEST" = "$(sha256sum dist/* | sha256sum | cut -d' ' -f1)"
+
+      - name: Publish the verified wheels with PyPI trusted publishing
+        id: publish
+        continue-on-error: true
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist
+
+      # Confirm read-only against PyPI even after an ambiguous upload error.
+      - name: Confirm the immutable PyPI release digests
+        if: ${{ always() && steps.publish.outcome != 'skipped' }}
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, json, os, time, urllib.error, urllib.request
+          from pathlib import Path
+
+          version = os.environ["SDK_VERSION"]
+          expected = {
+              path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+              for path in sorted(Path("dist").glob("*.whl"))
+          }
+          if len(expected) != 7:
+              raise SystemExit(f"Expected 7 local wheels, found {len(expected)}")
+
+          url = f"https://pypi.org/pypi/maple-sdk/{version}/json"
+          timeout_s = float(os.environ.get("PYPI_CONFIRM_TIMEOUT_S", "180"))
+          interval_s = float(os.environ.get("PYPI_CONFIRM_INTERVAL_S", "10"))
+          last_error = "PyPI release did not appear before timeout"
+          deadline = time.monotonic() + timeout_s
+          while True:
+              try:
+                  with urllib.request.urlopen(url, timeout=30) as response:
+                      data = json.load(response)
+                  if data.get("info", {}).get("name") != "maple-sdk" or data.get("info", {}).get("version") != version:
+                      raise SystemExit("Unexpected PyPI project metadata")
+                  actual = {
+                      item["filename"]: item["digests"]["sha256"]
+                      for item in data.get("urls", [])
+                  }
+                  if actual == expected:
+                      print(f"Verified all {len(actual)} wheels for maple-sdk {version} on PyPI.")
+                      raise SystemExit(0)
+                  missing = sorted(set(expected) - set(actual))
+                  extra = sorted(set(actual) - set(expected))
+                  mismatched = sorted(k for k in set(expected) & set(actual) if expected[k] != actual[k])
+                  if extra or mismatched:
+                      raise SystemExit(f"PyPI release mismatch: extra={extra}, mismatched={mismatched}")
+                  last_error = f"Waiting for PyPI files: missing={missing}"
+              except urllib.error.HTTPError as error:
+                  if error.code == 404:
+                      last_error = f"PyPI release maple-sdk {version} not visible yet (HTTP 404)"
+                  else:
+                      last_error = f"PyPI HTTP {error.code}"
+              except urllib.error.URLError as error:
+                  last_error = f"PyPI lookup failed: {error.reason}"
+              if time.monotonic() >= deadline:
+                  raise SystemExit(last_error)
+              time.sleep(interval_s)
+          PY

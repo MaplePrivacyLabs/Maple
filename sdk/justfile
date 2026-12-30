@@ -1,4 +1,4 @@
-# These recipes dispatch GitHub Actions; they never publish from this machine.
+# Publication recipes only dispatch GitHub Actions.
 set positional-arguments
 
 # Validate the committed npm version in Actions; pass trusted false to publish.
@@ -8,3 +8,22 @@ publish-npm version mode="trusted" dry_run="true":
 # Validate the committed Rust version in Actions; pass trusted false to publish.
 publish-cargo version mode="trusted" dry_run="true":
     gh workflow run sdk-publish-rust.yml --repo MaplePrivacyLabs/Maple --ref master --raw-field "version=$1" --raw-field "mode=$2" --raw-field "dry_run=$3"
+
+# Validate the committed Python version in Actions. Pass false to publish.
+publish-pypi version dry_run="true":
+    gh workflow run sdk-publish-pypi.yml --repo MaplePrivacyLabs/Maple --ref master --raw-field "version=$1" --raw-field "dry_run=$2"
+
+# Build and test the Python wheel in the repository root's .#ci shell.
+test-python:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd python
+    cargo fmt --check
+    cargo clippy --locked --all-targets -- -D warnings
+    tmp=$(mktemp -d)
+    trap 'rm -rf -- "$tmp"' EXIT
+    python3 -m venv "$tmp/build"
+    "$tmp/build/bin/python" -m pip install --only-binary=:all: maturin==1.17.0 uv==0.14.0
+    export PATH="$tmp/build/bin:$PATH"
+    maturin build --locked -i python --out "$tmp"
+    sh tests/check-wheel.sh "$tmp/build/bin/python" "$tmp"/*.whl

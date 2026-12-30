@@ -65,6 +65,9 @@
 /sdk/vite.config.ts @AnthonyRonning
 /sdk/rust/Cargo.toml @AnthonyRonning
 /sdk/rust/Cargo.lock @AnthonyRonning
+/sdk/python/Cargo.toml @AnthonyRonning
+/sdk/python/Cargo.lock @AnthonyRonning
+/sdk/python/pyproject.toml @AnthonyRonning
 
 # PCR approval/signing inputs and the build-shell imports they execute.
 /services/opensecret/nix/ @AnthonyRonning
