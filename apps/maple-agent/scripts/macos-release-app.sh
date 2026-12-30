@@ -31,11 +31,16 @@ macos_codesign() {
 # failed - Resource busy" (release run 42441283859). Retry only the image step
 # and remove any partial image before trying again.
 macos_create_dmg() {
-    local image="$1" attempt
-    shift
+    local image="$1" component="$2" app="$3" volume="$4" attempt
     for attempt in 1 2 3 4; do
-        macos_native hdiutil create "$@" -ov "$image" >/dev/null && return 0
-        echo "hdiutil create failed (attempt $attempt of 4)" >&2
+        # Share Chat's Finder layout. dmgbuild sizes the writable image from
+        # the payload plus 128 MiB and writes .DS_Store without launching Finder.
+        (umask 022
+         dmgbuild -s "$component/../../scripts/ci/dmg-settings.py" \
+             -D app="$app" -D background="$component/app/packaging/dmg-background.tiff" \
+             -D volume_icon="$app/Contents/Resources/MapleAgent.icns" \
+             "$volume" "$image") && return 0
+        echo "dmgbuild failed (attempt $attempt of 4)" >&2
         rm -f -- "$image"
         ((attempt == 4)) || sleep $((attempt * 10))
     done
@@ -240,29 +245,25 @@ print(matches[0])' "$APPLE_TEAM_ID")"
     # process umask. Make every final public app member readable again.
     chmod -R a+rX "$app"
 
-    local image_root="$macos_release_staging/image"
-    mkdir "$image_root"
-    chmod 0755 "$image_root"
-    macos_native ditto "$app" "$image_root/$bundle_name.app"
-    ln -s /Applications "$image_root/Applications"
-    # hdiutil's own -srcfolder size estimate can come up short and fail with
-    # "No space left on device". Size the image from the payload with headroom,
-    # as create-dmg and Tauri do, and report free space if creation still fails.
-    local payload_mb image_mb
-    payload_mb="$(python3 -c '
-import os,sys
-total=0
-for root,dirs,files in os.walk(sys.argv[1]):
-    for name in dirs+files:
-        total+=os.lstat(os.path.join(root,name)).st_size
-print(-(-total//(1024*1024)))' "$image_root")"
-    image_mb=$((payload_mb + payload_mb / 5 + 64))
-    if ! macos_create_dmg "$output_dir/$basename.dmg" -volname "$app_name" -srcfolder "$image_root" \
-        -fs HFS+ -size "${image_mb}m" -format UDZO; then
-        echo "hdiutil could not create a ${image_mb} MB disk image for ${payload_mb} MB of content" >&2
+    local image="$output_dir/$basename.dmg"
+    if ! macos_create_dmg "$image" "$component" "$app" "$app_name"; then
         macos_native /bin/df -h "$output_dir" "${TMPDIR:-/tmp}" >&2 || true
         return 1
     fi
+
+    # dmgbuild does not propagate ditto failures. Check the mounted copy
+    # before signing the image, including for ad hoc package rehearsals.
+    macos_release_mount="$macos_release_staging/mount"
+    mkdir "$macos_release_mount"
+    macos_native hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$macos_release_mount" "$image" >/dev/null
+    macos_native codesign --verify --deep "$macos_release_mount/$bundle_name.app"
+    [[ -s "$macos_release_mount/.DS_Store" && -s "$macos_release_mount/.background.tiff" &&
+        "$(readlink "$macos_release_mount/Applications")" == /Applications ]] || {
+        echo "Incomplete Maple Work installer layout" >&2
+        return 1
+    }
+    macos_native hdiutil detach "$macos_release_mount" -quiet
+    macos_release_mount=""
     macos_codesign --force --sign "$identity" "$timestamp" "${keychain_args[@]}" "$output_dir/$basename.dmg"
     if [[ "$unsigned" == false ]]; then
         macos_native xcrun notarytool submit "$output_dir/$basename.dmg" \
