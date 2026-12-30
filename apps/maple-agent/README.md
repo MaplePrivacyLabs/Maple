@@ -138,7 +138,9 @@ agent runtime; its desktop Agent page points users to Maple Work.
 - The microphone previews English dictation on this computer with
   [TinyASR](https://github.com/dkaraush/tinyasr). First use downloads
   about 34 MiB from GitHub into the system cache. Click again when ready
-  to start. Stop to insert the final text into your editable draft.
+  to start. The preview grows to three lines and follows the newest words.
+  Use the square to stop and edit, or the arrow to stop and send the
+  finished transcript together with your draft.
   Audio stays on this computer. To send recordings to Maple for transcription,
   enable **Settings → General → Use Whisper for dictation**. This applies to
   your next recording. Read Aloud still uses Maple's voice and speed settings.

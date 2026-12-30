@@ -414,6 +414,7 @@ chat-status-stopped 2adaa7a3d7affb04
 chat-status-waiting 9734b0e528982b88
 chat-steer-current-run 08305435ba1930b1
 chat-stop 1ef05f0684d0533b
+chat-stop-and-send ee6490e5d1ca1376
 chat-stop-recording 9b266308b8bc857c
 chat-stop-run 7233bc9296bca9c5
 chat-store-updating 0c13492a648abdc6

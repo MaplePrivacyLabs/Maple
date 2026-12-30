@@ -2940,3 +2940,4 @@ chat-dictate-whisper = Dictate with Whisper via Maple
 chat-dictation-loading = Preparing on-device English dictation… First use downloads 34 MiB.
 chat-dictation-ready = English dictation is ready. Click the microphone again to start.
 chat-dictation-failed = Could not load English dictation. Check your connection or choose Whisper in Settings → General.
+chat-stop-and-send = Stop recording and send

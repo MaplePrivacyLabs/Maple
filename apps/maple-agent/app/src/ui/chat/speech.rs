@@ -15,7 +15,70 @@ use super::{ChatScreen, SpeechState};
 use crate::ui::icons::{icon, spinner};
 use crate::ui::theme;
 
+// Only send the draft the user saw when pressing the arrow. A change
+// during finalization (especially a slow Whisper response) leaves it editable.
+#[derive(PartialEq)]
+pub(super) struct DictationSend {
+    op_id: u64,
+    draft: String,
+    attachments: Vec<u64>,
+    project: Option<String>,
+    run: Option<String>,
+}
+
 impl ChatScreen {
+    pub(super) fn current_dictation(&self) -> Option<u64> {
+        let session = self.composer_view.dictation_session.as_ref()?;
+        (session.origin_session == self.selected_session
+            && session.origin_queue_edit.as_deref()
+                == self.queue_edit.as_ref().map(|edit| edit.queue_id.as_str()))
+        .then_some(session.op_id)
+    }
+
+    fn dictation_send_target(&self, cx: &gpui::App) -> Option<DictationSend> {
+        Some(DictationSend {
+            op_id: self.current_dictation()?,
+            draft: self.composer.as_ref()?.read(cx).text(),
+            attachments: self.draft_attachments.iter().map(|a| a.id).collect(),
+            project: self.project_root.clone(),
+            run: self
+                .selected_session
+                .as_ref()
+                .and_then(|id| self.active_runs.get(id))
+                .cloned(),
+        })
+    }
+
+    pub(super) fn stop_and_send(&mut self, op_id: u64, cx: &mut Context<Self>) {
+        if self.recording && self.current_dictation() == Some(op_id) {
+            self.composer_view.dictation_send = self.dictation_send_target(cx);
+            self.finish_recording(cx);
+        }
+    }
+
+    pub(super) fn complete_dictation(
+        &mut self,
+        result: Result<String, UiText>,
+        cx: &mut Context<Self>,
+    ) {
+        let send = self
+            .composer_view
+            .dictation_send
+            .take()
+            .is_some_and(|target| self.dictation_send_target(cx).as_ref() == Some(&target));
+        let session = self.composer_view.dictation_session.take();
+        match result {
+            Ok(text) if text.trim().is_empty() => self.notice = Some(UiText::key("chat-no-speech")),
+            Ok(text) => {
+                self.insert_transcript_for_session(session.as_ref(), &text, cx);
+                if send {
+                    self.send_inner(cx);
+                }
+            }
+            Err(message) => self.notice = Some(message),
+        }
+    }
+
     // ----- Voice: microphone to editable draft -----
 
     /// Mic button: start a recording, or stop it and transcribe.
@@ -124,21 +187,14 @@ impl ChatScreen {
                 this.recording = false;
                 this.transcribing = false;
                 this.composer_view.recording_since = None;
-                this.composer_view.dictation_session = None;
-                match result {
-                    Ok(Outcome::Installed) => {
-                        this.notice = Some(UiText::key("chat-dictation-ready"))
-                    }
-                    Ok(Outcome::Transcript(text)) if text.is_empty() => {
-                        this.notice = Some(UiText::key("chat-no-speech"))
-                    }
-                    Ok(Outcome::Transcript(text)) => {
-                        this.insert_transcript_for_session(Some(&session), &text, cx)
-                    }
-                    Err(Error::Model) => this.notice = Some(UiText::key("chat-dictation-failed")),
-                    Err(Error::Microphone(message)) => this.notice = Some(message.into()),
-                    Err(Error::Cancelled) => {}
-                }
+                let outcome = match result {
+                    Ok(Outcome::Installed) => Err(UiText::key("chat-dictation-ready")),
+                    Ok(Outcome::Transcript(text)) => Ok(text),
+                    Err(Error::Model) => Err(UiText::key("chat-dictation-failed")),
+                    Err(Error::Microphone(message)) => Err(message.into()),
+                    Err(Error::Cancelled) => Err(UiText::key("chat-transcription-cancelled")),
+                };
+                this.complete_dictation(outcome, cx);
                 cx.notify();
             })
             .ok();
@@ -182,19 +238,11 @@ impl ChatScreen {
                     .dictation_session
                     .as_ref()
                     .map(|active| active.op_id)
-                    == session.as_ref().map(|active| active.op_id)
+                    != session.as_ref().map(|active| active.op_id)
                 {
-                    this.composer_view.dictation_session = None;
-                } else {
                     return;
                 }
-                match result {
-                    Ok(text) if text.is_empty() => {
-                        this.notice = Some(UiText::key("chat-no-speech"));
-                    }
-                    Ok(text) => this.insert_transcript_for_session(session.as_ref(), &text, cx),
-                    Err(message) => this.notice = Some(message.into()),
-                }
+                this.complete_dictation(result.map_err(Into::into), cx);
                 cx.notify();
             })
             .ok();

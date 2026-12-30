@@ -35,6 +35,7 @@ pub(super) enum ComposerControl {
     Add,
     Model,
     Dictate,
+    StopAndSend,
     /// The integrations, in the frame's strip.
     Integrations,
     /// The permission mode, in the frame's strip.
@@ -43,10 +44,11 @@ pub(super) enum ComposerControl {
 
 impl ComposerControl {
     /// The box's row, then its frame's strip.
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Add,
         Self::Model,
         Self::Dictate,
+        Self::StopAndSend,
         Self::Integrations,
         Self::Mode,
     ];
@@ -66,6 +68,7 @@ pub(super) struct ComposerViewState {
     pub(super) mic_aside: motion::Tween,
     pub(super) send_launched: Option<std::time::Instant>,
     pub(super) draft_generation: u64,
+    pub(super) dictation_send: Option<super::speech::DictationSend>,
     pub(super) dictation_op_seq: u64,
     pub(super) dictation_session: Option<super::action_intents::DictationSession>,
     pub(super) recording_since: Option<std::time::Instant>,
@@ -85,6 +88,7 @@ impl Default for ComposerViewState {
             mic_aside: motion::Tween::new(0.),
             send_launched: None,
             draft_generation: 0,
+            dictation_send: None,
             dictation_op_seq: 0,
             dictation_session: None,
             recording_since: None,
@@ -415,6 +419,9 @@ impl ChatScreen {
                 ComposerControl::Add => visible.add,
                 ComposerControl::Model => visible.model,
                 ComposerControl::Dictate => visible.dictate,
+                ComposerControl::StopAndSend => {
+                    self.recording && self.current_dictation().is_some()
+                }
                 ComposerControl::Integrations => visible.integrations,
                 ComposerControl::Mode => visible.mode,
             })
@@ -437,6 +444,11 @@ impl ChatScreen {
             ComposerControl::Add => self.open_add(cx),
             ComposerControl::Model => self.open_model_panel(cx),
             ComposerControl::Dictate => self.toggle_recording(cx),
+            ComposerControl::StopAndSend => {
+                if let Some(op_id) = self.current_dictation() {
+                    self.stop_and_send(op_id, cx);
+                }
+            }
             ComposerControl::Integrations => {
                 self.popup.open(ChatPopup::Integrations, cx);
                 self.refresh_session_mcp(cx);
@@ -1989,25 +2001,33 @@ impl ChatScreen {
                 },
             )
             .when(
-                !self.dictation_preview.is_empty()
-                    && self
-                        .composer_view
-                        .dictation_session
-                        .as_ref()
-                        .is_some_and(|s| {
-                            s.origin_session == self.selected_session
-                                && s.origin_queue_edit
-                                    == self.queue_edit.as_ref().map(|q| q.queue_id.clone())
-                        }),
+                !self.dictation_preview.is_empty() && self.current_dictation().is_some(),
                 |container| {
+                    // Anchor the wrapped text to the bottom and clip only
+                    // complete lines above it. Short speech grows naturally.
+                    let line = px(20.);
                     container.child(
                         div()
-                            .px_3()
-                            .pt_2()
-                            .text_sm()
-                            .text_color(gpui::rgb(theme::text_secondary()))
+                            .mx_4()
+                            .mt_3()
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .justify_end()
+                            .max_h(line * 3.)
+                            .overflow_hidden()
                             .debug_selector(|| "dictation-preview".to_string())
-                            .child(self.dictation_preview.clone()),
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w_full()
+                                    .whitespace_normal()
+                                    .text_sm()
+                                    .line_height(line)
+                                    .text_color(gpui::rgb(theme::text_secondary()))
+                                    .debug_selector(|| "dictation-words".to_string())
+                                    .child(self.dictation_preview.clone()),
+                            ),
                     )
                 },
             )
@@ -2207,7 +2227,39 @@ impl ChatScreen {
                     })
                     .child(div().flex_1())
                     .children(aside)
-                    .child(primary_button),
+                    .child(primary_button)
+                    .when_some(
+                        self.current_dictation().filter(|_| self.recording),
+                        |row, op_id| {
+                            let label = tr("chat-stop-and-send");
+                            let button =
+                                div()
+                                    .id(("dictation-send", op_id as usize))
+                                    .debug_selector(|| "dictation-send".to_string())
+                                    .role(gpui::Role::Button)
+                                    .aria_label(label.clone())
+                                    .tab_index(0)
+                                    .on_key_down(ChatScreen::sidebar_button_key_down)
+                                    .focus_visible(widgets::focus_ring)
+                                    .size(px(32.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .bg(gpui::rgb(theme::send_top()))
+                                    .hover(|s| s.cursor_pointer().opacity(0.88))
+                                    .tooltip(widgets::tooltip(label, None))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.stop_and_send(op_id, cx)
+                                    }))
+                                    .child(icon("arrow-up", px(16.), theme::on_accent()));
+                            row.child(vim_mark(
+                                div().flex_none().child(button),
+                                selected_control == Some(ComposerControl::StopAndSend),
+                            ))
+                        },
+                    ),
             );
         // The box sits in its frame on a new task too, so the task's
         // integrations and mode have one home, the strip.

@@ -2820,3 +2820,4 @@ chat-dictate-whisper = Maple을 통해 Whisper로 받아쓰기
 chat-dictation-loading = 기기에서 영어 받아쓰기 준비 중… 처음 사용할 때 34 MiB를 다운로드합니다.
 chat-dictation-ready = 영어 받아쓰기가 준비되었습니다. 마이크를 다시 클릭하여 시작하세요.
 chat-dictation-failed = 영어 받아쓰기를 불러올 수 없습니다. 연결을 확인하거나 설정 → 일반에서 Whisper를 선택하세요.
+chat-stop-and-send = 녹음 중지 및 전송

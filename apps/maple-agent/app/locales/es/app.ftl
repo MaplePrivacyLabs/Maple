@@ -2718,3 +2718,4 @@ chat-dictate-whisper = Dictar con Whisper a través de Maple
 chat-dictation-loading = Preparando el dictado en inglés en este dispositivo… Se descargan 34 MiB la primera vez.
 chat-dictation-ready = El dictado en inglés está listo. Haz clic de nuevo en el micrófono para empezar.
 chat-dictation-failed = No se pudo cargar el dictado en inglés. Revisa tu conexión o elige Whisper en Configuración → General.
+chat-stop-and-send = Detener la grabación y enviar

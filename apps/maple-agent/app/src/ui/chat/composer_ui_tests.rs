@@ -715,3 +715,81 @@ fn local_dictation_preview_stays_in_its_composer_without_remote_speech(cx: &mut 
     cx.run_until_parked();
     assert!(cx.debug_bounds("dictation-preview").is_none());
 }
+
+#[gpui::test]
+fn dictation_wraps_three_lines_and_sends_only_after_finishing(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (stop, stopped) = std::sync::mpsc::channel();
+    let (chat, cx) = open_composer_window(cx, |this, _| {
+        this.composer_view.dictation_session = Some(action_intents::DictationSession {
+            op_id: 7,
+            origin_session: this.selected_session.clone(),
+            origin_queue_edit: None,
+        });
+        this.recording = true;
+        this.local_stop = Some(stop);
+        this.dictation_preview = "A short thought".into();
+    });
+    let short = cx.debug_bounds("dictation-preview").unwrap();
+    assert_eq!(short.size.height, px(20.));
+    chat.update(cx, |this, cx| {
+        this.dictation_preview = "Here is a long thought that should wrap naturally. ".repeat(20);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let preview = cx.debug_bounds("dictation-preview").unwrap();
+    let words = cx.debug_bounds("dictation-words").unwrap();
+    assert_eq!(preview.size.height, px(60.));
+    assert!(words.size.height > preview.size.height);
+    assert_eq!(words.bottom(), preview.bottom());
+    let send = cx.debug_bounds("dictation-send").unwrap();
+    assert!(cx.debug_bounds("record-voice").unwrap().right() <= send.left());
+    cx.simulate_click(send.center(), Default::default());
+    cx.run_until_parked();
+    stopped.try_recv().unwrap();
+    chat.update(cx, |this, cx| {
+        assert!(this.transcribing && this.sending_previews.is_empty());
+        this.transcribing = false;
+        this.complete_dictation(Ok("Final text".into()), cx);
+        assert_eq!(this.sending_previews.len(), 1);
+        assert!(this.composer_text(cx).unwrap_or_default().is_empty());
+    });
+}
+
+#[gpui::test]
+fn dictation_stop_and_changed_drafts_stay_editable(cx: &mut TestAppContext) {
+    let (chat, cx) = open_composer_window(cx, |_, _| {});
+    chat.update(cx, |this, cx| {
+        for op_id in 1..=3 {
+            this.composer_view.dictation_session = Some(action_intents::DictationSession {
+                op_id,
+                origin_session: this.selected_session.clone(),
+                origin_queue_edit: None,
+            });
+            this.recording = true;
+            let (stop, stopped) = std::sync::mpsc::channel();
+            this.local_stop = Some(stop);
+            this.stop_and_send(op_id - 1, cx);
+            assert!(this.recording);
+            if op_id == 1 {
+                this.toggle_recording(cx);
+            } else {
+                this.stop_and_send(op_id, cx);
+            }
+            stopped.try_recv().unwrap();
+            if op_id == 2 {
+                this.composer
+                    .clone()
+                    .unwrap()
+                    .update(cx, |input, cx| input.set_text("Edited", cx));
+            }
+            this.transcribing = false;
+            this.complete_dictation(Ok(if op_id == 3 { " " } else { "Final" }.into()), cx);
+            assert!(this.sending_previews.is_empty());
+            assert_eq!(
+                this.composer_text(cx).as_deref(),
+                Some(if op_id == 1 { "Final" } else { "Edited Final" })
+            );
+        }
+    });
+}

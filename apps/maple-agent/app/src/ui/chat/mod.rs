@@ -7238,6 +7238,7 @@ impl ChatScreen {
         self.unresolved_sends.clear();
         self.sending_previews.clear();
         self.stop_speech(cx);
+        self.composer_view.dictation_send = None;
         self.local_stop = None;
         self.dictation_preview.clear();
         self.composer_view.dictation_session = None;
