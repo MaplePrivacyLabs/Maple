@@ -5,7 +5,7 @@ import UIKit
 import WebKit
 
 struct GetProductsArgs: Decodable { let productIds: [String] }
-struct PurchaseArgs: Decodable { let productId: String; let appAccountToken: String }
+struct TransactionQuery: Decodable { let recoverCredit: PurchaseArgs? }
 struct FinishArgs: Decodable { let transactionId: String }
 
 @available(iOS 16.0, *)
@@ -20,12 +20,12 @@ class IapPlugin: Plugin {
         appWebView = webview
         transactionTask?.cancel()
         storefrontTask?.cancel()
-        transactionTask = Task { [weak self] in
+        transactionTask = Task { [weak self, client] in
             for await result in Transaction.updates {
                 guard !Task.isCancelled else { break }
-                guard let payload = try? signedPayload(result) else { continue }
+                guard let payload = try? await client.signedPayload(result) else { continue }
                 // No product lookup, and no finish, even if no JS listener exists.
-                // StoreKit owns queue membership; callers recover through its transaction sequences.
+                // The client retains the verified credit handle for an explicit finish only.
                 await MainActor.run { [weak self] in
                     guard !Task.isCancelled else { return }
                     try? self?.trigger("transactionUpdated", data: payload)
@@ -67,7 +67,10 @@ class IapPlugin: Plugin {
     }
 
     @objc func getSignedTransactions(_ invoke: Invoke) async throws {
-        invoke.resolve(await client.getSignedTransactions())
+        let query: TransactionQuery
+        do { query = try invoke.parseArgs(TransactionQuery.self) }
+        catch { invoke.reject(IapFailure.invalidRequest.rawValue); return }
+        invoke.resolve(await client.getSignedTransactions(recoverCredit: query.recoverCredit))
     }
 
     @objc func finishTransaction(_ invoke: Invoke) async throws {

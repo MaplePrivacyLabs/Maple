@@ -204,6 +204,80 @@ final class MapleStoreKitNativeTests: XCTestCase {
         XCTAssertEqual(session.allTransactions().filter { $0.productIdentifier == smallest }.count, 2)
     }
 
+    func testVerifiedCreditCanFinishWhenStoreKitStopsListingIt() async throws {
+        // Hide every finish lookup without deleting Apple's test transaction.
+        // A separate observer checks the real queue before and after finish.
+        let observer = StoreKitClient(bundle: bundle)
+        let buyer = StoreKitClient(bundle: bundle, finishSources: [])
+        let first = try await buyer.purchase(productId: smallest, appAccountToken: token.uuidString)
+        guard case .success(let paid) = first else { return XCTFail("No verified credit") }
+        let fresh = StoreKitClient(bundle: bundle, finishSources: [])
+        do {
+            try await fresh.finishTransaction(paid.transactionId)
+            XCTFail("An unknown credit transaction must not count as finished")
+        } catch IapFailure.transactionNotFound {}
+        let before = await observer.getSignedTransactions()
+        XCTAssertEqual(before.unfinishedTransactionIds, [paid.transactionId])
+        try await buyer.finishTransaction(paid.transactionId)
+        let after = await observer.getSignedTransactions()
+        XCTAssertTrue(after.unfinishedTransactionIds.isEmpty)
+
+        let second = try await purchase(smallest)
+        // Retrying a lost finish response must not require a history entry.
+        try await buyer.finishTransaction(paid.transactionId)
+        let snapshot = await fresh.getSignedTransactions()
+        XCTAssertEqual(snapshot.unfinishedTransactionIds, [second.transactionId])
+        try await fresh.finishTransaction(second.transactionId)
+        let done = await observer.getSignedTransactions()
+        XCTAssertTrue(done.unfinishedTransactionIds.isEmpty)
+    }
+
+    func testMissingCreditReplyIsScopedToThePurchasingAccountAndPack() async throws {
+        let paid = try await purchase(smallest)
+        let empty = SignedTransactionsPayload(transactions: [], unfinishedTransactionIds: [])
+        let request = PurchaseArgs(productId: smallest, appAccountToken: token.uuidString)
+        let other = PurchaseArgs(productId: smallest, appAccountToken: UUID().uuidString)
+        let wrongPack = PurchaseArgs(productId: "\(bundle).credits.40000", appAccountToken: token.uuidString)
+        for query in [nil, other, wrongPack] {
+            let absent = await client.supplementMissingReply(empty, recoverCredit: query)
+            XCTAssertTrue(absent.transactions.isEmpty)
+        }
+        let unknown = SignedTransactionsPayload(transactions: [], unfinishedTransactionIds: [paid.transactionId])
+        let unverified = await client.supplementMissingReply(unknown, recoverCredit: request)
+        XCTAssertTrue(unverified.transactions.isEmpty)
+        let recovered = await client.supplementMissingReply(empty, recoverCredit: request)
+        XCTAssertEqual(recovered.transactions.map(\.transactionId), [paid.transactionId])
+        XCTAssertTrue(recovered.transactions.first?.jws == paid.jws)
+        XCTAssertTrue(recovered.unfinishedTransactionIds.isEmpty)
+        let listed = await client.getSignedTransactions(recoverCredit: request)
+        XCTAssertEqual(listed.transactions.map(\.transactionId), [paid.transactionId])
+        try await client.finishTransaction(paid.transactionId)
+        let complete = await client.supplementMissingReply(empty, recoverCredit: request)
+        XCTAssertTrue(complete.transactions.isEmpty)
+    }
+
+    func testVerifiedListenerCreditAndUnverifiedUpdate() async throws {
+        let paid = try await purchase(smallest)
+        let listener = StoreKitClient(bundle: bundle, finishSources: [])
+        guard let result = await Transaction.latest(for: smallest), case .verified(let tx) = result
+        else { return XCTFail("Missing verified transaction") }
+        _ = try await listener.signedPayload(result)
+        do {
+            _ = try await listener.signedPayload(.unverified(tx, .invalidSignature))
+            XCTFail("Unverified updates cannot supply a signed payload")
+        } catch IapFailure.verificationFailed {}
+        do {
+            try await listener.finishTransaction(paid.transactionId)
+            XCTFail("Unverified updates must invalidate an earlier finish handle")
+        } catch IapFailure.transactionNotFound {}
+        let pending = await client.getSignedTransactions()
+        XCTAssertEqual(pending.unfinishedTransactionIds, [paid.transactionId])
+        _ = try await listener.signedPayload(result)
+        try await listener.finishTransaction(paid.transactionId)
+        let done = await client.getSignedTransactions()
+        XCTAssertTrue(done.unfinishedTransactionIds.isEmpty)
+    }
+
     func testPendingAndApproval() async throws {
         session.askToBuyEnabled = true
         let result = try await client.purchase(productId: smallest, appAccountToken: token.uuidString)

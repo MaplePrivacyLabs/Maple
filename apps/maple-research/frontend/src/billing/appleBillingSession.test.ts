@@ -347,6 +347,12 @@ describe("consumable credit delivery", () => {
 
   test("a lost native purchase callback reconciles signed unfinished credits without opening another sheet", async () => {
     const f = fixture();
+    const queries: unknown[] = [];
+    const scan = f.bridge.getSignedTransactions;
+    f.bridge.getSignedTransactions = async (recoverCredit) => {
+      queries.push(recoverCredit);
+      return scan(recoverCredit);
+    };
     f.list([
       {
         ...transaction,
@@ -371,6 +377,10 @@ describe("consumable credit delivery", () => {
       }
     });
     await expect(session.purchase(productId)).resolves.toEqual({ status: "reconciled" });
+    expect(queries).toEqual([{ productId, appAccountToken: accountToken }]);
+    f.list([]);
+    await session.recover();
+    expect(queries).toEqual([{ productId, appAccountToken: accountToken }, undefined]);
     expect(sheets).toBe(1);
     expect(f.finished).toEqual([sandbox.transactionId]);
     expect(f.notifications).toEqual([delivered]);
@@ -767,6 +777,29 @@ describe("consumable credit delivery", () => {
     f.session.dispose();
   });
 
+  test("losing the finish reply after delivery only repeats the same native command", async () => {
+    const ack = { ...response(), credit_purchase: grant, api_credit_balance: 25000 };
+    let submits = 0;
+    const f = creditFixture(() => {
+      submits++;
+      return json(ack);
+    });
+    const finishes: string[] = [];
+    f.bridge.finishTransaction = async (id) => {
+      finishes.push(id);
+      if (finishes.length === 1) throw new Error("lost finish reply");
+    };
+    await expect(f.session.purchase(productId)).resolves.toEqual({
+      status: "success",
+      acknowledgement: ack
+    });
+    expect(finishes).toEqual([credit.transactionId, credit.transactionId]);
+    expect(f.notifications).toEqual([ack]);
+    expect(f.purchases).toHaveLength(1);
+    expect(submits).toBe(1);
+    f.session.dispose();
+  });
+
   test("a confirmed grant survives a failed StoreKit finish without resubmitting or buying", async () => {
     const ack = { ...response(), credit_purchase: grant, api_credit_balance: 25000 };
     let attempts = 0;
@@ -776,11 +809,12 @@ describe("consumable credit delivery", () => {
     });
     let finishes = 0;
     f.bridge.finishTransaction = async (id) => {
-      if (++finishes === 1) throw new Error("private native failure");
+      if (++finishes <= 2) throw new Error("private native failure");
       f.finished.push(id);
     };
     await expect(f.session.purchase(productId)).rejects.toBeInstanceOf(StoreKitCreditPendingError);
     expect(f.notifications).toEqual([ack]);
+    expect(finishes).toBe(2);
     f.list([]);
     expect(await f.session.recover()).toEqual([ack]);
     expect(f.finished).toEqual([credit.transactionId]);
@@ -1375,6 +1409,8 @@ describe("authenticated Apple billing session", () => {
             commands.push({ command, args });
             if (command === "plugin:iap|purchase") return { status: "success", transaction };
             if (command === "plugin:iap|finish_transaction") return undefined;
+            if (command === "plugin:iap|get_signed_transactions")
+              return { transactions: [], unfinishedTransactionIds: [] };
             throw new Error("unexpected IPC command");
           }
         }
@@ -1384,6 +1420,12 @@ describe("authenticated Apple billing session", () => {
     const session = f.session({ bridge: storeKit });
     try {
       expect((await session.purchase(transaction.productId)).status).toBe("success");
+      const recoverCredit = {
+        productId: "cloud.opensecret.maple.dev.credits.20000",
+        appAccountToken: accountToken
+      };
+      await storeKit.getSignedTransactions(recoverCredit);
+      await storeKit.getSignedTransactions();
       expect(commands).toEqual([
         {
           command: "plugin:iap|purchase",
@@ -1392,7 +1434,9 @@ describe("authenticated Apple billing session", () => {
         {
           command: "plugin:iap|finish_transaction",
           args: { transactionId: transaction.transactionId }
-        }
+        },
+        { command: "plugin:iap|get_signed_transactions", args: { recoverCredit } },
+        { command: "plugin:iap|get_signed_transactions", args: {} }
       ]);
     } finally {
       session.dispose();

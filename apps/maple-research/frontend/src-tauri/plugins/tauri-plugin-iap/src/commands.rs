@@ -22,8 +22,15 @@ pub async fn purchase<R: Runtime>(
 #[command]
 pub async fn get_signed_transactions<R: Runtime>(
     app: AppHandle<R>,
+    recover_credit: Option<crate::models::PurchaseRequest>,
 ) -> Result<SignedTransactionsResponse> {
-    app.iap().get_signed_transactions().await
+    if recover_credit
+        .as_ref()
+        .is_some_and(|request| !request.valid_credit_recovery(&app.config().identifier))
+    {
+        return Err(crate::Error::InvalidCreditRecovery);
+    }
+    app.iap().query_transactions(recover_credit).await
 }
 #[command]
 pub async fn finish_transaction<R: Runtime>(

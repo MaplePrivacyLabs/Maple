@@ -44,8 +44,8 @@ const fixtureBridge: typeof storeKit = {
       ? { ...result, transaction: fixtureTransaction(result.transaction) }
       : result;
   },
-  async getSignedTransactions() {
-    const result = await storeKit.getSignedTransactions();
+  async getSignedTransactions(recoverCredit) {
+    const result = await storeKit.getSignedTransactions(recoverCredit);
     return { ...result, transactions: result.transactions.map(fixtureTransaction) };
   },
   onTransaction: (receive) => storeKit.onTransaction((tx) => receive(fixtureTransaction(tx)))
@@ -90,20 +90,19 @@ async function fixtureRequest<T>(path: string, body?: unknown): Promise<T> {
   return response.json();
 }
 
+type CheckoutMode = "normal" | "dropReply" | "dropFinish";
+
 /** A fixture-only screen loaded by main.tsx after the native simulator guard. */
 export default function StoreKitLab() {
-  const [checkout, setCheckout] = useState<"normal" | "dropReply" | null>(null);
-  return checkout ? (
-    <FixtureCheckout dropReply={checkout === "dropReply"} />
-  ) : (
-    <Diagnostics onCheckout={setCheckout} />
-  );
+  const [checkout, setCheckout] = useState<CheckoutMode | null>(null);
+  return checkout ? <FixtureCheckout mode={checkout} /> : <Diagnostics onCheckout={setCheckout} />;
 }
 
 // Exercise the shipped checkout, account lifecycle and strict billing response
 // parser against only the loopback verifier. No SDK credentials enter the lab.
-function FixtureCheckout({ dropReply }: { dropReply: boolean }) {
+function FixtureCheckout({ mode }: { mode: CheckoutMode }) {
   const [balance, setBalance] = useState(0);
+  const [finishDropped, setFinishDropped] = useState(false);
   const catalog = useStoreKitCatalog(creditIds);
   const offers = creditPacks.flatMap((pack) => {
     const item = catalog.products.find((product) => product.productId === pack.product_id);
@@ -114,6 +113,24 @@ function FixtureCheckout({ dropReply }: { dropReply: boolean }) {
   const reset = useCallback(() => setBalance(0), []);
   const userId = "fixture";
   const lifecycle = useMemo(() => {
+    let dropFinish = mode === "dropFinish";
+    const bridge: typeof storeKit = {
+      ...fixtureBridge,
+      async purchase(id, token) {
+        const result = await fixtureBridge.purchase(id, token);
+        if (mode === "dropReply" && result.status === "success")
+          throw new Error("fixture_native_reply_dropped");
+        return result;
+      },
+      async finishTransaction(id) {
+        await fixtureBridge.finishTransaction(id);
+        if (dropFinish) {
+          dropFinish = false;
+          setFinishDropped(true);
+          throw new Error("fixture_finish_reply_dropped");
+        }
+      }
+    };
     const readIdentity = () => ({ principalId: userId, apiOrigin: fixtureOrigin, revision: 1 });
     return new AppleBillingLifecycle({
       readIdentity,
@@ -124,16 +141,7 @@ function FixtureCheckout({ dropReply }: { dropReply: boolean }) {
           billingUrl: fixtureOrigin,
           allowInsecureLoopback: true,
           readIdentity,
-          bridge: dropReply
-            ? {
-                ...fixtureBridge,
-                async purchase(id, token) {
-                  const result = await fixtureBridge.purchase(id, token);
-                  if (result.status === "success") throw new Error("fixture_native_reply_dropped");
-                  return result;
-                }
-              }
-            : fixtureBridge,
+          bridge,
           auth: { generateThirdPartyToken: async () => ({ token: "fixture-only" }) },
           fetch: async (input, init) => {
             if (new URL(String(input)).origin !== fixtureOrigin) throw new Error("fixture_origin");
@@ -152,7 +160,7 @@ function FixtureCheckout({ dropReply }: { dropReply: boolean }) {
         if (ack.api_credit_balance !== undefined) setBalance(ack.api_credit_balance);
       }
     });
-  }, [dropReply]);
+  }, [mode]);
   return (
     <AppleBillingRuntime lifecycle={lifecycle} userId={userId} onAccountChange={reset}>
       <main className="h-dvh space-y-4 overflow-y-auto bg-background px-4 pb-8 pt-16 text-foreground">
@@ -161,12 +169,13 @@ function FixtureCheckout({ dropReply }: { dropReply: boolean }) {
         </p>
         <CreditBalanceCard balance={balance} />
         <AppleCreditCheckout catalog={catalog} offers={offers} isGuest={false} />
+        {finishDropped && <p>Test finish reply dropped</p>}
       </main>
     </AppleBillingRuntime>
   );
 }
 
-function Diagnostics({ onCheckout }: { onCheckout: (mode: "normal" | "dropReply") => void }) {
+function Diagnostics({ onCheckout }: { onCheckout: (mode: CheckoutMode) => void }) {
   const [products, setProducts] = useState<StoreKitProduct[]>([]);
   const [busy, setBusy] = useState(false);
   const [showCertificate, setShowCertificate] = useState(false);
@@ -438,6 +447,9 @@ function Diagnostics({ onCheckout }: { onCheckout: (mode: "normal" | "dropReply"
         </button>
         <button className={buttonClass} disabled={busy} onClick={() => onCheckout("dropReply")}>
           Drop checkout reply
+        </button>
+        <button className={buttonClass} disabled={busy} onClick={() => onCheckout("dropFinish")}>
+          Drop finish reply
         </button>
       </div>
       {products.map((product) => (

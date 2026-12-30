@@ -27,6 +27,11 @@ export interface StoreKitTransactions {
   unfinishedTransactionIds: string[];
 }
 
+interface CreditPurchaseRequest {
+  productId: string;
+  appAccountToken: string;
+}
+
 export type StoreKitPurchaseResult =
   | { status: "success"; transaction: SignedStoreKitTransaction }
   | { status: "pending" }
@@ -35,7 +40,7 @@ export type StoreKitPurchaseResult =
 export interface StoreKitBridge {
   getProducts(productIds: string[]): Promise<StoreKitProduct[]>;
   purchase(productId: string, appAccountToken: string): Promise<StoreKitPurchaseResult>;
-  getSignedTransactions(): Promise<StoreKitTransactions>;
+  getSignedTransactions(recoverCredit?: CreditPurchaseRequest): Promise<StoreKitTransactions>;
   finishTransaction(transactionId: string): Promise<void>;
   sync(): Promise<void>;
   getStorefront(): Promise<string | null>;
@@ -54,7 +59,8 @@ export const storeKit: StoreKitBridge = {
   },
   purchase: (productId, appAccountToken) =>
     invoke("plugin:iap|purchase", { productId, appAccountToken }),
-  getSignedTransactions: () => invoke("plugin:iap|get_signed_transactions"),
+  getSignedTransactions: (recoverCredit) =>
+    invoke("plugin:iap|get_signed_transactions", recoverCredit ? { recoverCredit } : {}),
   finishTransaction: (transactionId) => invoke("plugin:iap|finish_transaction", { transactionId }),
   sync: () => invoke("plugin:iap|sync"),
   async getStorefront() {
@@ -282,15 +288,22 @@ export class StoreKitRecovery<
         try {
           await this.bridge.finishTransaction(transactionId);
         } catch (error) {
-          // The grant is already acknowledged. Retain it so a later retry only
-          // repeats finish, and don't tell the user that confirmation failed.
           if (
-            this.active &&
-            ready.every((r) => !r.isAutoRenewable && r.productId.includes(".credits."))
+            !this.active ||
+            !ready.every((r) => !r.isAutoRenewable && r.productId.includes(".credits."))
           ) {
+            throw error;
+          }
+          // A native reply can disappear after StoreKit finished the order.
+          // Repeat only the idempotent finish for this already confirmed ID.
+          // A new revision must go through billing before another finish.
+          if (recovery.revisions.size !== ready.length) throw new StoreKitCreditPendingError();
+          try {
+            await this.bridge.finishTransaction(transactionId);
+          } catch (retryError) {
+            if (!this.active) throw retryError;
             throw new StoreKitCreditPendingError();
           }
-          throw error;
         }
         this.assertActive();
         for (const revision of ready) {
@@ -321,10 +334,11 @@ export class StoreKitRecovery<
 
   async recover(
     onCreditScan?: (clear: boolean) => void,
-    scope: "all" | "credits" = "all"
+    recoverCredit?: CreditPurchaseRequest
   ): Promise<Acknowledgement[]> {
     this.assertActive();
-    const { transactions, unfinishedTransactionIds } = await this.bridge.getSignedTransactions();
+    const { transactions, unfinishedTransactionIds } =
+      await this.bridge.getSignedTransactions(recoverCredit);
     this.assertActive();
     const candidates = [...transactions];
     const listedIds = new Set(candidates.map(({ transactionId }) => transactionId));
@@ -348,12 +362,11 @@ export class StoreKitRecovery<
     // transaction must not prevent another subscription from submitting and finishing.
     // A missing credit checkout callback should not wait on a separate
     // subscription. Keep unknown types and unverified IDs fail-closed.
-    const queue =
-      scope === "all"
-        ? candidates
-        : candidates.filter(
-            (tx) => tx.isAutoRenewable !== true || tx.productId.includes(".credits.")
-          );
+    const queue = !recoverCredit
+      ? candidates
+      : candidates.filter(
+          (tx) => tx.isAutoRenewable !== true || tx.productId.includes(".credits.")
+        );
     const requests = queue.map(async (candidate) => this.acknowledgeRevision(candidate));
     // Don't hold a separate credit purchase behind network calls for verified
     // subscriptions. An unverified ID still has to fail closed below.

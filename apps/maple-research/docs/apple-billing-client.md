@@ -20,8 +20,11 @@ identity check reattaches recovery after SDK refresh without issuing network
 requests itself. When the system sheet returns focus, the app defers any
 automatic queue scan until checkout completes. The listener stays active.
 If the native purchase call fails, the app checks for verified unfinished
-purchases. With no returned transaction ID it can report a balance refresh
-without attributing a specific credit amount to that tap.
+purchases. The bridge can supply the last verified credit reply from memory
+when the same account token and pack request recovery and the order is
+missing from StoreKit's list. A normal scan never includes that extra reply.
+With no returned transaction ID the app reports a balance refresh without
+attributing a specific credit amount to that tap.
 
 For a verified credit purchase, the app checks for an existing delivery after
 a network interruption or HTTP 5xx. If it still needs confirmation it replays
@@ -123,8 +126,19 @@ return the exact acknowledged ID and a matching `credit_purchase` with a
 bounded integer credit amount. Refunds can reduce that amount to zero.
 The client refreshes the owner's balance and usage, without adding the pack a
 second time on retries. A delayed confirmation keeps Buy disabled and shows
-the customer that no further purchase is needed. If only StoreKit finish
-failed, the current session retains the acknowledgement and retries finish.
+the customer that no further purchase is needed.
+
+The native bridge retains verified credit transactions in memory for an
+explicit [StoreKit finish](https://developer.apple.com/documentation/storekit/transaction/finish()).
+The transaction may be missing from a later StoreKit query. A missing ID
+alone cannot establish delivery or completion. Billing must acknowledge the
+exact order and every observed revision before finish. After finish returns,
+the bridge drops the handle and remembers up to 32 recent credit IDs so a
+lost response can be retried safely. A new verified revision takes priority.
+An unverified update removes the handle, cached reply and completion marker.
+The client retries a failed credit finish once immediately if no new revision
+arrived, then retains its acknowledgement for scheduled recovery.
+
 **Retry confirmation** rechecks unfinished purchases
 without starting a new charge. Finished consumables are absent from current
 entitlements. Signing back into the same Maple account retrieves its durable

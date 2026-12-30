@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   StoreKitRecovery,
+  StoreKitCreditPendingError,
   StoreKitRecoveryError,
   type SignedStoreKitTransaction,
   type StoreKitAcknowledgement
@@ -373,6 +374,45 @@ describe("StoreKit acknowledgement ordering", () => {
       expect(f.finished).toEqual([transaction.transactionId]);
     });
   }
+
+  test("a new signed credit revision prevents a blind retry of an interrupted finish", async () => {
+    const original = { ...transaction, productId: "cloud.opensecret.maple.dev.credits.20000" };
+    const update = { ...original, jws: "revised.fixture" };
+    const started = deferred<void>();
+    const finish = deferred<void>();
+    const ack = { acknowledged_transaction_id: original.transactionId };
+    const events: string[] = [];
+    const recovery = new StoreKitRecovery(
+      {
+        ...fixture().bridge,
+        async finishTransaction() {
+          events.push("finish");
+          if (events.length === 2) {
+            started.resolve();
+            await finish.promise;
+          }
+        }
+      },
+      async (jws) => {
+        events.push(jws === original.jws ? "original" : "update");
+        return ack;
+      }
+    );
+    const first = recovery.acknowledge(original);
+    await started.promise;
+    const second = recovery.acknowledge(update);
+    const pending = Promise.allSettled([first, second]);
+    finish.reject(new Error("reply interrupted"));
+    const results = await pending;
+    for (const result of results) {
+      expect(
+        result.status === "rejected" && result.reason instanceof StoreKitCreditPendingError
+      ).toBe(true);
+    }
+    expect(events).toEqual(["original", "finish"]);
+    await recovery.acknowledge(update);
+    expect(events).toEqual(["original", "finish", "update", "finish"]);
+  });
 
   test("a revision arriving during native finish waits for its own acknowledgement and finish", async () => {
     const f = fixture();

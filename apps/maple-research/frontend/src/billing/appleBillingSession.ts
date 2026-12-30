@@ -113,8 +113,10 @@ export class AppleBillingSession {
     }
     this.recovery = new StoreKitRecovery(
       {
-        getSignedTransactions: async () => {
-          const result = await this.native(() => options.bridge.getSignedTransactions());
+        getSignedTransactions: async (recoverCredit) => {
+          const result = await this.native(() =>
+            options.bridge.getSignedTransactions(recoverCredit)
+          );
           for (const transaction of result.transactions) this.observe(transaction);
           return result;
         },
@@ -385,10 +387,13 @@ export class AppleBillingSession {
     } catch (error) {
       this.assertCurrent();
       if (!productId.includes(".credits.")) throw error;
-      // IPC can fail after StoreKit accepted payment. Read unfinished, verified
-      // receipts, never open a second sheet. Without a returned order ID only
+      // Recover verified receipts, including a reply still in native memory
+      // for this account and pack. Without a returned order ID only
       // report that reconciliation happened, never attribute a specific sale.
-      const recovered = await this.recovery.recover(undefined, "credits");
+      const recovered = await this.recovery.recover(undefined, {
+        productId,
+        appAccountToken: token
+      });
       this.assertCurrent();
       if (recovered.some((ack) => ack.credit_purchase?.product_id === productId)) {
         return { status: "reconciled" };
