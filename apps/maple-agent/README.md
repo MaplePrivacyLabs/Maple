@@ -137,12 +137,14 @@ agent runtime; its desktop Agent page points users to Maple Work.
   [`docs/external-agents.md`](docs/external-agents.md).
 - The microphone previews English dictation on this computer with
   [TinyASR](https://github.com/dkaraush/tinyasr). First use downloads
-  about 34 MiB from GitHub into the system cache. Click again when ready
+  about 34 MiB from GitHub into the system cache. You can cancel the download
+  or send typed messages while it runs. Click again when ready
   to start. Live speech follows your typed draft in the same editor. The
   compact editor shows up to three lines while dictating. Expand to read more.
   Editing inside the live words stops dictation and keeps your changes.
-  Use the square to stop and edit, or the arrow to stop and send the
-  finished transcript together with your draft.
+  Use the square to stop and edit. The arrow and Enter both wait for the
+  final transcript before sending it with your draft. Cmd+Enter or Ctrl+Enter
+  keeps the steer shortcut for an active run.
   Audio stays on this computer. To send recordings to Maple for transcription,
   enable **Settings → General → Use Whisper for dictation**. This applies to
   your next recording. Read Aloud still uses Maple's voice and speed settings.

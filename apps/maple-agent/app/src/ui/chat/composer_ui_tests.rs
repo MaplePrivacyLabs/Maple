@@ -722,7 +722,7 @@ fn local_dictation_preview_stays_in_its_composer_without_remote_speech(cx: &mut 
             cx,
         );
         this.preview_dictation(1, "Call Sarah now", cx);
-        this.complete_dictation(Ok("Call Sarah now.".into()), cx);
+        this.complete_dictation(1, Ok("Call Sarah now.".into()), cx);
         assert_eq!(this.composer_text(cx).as_deref(), Some(""));
         assert_eq!(
             this.composer_draft_for_test(&crate::settings::ComposerDraftTarget::Session {
@@ -784,7 +784,7 @@ fn dictation_wraps_three_lines_and_sends_only_after_finishing(cx: &mut TestAppCo
     chat.update(cx, |this, cx| {
         assert!(this.transcribing && this.sending_previews.is_empty());
         this.transcribing = false;
-        this.complete_dictation(Ok("Final text".into()), cx);
+        this.complete_dictation(7, Ok("Final text".into()), cx);
         assert_eq!(this.sending_previews.len(), 1);
         assert!(this.composer_text(cx).unwrap_or_default().is_empty());
     });
@@ -818,12 +818,139 @@ fn dictation_stop_and_changed_drafts_stay_editable(cx: &mut TestAppContext) {
                     .update(cx, |input, cx| input.set_text("Edited", cx));
             }
             this.transcribing = false;
-            this.complete_dictation(Ok(if op_id == 3 { " " } else { "Final" }.into()), cx);
+            this.complete_dictation(op_id, Ok(if op_id == 3 { " " } else { "Final" }.into()), cx);
             assert!(this.sending_previews.is_empty());
             assert_eq!(
                 this.composer_text(cx).as_deref(),
                 Some(if op_id == 1 { "Final" } else { "Edited Final" })
             );
         }
+    });
+}
+
+fn recording_session(chat: &mut ChatScreen) {
+    chat.composer_view.dictation_session = Some(action_intents::DictationSession {
+        op_id: 9,
+        origin_session: chat.selected_session.clone(),
+        origin_queue_edit: None,
+    });
+    chat.recording = true;
+    chat.composer_view.recording_since = Some(Instant::now());
+}
+
+#[gpui::test]
+fn dictation_correction_cancels_and_rejects_late_results(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler;
+    let (stop, stopped) = std::sync::mpsc::channel();
+    let (chat, cx) = open_composer_window(cx, |this, cx| {
+        recording_session(this);
+        this.local_stop = Some(stop);
+        this.preview_dictation(9, "Call Sarah", cx);
+    });
+    cx.update(|window, app| {
+        let composer = chat.read(app).composer.clone().unwrap();
+        composer.update(app, |input, cx| {
+            input.replace_text_in_range(Some(5..10), "Sam", window, cx)
+        });
+    });
+    cx.run_until_parked();
+    chat.update(cx, |this, cx| {
+        assert!(!this.recording && !this.transcribing && this.local_stop.is_none());
+        assert!(this.composer_view.recording_since.is_none());
+        assert_eq!(
+            stopped.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+        this.preview_dictation(9, "Call Sarah tomorrow", cx);
+        this.complete_dictation(9, Ok("Call Sarah tomorrow.".into()), cx);
+        assert_eq!(this.composer_text(cx).as_deref(), Some("Call Sam"));
+    });
+}
+
+#[gpui::test]
+fn dictation_enter_waits_for_local_and_whisper(cx: &mut TestAppContext) {
+    for local in [true, false] {
+        let (chat, cx) = open_composer_window(cx, |_, _| {});
+        chat.update(cx, |this, cx| {
+            recording_session(this);
+            this.whisper_dictation = !local;
+            let (stop, stopped) = std::sync::mpsc::channel();
+            if local {
+                this.local_stop = Some(stop);
+            }
+            this.composer
+                .clone()
+                .unwrap()
+                .update(cx, |input, cx| input.set_text("Typed", cx));
+            if local {
+                this.preview_dictation(9, "Partial", cx);
+            }
+            this.send_text(this.composer_text(cx).unwrap(), cx);
+            if local {
+                stopped.try_recv().unwrap();
+            }
+            assert!(!this.recording && this.transcribing);
+            this.send_text("Too early".into(), cx);
+            assert!(this.sending_previews.is_empty());
+            this.complete_dictation(9, Ok("Final".into()), cx);
+            assert_eq!(this.sending_previews.len(), 1);
+            assert!(!this.transcribing);
+        });
+    }
+}
+
+#[gpui::test]
+fn dictation_download_allows_submission_and_cancellation(cx: &mut TestAppContext) {
+    for switched in [false, true] {
+        let (chat, cx) = open_composer_window(cx, |_, _| {});
+        chat.update(cx, |this, cx| {
+            recording_session(this);
+            this.recording = false;
+            this.recording_starting = true;
+            this.dictation_downloading = true;
+            let (stop, stopped) = std::sync::mpsc::channel();
+            this.local_stop = Some(stop);
+            if switched {
+                this.selected_session = Some("s2".into());
+            }
+            this.composer
+                .clone()
+                .unwrap()
+                .update(cx, |input, cx| input.set_text("Typed", cx));
+            assert_eq!(
+                composer_policy::derive_controls(&this.composer_inputs_for_text("Typed")).primary,
+                PrimaryAction::Send
+            );
+            this.send_text("Typed".into(), cx);
+            assert_eq!(this.sending_previews.len(), 1);
+            this.cancel_dictation(cx);
+            assert_eq!(
+                stopped.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            );
+            assert!(!this.recording_starting && !this.dictation_downloading);
+        });
+    }
+}
+
+#[gpui::test]
+fn dictation_steer_shortcut_survives_finalization(cx: &mut TestAppContext) {
+    let (chat, cx) = open_composer_window(cx, |_, _| {});
+    chat.update(cx, |this, cx| {
+        this.steer_active_run_messages = false;
+        this.selected_session = None;
+        this.project_root = Some("/work/maple".into());
+        this.scratch_project = false;
+        recording_session(this);
+        let (stop, stopped) = std::sync::mpsc::channel();
+        this.local_stop = Some(stop);
+        this.preview_dictation(9, "Partial", cx);
+        this.steer_text("Partial".into(), cx);
+        stopped.try_recv().unwrap();
+        assert!(this.pending_first_send.is_none());
+        this.complete_dictation(9, Ok("Final".into()), cx);
+        let action = this.pending_first_send.as_ref().unwrap();
+        assert!(action.steer());
+        assert_eq!(action.text(), "Final");
     });
 }

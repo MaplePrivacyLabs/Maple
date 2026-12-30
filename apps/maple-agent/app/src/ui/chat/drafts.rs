@@ -202,7 +202,7 @@ impl ChatScreen {
         let text = self
             .composer
             .as_ref()
-            .map(|composer| composer.read(cx).text())
+            .map(|composer| composer.read(cx).draft_text())
             .unwrap_or_default();
         if !text.is_empty() {
             self.set_composer_draft(target, &text, false);

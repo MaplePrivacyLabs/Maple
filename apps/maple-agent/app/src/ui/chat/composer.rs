@@ -1987,19 +1987,29 @@ impl ChatScreen {
             .flex_col()
             .relative()
             .debug_selector(|| "composer-box".to_string())
-            .when(
-                self.recording_starting && self.local_stop.is_some(),
-                |container| {
-                    container.child(
-                        div()
-                            .px_3()
-                            .pt_2()
-                            .text_xs()
-                            .text_color(gpui::rgb(theme::text_secondary()))
-                            .child(tr("chat-dictation-loading")),
-                    )
-                },
-            )
+            .when(self.dictation_downloading, |container| {
+                container.child(
+                    div()
+                        .px_3()
+                        .pt_2()
+                        .text_xs()
+                        .text_color(gpui::rgb(theme::text_secondary()))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().child(tr("chat-dictation-loading")))
+                        .child(
+                            widgets::secondary_button("cancel-dictation-download")
+                                .text_xs()
+                                .child(gpui::text!(tr("chat-cancel")))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.dictation_downloading {
+                                        this.cancel_dictation(cx);
+                                    }
+                                })),
+                        ),
+                )
+            })
             .when(fills, |container| container.flex_1().min_h_0())
             .map(|container| theme::plate(container, theme::RADIUS_XL))
             .bg(gpui::rgb(theme::bg_input()))

@@ -598,8 +598,11 @@ impl TextInput {
     /// Replace only the words owned by the recognizer. Provisional revisions
     /// share one undo step, the normal editor selection, wrapping and scrolling.
     pub(crate) fn update_dictation(&mut self, words: &str, finished: bool, cx: &mut Context<Self>) {
-        if self.dictation_edit_in_progress() {
+        // Don't disturb a composition on partial revisions. A final result can
+        // still replace its own span if the marked edit was outside it.
+        if self.dictation_edited() || (!finished && self.marked_range.is_some()) {
             if finished && self.dictation.take().is_some() {
+                self.measure_cache = None;
                 self.refresh_spelling();
                 cx.notify();
             }
@@ -613,13 +616,8 @@ impl TextInput {
             if words.is_empty() {
                 return;
             }
-            if self.vim.is_some() {
-                self.finish_vim_lifecycle(LifecycleEvent::ExternalDraftReplacement, cx);
-                self.forget_edits();
-            } else {
-                self.record_edit(false);
-                self.last_edit = None;
-            }
+            self.record_edit(false);
+            self.last_edit = None;
             self.content.len()..self.content.len()
         };
         let mut text = self.content[..span.start].to_owned();
@@ -636,21 +634,43 @@ impl TextInput {
                 i.min(span.start)
             }
         };
-        let selection =
-            move_offset(self.selected_range.start)..move_offset(self.selected_range.end);
+        let mut marked = self.marked_range.take();
+        let mut baseline = self.vim_ime_baseline.take();
+        let before = marked.as_ref().is_some_and(|range| range.end <= span.start);
+        let selection = if before {
+            self.selected_range.clone()
+        } else {
+            if let Some(range) = &mut marked {
+                *range = move_offset(range.start)..move_offset(range.end);
+            }
+            move_offset(self.selected_range.start)..move_offset(self.selected_range.end)
+        };
+        // Vim restores its pre-composition text on commit/cancel. Keep the
+        // final speech in that snapshot too, without touching the IME text.
+        if let (Some(base), Some(range)) = (&mut baseline, &marked) {
+            let original = &base.content[base.range.clone()];
+            let mut restored = text.clone();
+            restored.replace_range(range.clone(), original);
+            base.range = range.start..range.start + original.len();
+            base.content = restored;
+        }
         let reversed = self.selection_reversed;
         self.content = text.into();
         if !finished {
             self.dictation = Some((span.start..end, self.content.clone()));
         }
         self.forget_text_positions(cx);
+        self.marked_range = marked;
+        self.vim_ime_baseline = baseline;
         self.selected_range = selection;
         self.selection_reversed = reversed;
         self.keep_cursor_visible = true;
         if let Some(vim) = &mut self.vim {
-            vim.reset_after_external_text(&self.content, self.selected_range.end, false);
+            vim.remap_dictation(&self.content, move_offset);
         }
-        self.apply_vim_selection();
+        if self.marked_range.is_none() {
+            self.apply_vim_selection();
+        }
         if finished {
             self.refresh_spelling();
         } else {
@@ -947,7 +967,7 @@ impl TextInput {
         if self.marked_range.is_some() && command == VimCommand::Cancel {
             if let Some(baseline) = self.vim_ime_baseline.take() {
                 let cursor = baseline.range.start;
-                self.content = baseline.content.into();
+                self.restore_vim_composition(baseline);
                 self.selected_range = cursor..cursor;
                 self.refresh_spelling();
             }
@@ -965,7 +985,23 @@ impl TextInput {
         let signal = outcome.signal;
         self.vim = Some(vim);
         if text != before {
-            self.content = text.into();
+            // A Normal-mode command can edit multiple characters. Track it
+            // only when the entire dictated span and one side are intact.
+            if let Some((span, rendered)) = &self.dictation
+                && *rendered == self.content
+                && text.ends_with(&before[span.start..])
+            {
+                let inserted = text.len() - (before.len() - span.start);
+                self.install_edit(text, &(0..span.start), inserted);
+            } else if let Some((span, rendered)) = &self.dictation
+                && *rendered == self.content
+                && text.starts_with(&before[..span.end])
+            {
+                let inserted = text.len() - span.end;
+                self.install_edit(text, &(span.end..before.len()), inserted);
+            } else {
+                self.content = text.into();
+            }
         }
         self.apply_vim_outcome(outcome, cx);
         (consumed, signal)
@@ -1008,10 +1044,11 @@ impl TextInput {
             let before = self.content.to_string();
             let mut text = before.clone();
             let cursor_after = range.start.saturating_add(new_text.len());
-            let outcome = vim.insert_edit(&mut text, range, new_text, cursor_after, vim_kind);
+            let outcome =
+                vim.insert_edit(&mut text, range.clone(), new_text, cursor_after, vim_kind);
             self.vim = Some(vim);
             if text != before {
-                self.content = text.into();
+                self.install_edit(text, &range, new_text.len());
             }
             self.apply_vim_outcome(outcome, cx);
             return;
@@ -1028,6 +1065,40 @@ impl TextInput {
             InsertEditKind::SelectionReplacement
         };
         self.replace_range_with_kind(range, new_text, kind, cx);
+    }
+
+    // Standard typing, Vim and marked text all share the same ownership
+    // rules. Only edits that touch the dictated span invalidate it.
+    fn splice_text(&mut self, range: &Range<usize>, new_text: &str) {
+        let mut text = self.content.to_string();
+        text.replace_range(range.clone(), new_text);
+        self.install_edit(text, range, new_text.len());
+    }
+
+    fn install_edit(&mut self, text: String, range: &Range<usize>, inserted: usize) {
+        let previous = std::mem::replace(&mut self.content, text.into());
+        if let Some((span, rendered)) = &mut self.dictation
+            && *rendered == previous
+        {
+            if range.end <= span.start {
+                span.start = span.start - range.len() + inserted;
+                span.end = span.end - range.len() + inserted;
+                *rendered = self.content.clone();
+            } else if range.start >= span.end {
+                *rendered = self.content.clone();
+            }
+            // Edits inside the recognized span invalidate it, so the
+            // composer keeps the correction and stops the microphone.
+        }
+    }
+
+    fn restore_vim_composition(&mut self, baseline: ImeBaseline) -> Range<usize> {
+        let range = self
+            .marked_range
+            .take()
+            .unwrap_or(baseline.range.start..baseline.range.start);
+        self.install_edit(baseline.content, &range, baseline.range.len());
+        baseline.range
     }
 
     /// The ordinary editor core: swap `range` for `new_text`, record the
@@ -1077,23 +1148,7 @@ impl TextInput {
 
         self.cursor_affinity = CursorAffinity::Upstream;
         self.vertical_goal_x = None;
-        let previous = self.content.clone();
-        self.content =
-            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
-                .into();
-        if let Some((span, rendered)) = &mut self.dictation
-            && *rendered == previous
-        {
-            if range.end <= span.start {
-                span.start = span.start - range.len() + new_text.len();
-                span.end = span.end - range.len() + new_text.len();
-                *rendered = self.content.clone();
-            } else if range.start >= span.end {
-                *rendered = self.content.clone();
-            }
-            // Edits inside the recognized span invalidate it, so the
-            // composer keeps the correction and stops the microphone.
-        }
+        self.splice_text(&range, new_text);
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.last_edit = kind.map(|kind| EditAnchor {
             kind,
@@ -2490,9 +2545,8 @@ impl TextInput {
         let Some(baseline) = self.vim_ime_baseline.take() else {
             return false;
         };
-        self.content = baseline.content.into();
-        self.marked_range = None;
-        self.replace_range_with_kind(baseline.range, committed, InsertEditKind::ImeCommit, cx);
+        let range = self.restore_vim_composition(baseline);
+        self.replace_range_with_kind(range, committed, InsertEditKind::ImeCommit, cx);
         true
     }
 }
@@ -2612,9 +2666,7 @@ impl EntityInputHandler for TextInput {
                 });
             }
             self.cursor_affinity = CursorAffinity::Upstream;
-            self.content =
-                (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
-                    .into();
+            self.splice_text(&range, new_text);
             self.marked_range = (!new_text.is_empty())
                 .then_some(range.start..range.start.saturating_add(new_text.len()));
             let len = self.content.len();
@@ -2640,9 +2692,7 @@ impl EntityInputHandler for TextInput {
         self.cursor_affinity = CursorAffinity::Upstream;
         self.last_edit = None;
 
-        self.content =
-            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
-                .into();
+        self.splice_text(&range, new_text);
         if !new_text.is_empty() {
             self.marked_range = Some(range.start..range.start + new_text.len());
         } else {
@@ -3847,6 +3897,42 @@ mod tests {
             assert_eq!(input.draft_text(), "At Café ☕\nbuy coffee please");
             assert_eq!(input.visible_line_limit(), 8);
         });
+    }
+
+    #[gpui::test]
+    fn dictation_tracks_ime_and_vim_edits_on_both_sides(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        for vim in [false, true] {
+            let input = cx.new(|cx| TextInput::new("", cx).composer_vim(vim).multiline(8));
+            let (_host, cx) = cx.add_window_view(|_, _| InputHost {
+                input: input.clone(),
+            });
+            cx.update(|window, app| {
+                input.update(app, |input, cx| {
+                    input.set_text("Tea", cx);
+                    input.prepare_for_typing(cx);
+                    input.update_dictation("today", false, cx);
+                    input.replace_range(0..0, "A ", cx);
+                    input.update_dictation("tomorrow", false, cx);
+                    assert_eq!(input.text_ref(), "A Tea tomorrow");
+                    if vim {
+                        assert_eq!(input.vim_mode(), Some(VimMode::Insert));
+                    }
+                    input.replace_and_mark_text_in_range(Some(0..1), "é", None, window, cx);
+                    assert!(!input.dictation_edited());
+                    input.replace_text_in_range(None, "熱", window, cx);
+                    assert_eq!(input.draft_text(), "熱 Tea");
+                    input.update_dictation("now", false, cx);
+                    let end = input.text_ref().encode_utf16().count();
+                    input.replace_and_mark_text_in_range(Some(end..end), "!", None, window, cx);
+                    assert!(!input.dictation_edited());
+                    input.update_dictation("later", true, cx);
+                    assert_eq!(input.visible_line_limit(), 8);
+                    input.unmark_text(window, cx);
+                    assert_eq!(input.text_ref(), "熱 Tea later!");
+                })
+            });
+        }
     }
 
     #[gpui::test]

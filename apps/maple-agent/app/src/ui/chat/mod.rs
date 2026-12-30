@@ -991,6 +991,7 @@ pub struct ChatScreen {
     /// The microphone is being opened; set before the async start so a
     /// second click cannot start a second recording.
     recording_starting: bool,
+    dictation_downloading: bool,
     whisper_dictation: bool,
     /// Present for the lifetime of a local capture, independent of settings changes.
     local_stop: Option<std::sync::mpsc::Sender<()>>,
@@ -1594,14 +1595,7 @@ impl ChatScreen {
         if composer.read(cx).dictation_edited() {
             // A correction inside the live words belongs to the user. Cancel
             // the decoder before a late result can overwrite their edit.
-            self.local_stop = None;
-            self.composer_view.dictation_send = None;
-            self.composer_view.dictation_session = None;
-            self.composer_view.recording_since = None;
-            self.recording = false;
-            self.transcribing = false;
-            composer.update(cx, |input, cx| input.discard_dictation(cx));
-            cx.notify();
+            self.cancel_dictation(cx);
         }
         let text = composer.read(cx).draft_text();
         self.sync_live_composer_draft(&text, text.is_empty());
@@ -1888,6 +1882,7 @@ impl ChatScreen {
             audio_caps: maple_agent::agent::AudioCapabilities::default(),
             recording: false,
             recording_starting: false,
+            dictation_downloading: false,
             transcribing: false,
             speech: None,
             bridged_tasks: std::cell::RefCell::new(Vec::new()),
@@ -4889,15 +4884,19 @@ impl ChatScreen {
             side_thread_open: self.btw.is_some(),
             editing_queue_id: self.queue_edit.as_ref().map(|edit| edit.queue_id.clone()),
             steer_active_run_messages: self.steer_active_run_messages,
-            audio_transcription_available: !self.whisper_dictation || self.audio_caps.transcription,
+            audio_transcription_available: !self.recording_starting
+                && !self.transcribing
+                && (!self.whisper_dictation || self.audio_caps.transcription),
             recording: self.recording,
             recording_op_id: self
                 .composer_view
                 .dictation_session
                 .as_ref()
                 .map(|session| session.op_id),
-            recording_starting: self.recording_starting,
-            transcribing: self.transcribing,
+            recording_starting: self.recording_starting
+                && !self.dictation_downloading
+                && self.current_dictation().is_some(),
+            transcribing: self.transcribing && self.current_dictation().is_some(),
             loading_session: self.loading_session.is_some(),
             host_unavailable: self.is_host_unavailable(),
             booting: self.booting,
@@ -5817,11 +5816,18 @@ impl ChatScreen {
         use composer_policy::{SubmitDecision, resolve_submit};
 
         // Enter follows the arrow, never submitting a speculative revision.
-        if self.local_stop.is_some() {
-            if let Some(op_id) = self.current_dictation() {
-                self.stop_and_send(op_id, cx);
+        if let Some(op_id) = self.current_dictation() {
+            if self.recording {
+                self.finish_and_submit(op_id, trigger, cx);
+                return;
             }
-            return;
+            if self.transcribing {
+                return;
+            }
+            // Never let a pending mic open after the user sent their draft.
+            if self.recording_starting && !self.dictation_downloading {
+                self.cancel_dictation(cx);
+            }
         }
 
         // A catalog would drop the reply's transcript rows. Leave it first
@@ -7256,17 +7262,7 @@ impl ChatScreen {
         self.unresolved_sends.clear();
         self.sending_previews.clear();
         self.stop_speech(cx);
-        self.composer_view.dictation_send = None;
-        self.local_stop = None;
-        if let Some(composer) = self.composer.clone() {
-            composer.update(cx, |input, cx| input.discard_dictation(cx));
-        }
-        self.composer_view.dictation_session = None;
-        if self.recording || self.recording_starting {
-            self.recording_starting = false;
-            self.recording = false;
-            self.audio.cancel_recording();
-        }
+        self.cancel_dictation(cx);
         let backend = self.backend.clone();
         let user_id = self.user_id.clone();
         self.call(

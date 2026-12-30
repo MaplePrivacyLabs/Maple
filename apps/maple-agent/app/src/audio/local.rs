@@ -1,13 +1,13 @@
 //! Native English dictation. Only the two public model files use the network.
 //! The worker owns its CPAL stream and decoder. Dropping the stop sender
 //! cancels capture without committing a transcript.
-use super::{MAX_RECORDING, downmix, resample, start_recording};
+use super::{MAX_RECORDING, downmix, start_recording};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 use tinyasr::{Event, Files, Models, SAMPLE_RATE, Session, Word};
-use tokio::sync::watch;
+use tokio::sync::{OnceCell, watch};
 
 struct Asset {
     name: &'static str,
@@ -37,98 +37,185 @@ pub enum Error {
     Cancelled,
 }
 
+#[derive(Clone)]
+pub enum Progress {
+    Preparing,
+    Downloading,
+    Listening(String),
+}
+
+fn failure(stage: &'static str) -> impl FnOnce(std::io::Error) -> Error {
+    move |error| {
+        log::warn!("TinyASR {stage}: {}", error.kind());
+        Error::Model
+    }
+}
+
+fn network_error(error: reqwest::Error) -> Error {
+    // Never include URLs, proxy settings or request data in diagnostics.
+    log::warn!(
+        "TinyASR download failed (status {:?}, connection {}, timeout {}, body {})",
+        error.status(),
+        error.is_connect(),
+        error.is_timeout(),
+        error.is_body()
+    );
+    Error::Model
+}
+
+async fn blocking<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    tokio::task::spawn_blocking(job).await.map_err(|_| {
+        log::warn!("TinyASR worker failed");
+        Error::Model
+    })?
+}
+
 impl Asset {
     fn valid(&self, data: &[u8]) -> bool {
         data.len() == self.bytes && format!("{:x}", Sha256::digest(data)) == self.sha256
     }
 
-    async fn get(&self, installed: &mut bool) -> Result<Vec<u8>, Error> {
-        let dir = dirs::cache_dir()
-            .ok_or(Error::Model)?
-            .join("maple-work/tinyasr");
-        let path = dir.join(self.sha256);
-        if let Ok(file) = std::fs::File::open(&path) {
+    async fn get(
+        &'static self,
+        client: &reqwest::Client,
+        progress: &watch::Sender<Progress>,
+        installed: &mut bool,
+    ) -> Result<Vec<u8>, Error> {
+        let (path, cached) = blocking(move || {
+            let path = dirs::cache_dir()
+                .ok_or_else(|| {
+                    log::warn!("TinyASR cache directory unavailable");
+                    Error::Model
+                })?
+                .join("maple-work/tinyasr")
+                .join(self.sha256);
             let mut data = Vec::new();
-            if file
-                .take(self.bytes as u64 + 1)
-                .read_to_end(&mut data)
-                .is_ok()
-                && self.valid(&data)
+            match std::fs::File::open(&path)
+                .and_then(|file| file.take(self.bytes as u64 + 1).read_to_end(&mut data))
             {
-                return Ok(data);
+                Ok(_) if self.valid(&data) => return Ok((path, Some(data))),
+                Ok(_) => log::warn!("TinyASR cached {} failed integrity check", self.name),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => log::warn!("TinyASR cache read: {}", e.kind()),
             }
+            Ok((path, None))
+        })
+        .await?;
+        if let Some(data) = cached {
+            return Ok(data);
         }
+        progress
+            .send(Progress::Downloading)
+            .map_err(|_| Error::Cancelled)?;
         let url = format!(
             "https://raw.githubusercontent.com/dkaraush/tinyasr/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/models/{}",
             self.name
         );
-        let mut response = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
-            .build()
-            .map_err(|_| Error::Model)?
+        let mut response = client
             .get(url)
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
-            .map_err(|_| Error::Model)?;
+            .map_err(network_error)?;
         let mut data = Vec::with_capacity(self.bytes);
-        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Model)? {
-            if data.len() + chunk.len() > self.bytes {
+        while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+            if chunk.len() > self.bytes - data.len() {
+                log::warn!("TinyASR {} exceeded pinned size", self.name);
                 return Err(Error::Model);
             }
             data.extend_from_slice(&chunk);
         }
-        if !self.valid(&data) {
-            return Err(Error::Model);
-        }
-        std::fs::create_dir_all(&dir).map_err(|_| Error::Model)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|_| Error::Model)?;
-        tmp.write_all(&data).map_err(|_| Error::Model)?;
-        tmp.persist(path).map_err(|_| Error::Model)?;
         *installed = true;
-        Ok(data)
+        blocking(move || {
+            if !self.valid(&data) {
+                log::warn!("TinyASR downloaded {} failed integrity check", self.name);
+                return Err(Error::Model);
+            }
+            let dir = path.parent().expect("cache file has a parent");
+            std::fs::create_dir_all(dir).map_err(failure("cache directory"))?;
+            let mut tmp =
+                tempfile::NamedTempFile::new_in(dir).map_err(failure("temporary file"))?;
+            tmp.write_all(&data).map_err(failure("cache write"))?;
+            tmp.persist(path)
+                .map_err(|e| failure("cache persist")(e.error))?;
+            Ok(data)
+        })
+        .await
     }
 }
 
-fn inflate(data: &[u8]) -> Result<Vec<u8>, Error> {
-    // Only called on exact, hash-verified files.
+fn inflate(data: Vec<u8>) -> Result<Vec<u8>, Error> {
     let mut output = Vec::new();
-    flate2::read::GzDecoder::new(data)
+    flate2::read::GzDecoder::new(data.as_slice())
         .read_to_end(&mut output)
-        .map_err(|_| Error::Model)?;
+        .map_err(failure("inflate"))?;
     Ok(output)
+}
+
+// Share only immutable weights. Decoder state and audio belong to each session.
+static MODELS: OnceCell<Models> = OnceCell::const_new();
+
+async fn prepare(
+    progress: &watch::Sender<Progress>,
+    installed: &mut bool,
+) -> Result<Models, Error> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        .build()
+        .map_err(network_error)?;
+    let asr = ENGLISH.get(&client, progress, installed).await?;
+    let vad = VAD.get(&client, progress, installed).await?;
+    blocking(move || {
+        Models::load(Files {
+            asr: &inflate(asr)?,
+            vad: &inflate(vad)?,
+        })
+        .map_err(|reason| {
+            log::warn!("TinyASR model load: {reason}");
+            Error::Model
+        })
+    })
+    .await
 }
 
 pub async fn dictate(
     stop: Receiver<()>,
-    preview: watch::Sender<Option<String>>,
+    preview: watch::Sender<Progress>,
 ) -> Result<Outcome, Error> {
     let mut installed = false;
-    let asr = ENGLISH.get(&mut installed).await?;
-    let vad = VAD.get(&mut installed).await?;
+    let models = {
+        let ready = MODELS.get_or_try_init(|| prepare(&preview, &mut installed));
+        tokio::pin!(ready);
+        // The same synchronous stop channel wakes the blocking CPAL loop.
+        // Drop the pending HTTP future even if a server is stalled mid-read.
+        loop {
+            if !matches!(stop.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                return Err(Error::Cancelled);
+            }
+            tokio::select! {
+                result = &mut ready => break result?,
+                _ = preview.closed() => return Err(Error::Cancelled),
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
+    };
     if installed {
         // A slow download must never open the mic later without a fresh click.
         return Ok(Outcome::Installed);
     }
-    tokio::task::spawn_blocking(move || {
-        let models = Models::load(Files {
-            asr: &inflate(&asr)?,
-            vad: &inflate(&vad)?,
-        })
-        .map_err(|_| Error::Model)?;
-        capture(&models, stop, preview)
-    })
-    .await
-    .map_err(|_| Error::Model)?
+    blocking(move || capture(models, stop, preview)).await
 }
 
 #[derive(Default)]
 struct Transcript {
     committed: String,
-    partial: String,
+    partial: Vec<Word>,
 }
 
-fn append(text: &mut String, words: Vec<Word>) {
+fn append(text: &mut String, words: &[Word]) {
     for word in words {
         if !word.join && !text.is_empty() {
             text.push(' ');
@@ -143,16 +230,15 @@ impl Transcript {
             match event {
                 Event::Commit(words) => {
                     self.partial.clear();
-                    append(&mut self.committed, words);
+                    append(&mut self.committed, &words);
                 }
                 Event::Replace(words) => {
                     *self = Self::default();
-                    append(&mut self.committed, words);
+                    append(&mut self.committed, &words);
                 }
                 Event::Partial { open, tail } => {
-                    self.partial.clear();
-                    append(&mut self.partial, open);
-                    append(&mut self.partial, tail);
+                    self.partial = open;
+                    self.partial.extend(tail);
                 }
                 Event::Language(_) | Event::Eou { .. } => {}
             }
@@ -161,18 +247,55 @@ impl Transcript {
 
     fn preview(&self) -> String {
         // Keep earlier words available when the user expands mid-recording.
-        match (self.committed.is_empty(), self.partial.is_empty()) {
-            (true, _) => self.partial.clone(),
-            (_, true) => self.committed.clone(),
-            _ => format!("{} {}", self.committed, self.partial),
+        let mut text = self.committed.clone();
+        append(&mut text, &self.partial);
+        text
+    }
+}
+
+// Position of the next output sample in units of 1/SAMPLE_RATE input
+// frames, relative to the last frame. Integer arithmetic avoids clock drift.
+struct Resampler {
+    rate: u32,
+    phase: u64,
+    previous: Option<f32>,
+}
+
+impl Resampler {
+    fn new(rate: u32) -> Self {
+        Self {
+            rate: rate.max(1),
+            phase: 0,
+            previous: None,
         }
+    }
+
+    fn push(&mut self, mono: &[f32], done: bool) -> Vec<f32> {
+        let mut pcm = Vec::new();
+        let step = u64::from(SAMPLE_RATE);
+        for &next in mono {
+            if let Some(prev) = self.previous.replace(next) {
+                while self.phase < step {
+                    pcm.push(prev + (next - prev) * (self.phase as f32 / step as f32));
+                    self.phase += u64::from(self.rate);
+                }
+                self.phase -= step;
+            }
+        }
+        if done && let Some(last) = self.previous.take() {
+            while self.phase < step {
+                pcm.push(last);
+                self.phase += u64::from(self.rate);
+            }
+        }
+        pcm
     }
 }
 
 fn capture(
     models: &Models,
     stop: Receiver<()>,
-    preview: watch::Sender<Option<String>>,
+    preview: watch::Sender<Progress>,
 ) -> Result<Outcome, Error> {
     let mut decoder = Session::new(models, &["en"], Default::default());
     let mut transcript = Transcript::default();
@@ -182,8 +305,9 @@ fn capture(
     let recording = start_recording().map_err(Error::Microphone)?;
     let mut stream = Some(recording._stream);
     preview
-        .send(Some(String::new()))
+        .send(Progress::Listening(String::new()))
         .map_err(|_| Error::Cancelled)?;
+    let mut resampler = Resampler::new(recording.sample_rate);
     let started = std::time::Instant::now();
     loop {
         let done = match stop.recv_timeout(Duration::from_millis(100)) {
@@ -197,17 +321,17 @@ fn capture(
         let samples =
             std::mem::take(&mut *recording.samples.lock().unwrap_or_else(|e| e.into_inner()));
         let mono = downmix(&samples, recording.channels);
-        let pcm = resample(&mono, recording.sample_rate, SAMPLE_RATE);
+        let pcm = resampler.push(&mono, done);
         for chunk in pcm.chunks(1600) {
             let events = decoder.push(chunk);
             if !events.is_empty() {
                 transcript.apply(events);
                 preview.send_if_modified(|previous| {
-                    let next = Some(transcript.preview());
-                    if *previous == next {
+                    let next = transcript.preview();
+                    if matches!(previous, Progress::Listening(text) if *text == next) {
                         return false;
                     }
-                    *previous = next;
+                    *previous = Progress::Listening(next);
                     true
                 });
             }
@@ -222,6 +346,40 @@ fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_resampler_keeps_phase_across_callbacks() {
+        for rate in [44100, 48000, 16000, 8000] {
+            let samples: Vec<_> = (0..rate).map(|i| (i as f32 * 0.1).sin()).collect();
+            let mut r = Resampler::new(rate);
+            let mut actual: Vec<_> = samples.chunks(512).flat_map(|c| r.push(c, false)).collect();
+            actual.extend(r.push(&[], true));
+            let expected = super::super::resample(&samples, rate, SAMPLE_RATE);
+            assert_eq!(actual.len(), SAMPLE_RATE as usize);
+            assert_eq!(actual.len(), expected.len());
+            assert!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| (a - b).abs() < 1e-5)
+            );
+        }
+    }
+
+    #[test]
+    fn joined_partial_continues_committed_word() {
+        let mut t = Transcript::default();
+        let mut suffix = words("'s");
+        suffix[0].join = true;
+        t.apply(vec![
+            Event::Commit(words("It")),
+            Event::Partial {
+                open: vec![],
+                tail: suffix,
+            },
+        ]);
+        assert_eq!(t.preview(), "It's");
+    }
 
     fn words(text: &str) -> Vec<Word> {
         text.split_whitespace()
