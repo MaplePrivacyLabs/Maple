@@ -1,4 +1,4 @@
-import { ChevronDown, Check, Lock, ChevronLeft, Zap, Brain } from "lucide-react";
+import { ChevronDown, Check, Lock, ChevronLeft, Sparkles, Brain } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -19,12 +19,17 @@ import type {
   OpenSecretModelAlias,
   OpenSecretModelCatalog
 } from "@/state/LocalStateContextDef";
+import {
+  isFastVariantEntry,
+  resolveBaseModelForFastMode,
+  shouldHideFastVariantInPicker
+} from "@/services/fastMode";
 
 const PRIMARY_MODELS = [
   {
     id: QUICK_MODEL_ALIAS,
     label: "Quick",
-    icon: Zap,
+    icon: Sparkles,
     description: "Fast, everyday responses",
     access: "free" as ModelAccessTier,
     capabilities: { vision: false, reasoning: true }
@@ -79,6 +84,7 @@ export function ModelSelector() {
   const {
     model,
     setModel,
+    setFastMode,
     availableModels,
     setAvailableModels,
     modelAliases,
@@ -113,12 +119,33 @@ export function ModelSelector() {
 
       const selectedModel = models.find((availableModel) => availableModel.id === currentModel);
       if (selectedModel) {
+        // Migrate legacy persisted `*-fast` selections into base model + Fast toggle.
+        if (isFastVariantEntry(selectedModel) && selectedModel.variant_of) {
+          const baseModel = models.find(
+            (availableModel) => availableModel.id === selectedModel.variant_of
+          );
+          if (baseModel) {
+            setModel(baseModel.id, baseModel);
+            setFastMode(Boolean(baseModel.fast_variant?.available));
+            return;
+          }
+        }
         setModel(currentModel, selectedModel);
       } else {
+        // If a downgraded user had a persisted fast model ID, land on its base model.
+        const baseForRemovedFast = models.find(
+          (availableModel) => availableModel.fast_variant?.model_id === currentModel
+        );
+        if (baseForRemovedFast) {
+          setModel(baseForRemovedFast.id, baseForRemovedFast);
+          setFastMode(false);
+          return;
+        }
+        setFastMode(false);
         setModel(QUICK_MODEL_ALIAS);
       }
     },
-    [setModel]
+    [setFastMode, setModel]
   );
 
   const fetchCatalog = useCallback(async () => {
@@ -251,6 +278,12 @@ export function ModelSelector() {
       setSelectedModelName(getDisplayNameText(targetModel));
       setUpgradeDialogOpen(true);
       return;
+    }
+
+    const currentBaseId = resolveBaseModelForFastMode(model, availableModels, modelAliases)?.id;
+    const nextBaseId = resolveBaseModelForFastMode(targetModel, availableModels, modelAliases)?.id;
+    if (targetModel !== model && (!nextBaseId || nextBaseId !== currentBaseId)) {
+      setFastMode(false);
     }
 
     setModel(targetModel);
@@ -424,6 +457,7 @@ export function ModelSelector() {
                 ) : (
                   [...availableModels]
                     .filter(isSelectableChatModel)
+                    .filter((m) => !shouldHideFastVariantInPicker(m, availableModels))
                     // Remove duplicates by id
                     .filter(
                       (m, index, self) => self.findIndex((model) => model.id === m.id) === index
@@ -465,6 +499,14 @@ export function ModelSelector() {
                               );
                               setUpgradeDialogOpen(true);
                             } else {
+                              const currentBaseId = resolveBaseModelForFastMode(
+                                model,
+                                availableModels,
+                                modelAliases
+                              )?.id;
+                              if (availableModel.id !== currentBaseId) {
+                                setFastMode(false);
+                              }
                               setModel(availableModel.id, availableModel);
                               setShowAdvanced(false);
                             }

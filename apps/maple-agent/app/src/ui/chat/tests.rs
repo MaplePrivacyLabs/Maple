@@ -18294,6 +18294,232 @@ mod state_tests {
             );
         }
 
+        /// Models with `fast_variant` show the composer `⚡ Fast` toggle, hide
+        /// their `variant_kind: "fast"` entry from the model menu when the base
+        /// model is listed, and toggle between base and fast on click.
+        #[gpui::test]
+        fn fast_toggle_hides_fast_variant_from_menu_and_toggles_base_and_fast(
+            cx: &mut TestAppContext,
+        ) {
+            use crate::billing::UsagePrices;
+            use crate::ui::chat::composer::ModelSections;
+            use maple_billing::UsagePrice;
+            let catalog: maple_sdk::ModelCatalogResponse =
+                serde_json::from_value(serde_json::json!({
+                    "object": "list",
+                    "groups": [{"id": "capable", "label": "Most capable"}],
+                    "data": [
+                        {
+                            "id": "deepseek-v4-1-flash-1214",
+                            "short_name": "DeepSeek 1214",
+                            "group": "capable",
+                            "fast_variant": {
+                                "model_id": "deepseek-v4-1-flash-1214-fast",
+                                "available": true,
+                                "speed_multiplier": 3.0,
+                                "speed_label": "~3x",
+                                "required_plan": "max",
+                                "experimental": true,
+                                "badges": ["Experimental"]
+                            }
+                        },
+                        {
+                            "id": "deepseek-v4-1-flash-1214-fast",
+                            "short_name": "DeepSeek 1214 Fast",
+                            "group": "capable",
+                            "variant_of": "deepseek-v4-1-flash-1214",
+                            "variant_kind": "fast",
+                            "badges": ["Experimental"]
+                        },
+                        {
+                            "id": "glm-5-3",
+                            "short_name": "GLM 5.3",
+                            "group": "capable"
+                        }
+                    ],
+                }))
+                .expect("catalog");
+            let sections = ModelSections::from_catalog(&catalog);
+            let prices = UsagePrices {
+                credits_per_usd: 1000.0,
+                unit: "credits_per_million_tokens".into(),
+                models: vec![
+                    UsagePrice {
+                        id: "deepseek-v4-1-flash-1214".into(),
+                        display_name: "DeepSeek 1214".into(),
+                        input: 150.0,
+                        cached_input: Some(7.0),
+                        output: 800.0,
+                        price_may_vary: false,
+                    },
+                    UsagePrice {
+                        id: "deepseek-v4-1-flash-1214-fast".into(),
+                        display_name: "DeepSeek 1214 Fast".into(),
+                        input: 1200.0,
+                        cached_input: Some(56.0),
+                        output: 6400.0,
+                        price_may_vary: false,
+                    },
+                ],
+            };
+            let (chat, cx) = chat_window(cx, move |this, _| {
+                this.models = vec![
+                    "deepseek-v4-1-flash-1214".to_string(),
+                    "deepseek-v4-1-flash-1214-fast".to_string(),
+                    "glm-5-3".to_string(),
+                ];
+                this.selected_model = Some("deepseek-v4-1-flash-1214".into());
+                this.thinking_catalog = Some(catalog);
+                this.model_sections = sections;
+                this.usage_prices = Some(prices);
+                this.refresh_fast_mode_ui();
+            });
+
+            // Toggle is visible for base model with fast_variant.
+            assert!(
+                cx.debug_bounds("composer-fast-toggle").is_some(),
+                "fast toggle should render when selected model advertises fast_variant"
+            );
+
+            // Fast variant is hidden from model-menu while base model is shown.
+            press(cx, "model-picker");
+            assert!(cx.debug_bounds("model-deepseek-v4-1-flash-1214").is_some());
+            assert!(
+                cx.debug_bounds("model-deepseek-v4-1-flash-1214-fast")
+                    .is_none(),
+                "fast variant should be hidden from model menu when base is listed"
+            );
+            press(cx, "model-picker");
+
+            // Clicking toggle switches to fast variant, and clicking again restores base.
+            press(cx, "composer-fast-toggle");
+            assert_eq!(
+                chat.update(cx, |this, _| this.selected_model.clone())
+                    .as_deref(),
+                Some("deepseek-v4-1-flash-1214-fast")
+            );
+            assert!(chat.update(cx, |this, _| {
+                this.fast_mode_ui.as_ref().is_some_and(|ui| ui.active)
+            }));
+
+            press(cx, "composer-fast-toggle");
+            assert_eq!(
+                chat.update(cx, |this, _| this.selected_model.clone())
+                    .as_deref(),
+                Some("deepseek-v4-1-flash-1214")
+            );
+            assert!(chat.update(cx, |this, _| {
+                this.fast_mode_ui.as_ref().is_some_and(|ui| !ui.active)
+            }));
+
+            // Selecting a model without fast_variant hides the toggle.
+            press(cx, "model-picker");
+            press(cx, "model-glm-5-3");
+            assert!(
+                cx.debug_bounds("composer-fast-toggle").is_none(),
+                "fast toggle should hide for models without fast_variant"
+            );
+        }
+
+        /// When `fast_variant.available` is false (Free/Pro Max upsell), clicking
+        /// the locked Fast toggle opens Billing settings without changing model.
+        #[gpui::test]
+        fn locked_fast_toggle_opens_billing_without_switching_model(cx: &mut TestAppContext) {
+            use crate::ui::chat::composer::ModelSections;
+            use std::cell::Cell;
+            use std::rc::Rc;
+
+            let catalog: maple_sdk::ModelCatalogResponse =
+                serde_json::from_value(serde_json::json!({
+                    "object": "list",
+                    "data": [{
+                        "id": "deepseek-v4-1-flash-1214",
+                        "fast_variant": {
+                            "model_id": "deepseek-v4-1-flash-1214-fast",
+                            "available": false,
+                            "speed_multiplier": 3.0,
+                            "speed_label": "~3x",
+                            "required_plan": "max",
+                            "experimental": true
+                        }
+                    }],
+                }))
+                .expect("catalog");
+            let sections = ModelSections::from_catalog(&catalog);
+            let (chat, cx) = chat_window(cx, move |this, _| {
+                this.models = vec!["deepseek-v4-1-flash-1214".to_string()];
+                this.selected_model = Some("deepseek-v4-1-flash-1214".into());
+                this.thinking_catalog = Some(catalog);
+                this.model_sections = sections;
+                this.refresh_fast_mode_ui();
+            });
+            let opened = Rc::new(Cell::new(0));
+            let observed = opened.clone();
+            let _subscription = cx.update(|_, app| {
+                app.subscribe(
+                    &chat,
+                    move |_, request: &crate::ui::settings::OpenSettingsSection, _| {
+                        assert!(matches!(request.0, crate::ui::settings::Section::Billing));
+                        observed.set(observed.get() + 1);
+                    },
+                )
+            });
+
+            press(cx, "composer-fast-toggle");
+            cx.run_until_parked();
+            assert_eq!(opened.get(), 1);
+            assert_eq!(
+                chat.update(cx, |this, _| this.selected_model.clone())
+                    .as_deref(),
+                Some("deepseek-v4-1-flash-1214")
+            );
+        }
+
+        /// Reopening a task saved with a fast-tier model after downgrading off Max
+        /// falls back cleanly to its base model instead of leaving an unavailable id.
+        #[gpui::test]
+        fn downgraded_fast_session_model_falls_back_to_base_model(cx: &mut TestAppContext) {
+            use crate::ui::chat::composer::ModelSections;
+            let catalog: maple_sdk::ModelCatalogResponse =
+                serde_json::from_value(serde_json::json!({
+                    "object": "list",
+                    "data": [{
+                        "id": "deepseek-v4-1-flash-1214",
+                        "fast_variant": {
+                            "model_id": "deepseek-v4-1-flash-1214-fast",
+                            "available": false,
+                            "speed_label": "~3x",
+                            "required_plan": "max",
+                            "experimental": true
+                        }
+                    }, {
+                        "id": "glm-5-3"
+                    }],
+                }))
+                .expect("catalog");
+            let sections = ModelSections::from_catalog(&catalog);
+            let (chat, cx) = chat_window(cx, move |this, _| {
+                this.models = vec![
+                    "glm-5-3".to_string(),
+                    "deepseek-v4-1-flash-1214".to_string(),
+                ];
+                this.default_model = Some("glm-5-3".into());
+                this.thinking_catalog = Some(catalog);
+                this.model_sections = sections;
+            });
+
+            let mut session = summary("t-fast-downgrade", "Old Fast Task");
+            session.model = Some("deepseek-v4-1-flash-1214-fast".into());
+            chat.update(cx, |this, cx| {
+                this.apply_session_model(&session, cx);
+            });
+            assert_eq!(
+                chat.update(cx, |this, _| this.selected_model.clone())
+                    .as_deref(),
+                Some("deepseek-v4-1-flash-1214")
+            );
+        }
+
         /// The chip opens the models with the selected one's slider under
         /// them, no taller than a model row so the list keeps the eye; a
         /// pick closes the panel, and `/model` opens the same one.

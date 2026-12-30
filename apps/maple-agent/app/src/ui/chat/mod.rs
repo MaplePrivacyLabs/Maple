@@ -48,6 +48,7 @@ use computers::{Computer, Destination, Navigate, NavigationChanged};
 mod dialogs;
 mod drafts;
 mod effort;
+mod fast_mode;
 mod holiday;
 pub(crate) use holiday::HolidayResponse;
 mod feedback;
@@ -642,6 +643,12 @@ pub struct ChatScreen {
     /// recommended level are in it, so a task or model just selected shows
     /// its level without waiting for the runtime's read.
     thinking_catalog: Option<maple_sdk::ModelCatalogResponse>,
+    /// Public billing model prices for computing live Fast-mode cost multipliers.
+    usage_prices: Option<crate::billing::UsagePrices>,
+    usage_prices_loading: bool,
+    /// Precomputed Fast-mode composer toggle state; rebuilt when selection,
+    /// catalog, prices, or locale change so render never scans or formats.
+    fast_mode_ui: Option<fast_mode::FastModePresentation>,
     /// The level New Task remembers with the default model is known: read,
     /// saved, or dropped by a pick of another model.
     new_task_level_known: bool,
@@ -1727,6 +1734,9 @@ impl ChatScreen {
             thinking: None,
             thinking_cache: thinking::ThinkingCache::default(),
             thinking_catalog: None,
+            usage_prices: None,
+            usage_prices_loading: false,
+            fast_mode_ui: None,
             new_task_level_known: false,
             thinking_shown_for: None,
             thinking_epoch: 0,
@@ -2630,30 +2640,50 @@ impl ChatScreen {
                         }
                     }
                     let offered = |model: &String| models.is_empty() || models.contains(model);
+                    let fallback_for = |model: String| -> Option<String> {
+                        if offered(&model) {
+                            return Some(model);
+                        }
+                        let base = this.model_sections.fast_base_of(&model)?.to_string();
+                        offered(&base).then_some(base)
+                    };
                     if this
                         .default_model
                         .as_ref()
                         .is_none_or(|model| !offered(model))
                     {
                         // Env override wins, then the user's last pick while
-                        // it is still offered, then the host's default, which
-                        // it lists first.
+                        // it is still offered (or its base model if a fast
+                        // tier is no longer available), then the host's default.
                         this.default_model = env_model
-                            .or(saved.filter(offered))
+                            .or_else(|| saved.and_then(&fallback_for))
+                            .or_else(|| this.default_model.clone().and_then(&fallback_for))
                             .or_else(|| models.first().cloned());
                     }
-                    if this.selected_model.is_none()
-                        || (this.selected_session.is_none()
-                            && this.selected_model.as_ref().is_some_and(|model| {
-                                !offered(model) && this.default_model.as_ref() != Some(model)
-                            }))
-                    {
+                    if this.selected_model.is_none() {
                         this.selected_model = this.default_model.clone();
+                    } else if let Some(current) = this.selected_model.clone()
+                        && !offered(&current)
+                    {
+                        if let Some(base) = this
+                            .model_sections
+                            .fast_base_of(&current)
+                            .map(str::to_string)
+                            .filter(&offered)
+                        {
+                            this.selected_model = Some(base);
+                        } else if this.selected_session.is_none()
+                            && this.default_model.as_ref() != Some(&current)
+                        {
+                            this.selected_model = this.default_model.clone();
+                        }
                     }
                     this.models = models;
                     if catalog.is_some() {
                         this.thinking_catalog = catalog;
                     }
+                    this.refresh_fast_mode_ui();
+                    this.refresh_usage_prices_if_needed(cx);
                     this.refresh_model_catalog(cx);
                     this.refresh_thinking(cx);
                     this.read_new_task_thinking(cx);
@@ -4901,6 +4931,7 @@ impl ChatScreen {
             editing_queue_id: self.queue_edit.as_ref().map(|edit| edit.queue_id.clone()),
             steer_active_run_messages: self.steer_active_run_messages,
             audio_transcription_available: self.audio_caps.transcription,
+            fast_toggle_available: self.fast_mode_ui.is_some(),
             recording: self.recording,
             recording_op_id: self
                 .composer_view
@@ -7282,18 +7313,105 @@ impl ChatScreen {
         );
     }
 
+    pub(super) fn refresh_fast_mode_ui(&mut self) {
+        self.fast_mode_ui = fast_mode::build_presentation(
+            self.selected_model.as_deref(),
+            self.thinking_catalog.as_ref(),
+            self.usage_prices.as_ref(),
+            &self.messages,
+        );
+    }
+
+    fn refresh_usage_prices_if_needed(&mut self, cx: &mut Context<Self>) {
+        if self.usage_prices.is_some() || self.usage_prices_loading {
+            return;
+        }
+        let has_fast_variant = self.thinking_catalog.as_ref().is_some_and(|catalog| {
+            catalog
+                .data
+                .iter()
+                .any(|model| model.fast_variant.is_some())
+        });
+        if !has_fast_variant {
+            return;
+        }
+        self.usage_prices_loading = true;
+        let backend = self.backend.clone();
+        self.call(
+            async move {
+                backend
+                    .call_presented::<crate::billing::UsagePrices>("usage_prices", ())
+                    .await
+                    .map_err(|failure| failure.message)
+            },
+            cx,
+            |this, result, cx| {
+                this.usage_prices_loading = false;
+                if let Ok(prices) = result {
+                    this.usage_prices = Some(prices);
+                    this.refresh_fast_mode_ui();
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    /// Click or keyboard-activate the composer Fast toggle (`⚡`): switches
+    /// between the base model and its fast variant when available, or opens
+    /// Billing settings for Max upsell when locked.
+    pub(super) fn activate_fast_toggle(&mut self, cx: &mut Context<Self>) {
+        let Some(fast) = self.fast_mode_ui.clone() else {
+            return;
+        };
+        if !fast.available {
+            cx.emit(OpenSettingsSection(Section::Billing));
+            return;
+        }
+        let target = if fast.active {
+            fast.base_model_id
+        } else {
+            fast.fast_model_id
+        };
+        self.pick_model(target, cx);
+    }
+
     /// Pick the model of the next message, in a task or a new one. A pick
     /// on New Task is remembered for new tasks, starting at the model's own
-    /// level unless it is the model already remembered; a task's pick is
-    /// the task's alone.
+    /// level unless it is the model already remembered (or its base/fast
+    /// pair); a task's pick is the task's alone.
     fn pick_model(&mut self, model: String, cx: &mut Context<Self>) {
+        let previous = self.selected_model.clone();
+        let is_fast_pair = previous.as_deref().is_some_and(|prev| {
+            self.thinking_catalog.as_ref().is_some_and(|catalog| {
+                maple_agent::agent::catalog_is_fast_pair(catalog, prev, &model)
+            })
+        });
+        let carried_thinking = if is_fast_pair {
+            self.thinking.clone()
+        } else {
+            None
+        };
         self.selected_model = Some(model.clone());
         if self.selected_session.is_none() {
-            if self.default_model.as_deref() != Some(model.as_str()) {
+            let same_or_fast_pair = self.default_model.as_deref().is_some_and(|default| {
+                default == model.as_str()
+                    || self.thinking_catalog.as_ref().is_some_and(|catalog| {
+                        maple_agent::agent::catalog_is_fast_pair(catalog, default, &model)
+                    })
+            });
+            if !same_or_fast_pair {
                 self.thinking_cache.invalidate_defaults();
                 // The level remembered with the previous model goes with
                 // it: this one starts at its recommendation.
                 self.new_task_level_known = true;
+            } else if let Some(state) = carried_thinking.clone() {
+                self.thinking_cache.insert(
+                    thinking::ThinkingKey {
+                        session: None,
+                        model: model.clone(),
+                    },
+                    state,
+                );
             }
             self.default_model = Some(model.clone());
             // Remember the choice across launches via the agent config.
@@ -7304,7 +7422,18 @@ impl ChatScreen {
                 cx,
                 |_this, _result, _cx| {},
             );
+        } else if let (Some(session), Some(state)) =
+            (self.selected_session.clone(), carried_thinking)
+        {
+            self.thinking_cache.insert(
+                thinking::ThinkingKey {
+                    session: Some(session),
+                    model,
+                },
+                state,
+            );
         }
+        self.refresh_fast_mode_ui();
         self.refresh_thinking(cx);
         self.popup.close(cx);
         cx.notify();
@@ -7314,9 +7443,11 @@ impl ChatScreen {
     /// Point the composer at `model` without changing the account default.
     fn set_composer_model(&mut self, model: Option<String>, cx: &mut Context<Self>) {
         if self.selected_model == model {
+            self.refresh_fast_mode_ui();
             return;
         }
         self.selected_model = model;
+        self.refresh_fast_mode_ui();
         self.refresh_model_catalog(cx);
     }
 
@@ -7327,11 +7458,22 @@ impl ChatScreen {
         self.refresh_thinking(cx);
     }
 
-    /// A started task opens on the model it last used.
+    /// A started task opens on the model it last used. If a persisted fast
+    /// model is no longer offered (e.g. after downgrading off Max), fall back
+    /// to its base model when offered, else the account default.
     fn apply_session_model(&mut self, session: &AgentSessionSummary, cx: &mut Context<Self>) {
         match session.model.clone().filter(|_| session.message_count > 0) {
             Some(model) => {
-                self.set_composer_model(Some(model), cx);
+                let effective = if self.models.is_empty() || self.models.contains(&model) {
+                    Some(model)
+                } else {
+                    self.model_sections
+                        .fast_base_of(&model)
+                        .map(str::to_string)
+                        .filter(|base| self.models.contains(base))
+                        .or_else(|| self.default_model.clone())
+                };
+                self.set_composer_model(effective, cx);
                 self.refresh_thinking(cx);
             }
             None => self.restore_default_model(cx),
@@ -8659,6 +8801,7 @@ impl ChatScreen {
             return;
         }
         self.locale = locale;
+        self.refresh_fast_mode_ui();
         self.refresh_project_caption(cx);
         self.derived.clear();
         if let Some(composer) = &self.composer {

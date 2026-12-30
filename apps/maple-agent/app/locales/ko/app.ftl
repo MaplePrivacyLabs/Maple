@@ -1554,6 +1554,20 @@ chat-model-group-more = 기타 모델
 chat-model-experimental = 실험적
 # $model is the model display name; include its catalog badge in the accessible row name.
 chat-model-experimental-row = { $model }, 실험적
+# Composer toggle for models that advertise a fast-tier variant.
+chat-fast = 고속
+chat-fast-cost-uniform = 사용 비용 { $ratio }
+chat-fast-cost-cached = 사용 비용 { $ratio } (캐시 { $cached })
+chat-fast-cost-split = 입력 { $input } / 출력 { $output } 비용
+chat-fast-cost-higher = 더 높은 사용 비용
+chat-fast-speed-faster = { $speed } 더 빠름
+chat-fast-speed-generic = 더 빠른 응답
+chat-fast-tooltip-on = 고속 모드 켜짐 · { $speed } · { $cost }
+chat-fast-tooltip-on-experimental = 고속 모드 켜짐 · { $speed } · { $cost } · 실험적
+chat-fast-tooltip-off = 고속 모드 · { $speed } · { $cost }
+chat-fast-tooltip-off-experimental = 고속 모드 · { $speed } · { $cost } · 실험적
+chat-fast-tooltip-locked = 고속 모드 (Max) · { $speed } · { $cost } · Max로 업그레이드
+chat-fast-tooltip-locked-no-cost = 고속 모드 (Max) · { $speed } · Max로 업그레이드
 chat-model-new = 신규
 # $model is the model display name; include its catalog badge in the accessible row name.
 chat-model-new-row = { $model }, 신규
@@ -2040,6 +2054,8 @@ runtime-error-task-file-changed = 다운로드하는 동안 파일이 바뀌었�
 
 # $name is a model name, not translated.
 runtime-timeline-model-switched = 모델 전환됨: { $name }
+runtime-timeline-fast-mode-on = 고속 모드 켜짐
+runtime-timeline-fast-mode-off = 고속 모드 꺼짐
 runtime-error-email-required = 이메일 주소를 입력하세요
 runtime-error-password-required = 비밀번호를 입력하세요
 runtime-error-account-id = 올바른 계정 ID가 아니에요

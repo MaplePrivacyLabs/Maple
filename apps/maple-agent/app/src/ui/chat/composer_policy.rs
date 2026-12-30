@@ -11,6 +11,7 @@
 pub(super) struct VisibleControls {
     pub add: bool,
     pub model: bool,
+    pub fast: bool,
     pub dictate: bool,
     pub integrations: bool,
     pub mode: bool,
@@ -233,6 +234,7 @@ pub(super) struct ComposerInputs {
     pub editing_queue_id: Option<String>,
     pub steer_active_run_messages: bool,
     pub audio_transcription_available: bool,
+    pub fast_toggle_available: bool,
     pub recording: bool,
     pub recording_op_id: Option<u64>,
     pub recording_starting: bool,
@@ -427,6 +429,7 @@ pub(super) fn derive_controls(inputs: &ComposerInputs) -> ComposerControls {
     let visible_controls = VisibleControls {
         add: !listening_row_shown,
         model: !listening_row_shown,
+        fast: !listening_row_shown && inputs.fast_toggle_available,
         dictate: dictation_control_visible,
         integrations: true,
         mode: true,
@@ -613,6 +616,7 @@ mod tests {
             editing_queue_id: None,
             steer_active_run_messages: false,
             audio_transcription_available: true,
+            fast_toggle_available: false,
             recording: false,
             recording_op_id: None,
             recording_starting: false,

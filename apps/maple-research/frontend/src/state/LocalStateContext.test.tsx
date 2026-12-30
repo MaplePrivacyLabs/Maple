@@ -294,6 +294,44 @@ describe("LocalStateProvider", () => {
     expect(storage.getItem("selectedModel")).toBe(POWERFUL_MODEL_ALIAS);
   });
 
+  test("defaults fastMode to off and persists explicit sticky toggles", () => {
+    const storage = new CountingMemoryStorage();
+    storage.setItem(SELECTED_MODEL_RESET_AT_KEY, new Date().toISOString());
+    const snapshots: DomainSnapshots = {};
+    const counts = createCounts();
+
+    act(() => {
+      renderer = create(
+        <LocalStateProvider storage={storage}>
+          <DomainProbes snapshots={snapshots} counts={counts} />
+        </LocalStateProvider>
+      );
+    });
+
+    expect(snapshots.model?.fastMode).toBe(false);
+    expect(storage.getItem("fastModeEnabled")).toBeNull();
+
+    act(() => snapshots.model?.setFastMode(true));
+    expect(snapshots.model?.fastMode).toBe(true);
+    expect(storage.getItem("fastModeEnabled")).toBe("true");
+
+    act(() => renderer?.unmount());
+    renderer = null;
+
+    act(() => {
+      renderer = create(
+        <LocalStateProvider storage={storage}>
+          <DomainProbes snapshots={snapshots} counts={counts} />
+        </LocalStateProvider>
+      );
+    });
+    expect(snapshots.model?.fastMode).toBe(true);
+
+    act(() => snapshots.model?.setFastMode(false));
+    expect(snapshots.model?.fastMode).toBe(false);
+    expect(storage.getItem("fastModeEnabled")).toBeNull();
+  });
+
   test("ignores leftover paid-default cache when no model is stickied", () => {
     const storage = new CountingMemoryStorage();
     const snapshots: DomainSnapshots = {};

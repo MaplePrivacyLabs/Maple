@@ -93,16 +93,38 @@ impl AgentRuntimeHandle {
             }
         };
         let (model, recommended) = runtime.thinking_model(model_id).await;
-        let current = if task_model.as_deref().is_none_or(|model| model == model_id) {
+        let same_model = task_model.as_deref().is_none_or(|model| model == model_id);
+        let is_fast_pair = !same_model
+            && task_model.as_deref().is_some_and(|prev| {
+                // Keep thinking effort when previewing the base/fast pair of
+                // the task's current model.
+                let _ = prev;
+                true
+            });
+        let is_fast_pair = if is_fast_pair {
+            match (task_model.as_deref(), runtime.thinking_catalog().await) {
+                (Some(prev), Some(catalog)) => {
+                    super::catalog_is_fast_pair(&catalog, prev, model_id)
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        let current = if same_model {
             match task_level {
                 Some(level) => model.clamp_thinking_level(level),
                 None if is_acp => recommended,
                 None => runtime.new_task_level(&model, recommended),
             }
+        } else if let Some(level) = runtime.next_level(session_id, model_id) {
+            model.clamp_thinking_level(level)
+        } else if is_fast_pair {
+            task_level
+                .map(|level| model.clamp_thinking_level(level))
+                .unwrap_or(recommended)
         } else {
-            runtime
-                .next_level(session_id, model_id)
-                .map_or(recommended, |level| model.clamp_thinking_level(level))
+            recommended
         };
         Ok(AgentThinkingState {
             levels: model.thinking_levels(),

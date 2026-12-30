@@ -14,8 +14,8 @@ use crate::ui::i18n::tr;
 /// to one account and one computer, so no cache is shared across either boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ThinkingKey {
-    session: Option<String>,
-    model: String,
+    pub(super) session: Option<String>,
+    pub(super) model: String,
 }
 
 #[derive(Default)]
@@ -41,7 +41,7 @@ impl ThinkingCache {
             .map(|entry| entry.state.clone())
     }
 
-    fn insert(&mut self, key: ThinkingKey, state: AgentThinkingState) {
+    pub(super) fn insert(&mut self, key: ThinkingKey, state: AgentThinkingState) {
         self.remove(&key);
         self.entries.push_back(CachedThinking {
             key,
@@ -140,20 +140,40 @@ impl ChatScreen {
             model: model.to_string(),
         };
         self.thinking_cache.get(&key).or_else(|| {
-            let remembered = self.default_model.as_deref() == Some(model);
-            if remembered && !self.new_task_level_known {
-                return None;
+            let catalog = self.thinking_catalog.as_ref()?;
+            let remembered = self.default_model.as_deref().is_some_and(|default| {
+                default == model
+                    || maple_agent::agent::catalog_is_fast_pair(catalog, default, model)
+            });
+            if remembered {
+                if let Some(default) = self.default_model.as_deref()
+                    && default != model
+                    && let Some(cached) = self.thinking_cache.get(&ThinkingKey {
+                        session: None,
+                        model: default.to_string(),
+                    })
+                {
+                    return maple_agent::agent::catalog_thinking_state(
+                        catalog,
+                        model,
+                        Some(cached.current),
+                    );
+                }
+                if !self.new_task_level_known {
+                    return None;
+                }
             }
-            maple_agent::agent::catalog_thinking_state(self.thinking_catalog.as_ref()?, model, None)
+            maple_agent::agent::catalog_thinking_state(catalog, model, None)
         })
     }
 
     /// What the runtime will answer for `key`, as far as this screen
     /// already holds it, following `AgentRuntimeHandle::thinking_state`:
-    /// - a task on its own model is at the level its summary records;
+    /// - a task on its own model (or its base/fast pair) preserves its recorded
+    ///   thinking level;
     /// - a task that has not run yet starts where New Task is;
-    /// - a task looking at another model gets that model's recommendation,
-    ///   as its switch will.
+    /// - a task looking at another unrelated model gets that model's
+    ///   recommendation, as its switch will.
     ///
     /// `None` leaves the level out until the read returns: no catalog, a
     /// model it does not list, or a started task whose host sent no level.
@@ -163,11 +183,11 @@ impl ChatScreen {
         };
         let task = self.sessions.iter().find(|task| &task.id == session)?;
         let catalog = self.thinking_catalog.as_ref()?;
-        if task
-            .model
-            .as_deref()
-            .is_some_and(|model| model != key.model)
-        {
+        let is_different_family = task.model.as_deref().is_some_and(|model| {
+            model != key.model
+                && !maple_agent::agent::catalog_is_fast_pair(catalog, model, &key.model)
+        });
+        if is_different_family {
             return maple_agent::agent::catalog_thinking_state(catalog, &key.model, None);
         }
         match task.thinking_level {

@@ -18,7 +18,8 @@ import {
   Gauge,
   MessageCircle,
   Coins,
-  AudioLines
+  AudioLines,
+  Zap
 } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useBillingState } from "@/state/useLocalState";
@@ -28,8 +29,11 @@ import { isAndroid } from "@/utils/platform";
 interface UpgradePromptDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  feature: "image" | "voice" | "tts" | "model" | "document" | "usage" | "tokens";
+  feature: "image" | "voice" | "tts" | "model" | "document" | "usage" | "tokens" | "fast";
   modelName?: string;
+  fastSpeedLabel?: string;
+  fastCostLabel?: string | null;
+  fastExperimental?: boolean;
   onStartNewChat?: () => void;
 }
 
@@ -38,6 +42,9 @@ export function UpgradePromptDialog({
   onOpenChange,
   feature,
   modelName,
+  fastSpeedLabel,
+  fastCostLabel,
+  fastExperimental,
   onStartNewChat
 }: UpgradePromptDialogProps) {
   const navigate = useNavigate();
@@ -174,6 +181,28 @@ export function UpgradePromptDialog({
                 "Contact support for custom enterprise plans"
               ]
       };
+    } else if (feature === "fast") {
+      const speedText =
+        fastSpeedLabel && fastSpeedLabel !== "Faster"
+          ? `${fastSpeedLabel} faster responses`
+          : "Ultra-low-latency responses";
+      const costText = fastCostLabel
+        ? `Transparent pricing: ${fastCostLabel}`
+        : "Higher usage cost per message for dedicated low-latency capacity";
+      return {
+        icon: <Zap className="h-8 w-8 text-maple-warning" />,
+        title: modelName ? `Fast Mode for ${modelName}` : "Fast Mode",
+        description:
+          "Run the exact same full-precision weights on dedicated low-latency Confidential Compute hardware",
+        requiredPlan: "Max",
+        benefits: [
+          speedText,
+          costText,
+          "Same model quality, reasoning, and context window — no extra quantization",
+          ...(fastExperimental ? ["Experimental tier included with Max and Max+"] : []),
+          "10x more monthly usage than Pro plus priority support"
+        ]
+      };
     } else if (feature === "tokens") {
       return {
         icon: <MessageCircle className="h-8 w-8" />,
@@ -254,9 +283,11 @@ export function UpgradePromptDialog({
             <p className="text-sm font-medium text-muted-foreground">
               {feature === "tts"
                 ? "Available on paid Maple plans"
-                : info.requiredPlan === "Max" && isMax
-                  ? "You're on the Max plan"
-                  : `Available with ${info.requiredPlan} plan${info.requiredPlan !== "Max" ? " and above" : ""}`}
+                : feature === "fast"
+                  ? "Available on Max and Max+ plans"
+                  : info.requiredPlan === "Max" && isMax
+                    ? "You're on the Max plan"
+                    : `Available with ${info.requiredPlan} plan${info.requiredPlan !== "Max" ? " and above" : ""}`}
             </p>
             <ul className="space-y-2">
               {info.benefits.map((benefit, i) => (
@@ -285,7 +316,13 @@ export function UpgradePromptDialog({
           {(info.requiredPlan !== "Max" || !isMax) && (
             <Button variant="primary" onClick={handleUpgrade} className="w-full gap-2">
               <Sparkles className="h-4 w-4" />
-              {isFreeTier ? "Upgrade to Pro" : isPro ? "Upgrade to Max" : "View Plans"}
+              {feature === "fast"
+                ? "Upgrade to Max"
+                : isFreeTier
+                  ? "Upgrade to Pro"
+                  : isPro
+                    ? "Upgrade to Max"
+                    : "View Plans"}
             </Button>
           )}
           {/* Show Buy Credits button for paid users hitting usage limits */}

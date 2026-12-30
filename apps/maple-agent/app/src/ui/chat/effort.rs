@@ -184,10 +184,11 @@ impl ChatScreen {
     /// row): on the selected model, as a native popup button opens on its
     /// choice, with the slider starting from the saved level.
     pub(super) fn open_model_panel(&mut self, cx: &mut Context<Self>) {
-        match self.selected_model.clone() {
+        match self.selected_model.as_deref() {
             Some(model) => {
+                let highlighted = self.model_sections.display_model_id(model).to_string();
                 self.popup
-                    .open_highlighted(ChatPopup::Model, format!("model-{model}"), cx)
+                    .open_highlighted(ChatPopup::Model, format!("model-{highlighted}"), cx)
             }
             None => self.popup.open(ChatPopup::Model, cx),
         }

@@ -14,7 +14,9 @@ pub(crate) fn title(item: &AgentTimelineItem, cache: &MessageCache) -> Option<Sh
         "error-agent" => tr("runtime-timeline-error-agent"),
         "error-usage" => tr("runtime-timeline-error-usage"),
         "thinking" => tr("runtime-timeline-thinking"),
-        "notice" | "stopped" | "model-switched" => tr("runtime-timeline-notice"),
+        "notice" | "stopped" | "model-switched" | "fast-mode-on" | "fast-mode-off" => {
+            tr("runtime-timeline-notice")
+        }
         "compacted" => tr("runtime-timeline-compacted"),
         "branch-summary" => tr("runtime-timeline-branch-summary"),
         "tool" => {
@@ -109,6 +111,8 @@ pub(crate) fn body(item: &AgentTimelineItem, cache: &MessageCache) -> Option<Sha
             "runtime-timeline-model-switched",
             [("name", item.label.as_ref()?.name.clone()?.into())],
         ),
+        "fast-mode-on" => tr("runtime-timeline-fast-mode-on"),
+        "fast-mode-off" => tr("runtime-timeline-fast-mode-off"),
         "compacted" => tr("runtime-timeline-compacted-body"),
         _ => return None,
     })
@@ -287,5 +291,16 @@ mod tests {
             tool_name(&tool("agent_cancel", "codex"), &cache).as_deref(),
             Some("External agent: stop")
         );
+    }
+
+    #[test]
+    fn fast_mode_notices_localize_title_and_body() {
+        let cache = MessageCache::default();
+        let on = notice("fast-mode-on", "", "");
+        assert_eq!(title(&on, &cache).as_deref(), Some("Agent notice"));
+        assert_eq!(body(&on, &cache).as_deref(), Some("Fast mode on"));
+        let off = notice("fast-mode-off", "", "");
+        assert_eq!(title(&off, &cache).as_deref(), Some("Agent notice"));
+        assert_eq!(body(&off, &cache).as_deref(), Some("Fast mode off"));
     }
 }

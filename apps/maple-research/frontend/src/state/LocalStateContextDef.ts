@@ -27,6 +27,18 @@ export type ModelReasoning = {
   default_effort?: ReasoningEffort;
 };
 
+export type ModelVariantKind = "fast";
+
+export type ModelFastVariant = {
+  model_id: string;
+  available: boolean;
+  speed_multiplier?: number;
+  speed_label?: string;
+  required_plan?: string;
+  experimental?: boolean;
+  badges?: string[];
+};
+
 export interface OpenSecretModel extends Model {
   tasks?: string[];
   provider?: string;
@@ -44,6 +56,9 @@ export interface OpenSecretModel extends Model {
   enabled?: boolean;
   deprecated?: boolean;
   sort_order?: number;
+  fast_variant?: ModelFastVariant;
+  variant_of?: string;
+  variant_kind?: ModelVariantKind | string;
 }
 
 export type OpenSecretModelAlias = {
@@ -83,9 +98,11 @@ export type OpenSecretModelCatalog = {
 
 export type ModelState = {
   model: string;
+  fastMode: boolean;
   availableModels: OpenSecretModel[];
   modelAliases: OpenSecretModelAlias[];
   setModel: (model: string, modelMetadata?: OpenSecretModel | null) => void;
+  setFastMode: (enabled: boolean) => void;
   setAvailableModels: (models: OpenSecretModel[]) => void;
   setModelAliases: (aliases: OpenSecretModelAlias[]) => void;
   /** Whether the whisper transcription model is available */
