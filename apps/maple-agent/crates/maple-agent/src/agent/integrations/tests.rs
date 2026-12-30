@@ -623,6 +623,7 @@ async fn acp_created_tasks_inherit_the_hosts_computer_use_default() {
                 mcp_server_names: None,
             },
             vec![],
+            crate::agent::AgentSurfaceCapabilities::default(),
         )
         .await
         .unwrap();

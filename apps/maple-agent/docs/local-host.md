@@ -174,14 +174,20 @@ receive `{"outcome":"startedNewTurn"}`. Ordinary overlapping `session/prompt`
 requests return busy; clients should use the advertised extension.
 
 Questions appear on capable attached interfaces; the first answer resolves the
-host request. Without a capable responder, the tool asks for a normal message
-instead of waiting indefinitely. Client filesystem and terminal callbacks are
-not used. Host-configured MCP servers stay host-owned. ACP-supplied bindings are
-transient, disabled on detach and require explicit reattachment. Conflicting
-server names are rejected rather than silently replacing another client's tools.
-A session accepts HTTP and stdio servers and, through the unstable
-MCP-over-ACP extension (`mcpCapabilities.acp`), `{"type":"acp"}` servers the
-client itself serves.
+host request. Without a capable responder, a question request asks for a normal
+message instead of waiting indefinitely.
+
+ACP turns expose `request_user_input` only when the connected client advertises
+`clientCapabilities.elicitation.form`, and omit `todo_write` (desktop's pinned
+checklist). A run keeps its starting interface's tool capabilities through any
+steered or queued follow-ups. New ACP tasks leave external agents unset while
+still inheriting host-configured MCP servers and skills. Client filesystem and
+terminal callbacks are not used. Host-configured MCP servers stay host-owned.
+ACP-supplied bindings are transient, disabled on detach and require explicit
+reattachment. Conflicting server names are rejected rather than silently
+replacing another client's tools. A session accepts HTTP and stdio servers and,
+through the unstable MCP-over-ACP extension (`mcpCapabilities.acp`),
+`{"type":"acp"}` servers the client itself serves.
 
 A stdio server is started in the task's folder from the exact program,
 arguments and environment the client sent, with no command-line splitting or

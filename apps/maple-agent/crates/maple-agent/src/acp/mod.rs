@@ -41,8 +41,8 @@ use transport::{
 
 use crate::agent::{
     AGENT_SURFACE_INACTIVE_ERROR, AgentCreateSessionRequest, AgentImageUpload, AgentRunEvent,
-    AgentRunTerminal, AgentRuntimeHandle, AgentSendMessageRequest, AgentTaskState,
-    AgentTimelineItem, CatalogEntry, NOTHING_TO_COMPACT_ERROR,
+    AgentRunTerminal, AgentRuntimeHandle, AgentSendMessageRequest, AgentSurfaceCapabilities,
+    AgentTaskState, AgentTimelineItem, CatalogEntry, NOTHING_TO_COMPACT_ERROR,
 };
 use agent_client_protocol::v1::schema::{
     CancelNotification, ConfigOptionUpdate, ContentBlock, DeleteSessionRequest,
@@ -210,6 +210,13 @@ impl AcpConnectionContext {
         })
     }
 
+    fn surface_capabilities(&self) -> AgentSurfaceCapabilities {
+        AgentSurfaceCapabilities {
+            form_elicitation: self.client_supports_form_elicitation.load(Ordering::SeqCst),
+            todo_plan: false,
+        }
+    }
+
     async fn new_session(
         self: &Arc<Self>,
         cx: &ConnectionTo<Client>,
@@ -252,6 +259,7 @@ impl AcpConnectionContext {
                     mcp_server_names: None,
                 },
                 session_servers,
+                self.surface_capabilities(),
             )
             .await
             .map_err(internal_acp_error)?;
@@ -604,7 +612,7 @@ impl AcpConnectionContext {
             self.start_session_operation(cx, &session_id).await?;
         let attached = match self
             .agent
-            .attach_surface_session_paged(&session_id, session_servers)
+            .attach_surface_session_paged(&session_id, session_servers, self.surface_capabilities())
             .await
         {
             Ok(attached) => attached,

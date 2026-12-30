@@ -34,7 +34,9 @@ use super::provider::{
 use super::questions::QuestionBroker;
 use super::runs::{Failures, Runs};
 use super::store::{TaskKind, TaskRow, TaskStore};
-use super::surface::{AgentSurfaceAccess, SurfaceTask, with_surface_servers};
+use super::surface::{
+    AgentSurfaceAccess, AgentSurfaceCapabilities, SurfaceTask, with_surface_servers,
+};
 use super::switch_compaction::{OfferedModel, switch_compaction_extension};
 use super::timeline::{MAPLE_NOTICE_ENTRY, notice_item};
 use super::tool_settings::{ToolSwitch, ToolSwitches, tool_switches};
@@ -100,6 +102,8 @@ struct LoadedTask {
     permissions: TaskGate,
     /// The session's shell tool, which the shell's switch turns on.
     shell: &'static str,
+    /// Which UI-backed tools the driving interface can render.
+    surface_tools: AgentSurfaceCapabilities,
     last_used: Instant,
     unloading: Arc<AtomicBool>,
 }
@@ -606,10 +610,18 @@ impl AgentRuntime {
     }
 
     pub(super) fn surface_holds(&self, access: &AgentSurfaceAccess) -> bool {
+        self.surface_capabilities(access).is_some()
+    }
+
+    pub(super) fn surface_capabilities(
+        &self,
+        access: &AgentSurfaceAccess,
+    ) -> Option<AgentSurfaceCapabilities> {
         lock(&self.surfaces)
             .get(access.session_id())
             .and_then(|tasks| tasks.get(&access.installation()))
-            .is_some_and(|task| !task.revoked.is_cancelled())
+            .filter(|task| !task.revoked.is_cancelled())
+            .map(|task| task.capabilities)
     }
 
     pub(super) async fn install_surface(
@@ -925,15 +937,22 @@ impl AgentRuntime {
         row: &TaskRow,
         model: Model,
     ) -> Result<AgentSession, String> {
-        Ok(self.switch_task_session(row, model).await?.0)
+        Ok(self.switch_task_session(row, model, None).await?.0)
     }
 
     /// [`Self::task_session`], with the transcript's notice, and the entry
     /// that holds it, when a started task switched to another model.
+    ///
+    /// When `requested_tools` is `Some`, UI-backed tools (`todo_write` and
+    /// `request_user_input`) are synced to what the driving interface can
+    /// render for that run (steered or queued follow-ups within the same run
+    /// keep the active run's capabilities). `None` preserves an already-loaded
+    /// session's current mask, or defaults by task kind when loading fresh.
     pub(super) async fn switch_task_session(
         &self,
         row: &TaskRow,
         model: Model,
+        requested_tools: Option<AgentSurfaceCapabilities>,
     ) -> Result<(AgentSession, Option<(String, AgentTimelineItem)>), String> {
         // Read before the sessions are locked: the first read asks a shell,
         // and the resources come from disk. Seed the task's live gate here too
@@ -947,11 +966,14 @@ impl AgentRuntime {
         if self.lifetime.is_cancelled() {
             return Err(super::RUNTIME_NOT_RUNNING_ERROR.to_string());
         }
-        // Every interface drives the same host-owned tools.
+        // Every interface drives the same host-owned tools, gated by what
+        // the driving surface can render.
         let providers = task_providers(&agents_on, row);
         if let Some(LoadedTask {
             session,
             agents,
+            shell,
+            surface_tools,
             last_used,
             unloading,
             ..
@@ -968,6 +990,16 @@ impl AgentRuntime {
             } else {
                 None
             };
+            if let Some(capabilities) = requested_tools
+                && *surface_tools != capabilities
+            {
+                *surface_tools = capabilities;
+                let switches = tool_switches(&self.host.paths, &self.user_id);
+                for switch in AgentSurfaceCapabilities::GATED_SWITCHES {
+                    let active = switches.enabled(switch) && capabilities.allows_switch(switch);
+                    tools::set_tools_active(session, &switch.tool_names(shell), active);
+                }
+            }
             // The external agents may have changed since the last run; the
             // switches of Settings → Tools reach the session as they change.
             sync_external_agent_tools(session, agents, providers);
@@ -976,6 +1008,10 @@ impl AgentRuntime {
             }
             return Ok((session.clone(), switched));
         }
+        let surface_tools = requested_tools.unwrap_or(match row.kind {
+            TaskKind::Desktop => AgentSurfaceCapabilities::DESKTOP,
+            TaskKind::Acp => AgentSurfaceCapabilities::default(),
+        });
         let store = Arc::clone(&self.store);
         let (id, cwd) = (row.id.clone(), row.project_root.clone());
         let manager = tokio::task::spawn_blocking(move || store.open_session(&id, &cwd))
@@ -1013,8 +1049,13 @@ impl AgentRuntime {
         options.resources = resources.unwrap_or_default();
         // Read under the sessions' lock, under which a changed switch reaches
         // the loaded sessions, so a session built during a change has it.
-        let switches = tool_switches(&self.host.paths, &self.user_id);
+        let mut switches = tool_switches(&self.host.paths, &self.user_id);
         let python_on = switches.enabled(ToolSwitch::Python);
+        for switch in AgentSurfaceCapabilities::GATED_SWITCHES {
+            if !surface_tools.allows_switch(switch) {
+                switches.set(switch, false);
+            }
+        }
         let web_search_v2 = self.web_search_v2_enabled().await;
         let shell = self.configure_core_session(
             &mut options,
@@ -1108,6 +1149,7 @@ impl AgentRuntime {
                 agents,
                 permissions,
                 shell,
+                surface_tools,
                 last_used: Instant::now(),
                 unloading: Arc::new(AtomicBool::new(false)),
             },
@@ -1144,6 +1186,9 @@ impl AgentRuntime {
         options.settings = self.settings();
         let mut tools = tools::task_tools(tools::TaskToolsFor {
             session_id: ids.task.to_owned(),
+            // Keep UI-backed tools registered on shared sessions so
+            // `set_tools_active` can toggle them per driving surface without
+            // reloading the session.
             kind: TaskKind::Desktop,
             login_path: search_path,
             questions,
@@ -1422,7 +1467,8 @@ impl AgentRuntime {
             // race, the last to get here applies the last one saved.
             let enabled = tool_switches(&self.host.paths, &self.user_id).enabled(switch);
             for task in sessions.values() {
-                tools::set_tools_active(&task.session, &switch.tool_names(task.shell), enabled);
+                let active = enabled && task.surface_tools.allows_switch(switch);
+                tools::set_tools_active(&task.session, &switch.tool_names(task.shell), active);
             }
             self.external_agents
                 .set_subagent_tools(switch, enabled)

@@ -6,13 +6,16 @@
 //! Maple sets up how their commands start: from the login shell's PATH, with
 //! the task's id. `MAPLE_SHELL` names the bash to run.
 //!
-//! Maple's own tools join these: every task gets `read_image`, desktop tasks
-//! get the plan the user watches (`todo_write`) and questions the user
-//! answers (`request_user_input`), and every task gets `web_search` and
-//! `open_url`. For an image, `read` sends a model that cannot see images to
-//! `read_image`, which describes it. A build that bundles CPython also
-//! registers `python`, a persistent scratchpad, off by default. Settings →
-//! Tools switches each of these, with one switch for both web tools.
+//! Maple's own tools join these: every task gets `read_image`, `web_search`
+//! and `open_url` (or `open_urls` with Web Search V2), plus UI-backed tools
+//! for the plan (`todo_write`) and user questions (`request_user_input`)
+//! whose active state is gated by the driving surface's capabilities (for
+//! example, ACP turns omit `todo_write` and expose `request_user_input` only
+//! when the client advertises form elicitation). For an image, `read` sends a
+//! model that cannot see images to `read_image`, which describes it. A build
+//! that bundles CPython also registers `python`, a persistent scratchpad, off
+//! by default. Settings → Tools switches each of these, with one switch for
+//! both web tools.
 
 mod desktop;
 pub(crate) mod output_spill;

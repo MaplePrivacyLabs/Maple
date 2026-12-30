@@ -704,11 +704,16 @@ Model and supported thinking levels use standard configuration options. Maple
 also supports the `_session/steering` extension used by the Codex and Claude ACP
 adapters: it injects into an active run at Pi's next steering opportunity.
 Ordinary overlapping `session/prompt` calls retain ACP's busy response; clients
-should use the advertised steering extension. Questions use negotiated form
-elicitation or a connected desktop; with neither, the tool asks the agent to use
-plain text. Project trust remains an explicit choice. ACP tasks run with Full
-access and there are no session modes; a desktop task loaded over ACP keeps its
-permission mode, and its approvals use the same questions.
+should use the advertised steering extension. ACP turns expose
+`request_user_input` only when the client advertises form elicitation, omit
+`todo_write`, and leave external agents unset on new ACP tasks while inheriting
+host-configured MCP servers and skills. When an elicitation-capable client is
+attached (or a shared desktop turn asks), questions use negotiated form
+elicitation or a connected desktop; if no capable responder remains, the tool
+asks the agent to use plain text. Project trust remains an explicit choice.
+ACP tasks run with Full access and there are no session modes; a desktop task
+loaded over ACP keeps its permission mode, and its approvals use the same
+questions.
 
 Client-supplied MCP bindings, HTTP and stdio, are temporary and become
 unavailable on disconnect. Conflicting server names are refused. A client's

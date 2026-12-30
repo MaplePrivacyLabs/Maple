@@ -16,10 +16,43 @@ use super::config::{
 use super::mcp::{name_to_key, normalize_mcp_servers};
 use super::runtime::AgentRuntime;
 use super::store::{TaskKind, TaskRow, TaskStore};
+use super::tool_settings::ToolSwitch;
 use super::{
     AgentCreateSessionRequest, AgentMcpServer, AgentPathLayout, AgentProjectTrustStatus,
     AgentRuntimeHandle, AgentSessionDetail,
 };
+
+/// Interface-driven tools a calling surface (such as ACP) can actually render.
+/// Desktop renders every tool its `Settings → Tools` switch enables; ACP
+/// surfaces only enable UI-backed tools the client supports.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AgentSurfaceCapabilities {
+    /// Whether the client advertises form elicitation (`elicitation.form`),
+    /// enabling `request_user_input`.
+    pub form_elicitation: bool,
+    /// Whether the surface renders `todo_write` natively.
+    pub todo_plan: bool,
+}
+
+impl AgentSurfaceCapabilities {
+    pub const DESKTOP: Self = Self {
+        form_elicitation: true,
+        todo_plan: true,
+    };
+
+    /// Switches in `Settings → Tools` whose active state is additionally gated
+    /// by the driving interface's capabilities.
+    pub(crate) const GATED_SWITCHES: [ToolSwitch; 2] =
+        [ToolSwitch::TodoWrite, ToolSwitch::RequestUserInput];
+
+    pub(crate) fn allows_switch(self, switch: ToolSwitch) -> bool {
+        match switch {
+            ToolSwitch::RequestUserInput => self.form_elicitation,
+            ToolSwitch::TodoWrite => self.todo_plan,
+            _ => true,
+        }
+    }
+}
 
 /// Refused when a surface's lease no longer holds its task: the lease was
 /// released, or the task is gone.
@@ -38,6 +71,8 @@ pub(super) struct SurfaceTask {
     pub(super) revoked: CancellationToken,
     /// The surface's own MCP servers.
     pub(super) mcp_servers: Vec<AgentMcpServer>,
+    /// Which UI-backed tools this surface can render.
+    pub(super) capabilities: AgentSurfaceCapabilities,
 }
 
 /// Names one lease's hold on its task, for the calls made under it.
@@ -193,6 +228,7 @@ impl AgentRuntime {
         self: &Arc<Self>,
         session_id: &str,
         mcp_servers: Vec<AgentMcpServer>,
+        capabilities: AgentSurfaceCapabilities,
         created: bool,
     ) -> Result<AgentSurfaceLease, String> {
         let revoked = CancellationToken::new();
@@ -203,6 +239,7 @@ impl AgentRuntime {
                 installation,
                 revoked: revoked.clone(),
                 mcp_servers,
+                capabilities,
             },
         )
         .await?;
@@ -265,6 +302,7 @@ impl AgentRuntimeHandle {
         &self,
         request: AgentCreateSessionRequest,
         mcp_servers: Vec<AgentMcpServer>,
+        capabilities: AgentSurfaceCapabilities,
     ) -> Result<AgentSurfaceSession, String> {
         self.ensure_accepting_new_work()?;
         let runtime = self.runtime().await?;
@@ -272,7 +310,10 @@ impl AgentRuntimeHandle {
         let mut row = self.new_task_row(&runtime, request, TaskKind::Acp).await?;
         set_provisional(&mut row);
         runtime.store.insert(&row)?;
-        let lease = match runtime.lease(&row.id, mcp_servers, true).await {
+        let lease = match runtime
+            .lease(&row.id, mcp_servers, capabilities, true)
+            .await
+        {
             Ok(lease) => lease,
             Err(error) => {
                 runtime.discard_if_provisional(&row.id).await;
@@ -297,6 +338,7 @@ impl AgentRuntimeHandle {
         &self,
         session_id: &str,
         mcp_servers: Vec<AgentMcpServer>,
+        capabilities: AgentSurfaceCapabilities,
     ) -> Result<AgentSurfaceSession, String> {
         self.ensure_accepting_new_work()?;
         let runtime = self.runtime().await?;
@@ -304,7 +346,9 @@ impl AgentRuntimeHandle {
         if runtime.store.get(session_id)?.is_none() {
             return Err(format!("Failed to find Agent task {session_id}"));
         }
-        let lease = runtime.lease(session_id, mcp_servers, false).await?;
+        let lease = runtime
+            .lease(session_id, mcp_servers, capabilities, false)
+            .await?;
         let detail = self.load_session(session_id.to_string()).await?;
         Ok(AgentSurfaceSession { detail, lease })
     }
@@ -316,12 +360,15 @@ impl AgentRuntimeHandle {
         &self,
         session_id: &str,
         mcp_servers: Vec<AgentMcpServer>,
+        capabilities: AgentSurfaceCapabilities,
     ) -> Result<AgentSurfaceSession, String> {
         self.ensure_accepting_new_work()?;
         let runtime = self.runtime().await?;
         self.task_summary(session_id.to_string()).await?;
         let mcp_servers = normalize_mcp_servers(mcp_servers)?;
-        let lease = runtime.lease(session_id, mcp_servers, false).await?;
+        let lease = runtime
+            .lease(session_id, mcp_servers, capabilities, false)
+            .await?;
         let summary = self.task_summary(session_id.to_string()).await?;
         let live = self.live_task_page(session_id, 500, 512 * 1024).await?;
         if live.has_more {

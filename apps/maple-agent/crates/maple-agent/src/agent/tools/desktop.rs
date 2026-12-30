@@ -1,6 +1,7 @@
-//! Tools that need Maple's desktop interface, as Goose's runtime offered
-//! them to desktop tasks: the plan the user watches (`todo_write`) and
-//! questions the user answers (`request_user_input`).
+//! UI-backed tools as Goose's runtime offered them: the plan the user watches
+//! (`todo_write`) and questions the user answers (`request_user_input`). Both
+//! stay registered on shared sessions and are gated per turn by the driving
+//! surface's capabilities (`AgentSurfaceCapabilities`).
 
 use std::collections::HashSet;
 use std::sync::Arc;
