@@ -10,6 +10,8 @@ all-features = true
 unsound = "all"
 unmaintained = "none"
 ignore = [
+    # Remove when the SDK upgrades to a patched release.
+    { id = "RUSTSEC-2026-0733", reason = "eventsource-stream 0.2.3 has no released fix. As advised by RustSec, sdk/rust strips a leading UTF-8 BOM before the SSE parser." },
     # heapless 0.7.17, which has no patched 0.7 release (fixes are 0.9.4 only).
     # Its one dependent is postcard 1.1.3, whose default `heapless` feature is
     # switched on by the pinned CUA cursor-overlay. postcard touches only
