@@ -43,14 +43,20 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
+
       - name: Verify the committed version and PyPI release history
         working-directory: sdk/python
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/sdk-publish-pypi.yml@refs/heads/master"
-          python3 -I - <<'PY'
+          uv run --isolated --no-project --no-build --with packaging==26.4 --python 3.11 python -I - <<'PY'
           import json, os, re, tomllib, urllib.error, urllib.request
           from pathlib import Path
+          from packaging.version import InvalidVersion, Version
 
           version = os.environ["SDK_VERSION"]
           stable = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
@@ -61,20 +67,26 @@ jobs:
                   and version == project["version"] == crate["version"]):
               raise SystemExit("Expected the stable maple-sdk version committed in both manifests")
 
+          requested = Version(version)
           try:
               with urllib.request.urlopen("https://pypi.org/pypi/maple-sdk/json", timeout=30) as response:
-                  project = json.load(response)
-                  if project["info"]["name"] != "maple-sdk" or not isinstance(project["releases"], dict):
+                  data = json.load(response)
+                  if data["info"]["name"] != "maple-sdk" or not isinstance(data["releases"], dict):
                       raise SystemExit("Unexpected PyPI project metadata")
-                  releases = project["releases"]
+                  releases = data["releases"]
           except urllib.error.HTTPError as error:
               if error.code != 404:
                   raise
               releases = {}  # First release via a pending PyPI trusted publisher.
-          requested = tuple(map(int, version.split(".")))
           for release in releases:
-              if stable.fullmatch(release) and tuple(map(int, release.split("."))) >= requested:
-                  raise SystemExit("Version must advance the latest stable PyPI release")
+              try:
+                  existing = Version(release)
+              except InvalidVersion as error:
+                  raise SystemExit(f"Unsupported non-PEP-440 PyPI release {release!r}") from error
+              if existing == requested:
+                  raise SystemExit(f"PyPI already has equivalent release {release!r}")
+              if not existing.is_prerelease and not existing.is_devrelease and existing >= requested:
+                  raise SystemExit(f"Version {version!r} must advance latest stable PyPI release {release!r}")
           PY
 
   build:
@@ -88,8 +100,10 @@ jobs:
         include:
           - runner: macos-26
             target: aarch64-apple-darwin
+            macosx_deployment_target: "11.0"
           - runner: macos-26-intel
             target: x86_64-apple-darwin
+            macosx_deployment_target: "11.0"
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             compatibility: manylinux_2_28
@@ -153,8 +167,12 @@ jobs:
           RUSTUP_TOOLCHAIN: ${{ steps.rust.outputs.name }}
           TARGET: ${{ matrix.target }}
           COMPATIBILITY: ${{ matrix.compatibility }}
+          MACOS_MIN: ${{ matrix.macosx_deployment_target }}
         run: |
           set -euo pipefail
+          if [[ -n "$MACOS_MIN" ]]; then
+            export MACOSX_DEPLOYMENT_TARGET="$MACOS_MIN"
+          fi
           uv venv --python 3.11 .venv
           export PATH="$PWD/.venv/bin:$PWD/.venv/Scripts:$PATH"
           uv pip install --only-binary :all: maturin==1.17.0
@@ -237,14 +255,14 @@ jobs:
           dist = Path("dist")
           prefix = f"maple_sdk-{os.environ['SDK_VERSION']}-cp311-abi3-"
           platforms = (
-              "macosx_*_arm64", "macosx_*_x86_64", "win_amd64",
+              "macosx_11_0_arm64", "macosx_11_0_x86_64", "win_amd64",
               "manylinux_2_28_x86_64", "manylinux_2_28_aarch64",
               "musllinux_1_2_x86_64", "musllinux_1_2_aarch64",
           )
           if len(list(dist.iterdir())) != len(platforms):
               raise SystemExit("Expected exactly seven wheels from this run attempt")
           for platform in platforms:
-              if not any(dist.glob(f"{prefix}{platform}.whl")):
+              if not (dist / f"{prefix}{platform}.whl").is_file():
                   raise SystemExit(f"Missing wheel for {platform}")
           PY
           echo "### maple-sdk $SDK_VERSION from $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
@@ -300,6 +318,60 @@ jobs:
           test "$EXPECTED_DIGEST" = "$(sha256sum dist/* | sha256sum | cut -d' ' -f1)"
 
       - name: Publish the verified wheels with PyPI trusted publishing
+        id: publish
+        continue-on-error: true
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist
+
+      # Confirm read-only against PyPI even after an ambiguous upload error.
+      - name: Confirm the immutable PyPI release digests
+        if: ${{ always() && steps.publish.outcome != 'skipped' }}
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, json, os, time, urllib.error, urllib.request
+          from pathlib import Path
+
+          version = os.environ["SDK_VERSION"]
+          expected = {
+              path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+              for path in sorted(Path("dist").glob("*.whl"))
+          }
+          if len(expected) != 7:
+              raise SystemExit(f"Expected 7 local wheels, found {len(expected)}")
+
+          url = f"https://pypi.org/pypi/maple-sdk/{version}/json"
+          timeout_s = float(os.environ.get("PYPI_CONFIRM_TIMEOUT_S", "180"))
+          interval_s = float(os.environ.get("PYPI_CONFIRM_INTERVAL_S", "10"))
+          last_error = "PyPI release did not appear before timeout"
+          deadline = time.monotonic() + timeout_s
+          while True:
+              try:
+                  with urllib.request.urlopen(url, timeout=30) as response:
+                      data = json.load(response)
+                  if data.get("info", {}).get("name") != "maple-sdk" or data.get("info", {}).get("version") != version:
+                      raise SystemExit("Unexpected PyPI project metadata")
+                  actual = {
+                      item["filename"]: item["digests"]["sha256"]
+                      for item in data.get("urls", [])
+                  }
+                  if actual == expected:
+                      print(f"Verified all {len(actual)} wheels for maple-sdk {version} on PyPI.")
+                      raise SystemExit(0)
+                  missing = sorted(set(expected) - set(actual))
+                  extra = sorted(set(actual) - set(expected))
+                  mismatched = sorted(k for k in set(expected) & set(actual) if expected[k] != actual[k])
+                  if extra or mismatched:
+                      raise SystemExit(f"PyPI release mismatch: extra={extra}, mismatched={mismatched}")
+                  last_error = f"Waiting for PyPI files: missing={missing}"
+              except urllib.error.HTTPError as error:
+                  if error.code == 404:
+                      last_error = f"PyPI release maple-sdk {version} not visible yet (HTTP 404)"
+                  else:
+                      last_error = f"PyPI HTTP {error.code}"
+              except urllib.error.URLError as error:
+                  last_error = f"PyPI lookup failed: {error.reason}"
+              if time.monotonic() >= deadline:
+                  raise SystemExit(last_error)
+              time.sleep(interval_s)
+          PY

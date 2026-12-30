@@ -130,26 +130,43 @@ class SDKPublishingWorkflowTests(unittest.TestCase):
         for name in ("validate", "build"):
             self.assertNotIn("permissions", jobs[name])
             self.assertNotIn("environment", jobs[name])
+        validate_run = next(step["run"] for step in jobs["validate"]["steps"] if "run" in step)
+        self.assertIn("packaging==", validate_run)
+        self.assertIn("from packaging.version import", validate_run)
+        macos_entries = [row for row in jobs["build"]["strategy"]["matrix"]["include"]
+                         if row["target"].endswith("-apple-darwin")]
+        self.assertEqual(len(macos_entries), 2)
+        for row in macos_entries:
+            self.assertEqual(row["macosx_deployment_target"], "11.0")
         for name in ("attest", "publish"):
             self.assertFalse(any(step.get("uses", "").startswith("actions/checkout@")
                                  for step in jobs[name]["steps"]))
         self.assertNotIn("environment", jobs["attest"])
         self.assertEqual(jobs["attest"]["permissions"],
                          {"contents": "read", "id-token": "write", "attestations": "write"})
+        checksum = next(step for step in jobs["attest"]["steps"] if step.get("id") == "verify")
+        self.assertEqual(checksum["env"]["LC_ALL"], "C")
+        self.assertIn('"macosx_11_0_arm64"', checksum["run"])
+        self.assertIn('"macosx_11_0_x86_64"', checksum["run"])
+        self.assertNotIn("macosx_*", checksum["run"])
         publish = jobs["publish"]
         self.assertEqual(publish["environment"], "sdk-pypi")
         self.assertEqual(publish["permissions"], {"contents": "read", "id-token": "write"})
-        download, verify, upload = publish["steps"]
+        download, verify, upload, confirm = publish["steps"]
         self.assertTrue(download["uses"].startswith("actions/download-artifact@"))
         self.assertEqual(download["with"]["artifact-ids"], "${{ needs.attest.outputs.artifact_id }}")
-        checksum = next(step for step in jobs["attest"]["steps"] if step.get("id") == "verify")
-        self.assertEqual(checksum["env"]["LC_ALL"], "C")
         self.assertEqual(verify["env"]["LC_ALL"], "C")
         self.assertEqual(verify["env"]["EXPECTED_DIGEST"], "${{ needs.attest.outputs.digest }}")
         self.assertEqual(verify["env"]["ATTEMPT"], "${{ needs.attest.outputs.attempt }}")
         self.assertTrue(upload["uses"].startswith("pypa/gh-action-pypi-publish@"))
+        self.assertEqual(upload["id"], "publish")
+        self.assertTrue(upload["continue-on-error"])
         self.assertEqual(upload["with"]["packages-dir"], download["with"]["path"])
         self.assertNotIn("password", upload["with"])
+        self.assertIn("always()", confirm["if"])
+        self.assertIn("steps.publish.outcome != 'skipped'", confirm["if"])
+        self.assertIn("https://pypi.org/pypi/maple-sdk/", confirm["run"])
+        self.assertNotIn("env", confirm)
 
     def test_all_actions_are_pinned_and_checkout_cannot_change_source(self):
         for kind in ("npm", "rust", "pypi"):
@@ -284,6 +301,121 @@ class NPMPublishCommandTests(unittest.TestCase):
                 result, root = self.run_publish(mode)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse((root / "result").exists())
+
+
+def extract_heredoc(run_script: str) -> str:
+    marker = "<<'PY'\n"
+    start = run_script.index(marker) + len(marker)
+    end = run_script.index("\nPY", start)
+    return run_script[start:end] + "\n"
+
+
+class PyPIPublishScriptTests(unittest.TestCase):
+    def _run_embedded(self, source: str, cwd: Path, env: dict, responses: list):
+        """Run an embedded PyPI workflow script with urllib.request.urlopen mocked."""
+        runner = (
+            "import io, json, sys, urllib.error, urllib.request\n"
+            "queue = json.loads(sys.argv[1])\n"
+            "class FakeResp(io.BytesIO):\n"
+            "    def __enter__(self): return self\n"
+            "    def __exit__(self, *a): return False\n"
+            "def fake_urlopen(url, timeout=30):\n"
+            "    item = queue.pop(0) if len(queue) > 1 else queue[0]\n"
+            "    if item['status'] >= 400:\n"
+            "        raise urllib.error.HTTPError(url, item['status'], 'err', {}, None)\n"
+            "    return FakeResp(json.dumps(item['body']).encode())\n"
+            "urllib.request.urlopen = fake_urlopen\n"
+            "exec(compile(sys.argv[2], '<workflow>', 'exec'), {'__name__': '__main__'})\n"
+        )
+        return subprocess.run(
+            [sys.executable, "-c", runner, json.dumps(responses), source],
+            cwd=cwd,
+            env={**os.environ, **env},
+            capture_output=True,
+            text=True,
+        )
+
+    def test_pypi_confirm_verifies_exact_digests_and_retries_404(self):
+        import hashlib
+
+        confirm_step = workflow("pypi")["jobs"]["publish"]["steps"][-1]
+        source = extract_heredoc(confirm_step["run"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dist = root / "dist"
+            dist.mkdir()
+            wheels = []
+            for idx in range(7):
+                name = f"maple_sdk-0.1.0-cp311-abi3-plat{idx}.whl"
+                data = f"wheel-{idx}".encode()
+                (dist / name).write_bytes(data)
+                wheels.append({"filename": name, "digests": {"sha256": hashlib.sha256(data).hexdigest()}})
+
+            env = {
+                "SDK_VERSION": "0.1.0",
+                "PYPI_CONFIRM_TIMEOUT_S": "0.2",
+                "PYPI_CONFIRM_INTERVAL_S": "0.01",
+            }
+            # Initial 404 followed by matching 7 wheels succeeds.
+            ok = self._run_embedded(source, root, env, [
+                {"status": 404},
+                {"status": 200, "body": {"info": {"name": "maple-sdk", "version": "0.1.0"}, "urls": wheels}},
+            ])
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+
+            # Mismatched digest fails immediately.
+            bad_wheels = [dict(w) for w in wheels]
+            bad_wheels[0] = {"filename": wheels[0]["filename"], "digests": {"sha256": "0" * 64}}
+            bad = self._run_embedded(source, root, env, [
+                {"status": 200, "body": {"info": {"name": "maple-sdk", "version": "0.1.0"}, "urls": bad_wheels}},
+            ])
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("mismatched", bad.stderr)
+
+            # Extra unexpected wheel fails immediately.
+            extra = self._run_embedded(source, root, env, [
+                {"status": 200, "body": {
+                    "info": {"name": "maple-sdk", "version": "0.1.0"},
+                    "urls": wheels + [{"filename": "maple_sdk-0.1.0.tar.gz", "digests": {"sha256": "a" * 64}}],
+                }},
+            ])
+            self.assertNotEqual(extra.returncode, 0)
+            self.assertIn("extra", extra.stderr)
+
+            # Partial upload (missing wheel) fails after timeout.
+            partial = self._run_embedded(source, root, env, [
+                {"status": 200, "body": {"info": {"name": "maple-sdk", "version": "0.1.0"}, "urls": wheels[:-1]}},
+            ])
+            self.assertNotEqual(partial.returncode, 0)
+            self.assertIn("missing", partial.stderr)
+
+    def test_pypi_validate_rejects_pep440_equivalent_higher_and_post_releases(self):
+        try:
+            import packaging.version  # noqa: F401
+        except ImportError:
+            self.skipTest("packaging not installed in this Python")
+
+        validate_run = next(step["run"] for step in workflow("pypi")["jobs"]["validate"]["steps"] if "run" in step)
+        source = extract_heredoc(validate_run)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pyproject.toml").write_text('[project]\nname = "maple-sdk"\nversion = "0.1.0"\n')
+            (root / "Cargo.toml").write_text('[package]\nname = "maple-sdk-python"\nversion = "0.1.0"\n')
+
+            for label, resp, expect_ok in (
+                ("first-release-404", {"status": 404}, True),
+                ("prerelease-before-stable", {"status": 200, "body": {"info": {"name": "maple-sdk"}, "releases": {"0.1.0rc1": []}}}, True),
+                ("future-prerelease-only", {"status": 200, "body": {"info": {"name": "maple-sdk"}, "releases": {"0.2.0a1": []}}}, True),
+                ("equivalent-two-part-0.1", {"status": 200, "body": {"info": {"name": "maple-sdk"}, "releases": {"0.1": []}}}, False),
+                ("higher-two-part-0.2", {"status": 200, "body": {"info": {"name": "maple-sdk"}, "releases": {"0.2": []}}}, False),
+                ("post-release-0.1.0.post1", {"status": 200, "body": {"info": {"name": "maple-sdk"}, "releases": {"0.1.0.post1": []}}}, False),
+                ("same-0.1.0", {"status": 200, "body": {"info": {"name": "maple-sdk"}, "releases": {"0.1.0": []}}}, False),
+            ):
+                with self.subTest(case=label):
+                    res = self._run_embedded(source, root, {"SDK_VERSION": "0.1.0"}, [resp])
+                    self.assertEqual(res.returncode == 0, expect_ok, f"{label}: stdout={res.stdout} stderr={res.stderr}")
 
 
 if __name__ == "__main__":

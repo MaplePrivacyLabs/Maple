@@ -32,19 +32,28 @@ const ALLOWED_PATHS: &[(&str, &str)] = &[
     ("POST", "/v1/audio/transcriptions"),
 ];
 
-static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+static RUNTIME: OnceLock<(u32, tokio::runtime::Runtime)> = OnceLock::new();
 static PROD_VERIFIER: OnceLock<Result<ReleaseVerifier, String>> = OnceLock::new();
 static DEV_VERIFIER: OnceLock<Result<ReleaseVerifier, String>> = OnceLock::new();
 
-fn runtime() -> &'static tokio::runtime::Runtime {
-    RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
+fn runtime() -> PyResult<&'static tokio::runtime::Runtime> {
+    let pid = std::process::id();
+    let (owner_pid, rt) = RUNTIME.get_or_init(|| {
+        let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("maple-sdk")
             .enable_all()
             .build()
-            .expect("tokio runtime")
-    })
+            .expect("tokio runtime");
+        (pid, rt)
+    });
+    if *owner_pid != pid {
+        return Err(py_err(
+            "Config",
+            "maple_sdk runtime cannot be used after os.fork(); use spawn or forkserver",
+        ));
+    }
+    Ok(rt)
 }
 
 fn verifier(env: Pcr0Environment) -> Result<ReleaseVerifier, String> {
@@ -155,27 +164,27 @@ struct MapleResponse {
     rx: Mutex<Option<mpsc::Receiver<StreamMsg>>>,
     token: Arc<CancelState>,
     abort: AbortHandle,
-    finished: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
     closed: AtomicBool,
     non_sse_deadline: Option<StdInstant>,
 }
 
 impl MapleResponse {
-    fn stop_stream(&self) {
-        if !self.finished.load(Ordering::SeqCst) {
-            self.token.cancel();
-        }
-        self.abort.abort();
-    }
-
     fn interruption(&self) -> Option<StreamMsg> {
         if self.token.is_cancelled() || self.closed.load(Ordering::SeqCst) {
             return Some(StreamMsg::Error("Cancelled", "request cancelled".into()));
         }
+        if self.timed_out.load(Ordering::SeqCst) {
+            self.abort.abort();
+            return Some(StreamMsg::Error(
+                "Timeout",
+                "stream deadline exceeded".into(),
+            ));
+        }
         if let Some(deadline) = self.non_sse_deadline
             && StdInstant::now() >= deadline
         {
-            self.stop_stream();
+            self.abort.abort();
             return Some(StreamMsg::Error(
                 "Timeout",
                 "request deadline exceeded".into(),
@@ -207,7 +216,7 @@ impl MapleResponse {
 
 impl Drop for MapleResponse {
     fn drop(&mut self) {
-        self.stop_stream();
+        self.abort.abort();
     }
 }
 
@@ -242,7 +251,7 @@ impl MapleResponse {
     }
     fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        self.stop_stream();
+        self.abort.abort();
         if let Ok(mut guard) = self.rx.try_lock()
             && let Some(rx) = guard.as_mut()
         {
@@ -252,9 +261,7 @@ impl MapleResponse {
     }
 }
 
-type ParsedBaseUrl = (String, Option<(String, u16)>);
-
-fn parse_base_url(raw: &str, allow_insecure_loopback: bool) -> Result<ParsedBaseUrl, &'static str> {
+fn parse_base_url(raw: &str, allow_insecure_loopback: bool) -> Result<String, &'static str> {
     let raw = raw.trim();
     if raw.contains('@')
         || raw.contains('?')
@@ -293,7 +300,8 @@ fn parse_base_url(raw: &str, allow_insecure_loopback: bool) -> Result<ParsedBase
         } else {
             (authority.to_string(), None)
         };
-        let host_ok = matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]");
+        let host_ok = host.eq_ignore_ascii_case("localhost")
+            || matches!(host.as_str(), "127.0.0.1" | "[::1]");
         let port_ok = port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
         if !host_ok || !port_ok {
             return Err("http:// only allowed for exact loopback hosts");
@@ -315,18 +323,7 @@ fn parse_base_url(raw: &str, allow_insecure_loopback: bool) -> Result<ParsedBase
     if !parsed.path().is_empty() && parsed.path() != "/" {
         return Err("base_url must not include a path");
     }
-    let loopback = if https {
-        None
-    } else {
-        let host = parsed
-            .host_str()
-            .unwrap_or("")
-            .trim_matches(['[', ']'])
-            .to_string();
-        let port = parsed.port_or_known_default().unwrap_or(80);
-        Some((host, port))
-    };
-    Ok((parsed.as_str().trim_end_matches('/').to_string(), loopback))
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
 fn parse_namespace(
@@ -364,7 +361,6 @@ fn parse_namespace(
 #[pyclass(module = "maple_sdk")]
 struct MapleClient {
     inner: Arc<OpenSecretClient>,
-    loopback_addr: Option<(String, u16)>,
 }
 
 #[pymethods]
@@ -393,7 +389,7 @@ impl MapleClient {
                 ));
             }
         };
-        let (base, loopback_addr) =
+        let base =
             parse_base_url(base_url, allow_insecure_loopback).map_err(|m| py_err("Config", m))?;
         let namespace = parse_namespace(cache_namespace_root)?;
         let verifier =
@@ -408,7 +404,6 @@ impl MapleClient {
         }
         Ok(Self {
             inner: Arc::new(client),
-            loopback_addr,
         })
     }
 
@@ -483,13 +478,13 @@ impl MapleClient {
             .map_err(|_| py_err("Config", "invalid request_timeout_s"))?;
         let idle_timeout = Duration::try_from_secs_f64(stream_idle_timeout_s)
             .map_err(|_| py_err("Config", "invalid stream_idle_timeout_s"))?;
+        let rt = runtime()?;
         let inner = Arc::clone(&self.inner);
         let token_for_task = Arc::clone(&token);
         let token_for_send = Arc::clone(&token);
-        let loopback_addr = self.loopback_addr.clone();
 
         let prepared = py.detach(|| {
-            runtime().block_on(async move {
+            rt.block_on(async move {
                 let deadline = Instant::now()
                     .checked_add(request_timeout)
                     .ok_or(("Config", "request deadline overflow".to_string()))?;
@@ -502,18 +497,7 @@ impl MapleClient {
                     biased;
                     _ = token_for_send.cancelled() => return Err(("Cancelled", "request cancelled".to_string())),
                     timed = tokio::time::timeout_at(deadline, &mut send) => match timed {
-                        Err(_) => {
-                            if let Some(addr) = loopback_addr {
-                                let probe = tokio::time::timeout(
-                                    Duration::from_millis(200),
-                                    tokio::net::TcpStream::connect(addr),
-                                ).await;
-                                if !matches!(probe, Ok(Ok(_))) {
-                                    return Err(("Network", "connection failed".to_string()));
-                                }
-                            }
-                            return Err(("Timeout", "request timed out".to_string()));
-                        }
+                        Err(_) => return Err(("Timeout", "request timed out".to_string())),
                         Ok(Err(e)) => {
                             let (k, m) = err_kind_msg(&e);
                             return Err((k, m));
@@ -547,15 +531,15 @@ impl MapleClient {
 
         let (status, headers, body, sse, request_deadline, non_sse_deadline) = prepared;
         let (tx, rx) = mpsc::channel::<StreamMsg>(8);
-        let finished = Arc::new(AtomicBool::new(false));
-        let handle = runtime().spawn(stream_task(
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let handle = rt.spawn(stream_task(
             body,
             tx,
             token_for_task,
             sse,
             request_deadline,
             idle_timeout,
-            Arc::clone(&finished),
+            Arc::clone(&timed_out),
         ));
         let abort = handle.abort_handle();
         Ok(MapleResponse {
@@ -564,18 +548,45 @@ impl MapleClient {
             rx: Mutex::new(Some(rx)),
             token,
             abort,
-            finished,
+            timed_out,
             closed: AtomicBool::new(false),
             non_sse_deadline,
         })
     }
 }
 
-async fn send_msg(tx: &mpsc::Sender<StreamMsg>, token: &CancelState, msg: StreamMsg) -> bool {
+enum SendOutcome {
+    Sent,
+    ClosedOrCancelled,
+    TimedOut,
+}
+
+fn next_deadline(sse: bool, request_deadline: Instant, idle_timeout: Duration) -> Option<Instant> {
+    let idle_deadline = Instant::now().checked_add(idle_timeout)?;
+    if sse {
+        Some(idle_deadline)
+    } else {
+        Some(std::cmp::min(idle_deadline, request_deadline))
+    }
+}
+
+async fn send_msg(
+    tx: &mpsc::Sender<StreamMsg>,
+    token: &CancelState,
+    msg: StreamMsg,
+    deadline: Instant,
+) -> SendOutcome {
     tokio::select! {
         biased;
-        _ = token.cancelled() => false,
-        result = tx.send(msg) => result.is_ok(),
+        _ = token.cancelled() => SendOutcome::ClosedOrCancelled,
+        _ = tokio::time::sleep_until(deadline) => SendOutcome::TimedOut,
+        result = tx.send(msg) => {
+            if result.is_ok() {
+                SendOutcome::Sent
+            } else {
+                SendOutcome::ClosedOrCancelled
+            }
+        }
     }
 }
 
@@ -586,32 +597,37 @@ async fn stream_task(
     sse: bool,
     request_deadline: Instant,
     idle_timeout: Duration,
-    finished: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
 ) {
     let terminal = loop {
         if token.is_cancelled() {
             return;
         }
-        let Some(idle_deadline) = Instant::now().checked_add(idle_timeout) else {
+        let Some(read_deadline) = next_deadline(sse, request_deadline, idle_timeout) else {
             return;
-        };
-        let read_deadline = if sse {
-            idle_deadline
-        } else {
-            std::cmp::min(idle_deadline, request_deadline)
         };
         let next = tokio::select! {
             biased;
             _ = token.cancelled() => return,
             _ = tokio::time::sleep_until(read_deadline) => {
-                break StreamMsg::Error("Timeout", "stream deadline exceeded".into());
+                timed_out.store(true, Ordering::SeqCst);
+                let _ = tx.try_send(StreamMsg::Error("Timeout", "stream deadline exceeded".into()));
+                return;
             }
             next = body.next() => next,
         };
         match next {
             Some(Ok(bytes)) => {
-                if !send_msg(&tx, &token, StreamMsg::Chunk(bytes)).await {
+                let Some(send_deadline) = next_deadline(sse, request_deadline, idle_timeout) else {
                     return;
+                };
+                match send_msg(&tx, &token, StreamMsg::Chunk(bytes), send_deadline).await {
+                    SendOutcome::Sent => {}
+                    SendOutcome::ClosedOrCancelled => return,
+                    SendOutcome::TimedOut => {
+                        timed_out.store(true, Ordering::SeqCst);
+                        return;
+                    }
                 }
             }
             Some(Err(error)) => {
@@ -621,10 +637,15 @@ async fn stream_task(
             None => break StreamMsg::End,
         }
     };
-    // Python may close or drop the response as soon as it sees the terminal
-    // message. Publish completion first so cleanup preserves shared tokens.
-    finished.store(true, Ordering::SeqCst);
-    let _ = send_msg(&tx, &token, terminal).await;
+    let Some(send_deadline) = next_deadline(sse, request_deadline, idle_timeout) else {
+        return;
+    };
+    if matches!(
+        send_msg(&tx, &token, terminal, send_deadline).await,
+        SendOutcome::TimedOut
+    ) {
+        timed_out.store(true, Ordering::SeqCst);
+    }
 }
 
 #[pymodule]

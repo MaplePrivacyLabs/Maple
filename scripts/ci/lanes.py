@@ -367,8 +367,12 @@ LANES: Tuple[Lane, ...] = (
          cache="research-cargo-home", cache_targets=False, cache_files=("flake.lock",),
          workspaces=TAURI.rstrip("/") + " -> target",
          run=deny(TAURI + "Cargo.toml", "apps/maple-research"), flake=".#ci", **DEPS),
-    Lane("deps-sdk", ("sdk/deny.toml", "sdk/rust/Cargo.toml", "sdk/rust/Cargo.lock"),
-         run=deny("sdk/rust/Cargo.toml", "sdk"), flake="./sdk", **DEPS),
+    Lane("deps-sdk", ("sdk/deny.toml", "sdk/rust/Cargo.toml", "sdk/rust/Cargo.lock",
+                      "sdk/python/Cargo.toml", "sdk/python/Cargo.lock"),
+         # Report both graphs even when the first audit finds an advisory.
+         run="status=0; " + deny("sdk/rust/Cargo.toml", "sdk") + " || status=$?; "
+             + deny("sdk/python/Cargo.toml", "sdk") + ' || status=$?; exit "$status"',
+         flake="./sdk", **DEPS),
     Lane("deps-proxy", ("proxy/deny.toml", "proxy/Cargo.toml", "proxy/Cargo.lock", "sdk/rust/Cargo.toml"),
          run=deny("proxy/Cargo.toml", "proxy"), flake="./proxy", **DEPS),
 

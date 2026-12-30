@@ -2,10 +2,12 @@
 
 import base64
 import gc
+import os
 import socket
 import subprocess
 import sys
 import time
+import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
@@ -30,6 +32,9 @@ def send(client, **kwargs):
 
 
 def test_import_without_site_packages():
+    expected_version = tomllib.loads(
+        (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text()
+    )["project"]["version"]
     # -I -S removes the working directory, PYTHONPATH and site-packages.
     subprocess.run(
         [
@@ -44,19 +49,23 @@ from pathlib import Path
 assert importlib.util.find_spec("httpx") is None
 sys.path.insert(0, sys.argv[1])
 import maple_sdk
-assert maple_sdk.__version__ == "0.1.0"
+assert maple_sdk.__version__ == sys.argv[2]
 assert "httpx" not in sys.modules
 assert importlib.util.find_spec("maple_sdk.httpx") is None
+pkg_dir = Path(maple_sdk.__file__).resolve().parent
+assert (pkg_dir / "py.typed").is_file()
+assert (pkg_dir / "_native.pyi").is_file()
 assert maple_sdk.MapleClient()
 """,
             str(Path(maple_sdk.__file__).resolve().parents[1]),
+            expected_version,
         ],
         check=True,
         timeout=10,
     )
 
 
-@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "[::1]"])
+@pytest.mark.parametrize("host", ["localhost", "LOCALHOST", "127.0.0.1", "[::1]"])
 def test_loopback_requires_opt_in(host):
     url = f"http://{host}:8080"
     with pytest.raises(MapleError) as exc:
@@ -167,12 +176,14 @@ def test_invalid_timeout_is_config(client, seconds):
 
 
 def test_connection_refused_is_network():
-    # Reserve a local port without listening so no other peer can answer.
+    # Pick an unused ephemeral loopback port, then close it so macOS XNU sends
+    # TCP RST (ECONNREFUSED) instead of silently dropping SYNs on a bound socket.
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
-        url = f"http://127.0.0.1:{sock.getsockname()[1]}"
-        with pytest.raises(MapleError) as exc:
-            send(MapleClient(url, allow_insecure_loopback=True), request_timeout_s=3)
+        port = sock.getsockname()[1]
+    url = f"http://127.0.0.1:{port}"
+    with pytest.raises(MapleError) as exc:
+        send(MapleClient(url, allow_insecure_loopback=True), request_timeout_s=3)
     assert exc.value.kind == "Network"
 
 
@@ -286,17 +297,91 @@ def test_cancel_wakes_blocked_iterator(server, client, source):
 
 
 @pytest.mark.parametrize("close", [True, False])
-def test_close_and_drop_cancel_unconsumed_stream(server, client, close):
+def test_close_and_drop_unfinished_response_preserves_shared_token(server, client, close):
+    server.chunks = [b"x"] * 32
+    server.after_first.release.clear()
+    token = CancelToken()
+    first = send(client, cancel_token=token)
+    second = send(client, cancel_token=token)
+    assert next(first) == b"x"
+    assert next(second) == b"x"
+
+    if close:
+        first.close()
+        first.close()
+        with pytest.raises(MapleError) as exc:
+            next(first)
+        assert exc.value.kind == "Cancelled"
+    else:
+        del first
+        gc.collect()
+
+    assert not token.is_cancelled
+    server.after_first.release.set()
+    assert list(second) == [b"x"] * 31
+    assert not token.is_cancelled
+
+
+def test_explicit_token_cancel_stops_all_sharing_requests(server, client):
+    server.after_first.release.clear()
+    token = CancelToken()
+    first = send(client, cancel_token=token, stream_idle_timeout_s=5)
+    second = send(client, cancel_token=token, stream_idle_timeout_s=5)
+    assert next(first) == server.chunks[0]
+    assert next(second) == server.chunks[0]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        p1 = pool.submit(next, first)
+        p2 = pool.submit(next, second)
+        time.sleep(0.05)
+        token.cancel()
+        assert token.is_cancelled
+        for pending in (p1, p2):
+            with pytest.raises(MapleError) as exc:
+                pending.result(timeout=2)
+            assert exc.value.kind == "Cancelled"
+
+
+def test_slow_non_sse_timeout_does_not_cancel_shared_token(server, client):
+    server.headers = [("content-type", "application/json")]
     server.chunks = [b"x"] * 32
     token = CancelToken()
-    response = send(client, cancel_token=token)
-    if close:
-        response.close()
-        response.close()
-    else:
-        del response
-        gc.collect()
-    assert token.is_cancelled
+    first = send(client, cancel_token=token, request_timeout_s=0.35, stream_idle_timeout_s=5)
+    second = send(client, cancel_token=token, request_timeout_s=5, stream_idle_timeout_s=5)
+    time.sleep(0.5)
+    with pytest.raises(MapleError) as exc:
+        next(first)
+    assert exc.value.kind == "Timeout"
+    assert not token.is_cancelled
+    assert list(second) == [b"x"] * 32
+
+
+@pytest.mark.parametrize(
+    "content_type, total, idle",
+    [
+        ("text/event-stream", 5.0, 0.3),
+        ("application/json", 0.3, 5.0),
+    ],
+)
+def test_backpressure_stall_times_out_without_poisoning_token(
+    server, client, content_type, total, idle
+):
+    server.headers = [("content-type", content_type)]
+    server.chunks = [b"x"] * 32
+    token = CancelToken()
+    response = send(
+        client,
+        cancel_token=token,
+        request_timeout_s=total,
+        stream_idle_timeout_s=idle,
+    )
+    time.sleep(0.5)
+    with pytest.raises(MapleError) as exc:
+        next(response)
+    assert exc.value.kind == "Timeout"
+    assert not token.is_cancelled
+    with pytest.raises(StopIteration):
+        next(response)
 
 
 def test_concurrent_requests_release_gil_and_share_session(server, client):
@@ -446,4 +531,41 @@ def test_response_context_closes_on_exception(server, client):
             assert entered is response
             assert next(entered) == server.chunks[0]
             raise ValueError("stop reading")
-    assert token.is_cancelled
+    assert not token.is_cancelled
+    with pytest.raises(MapleError) as exc:
+        next(response)
+    assert exc.value.kind == "Cancelled"
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork only")
+def test_fork_after_runtime_use_fails_fast(server):
+    # Run in a single-threaded subprocess so pytest's threads are never forked.
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            """
+import os, sys
+from maple_sdk import MapleClient, MapleError
+
+url = sys.argv[1]
+client = MapleClient(url, "development", allow_insecure_loopback=True)
+with client.request("POST", "/v1/chat/completions", [], b"{}", "canary") as resp:
+    list(resp)
+
+pid = os.fork()
+if pid == 0:
+    try:
+        client.request("POST", "/v1/chat/completions", [], b"{}", "canary")
+        os._exit(2)
+    except MapleError as exc:
+        os._exit(0 if exc.kind == "Config" and "fork" in exc.message else 3)
+_, status = os.waitpid(pid, 0)
+assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"child status={status}"
+""",
+            server.url,
+        ],
+        check=True,
+        timeout=10,
+    )

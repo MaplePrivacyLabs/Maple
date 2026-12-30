@@ -454,15 +454,16 @@ version, independent of Maple application releases. Follow the
 
 The [Python SDK](https://github.com/MaplePrivacyLabs/Maple/blob/master/sdk/python/README.md)
 provides `MapleClient` for inference requests and streaming responses on CPython
-3.11–3.14 with the GIL enabled. The wheel includes the native extension and
-needs no additional Python packages. Install it with
-`python -m pip install maple-sdk` and import
-`MapleClient` from `maple_sdk`.
+3.11–3.14 with the GIL enabled. PyPI distributes prebuilt wheels only (no sdist);
+each wheel includes the native extension and inline type stubs and needs no
+additional Python packages. Install it with `python -m pip install maple-sdk`
+and import `MapleClient` from `maple_sdk`.
 
 From the repository root, run `nix develop --no-update-lock-file .#ci -c just lane sdk-python`
-to build the locked wheel and test it against an encrypted loopback peer.
-From `sdk/`, `just publish-pypi VERSION` dispatches a dry run for the Python
-version committed on `master`.
+to build a local wheel and test it against an encrypted loopback peer on the
+`.#ci` shell's Python interpreter. From `sdk/`, `just publish-pypi VERSION`
+dispatches a dry run for the Python version committed on `master`, building and
+testing all seven release wheels on CPython 3.11 and 3.14.
 
 ## Release verification header fixtures
 

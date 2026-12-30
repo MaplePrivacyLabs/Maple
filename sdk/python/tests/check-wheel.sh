@@ -22,9 +22,12 @@ dist = distribution("maple-sdk")
 assert dist.name == project["name"] == "maple-sdk"
 assert maple_sdk.__version__ == dist.version == project["version"]
 assert not dist.requires
+pkg_dir = Path(maple_sdk.__file__).resolve().parent
+assert (pkg_dir / "py.typed").is_file()
+assert (pkg_dir / "_native.pyi").is_file()
 assert maple_sdk.MapleClient()
 PY
 
 # Resolve a binary with ML-KEM support, including universal2 on Intel macOS.
-uv pip install --python "$python" --only-binary :all: pytest==9.2.0 'cryptography>=47'
+uv pip install --python "$python" --only-binary :all: pytest==9.2.0 'cryptography>=47,<52'
 "$python" -IB -m pytest -q tests
