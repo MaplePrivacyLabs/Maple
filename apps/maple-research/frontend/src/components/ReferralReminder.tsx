@@ -59,7 +59,7 @@ function ReferralCard({ userId, desktop }: { userId: string; desktop: boolean })
   const action =
     "flex min-w-0 flex-1 items-start gap-2 rounded-md p-2 text-sm font-medium hover:bg-muted";
   return (
-    <div className="mx-3 mb-2 flex shrink-0 items-center rounded-xl border border-[hsl(var(--maple-primary)/0.5)] bg-card p-1">
+    <div className="mx-3 mb-2 flex shrink-0 items-start rounded-xl border border-[hsl(var(--maple-primary)/0.5)] bg-card p-1">
       {desktop ? (
         <button
           type="button"
@@ -85,7 +85,7 @@ function ReferralCard({ userId, desktop }: { userId: string; desktop: boolean })
       <button
         type="button"
         aria-label="Dismiss referral reminder"
-        className="rounded-md p-2 text-muted-foreground hover:bg-muted"
+        className="mt-0.5 rounded-md p-2 text-muted-foreground hover:bg-muted"
         onClick={() => setVisible(false)}
       >
         <X className="size-4" aria-hidden />

@@ -141,7 +141,7 @@ impl ChatScreen {
                 .p_2()
                 .flex_none()
                 .flex()
-                .items_center()
+                .items_start()
                 .rounded(theme::RADIUS_MD)
                 .border_1()
                 .border_color(gpui::rgb(theme::border()))
