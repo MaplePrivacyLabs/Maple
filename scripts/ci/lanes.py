@@ -347,6 +347,8 @@ LANES: Tuple[Lane, ...] = (
                       "scripts/ci/opensecret-release/prod-signing-key.pem",
                       "scripts/ci/opensecret-release/trusted_root.json"),
          runner=GITHUB, flake=".#pages", run=SDK_CRATE, hook="sdk_rust"),  # .#pages: a Python with tomllib
+    Lane("sdk-python", ("sdk/python/**", "sdk/justfile", "flake.nix", "flake.lock"), also=RUST_SDK,
+         runner=GITHUB, flake=".#ci", workdir="sdk", run="just test-python"),
     Lane("proxy", ("proxy/**", "!proxy/Dockerfile"), also=RUST_SDK, runner=GITHUB, flake="./proxy",
          workdir="proxy", run='just check && RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features'
                              " && cargo machete",

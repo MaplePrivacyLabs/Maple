@@ -5,21 +5,22 @@ Publish each SDK independently through a manual GitHub Actions workflow:
 | Package | Version source | Workflow | Protected environment |
 | --- | --- | --- | --- |
 | `@mapleai/sdk` | `sdk/package.json` | [`sdk-publish-npm.yml`](../.github/workflows/sdk-publish-npm.yml) | `sdk-npm` |
-| `maple-sdk` | `sdk/rust/Cargo.toml` | [`sdk-publish-rust.yml`](../.github/workflows/sdk-publish-rust.yml) | `sdk-crates` |
+| `maple-sdk` (PyPI) | `sdk/python/pyproject.toml` and `sdk/python/Cargo.toml` | [`sdk-publish-pypi.yml`](../.github/workflows/sdk-publish-pypi.yml) | `sdk-pypi` |
+| `maple-sdk` (crates.io) | `sdk/rust/Cargo.toml` | [`sdk-publish-rust.yml`](../.github/workflows/sdk-publish-rust.yml) | `sdk-crates` |
 | `maple-proxy` | `proxy/Cargo.toml` | [`sdk-publish-rust.yml`](../.github/workflows/sdk-publish-rust.yml) with `package=maple-proxy` | `sdk-crates` |
 
 The `maple-proxy` crate is not an SDK, but it publishes through the Rust SDK's
 workflow and follows the same rules; see [Proxy crate](#proxy-crate).
 
-One run handles one SDK. Publishing both means starting both workflows. These
-workflows never create GitHub Releases or tags, so they do not affect the
+Start a separate run for each package. These workflows never create GitHub
+Releases or tags, so they do not affect the
 GitHub `/releases/latest` endpoint used by older desktop clients. npm's `latest`
 dist-tag belongs to `@mapleai/sdk` in the npm registry and is independent of
 GitHub Releases and Maple app updates.
 
-The initial workflow supports stable `X.Y.Z` versions only. It publishes the
-version already committed on protected `master`; it does not bump versions,
-commit files, or release the Maple application. Prepare subsequent SDK version
+Each workflow publishes only a stable `X.Y.Z` version already committed on
+protected `master`. The workflows never bump versions, commit files or release
+the Maple application. Prepare subsequent SDK version
 changes in a normal PR, including the SDK's lockfile. Consumer upgrades are
 separate choices; publishing does not update application dependencies.
 
@@ -33,6 +34,9 @@ cannot identify what shipped. Publication is independent of these builds.
 - Work and native Research use a direct path to `sdk/rust` with the SDK's
   default `push` feature disabled. The desktop apps embed the local proxy
   with its default `cli` feature disabled.
+- Python wheels compile `sdk/rust` directly with default features disabled.
+  Update `sdk/python/Cargo.lock` when the selected Rust dependencies change.
+  To ship a Rust fix to Python users, publish a new Python wheel version.
 - The proxy declares a compatible registry dependency on `maple-sdk` with
   defaults off. The standalone proxy, Work and native Research each use
   `[patch.crates-io]` at their Cargo root to resolve it to `sdk/rust`.
@@ -92,10 +96,10 @@ next.
    [signed histories](../services/opensecret/docs/pcr-compatibility.md).
 2. **Publish the affected SDKs** when the fix must reach external users or
    Auth. From `sdk/` on merged `master`, use
-   `just publish-npm VERSION trusted false` for TypeScript or
-   `just publish-cargo VERSION trusted false` for Rust, with each SDK's own
-   version. Publish both only when both need the update. Each run validates,
-   then waits for its protected environment approval. A client building the
+   `just publish-npm VERSION trusted false` for TypeScript,
+   `just publish-cargo VERSION trusted false` for Rust or
+   `just publish-pypi VERSION false` for Python. Use each SDK's own version.
+   Each run validates, then waits for its protected environment approval. A client building the
    in-tree SDK can ship the fix without registry publication.
 3. **Consumer PR, for Auth only.** Research and the in-repo Rust consumers
    (`proxy`, `apps/maple-agent`) already build the in-tree SDK and need nothing
@@ -126,14 +130,14 @@ next.
 After the publishing environment and registry trust are configured:
 
 1. Open [Maple Actions](https://github.com/MaplePrivacyLabs/Maple/actions) and
-   select the npm or Rust SDK publishing workflow. Choose **Run workflow** on
+   select the npm, Rust or Python SDK publishing workflow. Choose **Run workflow** on
    `master`.
-2. Enter the exact version committed for that SDK, keep `mode=trusted`, and
-   set `dry_run=false`. This single run builds and validates the package before
-   requesting publishing approval.
+2. Enter the exact version committed for that SDK and set `dry_run=false`.
+   Keep `mode=trusted` for npm and Rust. Python always uses trusted publishing.
+   The run builds and validates the package before requesting approval.
 3. An authorized reviewer checks that run's package and source commit, then approves the
-   pending `sdk-npm` or `sdk-crates` environment. Check the completed run's
-   registry verification and package URL.
+   pending `sdk-npm`, `sdk-crates` or `sdk-pypi` environment. Check the package
+   and version in the registry after the run completes.
 
 A separate dry run is optional. Leaving the default `dry_run=true` builds and
 validates without publishing or requesting environment approval. If you use
@@ -158,13 +162,36 @@ version="$(cargo metadata --locked --no-deps --format-version 1 --manifest-path 
   just publish-cargo "$version" trusted true
 ```
 
-The recipes accept `VERSION MODE DRY_RUN`. Only for an authorized publication,
+The npm and Rust recipes accept `VERSION MODE DRY_RUN`. Only for an authorized publication,
 use `just publish-npm VERSION trusted false` or
 `just publish-cargo VERSION trusted false`. Registry credentials and
 publication stay in GitHub Actions.
 
 GitHub also exposes the same workflow inputs through its workflow-dispatch API.
 See [manually running a workflow](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow).
+
+## Python wheels
+
+Before the first release, a repository administrator must create the
+`sdk-pypi` environment, restrict deployments to protected `master` and require
+review. A PyPI maintainer must configure a
+[pending trusted publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
+for `maple-sdk` with repository `MaplePrivacyLabs/Maple`, workflow filename
+`sdk-publish-pypi.yml` and environment `sdk-pypi`. Verify both settings before
+requesting publication. Python needs no long-lived registry token or bootstrap mode.
+
+From `sdk/`, run `just publish-pypi VERSION` for a manual dry run. The version
+must match both Python manifests and advance the stable PyPI release history.
+A project lookup returning HTTP 404 allows a first release. The workflow builds
+seven CPython 3.11+ ABI wheels, one per architecture for macOS, manylinux and
+musllinux (x86-64 and ARM64), plus Windows x86-64. It installs each wheel on
+Python 3.11 and 3.14, runs the loopback tests and attests the complete set.
+
+For an authorized publication, use `just publish-pypi VERSION false`. Review
+the source SHA and seven wheel checksums in that run's summary. After approval,
+a fresh job verifies the bundle from the same run attempt and uploads the
+attested wheels to PyPI. After a partial upload, check the files already on
+PyPI before deciding how to recover.
 
 ## Proxy crate
 
@@ -208,8 +235,8 @@ there until that SDK version is published, so publish `maple-sdk` first.
 
 ## Publishing modes
 
-Normal publication uses `mode=trusted` with the registry's configured GitHub
-identity and the protected `sdk-npm` or `sdk-crates` environment. No long-lived
+Normal npm and Rust publication uses `mode=trusted` with the registry's
+configured GitHub identity and the protected `sdk-npm` or `sdk-crates` environment. No long-lived
 registry publishing token is needed for that mode. Administrators configure
 registry trust, environment protections, and any bootstrap credentials through
 their separate operating procedure.
@@ -223,7 +250,7 @@ trust or permission to publish.
 
 Pull requests cannot publish. Manual releases require the canonical repository,
 protected `master`, an exact committed package version, and the SDK environment
-approval. Both workflows reject prereleases and previously published versions;
+approval. All workflows reject prereleases and previously published versions;
 stable releases must advance the registry's existing stable version.
 
 Build and package validation run without publishing secrets or OIDC permission.

@@ -112,7 +112,7 @@ number contract (2) manually when changing the desktop workflow. The suite
 doesn’t check that mapping.
 
 1. `release.yml` and the publishers (`pages-publish`, `proxy-publish`,
-   `updates-publish`, `sdk-publish-npm`, `sdk-publish-rust`,
+   `updates-publish`, `sdk-publish-npm`, `sdk-publish-pypi`, `sdk-publish-rust`,
    `auth-pages-publish`, `opensecret-eif-release`,
    `opensecret-release-statement-dev`, `opensecret-release-statement-prod`)
    change only with owner review. Exactly one workflow is named `Release`, and
@@ -211,7 +211,7 @@ against a disposable PostgreSQL cluster), `os-flake-check` (the component flake'
 again when an image is built for deployment), `deps-opensecret` (when its
 manifest, lockfile or `deny.toml` changes), `os-pcr` (the root
 `pcr-compatibility` check for PCR tooling and approval edits) and
-`os-sdk-e2e`, which tests both SDKs against `services/opensecret/` from the
+`os-sdk-e2e`, which tests the TypeScript and Rust SDKs against `services/opensecret/` from the
 same checkout. The `os-eif` lane builds dev and
 prod EIF candidates on same-repository PRs to `master` that change measured
 inputs (or carry the `ci:eif` label) without editing PCR approvals, on the

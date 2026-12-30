@@ -110,8 +110,44 @@ class SDKPublishingWorkflowTests(unittest.TestCase):
                 self.assertEqual(uploads[0]["with"]["if-no-files-found"], "error")
                 self.assertEqual(job["outputs"]["artifact_id"], "${{ steps.bundle.outputs.artifact-id }}")
 
+    def test_pypi_trust_is_limited_to_attesting_and_uploading_the_same_run(self):
+        config = workflow("pypi")
+        self.assertEqual(set(config["on"]), {"workflow_dispatch"})
+        inputs = config["on"]["workflow_dispatch"]["inputs"]
+        self.assertEqual(set(inputs), {"version", "dry_run"})
+        self.assertTrue(inputs["version"]["required"])
+        self.assertIs(inputs["dry_run"]["default"], True)
+        self.assertIs(config["concurrency"]["cancel-in-progress"], False)
+        jobs = config["jobs"]
+        self.assertEqual(jobs["build"]["needs"], "validate")
+        self.assertEqual(jobs["attest"]["needs"], "build")
+        self.assertEqual(jobs["publish"]["needs"], "attest")
+        for name in ("validate", "attest", "publish"):
+            self.assertIn("github.ref == 'refs/heads/master'", jobs[name]["if"])
+            self.assertIn("github.repository == 'MaplePrivacyLabs/Maple'", jobs[name]["if"])
+        self.assertIn("!inputs.dry_run", jobs["publish"]["if"])
+        for name in ("validate", "build"):
+            self.assertNotIn("permissions", jobs[name])
+            self.assertNotIn("environment", jobs[name])
+        for name in ("attest", "publish"):
+            self.assertFalse(any(step.get("uses", "").startswith("actions/checkout@")
+                                 for step in jobs[name]["steps"]))
+        self.assertNotIn("environment", jobs["attest"])
+        self.assertEqual(jobs["attest"]["permissions"],
+                         {"contents": "read", "id-token": "write", "attestations": "write"})
+        publish = jobs["publish"]
+        self.assertEqual(publish["environment"], "sdk-pypi")
+        self.assertEqual(publish["permissions"], {"id-token": "write"})
+        download, verify, upload = publish["steps"]
+        self.assertTrue(download["uses"].startswith("actions/download-artifact@"))
+        self.assertEqual(download["with"]["artifact-ids"], "${{ needs.attest.outputs.artifact_id }}")
+        self.assertEqual(verify["env"]["EXPECTED_DIGEST"], "${{ needs.attest.outputs.digest }}")
+        self.assertEqual(verify["env"]["ATTEMPT"], "${{ needs.attest.outputs.attempt }}")
+        self.assertTrue(upload["uses"].startswith("pypa/gh-action-pypi-publish@"))
+        self.assertNotIn("password", upload.get("with", {}))
+
     def test_all_actions_are_pinned_and_checkout_cannot_change_source(self):
-        for kind in ("npm", "rust"):
+        for kind in ("npm", "rust", "pypi"):
             for job in workflow(kind)["jobs"].values():
                 for step in job["steps"]:
                     self.assertNotIn("${{", step.get("run", ""))
@@ -161,7 +197,7 @@ class SDKPublishingWorkflowTests(unittest.TestCase):
                             self.assertNotIn("secrets.", text)
 
     def test_no_workflow_creates_releases_tags_or_write_contents(self):
-        for kind in ("npm", "rust"):
+        for kind in ("npm", "rust", "pypi"):
             config = workflow(kind)
             for text in strings(config):
                 self.assertNotRegex(text, r"contents: write|gh release|git (?:push|tag)|releases/latest|softprops/action-gh-release")

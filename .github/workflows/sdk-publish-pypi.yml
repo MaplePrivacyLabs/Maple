@@ -1,0 +1,297 @@
+name: Publish Python SDK
+
+run-name: Python SDK ${{ inputs.version }} (${{ inputs.dry_run && 'dry run' || 'trusted' }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable X.Y.Z already committed in sdk/python on master
+        type: string
+        required: true
+      dry_run:
+        description: Build, test and attest only. Uncheck to request PyPI publication.
+        type: boolean
+        default: true
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdk-pypi-publish
+  cancel-in-progress: false
+
+env:
+  SDK_VERSION: ${{ inputs.version }}
+
+jobs:
+  validate:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'MaplePrivacyLabs/Maple' &&
+      github.repository_id == '923138240' &&
+      github.repository_owner_id == '322649754' &&
+      github.ref == 'refs/heads/master' &&
+      github.ref_protected &&
+      github.workflow_sha == github.sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify the committed version and PyPI release history
+        working-directory: sdk/python
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/sdk-publish-pypi.yml@refs/heads/master"
+          python3 -I - <<'PY'
+          import json, os, re, tomllib, urllib.error, urllib.request
+          from pathlib import Path
+
+          version = os.environ["SDK_VERSION"]
+          stable = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
+          project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
+          crate = tomllib.loads(Path("Cargo.toml").read_text())["package"]
+          if not (stable.fullmatch(version) and project["name"] == "maple-sdk"
+                  and crate["name"] == "maple-sdk-python"
+                  and version == project["version"] == crate["version"]):
+              raise SystemExit("Expected the stable maple-sdk version committed in both manifests")
+
+          try:
+              with urllib.request.urlopen("https://pypi.org/pypi/maple-sdk/json", timeout=30) as response:
+                  project = json.load(response)
+                  if project["info"]["name"] != "maple-sdk" or not isinstance(project["releases"], dict):
+                      raise SystemExit("Unexpected PyPI project metadata")
+                  releases = project["releases"]
+          except urllib.error.HTTPError as error:
+              if error.code != 404:
+                  raise
+              releases = {}  # First release via a pending PyPI trusted publisher.
+          requested = tuple(map(int, version.split(".")))
+          for release in releases:
+              if stable.fullmatch(release) and tuple(map(int, release.split("."))) >= requested:
+                  raise SystemExit("Version must advance the latest stable PyPI release")
+          PY
+
+  build:
+    needs: validate
+    name: Build and test ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            target: aarch64-apple-darwin
+          - runner: macos-26-intel
+            target: x86_64-apple-darwin
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            compatibility: manylinux_2_28
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            compatibility: manylinux_2_28
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            compatibility: musllinux_1_2
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            compatibility: musllinux_1_2
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+    defaults:
+      run:
+        shell: bash
+        working-directory: sdk/python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable action
+        if: matrix.compatibility != 'musllinux_1_2'
+        id: rust
+        with:
+          toolchain: 1.94.1
+          targets: ${{ matrix.target }}
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
+
+      - name: Build on Alpine with the runner's native architecture
+        if: matrix.compatibility == 'musllinux_1_2'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir dist
+          docker run --rm -i -v "$GITHUB_WORKSPACE:/src:ro" -v "$PWD/dist:/dist" \
+            -e TARGET -e CARGO_TARGET_DIR=/tmp/target -e RUSTFLAGS="-C target-feature=-crt-static" \
+            rust:1.94.1-alpine3.23@sha256:77237dd363a0b127bb5ef532c2d64c0deb380b738e43a9c4bdac73398d6d0a08 sh -eu <<'SH'
+          apk add --no-cache build-base cmake linux-headers perl python3-dev py3-pip
+          python3 -I -m venv /tmp/build
+          /tmp/build/bin/pip install --only-binary=:all: maturin==1.17.0
+          # Use the image's toolchain even under sdk/rust-toolchain.toml.
+          RUSTUP_TOOLCHAIN=$(rustup show active-toolchain | cut -d' ' -f1)
+          export RUSTUP_TOOLCHAIN
+          cd /src/sdk/python
+          /tmp/build/bin/maturin build --release --locked --target "$TARGET" --out /dist \
+            -i /tmp/build/bin/python --compatibility musllinux_1_2 --auditwheel check
+          SH
+
+      - name: Build on macOS, Windows or glibc Linux
+        if: matrix.compatibility != 'musllinux_1_2'
+        env:
+          # Keep sdk/rust-toolchain.toml's stable channel from shadowing the installed targets.
+          RUSTUP_TOOLCHAIN: ${{ steps.rust.outputs.name }}
+          TARGET: ${{ matrix.target }}
+          COMPATIBILITY: ${{ matrix.compatibility }}
+        run: |
+          set -euo pipefail
+          uv venv --python 3.11 .venv
+          export PATH="$PWD/.venv/bin:$PWD/.venv/Scripts:$PATH"
+          uv pip install --only-binary :all: maturin==1.17.0
+          args=(-i python --auditwheel check)
+          if [[ -n "$COMPATIBILITY" ]]; then
+            uv pip install --only-binary :all: ziglang==0.15.2
+            args=(-i python3.11 --zig --compatibility "$COMPATIBILITY" --auditwheel check)
+          fi
+          maturin build --release --locked --target "$TARGET" --out dist "${args[@]}"
+
+      - name: Check exactly one wheel and its metadata
+        run: |
+          wheels=(dist/*.whl)
+          test "${#wheels[@]}" -eq 1
+          uvx --from twine==7.0.0 twine check --strict "${wheels[0]}"
+
+      - name: Install without dependencies, import and run the full loopback suite
+        env:
+          COMPATIBILITY: ${{ matrix.compatibility }}
+        run: |
+          set -euo pipefail
+          for py in 3.11 3.14; do
+            if [[ "$COMPATIBILITY" == musllinux* ]]; then
+              case "$py" in
+                3.11) digest=6dbb9ee738280a4da363983bce9e5ceb5a80311ad06fcfad6e5d12b105781129 ;;
+                3.14) digest=1c27a79f3dc2ff69be3df0ebc56ece6a417f6ff4b8af0235af081761a7015cd6 ;;
+              esac
+              docker run --rm -v "$PWD:/work:ro" -w /work \
+                "ghcr.io/astral-sh/uv:0.14.0-python$py-alpine@sha256:$digest" sh tests/check-wheel.sh "$py" dist/*.whl
+            else
+              sh tests/check-wheel.sh "$py" dist/*.whl
+            fi
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdk-wheel-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}
+          path: sdk/python/dist/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+  # Neither of the OIDC jobs checks out source or runs wheel code.
+  attest:
+    needs: build
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'MaplePrivacyLabs/Maple' &&
+      github.repository_id == '923138240' &&
+      github.repository_owner_id == '322649754' &&
+      github.ref == 'refs/heads/master' &&
+      github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      artifact_id: ${{ steps.bundle.outputs.artifact-id }}
+      digest: ${{ steps.verify.outputs.digest }}
+      attempt: ${{ github.run_attempt }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: sdk-wheel-${{ github.run_id }}-${{ github.run_attempt }}-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify all seven platforms and record the tested wheel digests
+        id: verify
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import os
+          from pathlib import Path
+
+          dist = Path("dist")
+          prefix = f"maple_sdk-{os.environ['SDK_VERSION']}-cp311-abi3-"
+          platforms = (
+              "macosx_*_arm64", "macosx_*_x86_64", "win_amd64",
+              "manylinux_2_28_x86_64", "manylinux_2_28_aarch64",
+              "musllinux_1_2_x86_64", "musllinux_1_2_aarch64",
+          )
+          if len(list(dist.iterdir())) != len(platforms):
+              raise SystemExit("Expected exactly seven wheels from this run attempt")
+          for platform in platforms:
+              if not any(dist.glob(f"{prefix}{platform}.whl")):
+                  raise SystemExit(f"Missing wheel for {platform}")
+          PY
+          echo "### maple-sdk $SDK_VERSION from $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          sha256sum dist/*.whl | tee wheels.sha256 >> "$GITHUB_STEP_SUMMARY"
+          echo "digest=$(sha256sum wheels.sha256 | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: wheels.sha256
+
+      - name: Bundle the attested wheels for review
+        id: bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdk-pypi-wheels-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: attest
+    if: >-
+      !inputs.dry_run &&
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'MaplePrivacyLabs/Maple' &&
+      github.repository_id == '923138240' &&
+      github.repository_owner_id == '322649754' &&
+      github.ref == 'refs/heads/master' &&
+      github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: sdk-pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.attest.outputs.artifact_id }}
+          merge-multiple: true
+          path: dist
+
+      - name: Verify the exact bundle from this run attempt
+        env:
+          EXPECTED_DIGEST: ${{ needs.attest.outputs.digest }}
+          ATTEMPT: ${{ needs.attest.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          test "$ATTEMPT" = "$GITHUB_RUN_ATTEMPT"
+          test -n "$EXPECTED_DIGEST"
+          test "$EXPECTED_DIGEST" = "$(sha256sum dist/* | sha256sum | cut -d' ' -f1)"
+
+      - name: Publish the verified wheels with PyPI trusted publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
