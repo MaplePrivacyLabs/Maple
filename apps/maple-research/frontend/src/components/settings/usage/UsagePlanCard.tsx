@@ -21,6 +21,8 @@ import {
   buildFreeDays,
   fmt,
   fmtCompact,
+  fmtCredits,
+  fmtCreditsCompact,
   fmtDay,
   fmtRange,
   fmtWeekday,
@@ -83,7 +85,7 @@ export function CreditPlanCard({
             </p>
             {planDisplayName(status) && <PlanBadge name={planDisplayName(status)!} />}
           </div>
-          <p className="mt-2 text-4xl font-semibold tracking-tight">{fmt(used)}</p>
+          <p className="mt-2 text-4xl font-semibold tracking-tight">{fmtCredits(used)}</p>
           <p className="text-sm text-muted-foreground">
             {allowance > 0 ? `of ${fmt(allowance)} plan credits` : "plan credits used"}
           </p>
@@ -99,7 +101,7 @@ export function CreditPlanCard({
                 />
               </div>
               <p className="mt-2 text-xs text-muted-foreground">
-                {used >= allowance ? "Plan credits used up" : `${fmt(left)} left`}
+                {used >= allowance ? "Plan credits used up" : `${fmtCredits(left)} left`}
                 {resetDay && progress && ` · resets ${resetDay} (${resetsIn(progress.daysLeft)})`}
               </p>
             </>
@@ -117,8 +119,8 @@ export function CreditPlanCard({
                 </>
               ) : progress.runOutDate ? (
                 <>
-                  About {fmt(progress.pace)}{" "}
-                  {Math.round(progress.pace) === 1 ? "credit" : "credits"} a day reaches{" "}
+                  About {fmtCredits(progress.pace)}{" "}
+                  {fmtCredits(progress.pace) === "1" ? "credit" : "credits"} a day reaches{" "}
                   {fmtCompact(allowance)} around{" "}
                   <span className="font-medium text-foreground">{fmtDay(progress.runOutDate)}</span>
                   .{" "}
@@ -128,10 +130,10 @@ export function CreditPlanCard({
                 </>
               ) : (
                 <>
-                  About {fmt(progress.pace)}{" "}
-                  {Math.round(progress.pace) === 1 ? "credit" : "credits"} a day comes to roughly{" "}
+                  About {fmtCredits(progress.pace)}{" "}
+                  {fmtCredits(progress.pace) === "1" ? "credit" : "credits"} a day comes to roughly{" "}
                   <span className="font-medium text-foreground">
-                    {fmtCompact(progress.projected)}
+                    {fmtCreditsCompact(progress.projected)}
                   </span>{" "}
                   of {fmtCompact(allowance)} by {resetDay}.
                 </>
@@ -154,7 +156,7 @@ export function CreditPlanCard({
                   label: fmtDay(progress.dates[index])
                 }))}
                 height={CHART_HEIGHT}
-                format={fmtCompact}
+                format={fmtCreditsCompact}
               />
               <p className="mt-2 text-xs text-muted-foreground">
                 Solid line: credits used so far. Dashed line: projection at the average daily pace.
@@ -230,7 +232,7 @@ export function TeamPlanCard({
             </p>
             {planDisplayName(status) && <PlanBadge name={planDisplayName(status)!} />}
           </div>
-          <p className="mt-2 text-4xl font-semibold tracking-tight">{fmt(used)}</p>
+          <p className="mt-2 text-4xl font-semibold tracking-tight">{fmtCredits(used)}</p>
           <p className="text-sm text-muted-foreground">of {fmt(allowance)} team credits</p>
           <div
             className="mt-4 flex h-2.5 w-full gap-[2px] overflow-hidden rounded-full bg-[hsl(var(--sidebar-chrome-hover))]"
@@ -262,12 +264,12 @@ export function TeamPlanCard({
             {mine !== null && rest !== null && (
               <Legend
                 items={[
-                  { key: "me", label: "You", color: "var(--src-app)", value: fmt(mine) },
+                  { key: "me", label: "You", color: "var(--src-app)", value: fmtCredits(mine) },
                   {
                     key: "rest",
                     label: "Rest of team",
                     color: "var(--pool-plan)",
-                    value: fmt(rest)
+                    value: fmtCredits(rest)
                   }
                 ]}
               />
@@ -298,18 +300,18 @@ export function TeamPlanCard({
                 `The team pool ran out. Team usage pauses until the reset on ${resetDay}.`
               ) : progress.runOutDate ? (
                 <>
-                  About {fmt(progress.pace)}{" "}
-                  {Math.round(progress.pace) === 1 ? "credit" : "credits"} a day reaches{" "}
+                  About {fmtCredits(progress.pace)}{" "}
+                  {fmtCredits(progress.pace) === "1" ? "credit" : "credits"} a day reaches{" "}
                   {fmtCompact(allowance)} around{" "}
                   <span className="font-medium text-foreground">{fmtDay(progress.runOutDate)}</span>
                   . After that, team usage pauses until the reset.
                 </>
               ) : (
                 <>
-                  About {fmt(progress.pace)}{" "}
-                  {Math.round(progress.pace) === 1 ? "credit" : "credits"} a day comes to roughly{" "}
+                  About {fmtCredits(progress.pace)}{" "}
+                  {fmtCredits(progress.pace) === "1" ? "credit" : "credits"} a day comes to roughly{" "}
                   <span className="font-medium text-foreground">
-                    {fmtCompact(progress.projected)}
+                    {fmtCreditsCompact(progress.projected)}
                   </span>{" "}
                   of {fmtCompact(allowance)} by {resetDay}.
                 </>

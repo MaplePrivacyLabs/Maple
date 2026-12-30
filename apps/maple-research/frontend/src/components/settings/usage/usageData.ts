@@ -109,6 +109,10 @@ export function browserTimeZone(): string {
 // Formatting
 
 const intFormatter = new Intl.NumberFormat("en-US");
+const subCreditFormatter = new Intl.NumberFormat("en-US", {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2
+});
 const compactFormatter = new Intl.NumberFormat("en-US", {
   notation: "compact",
   maximumFractionDigits: 1
@@ -117,6 +121,37 @@ const priceFormatter = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2
 
 export function fmt(n: number): string {
   return intFormatter.format(Math.round(n));
+}
+
+/**
+ * Formats credit amounts:
+ * - exact 0 -> "0"
+ * - 0 < |n| < 1 -> "0.XX" (two decimals), "<0.01" if it rounds to 0.00,
+ *   or "1" if it rounds up to 1.00
+ * - |n| >= 1 -> rounded whole number with thousands separators
+ */
+export function fmtCredits(n: number): string {
+  if (!Number.isFinite(n) || n === 0) return "0";
+  const abs = Math.abs(n);
+  if (abs < 1) {
+    const cents = Math.round(abs * 100);
+    if (cents === 0) return n < 0 ? "-<0.01" : "<0.01";
+    if (cents >= 100) return intFormatter.format(n < 0 ? -1 : 1);
+    return subCreditFormatter.format(n < 0 ? -(cents / 100) : cents / 100);
+  }
+  return intFormatter.format(Math.sign(n) * Math.round(abs));
+}
+
+/**
+ * Compact credit formatting: shows `0.XX` (or `<0.01`) below 1 so small
+ * sub-credit totals don't collapse to `0`, and compact notation (`20K`, `1.2M`)
+ * for rounded whole values at or above 1.
+ */
+export function fmtCreditsCompact(n: number): string {
+  if (!Number.isFinite(n) || n === 0) return "0";
+  const abs = Math.abs(n);
+  if (abs < 1) return fmtCredits(n);
+  return fmtCompact(Math.sign(n) * Math.round(abs));
 }
 
 export function fmtCompact(n: number): string {

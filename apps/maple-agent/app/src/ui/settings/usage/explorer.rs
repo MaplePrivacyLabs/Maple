@@ -159,8 +159,8 @@ impl SettingsScreen {
             let tokens = row.uncached_input_tokens + row.cached_input_tokens + row.output_tokens;
             let spend = format!(
                 "{} ({})",
-                fmt_count(row.credits),
-                format_usd_from_credits(row.credits.round() as i64, 1_000)
+                fmt_credits(row.credits),
+                format_usd_from_credits_f64(row.credits, 1_000)
             );
             let name = div()
                 .flex()
@@ -298,7 +298,7 @@ impl SettingsScreen {
             (
                 "usage-total-credits",
                 tr("settings-usage-tile-credits"),
-                fmt_count(counts.credits),
+                fmt_credits(counts.credits),
             ),
             (
                 "usage-total-requests",
@@ -560,7 +560,7 @@ impl SettingsScreen {
                             )
                             .into_any_element(),
                     ),
-                    (Column::Number, number_cell(fmt_count(value))),
+                    (Column::Number, number_cell(fmt_credits(value))),
                     (Column::Share, share_cell(value, peak, total, color)),
                 ])
                 .into_any_element()
@@ -693,7 +693,10 @@ impl SettingsScreen {
                     Column::Number,
                     number_cell(fmt_compact(model.counts.output as f64)),
                 ),
-                (Column::Number, number_cell(fmt_count(model.counts.credits))),
+                (
+                    Column::Number,
+                    number_cell(fmt_credits(model.counts.credits)),
+                ),
                 (
                     Column::Share,
                     share_cell(model.counts.credits, peak, total, color),

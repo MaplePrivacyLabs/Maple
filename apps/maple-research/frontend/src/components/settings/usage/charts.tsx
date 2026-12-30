@@ -324,7 +324,11 @@ export function StackedBars({
             <div className="mb-1.5 flex items-baseline justify-between gap-4">
               <span className="font-semibold">{active.title}</span>
               <span className="tabular-nums text-muted-foreground">
-                {formatValue(totals[hover])} {unit}
+                {(() => {
+                  const formatted = formatValue(totals[hover]);
+                  const label = formatted === "1" && unit.endsWith("s") ? unit.slice(0, -1) : unit;
+                  return `${formatted} ${label}`;
+                })()}
               </span>
             </div>
             <div className="space-y-1">

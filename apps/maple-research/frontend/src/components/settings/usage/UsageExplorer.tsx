@@ -31,6 +31,7 @@ import {
   extraCreditSpan,
   fmt,
   fmtCompact,
+  fmtCredits,
   fmtDay,
   fmtPct,
   fmtWeekday,
@@ -162,13 +163,16 @@ function StatTiles({
   const origins = usedOrigins(summary.origins);
   return (
     <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-      <StatTile label="Credits used" value={fmt(summary.credits)} sub={label} />
+      <StatTile label="Credits used" value={fmtCredits(summary.credits)} sub={label} />
       <StatTile
         label="Requests"
         value={fmt(summary.requests)}
         sub={
           summary.requests > 0
-            ? `About ${fmt(summary.credits / summary.requests)} credits each, background requests included`
+            ? (() => {
+                const avg = fmtCredits(summary.credits / summary.requests);
+                return `About ${avg} ${avg === "1" ? "credit" : "credits"} each, background requests included`;
+              })()
             : "Background requests included"
         }
       />
@@ -197,7 +201,7 @@ function StatTiles({
                 <Swatch color={ORIGIN_COLOR[origin]} /> {ORIGIN_LABEL[origin]}
               </span>
               <span className="tabular-nums text-muted-foreground">
-                {fmt(summary.origins[origin])}
+                {fmtCredits(summary.origins[origin])}
               </span>
             </div>
           ))}
@@ -213,7 +217,7 @@ function StatTiles({
       {!team && (
         <StatTile
           label="Paid from Extra credits"
-          value={fmt(summary.extra)}
+          value={fmtCredits(summary.extra)}
           sub={
             summary.extra > 0
               ? "Plan credits ran out for part of this range"
@@ -234,7 +238,13 @@ function dayFooter(day: DayBucket, metric: Metric, free: boolean) {
     <span className="block space-y-0.5">
       {day.folded.length > 0 && (
         <span className="block">
-          More models: {day.folded.map((f) => `${f.label} ${fmtCompact(f.value)}`).join(" · ")}
+          More models:{" "}
+          {day.folded
+            .map(
+              (f) =>
+                `${f.label} ${metric === "credits" && f.value < 1 ? fmtCredits(f.value) : fmtCompact(f.value)}`
+            )
+            .join(" · ")}
         </span>
       )}
       <span className="block">
@@ -242,7 +252,9 @@ function dayFooter(day: DayBucket, metric: Metric, free: boolean) {
         {day.extraCredits > 0 && metric === "credits" && (
           <>
             {" · "}
-            <span className="text-foreground">{fmt(day.extraCredits)} from Extra credits</span>
+            <span className="text-foreground">
+              {fmtCredits(day.extraCredits)} from Extra credits
+            </span>
           </>
         )}
       </span>
@@ -351,7 +363,7 @@ function DailyChart({
         series={chart.series}
         height={250}
         format={fmtCompact}
-        formatValue={fmt}
+        formatValue={metric === "credits" ? fmtCredits : fmt}
         unit={unit}
         ariaLabel={`Daily ${unit}, split by ${SPLIT_WORD[split]}`}
         markers={markers}
@@ -445,7 +457,7 @@ function ModelTable({
                     })}
                     {!free && (
                       <td className="px-3 py-2.5 text-right font-medium tabular-nums">
-                        {fmt(row.credits)}
+                        {fmtCredits(row.credits)}
                       </td>
                     )}
                     <td className="px-4 py-2.5 sm:pr-6">
@@ -591,7 +603,7 @@ function ApiKeyTable({
                     {fmtCompact(tokens)}
                   </td>
                   <td className="px-3 py-2.5 text-right tabular-nums">
-                    <span className="font-medium">{fmt(row.credits)}</span>
+                    <span className="font-medium">{fmtCredits(row.credits)}</span>
                     <span className="ml-1.5 text-xs text-muted-foreground">
                       ({formatUsdFromCredits(row.credits)})
                     </span>

@@ -24,7 +24,7 @@ impl SettingsScreen {
                 "settings-usage-plan-amount"
             },
             [
-                ("used", fmt_count(plan.used).into()),
+                ("used", fmt_credits(plan.used).into()),
                 ("allowance", fmt_count(plan.allowance).into()),
             ],
         );
@@ -36,11 +36,11 @@ impl SettingsScreen {
                         "{} · {}",
                         self.messages.get(
                             "settings-usage-team-you",
-                            [("credits", fmt_count(you).into())],
+                            [("credits", fmt_credits(you).into())],
                         ),
                         self.messages.get(
                             "settings-usage-team-rest",
-                            [("credits", fmt_count((plan.used - you).max(0.0)).into())],
+                            [("credits", fmt_credits((plan.used - you).max(0.0)).into())],
                         ),
                     )
                     .into(),
@@ -51,7 +51,7 @@ impl SettingsScreen {
             (false, _) if exhausted => None,
             (false, _) => Some(self.messages.get(
                 "settings-usage-left",
-                [("left", fmt_count(plan.allowance - plan.used).into())],
+                [("left", fmt_credits(plan.allowance - plan.used).into())],
             )),
         };
         Some(
@@ -95,11 +95,10 @@ impl SettingsScreen {
     }
 
     /// Where the pace leads: when the plan runs out, or where it ends up.
-    /// `None` while less than a credit a day has been used, when the bar
-    /// says enough and "About 0 credits a day" would read wrong.
+    /// `None` while no credits have been used in the period yet.
     pub(super) fn pace_text(&self, plan: &PlanData) -> Option<SharedString> {
         let progress = plan.progress.as_ref()?;
-        if progress.pace < 0.5 && !progress.exhausted {
+        if (progress.used <= 0.0 || progress.pace <= 0.0) && !progress.exhausted {
             return None;
         }
         let reset = plan
@@ -108,8 +107,12 @@ impl SettingsScreen {
             .map(|window| self.short_date(model::local_date(window.end)))
             .unwrap_or_default();
         let team = plan.kind == PlanKind::Team;
-        let pace = fmt_count(progress.pace);
-        let pace_count = progress.pace.round() as i64;
+        let pace = fmt_credits(progress.pace);
+        let pace_count = if pace == "1" {
+            1
+        } else {
+            (progress.pace.round() as i64).max(2)
+        };
         let balance = self
             .billing
             .status
@@ -153,7 +156,7 @@ impl SettingsScreen {
                 [
                     ("pace", pace.into()),
                     ("count", pace_count.into()),
-                    ("projected", fmt_count(progress.projected).into()),
+                    ("projected", fmt_credits(progress.projected).into()),
                     ("allowance", fmt_count(progress.allowance).into()),
                     ("reset", reset.to_string().into()),
                 ],
