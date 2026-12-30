@@ -203,6 +203,17 @@
             inherit system;
             overlays = [ (import rust-overlay) ];
           };
+          # nixpkgs has dmgbuild 1.6.2, which writes the pBBk record that blanks
+          # the DMG background on macOS 26.2+; 1.6.7 no longer writes it.
+          pinnedDmgbuild = pkgs.python3Packages.dmgbuild.overridePythonAttrs (old: rec {
+            version = "1.6.7";
+            src = pkgs.fetchFromGitHub {
+              owner = "dmgbuild";
+              repo = "dmgbuild";
+              rev = "refs/tags/v${version}";
+              hash = "sha256-dJHUpMPsYTgJdR3FoIzrH6C/VLWXlktW3o8VXeHxey8=";
+            };
+          });
           # The locked Nixpkgs still ships Git 2.55.0. Use the fixed 2.56.1
           # that git-nixpkgs serves from the binary cache.
           patchedGit = git-nixpkgs.legacyPackages.${system}.git;
@@ -287,7 +298,7 @@
               gnumake
               cargo-deny
             ]
-            ++ pkgs.lib.optionals isDarwin [ xcrun ]
+            ++ pkgs.lib.optionals isDarwin [ xcrun pinnedDmgbuild ]
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
               pkgs.binutils
               # Release builds link against an old glibc floor (build-release.sh).
