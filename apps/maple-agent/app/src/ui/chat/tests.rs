@@ -5844,13 +5844,15 @@ mod state_tests {
         });
     }
 
-    /// The composer has one action button. It is Send, and it becomes Stop
+    /// With Whisper selected but unavailable, the idle action is Send. It becomes Stop
     /// only while a run is active and nothing is waiting to go out. A draft
     /// turns it back into Send, including an image that is still encoding.
     /// The runtime's starting spinner stays Send too.
     #[gpui::test]
     fn test_the_composer_button_is_send_or_stop(cx: &mut TestAppContext) {
-        let (chat, cx) = chat_window(cx, |_, _| {});
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.whisper_dictation = true;
+        });
         let composer = chat.update(cx, |this, _| this.composer.clone().unwrap());
 
         fn shown(cx: &mut gpui::VisualTestContext) -> &'static str {
@@ -15453,6 +15455,8 @@ mod state_tests {
         use super::super::composer::ComposerControl;
         use crate::ui::chat::navigation::ChatRegion;
         let (chat, cx) = chat_window(cx, |chat, cx| {
+            // Exercise the remote capability change below with Whisper enabled.
+            chat.whisper_dictation = true;
             chat.selected_session = None;
             chat.composer_vim_enabled = true;
             if let Some(composer) = chat.composer.clone() {
@@ -17947,7 +17951,7 @@ mod state_tests {
                 .debug_bounds("navigation-loading-slot")
                 .expect("reserved inline slot");
             let header = cx.debug_bounds("chat-header").unwrap();
-            let composer = cx.debug_bounds("send-message").unwrap();
+            let composer = cx.debug_bounds("record-voice").unwrap();
             chat.update(cx, |this, cx| {
                 this.loading_session = Some("opening".into());
                 cx.notify();
@@ -17962,7 +17966,7 @@ mod state_tests {
             });
             cx.run_until_parked();
             assert_eq!(cx.debug_bounds("navigation-loading-slot"), Some(slot));
-            assert_eq!(cx.debug_bounds("send-message"), Some(composer));
+            assert_eq!(cx.debug_bounds("record-voice"), Some(composer));
         }
 
         /// The level rides on the model chip once it is known; the chip
@@ -18037,14 +18041,14 @@ mod state_tests {
                 narrow.size, wide.size,
                 "the model chip keeps its name and effort"
             );
-            let send = cx.debug_bounds("send-message").expect("Send");
+            let mic = cx.debug_bounds("record-voice").expect("Dictate");
             let bounds: Vec<_> = chips
                 .iter()
                 .filter_map(|id| cx.debug_bounds(id).map(|bounds| (*id, bounds)))
                 .collect();
             assert!(bounds.len() >= 3, "the chips render: {bounds:?}");
             for (i, (id, chip)) in bounds.iter().enumerate() {
-                assert!(chip.right() <= send.left(), "{id} reaches under Send");
+                assert!(chip.right() <= mic.left(), "{id} reaches under Dictate");
                 for (other_id, other) in &bounds[i + 1..] {
                     assert!(!chip.intersects(other), "{id} overlaps {other_id}");
                 }
