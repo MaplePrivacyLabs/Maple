@@ -327,10 +327,15 @@ impl TransportV2Client {
             return Err(TransportV2Error::InvalidConfiguration);
         }
         let (base_url, use_mock_attestation) = canonical_base_url(base_url)?;
-        let client = Client::builder()
+        let mut builder = Client::builder()
             .tls_backend_preconfigured(crate::tls::http2_client_config())
             .redirect(Policy::none())
-            .retry(reqwest::retry::never())
+            .retry(reqwest::retry::never());
+        // Mock attestation trusts a local peer. A proxy must never stand in for it.
+        if use_mock_attestation {
+            builder = builder.no_proxy();
+        }
+        let client = builder
             .build()
             .map_err(|_| TransportV2Error::InvalidConfiguration)?;
         Ok(Self {
@@ -1945,6 +1950,45 @@ mod tests {
             client,
             Err(TransportV2Error::InvalidConfiguration)
         ));
+    }
+
+    #[tokio::test]
+    async fn mock_attestation_bypasses_http_proxy() {
+        // Only the subprocess gets proxy settings, so parallel tests stay isolated.
+        if std::env::var_os("MAPLE_TEST_PROXY_CHILD").is_none() {
+            let proxy = MockServer::start().await;
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("mock_attestation_bypasses_http_proxy")
+                .env("MAPLE_TEST_PROXY_CHILD", "1")
+                .env("HTTP_PROXY", proxy.uri())
+                .env("http_proxy", proxy.uri())
+                .env_remove("REQUEST_METHOD")
+                .env_remove("NO_PROXY")
+                .env_remove("no_proxy")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let requests = proxy.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].url.path(), "/control");
+            return;
+        }
+
+        let server = measured_session_server().await;
+        // A normal client still picks up the proxy for the same destination.
+        let normal = TransportV2Client::new(
+            "https://enclave.example.test".into(),
+            Pcr0TrustPolicy::default(),
+        )
+        .unwrap();
+        normal
+            .client
+            .get(format!("{}/control", server.uri()))
+            .send()
+            .await
+            .unwrap();
+        let local = TransportV2Client::new(server.uri(), Pcr0TrustPolicy::default()).unwrap();
+        local.establish_session().await.unwrap();
     }
 
     #[tokio::test]

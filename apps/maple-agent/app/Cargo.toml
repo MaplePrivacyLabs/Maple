@@ -112,7 +112,7 @@ futures-util = { workspace = true, optional = true }
 # `ui::decorations`. gpui cannot answer that question.
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = { version = "0.31", optional = true }
-zbus = { version = "=5.19.1", optional = true }
+zbus = { version = "=5.19.2", optional = true }
 # Portal requests run only in the credential-free theme and file-chooser
 # helpers. The GUI uses ashpd only to export its window as a dialog parent.
 ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "settings", "file_chooser", "wayland"], optional = true }

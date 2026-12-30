@@ -640,6 +640,42 @@ fn permits_session_recovery(target: &str) -> bool {
     )
 }
 
+// RUSTSEC-2026-0733: eventsource-stream 0.2.3 slices a leading UTF-8 BOM
+// at byte one. Strip all consecutive leading markers so the parser never
+// starts on another one. Leave the raw response body API untouched.
+fn strip_sse_bom<E>(
+    body: impl Stream<Item = std::result::Result<Bytes, E>> + Unpin,
+) -> impl Stream<Item = std::result::Result<Bytes, E>> {
+    const BOM: &[u8] = b"\xef\xbb\xbf";
+
+    stream::unfold((body.peekable(), true), |(mut body, at_start)| async move {
+        if at_start {
+            let mut matched = 0;
+            while let Some(Ok(chunk)) = Pin::new(&mut body).peek_mut().await {
+                let remaining = &BOM[matched..];
+                if chunk.starts_with(remaining) {
+                    *chunk = chunk.slice(remaining.len()..);
+                    matched = 0;
+                } else if remaining.starts_with(chunk) {
+                    // Only wait for more bytes if this can still be a BOM.
+                    matched += chunk.len();
+                    body.next().await;
+                } else {
+                    break;
+                }
+            }
+            // A mismatch, error or EOF leaves any partial prefix intact.
+            // The peeked chunk or error stays queued for the next poll.
+            if matched != 0 {
+                return Some((Ok(Bytes::from_static(&BOM[..matched])), (body, false)));
+            }
+        }
+        let item = body.next().await?;
+        let at_start = at_start && item.is_err();
+        Some((item, (body, at_start)))
+    })
+}
+
 async fn collect_response_body(mut body: OpenSecretResponseBody) -> Result<Bytes> {
     let mut collected = BytesMut::new();
     while let Some(chunk) = body.next().await {
@@ -3342,9 +3378,8 @@ impl OpenSecretClient {
             });
         }
 
-        let stream = response
-            .into_body()
-            .map(|result| result.map_err(std::io::Error::other));
+        let stream =
+            strip_sse_bom(response.into_body()).map(|result| result.map_err(std::io::Error::other));
 
         let event_stream = stream.eventsource().filter_map(move |event| {
             async move {
@@ -3426,9 +3461,8 @@ impl OpenSecretClient {
             });
         }
 
-        let stream = response
-            .into_body()
-            .map(|result| result.map_err(std::io::Error::other));
+        let stream =
+            strip_sse_bom(response.into_body()).map(|result| result.map_err(std::io::Error::other));
 
         let event_stream = stream.eventsource().filter_map(|event| async move {
             let event = match event {
@@ -3629,6 +3663,79 @@ mod tests {
         matchers::{method, path},
         Mock, MockServer, ResponseTemplate,
     };
+
+    #[tokio::test]
+    async fn sse_bom_split_across_chunks_reaches_parser_as_data() {
+        use eventsource_stream::Eventsource;
+
+        for chunks in [
+            vec!["\u{feff}data: hello\n\n".as_bytes()],
+            vec![b"\xef", b"\xbb", b"\xbfdata: hello\n\n"],
+            vec![b"\xef\xbb", b"", b"\xbf", b"data: hello\n\n"],
+            vec![b"\xef", b"\xbb\xbf\xef\xbb\xbfdata: hello\n\n"],
+        ] {
+            let body = stream::iter(
+                chunks
+                    .into_iter()
+                    .map(|b| Ok::<_, std::io::Error>(Bytes::from_static(b))),
+            );
+            let events = strip_sse_bom(body).eventsource().collect::<Vec<_>>().await;
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].as_ref().unwrap().data, "hello");
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_bom_preserves_normal_chunks_and_interior_markers() {
+        let chunks = [
+            Ok::<_, ()>(Bytes::from_static(b"data: ")),
+            Ok(Bytes::from_static(b"\xef\xbb\xbfvalue\n\n")),
+        ];
+        assert_eq!(
+            strip_sse_bom(stream::iter(chunks.clone()))
+                .collect::<Vec<_>>()
+                .await,
+            chunks
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_bom_forwards_short_non_prefix_without_waiting() {
+        use futures_util::FutureExt;
+
+        let first = Ok::<_, ()>(Bytes::from_static(b"d"));
+        let body = stream::iter([first.clone()]).chain(stream::pending());
+        let mut filtered = std::pin::pin!(strip_sse_bom(body));
+        assert_eq!(filtered.next().now_or_never(), Some(Some(first)));
+    }
+
+    #[tokio::test]
+    async fn sse_bom_preserves_partial_prefix_on_mismatch_eof_or_error() {
+        let prefix = Ok(Bytes::from_static(b"\xef\xbb"));
+        for chunks in [
+            vec![prefix.clone(), Ok(Bytes::from_static(b"\xbe"))],
+            vec![prefix.clone()],
+            vec![prefix, Err("stream error")],
+        ] {
+            assert_eq!(
+                strip_sse_bom(stream::iter(chunks.clone()))
+                    .collect::<Vec<_>>()
+                    .await,
+                chunks
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_bom_empty_or_marker_only_stream_yields_nothing() {
+        for chunks in [
+            vec![],
+            vec![Bytes::new(), Bytes::from_static(b"\xef\xbb\xbf")],
+        ] {
+            let body = stream::iter(chunks.into_iter().map(Ok::<_, ()>));
+            assert!(strip_sse_bom(body).collect::<Vec<_>>().await.is_empty());
+        }
+    }
 
     fn encoded_timing_token(exp: u64) -> String {
         let payload = URL_SAFE_NO_PAD.encode(serde_json::json!({ "exp": exp }).to_string());

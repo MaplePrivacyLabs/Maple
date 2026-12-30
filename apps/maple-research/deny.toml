@@ -4,6 +4,8 @@
 unsound = "all"
 unmaintained = "none"
 ignore = [
+    # Remove when the SDK upgrades to a patched release.
+    { id = "RUSTSEC-2026-0733", reason = "eventsource-stream 0.2.3 has no released fix. As advised by RustSec, sdk/rust strips a leading UTF-8 BOM before the SSE parser." },
     { id = "RUSTSEC-2024-0429", reason = "Tauri's Linux GTK3 stack requires glib 0.18; its GTK4 migration is still open, and Maple's locked graph does not call the affected VariantStrIter API" },
 ]
 

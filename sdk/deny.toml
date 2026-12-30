@@ -3,6 +3,10 @@
 # notices are tracked separately because they often require API migrations.
 unsound = "all"
 unmaintained = "none"
+ignore = [
+    # Remove when the SDK upgrades to a patched release.
+    { id = "RUSTSEC-2026-0733", reason = "eventsource-stream 0.2.3 has no released fix. As advised by RustSec, sdk/rust strips a leading UTF-8 BOM before the SSE parser." },
+]
 
 [bans]
 # Emergency supply-chain containment for the August 2026 crates.io campaign.
