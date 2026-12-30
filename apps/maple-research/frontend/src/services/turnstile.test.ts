@@ -88,6 +88,7 @@ type StubRenderOptions = {
   "unsupported-callback": () => void;
   "timeout-callback": () => void;
   "before-interactive-callback": () => void;
+  "after-interactive-callback": () => void;
 };
 
 type StubWidget = {
@@ -113,7 +114,7 @@ let fakeDocument: FakeDocument;
 let windowValue: { turnstile?: unknown };
 let widgets: StubWidget[];
 const turnstileStub = {
-  render: mock((container: unknown, options: StubRenderOptions) => {
+  render: mock((container: unknown, options: StubRenderOptions): string | undefined => {
     const widget = { id: `widget-${widgets.length + 1}`, container, options };
     widgets.push(widget);
     return widget.id;
@@ -268,6 +269,87 @@ describe("createTurnstileLoader", () => {
     expect(fakeDocument.head.scripts).toHaveLength(0);
   });
 
+  function signupLoader() {
+    return createTurnstileLoader(newContainer(), { action: "register", execution: "execute" });
+  }
+
+  test("a stalled script times out for every loader sharing the download", async () => {
+    jest.useFakeTimers();
+    const first = signupLoader().run();
+    const second = signupLoader().run();
+    jest.advanceTimersByTime(15_000);
+
+    expect(await first).toEqual({ status: "script_error" });
+    expect(await second).toEqual({ status: "script_error" });
+    expect(fakeDocument.head.scripts).toHaveLength(0);
+  });
+
+  test("a load without the API leaves the next loader free to download a new script", async () => {
+    const first = signupLoader().run();
+    const script = fakeDocument.head.scripts[0];
+    script.fire("load");
+    expect(await first).toEqual({ status: "script_error" });
+
+    const retry = signupLoader().run();
+    expect(fakeDocument.head.scripts).toHaveLength(1);
+    expect(fakeDocument.head.scripts[0]).not.toBe(script);
+    loadCloudflareScript();
+    await flush();
+    widgets[0].options.callback("fresh");
+    expect(await retry).toEqual({ status: "ok", token: "fresh" });
+  });
+
+  test("reset retries a failed download on the same form", async () => {
+    const loader = signupLoader();
+    failCloudflareScript();
+    expect(await loader.run()).toEqual({ status: "script_error" });
+
+    loader.reset();
+    const retry = loader.run();
+    expect(fakeDocument.head.scripts).toHaveLength(1);
+    loadCloudflareScript();
+    await flush();
+    widgets[0].options.callback("fresh");
+    expect(await retry).toEqual({ status: "ok", token: "fresh" });
+  });
+
+  test("disposing during the download releases the caller and skips rendering", async () => {
+    const loader = signupLoader();
+    const pending = loader.run();
+    loader.dispose();
+    expect(await pending).toEqual({ status: "widget_error" });
+
+    loadCloudflareScript();
+    await flush();
+    expect(turnstileStub.render).not.toHaveBeenCalled();
+  });
+
+  test("render without a widget ID settles without executing", async () => {
+    turnstileStub.render.mockReturnValueOnce(undefined);
+    const loader = signupLoader();
+    loadCloudflareScript();
+
+    expect(await loader.run()).toEqual({ status: "widget_error" });
+    expect(turnstileStub.execute).not.toHaveBeenCalled();
+  });
+
+  test("an execute exception settles the run and cleanup tolerates a broken widget", async () => {
+    function fail() {
+      throw new Error("widget failed");
+    }
+    turnstileStub.execute.mockImplementationOnce(fail);
+    turnstileStub.reset.mockImplementationOnce(fail);
+    turnstileStub.remove.mockImplementationOnce(fail);
+    const loader = signupLoader();
+    loadCloudflareScript();
+
+    expect(await loader.run()).toEqual({ status: "widget_error" });
+    loader.reset();
+    loader.dispose();
+    expect(turnstileStub.reset).toHaveBeenCalledTimes(1);
+    expect(turnstileStub.remove).toHaveBeenCalledTimes(1);
+  });
+
   test("addedScript turns true only once the script actually loaded", async () => {
     const loader = createTurnstileLoader(newContainer(), {
       action: "register",
@@ -368,6 +450,19 @@ describe("createTurnstileLoader", () => {
       widgets[0].options["timeout-callback"]();
       await flush();
       expect(resolved).toEqual({ status: "timeout" });
+    });
+
+    test("the token timer restarts after the visitor finishes the challenge", async () => {
+      const pending = signupLoader().run();
+      loadCloudflareScript();
+      await flush();
+      const options = widgets[0].options;
+      options["before-interactive-callback"]();
+      jest.advanceTimersByTime(15_000);
+      options["after-interactive-callback"]();
+      jest.advanceTimersByTime(15_000);
+
+      expect(await pending).toEqual({ status: "timeout" });
     });
 
     test("a token arriving after the timeout waits for the next run()", async () => {

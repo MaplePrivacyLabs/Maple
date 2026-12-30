@@ -86,6 +86,10 @@ function SignupPage() {
   const [showGuestWarning, setShowGuestWarning] = useState(false);
   const [showGuestCredentials, setShowGuestCredentials] = useState(false);
   const [guestUuid, setGuestUuid] = useState<string | null>(null);
+  const isSubmittingRef = useRef(false);
+  // Set right before a full-page handoff so the authenticated-redirect
+  // effect doesn't navigate in-page after the browser is already leaving.
+  const leavingPage = useRef(false);
   const turnstileContainerRef = useRef<HTMLDivElement | null>(null);
   const turnstileRef = useRef<TurnstileHandle | null>(null);
 
@@ -115,6 +119,7 @@ function SignupPage() {
   // Redirect if already logged in (but not if we're showing guest credentials)
   useEffect(() => {
     if (
+      !leavingPage.current &&
       shouldRedirectAuthenticatedSignup({
         isAuthenticated: !!os.auth.user,
         isGuestSignup: signUpMethod === "guest",
@@ -152,6 +157,8 @@ function SignupPage() {
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (isSubmittingRef.current || leavingPage.current) return;
+    isSubmittingRef.current = true;
     setIsLoading(true);
     setError(null);
     const formData = new FormData(e.currentTarget);
@@ -161,6 +168,9 @@ function SignupPage() {
 
     try {
       const verification = await runTurnstileVerification(turnstile);
+      // The loader was disposed or replaced while the widget ran, meaning
+      // the visitor left the form; don't sign them up.
+      if (turnstileRef.current !== turnstile) return;
       await os.signUp(email, password, "", "ANON", verification);
       // Clear any existing billing token to prevent session mixing
       try {
@@ -176,6 +186,7 @@ function SignupPage() {
       if (turnstile?.addedScript) {
         // Cloudflare's script must not stay loaded in the signed-in tab, so
         // leave the page completely instead of navigating within it.
+        leavingPage.current = true;
         window.location.assign(signupSuccessPath(selected_plan, next, code));
       } else {
         setTimeout(() => {
@@ -207,6 +218,7 @@ function SignupPage() {
       // The token was spent on the failed attempt; re-arm the widget.
       turnstile?.reset();
     } finally {
+      isSubmittingRef.current = false;
       setIsLoading(false);
     }
   };
@@ -296,6 +308,8 @@ function SignupPage() {
 
   const handleGuestSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (isSubmittingRef.current || leavingPage.current) return;
+    isSubmittingRef.current = true;
 
     // Blur the active element (password input) to prevent conflicts with password managers
     // (like Bitwarden) that might try to show a popup/overlay when Enter is pressed,
@@ -312,6 +326,9 @@ function SignupPage() {
 
     try {
       const verification = await runTurnstileVerification(turnstile);
+      // The loader was disposed or replaced while the widget ran, meaning
+      // the visitor left the form; don't sign them up.
+      if (turnstileRef.current !== turnstile) return;
       const response: LoginResponse = await os.signUpGuest(password, "", verification);
       setGuestUuid(response.id);
       // Clear any existing billing token to prevent session mixing
@@ -337,6 +354,7 @@ function SignupPage() {
       // The token was spent on the failed attempt; re-arm the widget.
       turnstile?.reset();
     } finally {
+      isSubmittingRef.current = false;
       setIsLoading(false);
     }
   };
@@ -345,6 +363,7 @@ function SignupPage() {
     setShowGuestCredentials(false);
     if (turnstileRef.current?.addedScript) {
       // Same reason as email signup: don't keep Cloudflare's script in the tab.
+      leavingPage.current = true;
       window.location.assign("/pricing");
       return;
     }
@@ -515,6 +534,9 @@ function SignupPage() {
           </Button>
         ) : (
           <AppleAuthProvider
+            onSuccess={() => {
+              leavingPage.current = true;
+            }}
             onError={(error) => setError(error.message)}
             redirectAfterLogin={(plan) => {
               if (plan) {
@@ -581,7 +603,7 @@ function SignupPage() {
                 will be shown in the next step.
               </p>
               {/* Cloudflare draws its checkbox here when it wants one. */}
-              <div ref={turnstileContainerRef} />
+              <div ref={turnstileContainerRef} className="[&:not(:empty)]:mt-3" />
             </div>
             <Button type="submit" variant="primary" className="w-full" disabled={isLoading}>
               {isLoading ? (
@@ -596,6 +618,7 @@ function SignupPage() {
             <Button
               type="button"
               variant="outline"
+              disabled={isLoading}
               onClick={() => setSignUpMethod(null)}
               className="w-full"
             >
@@ -642,7 +665,7 @@ function SignupPage() {
           />
         </div>
         {/* Cloudflare draws its checkbox here when it wants one. */}
-        <div ref={turnstileContainerRef} />
+        <div ref={turnstileContainerRef} className="[&:not(:empty)]:mt-3" />
         <Button type="submit" variant="primary" className="w-full" disabled={isLoading}>
           {isLoading ? (
             <>
@@ -656,6 +679,7 @@ function SignupPage() {
         <Button
           type="button"
           variant="outline"
+          disabled={isLoading}
           onClick={() => setSignUpMethod(null)}
           className="w-full"
         >

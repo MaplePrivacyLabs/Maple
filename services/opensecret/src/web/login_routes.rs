@@ -144,8 +144,8 @@ pub struct RegisterCredentials {
 impl std::fmt::Debug for RegisterCredentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RegisterCredentials")
-            .field("name", &self.name)
-            .field("email", &self.email)
+            .field("name", &"[redacted]")
+            .field("email", &"[redacted]")
             .field("password", &"[redacted]")
             .field("client_id", &self.client_id)
             .field("turnstile_token", &"[redacted]")
@@ -1273,6 +1273,7 @@ mod tests {
         );
 
         let with_unknown_status: RegisterCredentials = serde_json::from_value(json!({
+            "name": "Test Registrant",
             "email": "user@example.com",
             "password": "super-secret-password",
             "client_id": client_id,
@@ -1282,6 +1283,8 @@ mod tests {
         .expect("RegisterCredentials with unrecognized status should deserialize");
 
         let debug = format!("{with_unknown_status:?}");
+        assert!(!debug.contains("Test Registrant"));
+        assert!(!debug.contains("user@example.com"));
         assert!(!debug.contains(token));
         assert!(!debug.contains("super-secret-password"));
         assert!(!debug.contains("raw-unexpected-status-value"));

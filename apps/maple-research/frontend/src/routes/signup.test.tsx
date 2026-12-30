@@ -301,15 +301,80 @@ async function click(view: ReactTestRenderer, text: string): Promise<void> {
   });
 }
 
+function submit(view: ReactTestRenderer): Promise<void> {
+  return view.root.findByType("form").props.onSubmit({
+    preventDefault: () => {},
+    currentTarget: {}
+  });
+}
+
 async function submitForm(view: ReactTestRenderer): Promise<void> {
   await act(async () => {
-    await view.root
-      .findByType("form")
-      .props.onSubmit({ preventDefault: () => {}, currentTarget: {} });
+    await submit(view);
   });
 }
 
 describe("signup route", () => {
+  test.each(["email", "guest"])(
+    "leaving a pending %s signup cancels the submission",
+    async (method) => {
+      const { renderer: view } = await renderSignupRoute();
+      if (method === "email") {
+        await click(view, "Sign up with Email");
+      } else {
+        await click(view, "Sign up as Anonymous");
+        await click(view, "stub:accept-guest-warning");
+      }
+
+      const loader = loaderHandles[0];
+      let finish!: (result: TurnstileRunResult) => void;
+      const verification = new Promise<TurnstileRunResult>((resolve) => {
+        finish = resolve;
+      });
+      loader.run.mockReturnValue(verification);
+      loader.dispose.mockImplementation(() => finish({ status: "widget_error" }));
+      let submission!: Promise<void>;
+      await act(async () => {
+        submission = submit(view);
+      });
+      expect(buttonByText(view, "Back").props.disabled).toBe(true);
+      await act(async () => view.unmount());
+      renderer = null;
+      await submission;
+
+      expect(loader.dispose).toHaveBeenCalledTimes(1);
+      expect(signUp).not.toHaveBeenCalled();
+      expect(signUpGuest).not.toHaveBeenCalled();
+    }
+  );
+
+  test("two immediate submits spend one token on one account", async () => {
+    currentLoaderAddedScript = true;
+    const { renderer: view } = await renderSignupRoute();
+    await click(view, "Sign up with Email");
+
+    await act(async () => {
+      await Promise.all([submit(view), submit(view)]);
+    });
+
+    expect(loaderHandles[0].run).toHaveBeenCalledTimes(1);
+    expect(signUp).toHaveBeenCalledTimes(1);
+  });
+
+  test("an auth update cannot navigate in-page once the browser is leaving", async () => {
+    currentLoaderAddedScript = true;
+    const { router, renderer: view } = await renderSignupRoute();
+    await click(view, "Sign up with Email");
+    await submitForm(view);
+    expect(locationAssign).toHaveBeenCalledWith("/");
+
+    currentOpenSecret.auth = { user: { id: "signed-in" } };
+    await act(async () => {
+      view.update(<RouterProvider router={router} />);
+    });
+    expect(router.state.location.pathname).toBe("/signup");
+  });
+
   test("an email submit sends the loader's token and status with signUp", async () => {
     currentLoaderResult = { token: "token-one", status: "ok" };
     currentLoaderAddedScript = true;

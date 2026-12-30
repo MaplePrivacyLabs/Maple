@@ -35,6 +35,7 @@ const SENSITIVE_LOG_IDENTIFIERS: &[&str] = &[
     "plaintext_secret",
     "client_secret",
     "csrf_token",
+    "turnstile_token",
     "private_key",
     "secret_key",
     "decrypted_data",
@@ -2744,7 +2745,8 @@ fn auth_email_and_stepup_hardening_invariants() {
         );
     }
 
-    // Registration normalizes emails and enforces per-session and per-email limits.
+    // Registration normalizes emails, enforces per-session and per-email
+    // limits, and runs the Turnstile check before creating the account.
     let register_body = extract_function_body(&login_source, "pub async fn register(");
     assert_patterns_in_order(
         register_body,
@@ -2753,6 +2755,7 @@ fn auth_email_and_stepup_hardening_invariants() {
             "normalize_signup_email(",
             "register_session",
             "register_email",
+            "verify_and_enforce(",
             "data.register_user(creds.clone()).await",
         ],
     );

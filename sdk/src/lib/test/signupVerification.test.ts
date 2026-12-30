@@ -352,6 +352,17 @@ describe.each(ACCOUNT_CREATION_CASES)("$name", ({ target, expectedBaseBody, invo
 });
 
 describe("signup error details for unrelated backend failures", () => {
+  test("a local signup failure preserves its message without claiming an HTTP status", async () => {
+    respond = () => {
+      throw new Error("Offline");
+    };
+
+    const error = await catchRejection(fetchGuestSignUp(PASSWORD, INVITE_CODE, CLIENT_ID));
+
+    expect(error.message).toBe("Offline");
+    expect(error.status).toBeUndefined();
+  });
+
   test("fetchSignUp keeps the backend message and attaches status and code", async () => {
     respond = () =>
       jsonResponse(
@@ -383,6 +394,17 @@ describe("signup error details for unrelated backend failures", () => {
 });
 
 describe.each(OAUTH_CALLBACK_CASES)("$provider callback error mapping", ({ provider, invoke }) => {
+  test("omits the synthetic 500 when the request fails before a response", async () => {
+    respond = () => {
+      throw new Error("Offline");
+    };
+
+    const error = await catchRejection(invoke());
+
+    expect(error.status).toBeUndefined();
+    expect(error.cause).toMatchObject({ message: "Offline", status: 500 });
+  });
+
   test("keeps the generic message, preserves cause, omits headers, and attaches status for an unrelated backend error", async () => {
     respond = () =>
       jsonResponse(

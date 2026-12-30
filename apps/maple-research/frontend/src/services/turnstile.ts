@@ -12,6 +12,7 @@ import { isTauri } from "@/utils/platform";
 
 const TURNSTILE_SCRIPT_URL =
   "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+const SCRIPT_TIMEOUT_MS = 15_000;
 const TOKEN_TIMEOUT_MS = 15_000;
 
 /** The page's own account of how the widget went, sent as `turnstile_client_status`. */
@@ -65,10 +66,11 @@ type TurnstileRenderOptions = {
   "unsupported-callback": () => void;
   "timeout-callback": () => void;
   "before-interactive-callback": () => void;
+  "after-interactive-callback": () => void;
 };
 
 type TurnstileApi = {
-  render(container: HTMLElement, options: TurnstileRenderOptions): string;
+  render(container: HTMLElement, options: TurnstileRenderOptions): string | undefined;
   execute(widgetId: string): void;
   reset(widgetId: string): void;
   remove(widgetId: string): void;
@@ -78,38 +80,40 @@ function turnstileApi(): TurnstileApi | undefined {
   return (window as { turnstile?: TurnstileApi }).turnstile;
 }
 
-/**
- * Puts Cloudflare's script on the page, or waits for the copy that is already
- * loading, so the page never carries the script twice. Resolves false when the
- * script fails to load.
- */
+// One download shared by every loader on the page, cleared once settled so
+// a load that fails, stalls or finishes without the API never leaves the
+// next loader waiting on a tag whose events already fired.
+let scriptLoad: Promise<boolean> | undefined;
+
 function ensureTurnstileScript(): Promise<boolean> {
+  if (scriptLoad) {
+    return scriptLoad;
+  }
   if (turnstileApi()) {
     return Promise.resolve(true);
-  }
-
-  const selector = `script[src="${TURNSTILE_SCRIPT_URL}"]`;
-  const existing = document.querySelector<HTMLScriptElement>(selector);
-  if (existing) {
-    return waitForScript(existing);
   }
 
   const script = document.createElement("script");
   script.src = TURNSTILE_SCRIPT_URL;
   script.async = true;
-  document.head.appendChild(script);
-  return waitForScript(script);
-}
+  scriptLoad = new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => finish(false), SCRIPT_TIMEOUT_MS);
 
-function waitForScript(script: HTMLScriptElement): Promise<boolean> {
-  return new Promise((resolve) => {
-    script.addEventListener("load", () => resolve(true));
-    script.addEventListener("error", () => {
-      // Drop the failed tag so a later loader can try a fresh one.
-      script.remove();
-      resolve(false);
-    });
+    function finish(loaded: boolean) {
+      clearTimeout(timer);
+      if (!loaded) {
+        script.remove();
+      }
+      resolve(loaded);
+    }
+
+    script.addEventListener("load", () => finish(!!turnstileApi()));
+    script.addEventListener("error", () => finish(false));
+    document.head.appendChild(script);
+  }).finally(() => {
+    scriptLoad = undefined;
   });
+  return scriptLoad;
 }
 
 function createInertHandle(status: TurnstileClientStatus): TurnstileHandle {
@@ -161,27 +165,30 @@ function createActiveHandle(
 ): TurnstileHandle {
   let disposed = false;
   let widgetId: string | null = null;
+  let scriptLoaded = false;
   // The most recent widget outcome. It stays after run() hands it out — the
   // token is spent — until reset() clears it and re-arms the widget.
   let outcome: TurnstileRunResult | null = null;
-  // Set once Cloudflare says the visitor must interact, which hands the wait
-  // from our 15 second timer to the widget's own callbacks.
+  // Concurrent callers share one challenge, including the wait for the script.
+  const waiters: Array<(result: TurnstileRunResult) => void> = [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let waitingOnVisitor = false;
-  // One entry per pending run(): its resolve and that run's own give-up timer,
-  // so concurrent runs each settle exactly once.
-  const waiters: Array<{
-    resolve: (result: TurnstileRunResult) => void;
-    timer: ReturnType<typeof setTimeout>;
-  }> = [];
+
+  function armTimer(): void {
+    clearTimeout(timer);
+    if (waiters.length && !waitingOnVisitor) {
+      timer = setTimeout(() => deliver({ status: "timeout" }), TOKEN_TIMEOUT_MS);
+    }
+  }
 
   function deliver(result: TurnstileRunResult): void {
     if (disposed) {
       return;
     }
+    clearTimeout(timer);
     outcome = result;
-    for (const waiter of waiters.splice(0)) {
-      clearTimeout(waiter.timer);
-      waiter.resolve(result);
+    for (const resolve of waiters.splice(0)) {
+      resolve(result);
     }
   }
 
@@ -202,63 +209,69 @@ function createActiveHandle(
       "timeout-callback": () => deliver({ status: "timeout" }),
       "before-interactive-callback": () => {
         waitingOnVisitor = true;
+        clearTimeout(timer);
+      },
+      "after-interactive-callback": () => {
+        waitingOnVisitor = false;
+        armTimer();
       }
     };
   }
 
-  let scriptLoaded = false;
-  const scriptReady = ensureTurnstileScript().then((loaded) => {
-    scriptLoaded = loaded;
-    return loaded;
-  });
-  const widgetReady = scriptReady.then((loaded) => {
-    const api = turnstileApi();
-    if (!loaded || disposed || !api) {
-      return false;
+  async function loadWidget(): Promise<void> {
+    scriptLoaded = await ensureTurnstileScript();
+    if (disposed) {
+      return;
+    }
+    if (!scriptLoaded) {
+      deliver({ status: "script_error" });
+      return;
     }
     try {
-      widgetId = api.render(container, renderOptions());
-      return true;
+      const id = turnstileApi()?.render(container, renderOptions());
+      if (typeof id !== "string" || !id) {
+        deliver({ status: "widget_error" });
+        return;
+      }
+      widgetId = id;
     } catch {
-      return false;
+      deliver({ status: "widget_error" });
+      return;
     }
-  });
+    if (waiters.length && !outcome) {
+      startChallenge();
+    }
+  }
 
-  async function run(): Promise<TurnstileRunResult> {
+  function startChallenge(): void {
+    armTimer();
+    if (options.execution === "execute") {
+      try {
+        const api = turnstileApi();
+        if (!api || widgetId === null) {
+          deliver({ status: "widget_error" });
+          return;
+        }
+        api.execute(widgetId);
+      } catch {
+        deliver({ status: "widget_error" });
+      }
+    }
+  }
+
+  void loadWidget();
+
+  function run(): Promise<TurnstileRunResult> {
     if (disposed) {
-      return { status: "widget_error" };
-    }
-    const loaded = await scriptReady;
-    if (!loaded) {
-      return { status: "script_error" };
-    }
-    const rendered = await widgetReady;
-    if (!rendered) {
-      // The loader was disposed, or the widget never rendered, while the
-      // script loaded. Either way there is no widget to ask.
-      return { status: "widget_error" };
+      return Promise.resolve({ status: "widget_error" });
     }
     if (outcome) {
-      return outcome;
+      return Promise.resolve(outcome);
     }
-    return new Promise<TurnstileRunResult>((resolve) => {
-      const waiter = {
-        resolve,
-        timer: setTimeout(() => {
-          if (waitingOnVisitor) {
-            // The widget is waiting on the visitor; its own callbacks decide.
-            return;
-          }
-          deliver({ status: "timeout" });
-        }, TOKEN_TIMEOUT_MS)
-      };
-      waiters.push(waiter);
-      if (options.execution === "execute") {
-        const api = turnstileApi();
-        if (api && widgetId !== null) {
-          waitingOnVisitor = false;
-          api.execute(widgetId);
-        }
+    return new Promise((resolve) => {
+      waiters.push(resolve);
+      if (waiters.length === 1 && widgetId !== null) {
+        startChallenge();
       }
     });
   }
@@ -267,10 +280,17 @@ function createActiveHandle(
     if (disposed) {
       return;
     }
+    const retryRender = widgetId === null && outcome !== null;
     outcome = null;
     waitingOnVisitor = false;
-    if (widgetId !== null) {
-      turnstileApi()?.reset(widgetId);
+    if (retryRender) {
+      void loadWidget();
+    } else if (widgetId !== null) {
+      try {
+        turnstileApi()?.reset(widgetId);
+      } catch {
+        // A failed reset must not hide the signup error.
+      }
     }
   }
 
@@ -278,14 +298,15 @@ function createActiveHandle(
     if (disposed) {
       return;
     }
+    // Settle pending runs first; deliver() ignores calls after disposal.
+    deliver({ status: "widget_error" });
     disposed = true;
-    outcome = null;
-    for (const waiter of waiters.splice(0)) {
-      clearTimeout(waiter.timer);
-      waiter.resolve({ status: "widget_error" });
-    }
     if (widgetId !== null) {
-      turnstileApi()?.remove(widgetId);
+      try {
+        turnstileApi()?.remove(widgetId);
+      } catch {
+        // Cleanup must not interrupt the OAuth callback.
+      }
       widgetId = null;
     }
   }

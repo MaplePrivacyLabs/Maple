@@ -522,6 +522,29 @@ describe("OAuth callback route", () => {
     expect(second.handle.dispose).toHaveBeenCalledTimes(1);
   });
 
+  test("a widget exception reaches the SDK and leaves the spinner for the error view", async () => {
+    // OAuth starts the challenge in render(), without a separate execute() call.
+    const render = mock(() => {
+      throw new Error("widget failed");
+    });
+    Object.assign(window, { turnstile: { render } });
+    spyOn(turnstileModule, "createTurnstileLoader").mockRestore();
+    handleGoogleCallback.mockImplementationOnce(async () => {
+      throw createSdkError(SIGNUP_VERIFICATION_FAILED_MESSAGE, 403, "signup_verification_failed");
+    });
+
+    const { renderer: view } = await renderCallbackRoute("google");
+
+    expect(render).toHaveBeenCalledTimes(1);
+    expect(handleGoogleCallback.mock.calls[0][3]).toEqual({
+      turnstileToken: undefined,
+      turnstileClientStatus: "widget_error"
+    });
+    expect(view.root.findByType(AlertDestructive).props.description).toBe(
+      SIGNUP_VERIFICATION_FAILED_MESSAGE
+    );
+  });
+
   test("still calls the SDK with the status when the loader resolves without a token", async () => {
     loaderFactory = () => createImmediateHandle({ status: "timeout" }, true);
 

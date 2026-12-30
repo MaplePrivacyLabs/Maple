@@ -194,8 +194,10 @@ function signupVerificationFields(
 
 function readErrorDetails(error: Error): ErrorDetails {
   const candidate = error as { status?: unknown; code?: unknown; headers?: unknown };
-  const status = typeof candidate.status === "number" ? candidate.status : undefined;
   const headers = candidate.headers instanceof Headers ? candidate.headers : undefined;
+  // The encrypted client also uses 500 for local failures without a response,
+  // so a status counts only when response headers came with it.
+  const status = headers && typeof candidate.status === "number" ? candidate.status : undefined;
   const headerCode = headers?.get(ERROR_CODE_HEADER)?.trim() ?? "";
   const existingCode =
     typeof candidate.code === "string" && candidate.code.length > 0 ? candidate.code : undefined;
@@ -237,6 +239,13 @@ function mapSignUpError(error: unknown): unknown {
   const mappedMessage = signupVerificationErrorMessage(details.code);
   if (mappedMessage !== undefined) {
     return mappedError(mappedMessage, details, error);
+  }
+  // A status field readErrorDetails didn't keep is the encrypted client's
+  // synthetic 500 for a local failure; rebuild the error so it carries no
+  // status.
+  const hasUnverifiedStatus = details.status === undefined && "status" in error;
+  if (hasUnverifiedStatus) {
+    return mappedError(error.message, details, error);
   }
   if (details.code !== undefined) {
     return attachErrorDetails(error, { code: details.code });

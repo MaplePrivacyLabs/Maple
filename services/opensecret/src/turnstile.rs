@@ -597,11 +597,11 @@ impl TurnstileCheck {
         };
 
         let trimmed_secret = Zeroizing::new(raw_secret.trim().to_owned());
-        if trimmed_secret.is_empty() {
+        if trimmed_secret.is_empty() || !trimmed_secret.bytes().all(|b| b.is_ascii_graphic()) {
             tracing::error!(
                 setting = settings.secret,
                 mode = %mode,
-                "Turnstile secret setting is missing; disabling signup verification"
+                "Turnstile secret setting is missing or invalid; disabling signup verification"
             );
             return Self::off();
         }
@@ -1131,6 +1131,23 @@ mod tests {
             .await;
             assert_eq!(missing_secret.mode(), TurnstileMode::Off);
             assert!(missing_logs.contains("turnstile_secret_key"));
+        }
+
+        for secret in ["fixture\nkey", "fixture key", "fixture\x01key", "fixtureé"] {
+            let (check, logs) = crate::log_redaction::capture_info_logs(async {
+                TurnstileCheck::from_settings(
+                    Some("block".to_owned()),
+                    Some(secret.to_owned()),
+                    ENCLAVE_SETTINGS,
+                    hosted_policy(),
+                    TurnstileClientOptions::default(),
+                )
+            })
+            .await;
+            assert_eq!(check.mode(), TurnstileMode::Off);
+            assert!(logs.contains("ERROR"));
+            assert!(logs.contains("turnstile_secret_key"));
+            assert!(!logs.contains("fixture"));
         }
 
         let off_without_secret = TurnstileCheck::from_settings(
