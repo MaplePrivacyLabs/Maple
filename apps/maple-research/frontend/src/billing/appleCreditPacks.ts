@@ -4,6 +4,16 @@ import { isIOS, isMobile } from "@/utils/platform";
 import type { AppleCreditPack, BillingStatus } from "./billingApi";
 import { isPaidPlan } from "./plan";
 
+const amounts = [20000, 40000, 100000, 400000];
+
+export function isAppleCreditProduct(id: string): boolean {
+  return amounts.some(
+    (amount) =>
+      id === `cloud.opensecret.maple.credits.${amount}` ||
+      id === `cloud.opensecret.maple.dev.credits.${amount}`
+  );
+}
+
 /** Only offer packs enabled for this app by billing. Neither subscription
  * conflicts nor the selected payment provider change who can use credits. */
 export function appleCreditPacks(
@@ -27,7 +37,7 @@ export function appleCreditPacks(
     return [];
   }
   const listed = status.ios_credit_packs;
-  return [20000, 40000, 100000, 400000].flatMap((credits) => {
+  return amounts.flatMap((credits) => {
     const id = `${bundle}.credits.${credits}`;
     const matches = listed.filter((pack) => pack?.product_id === id);
     return matches.length === 1 && matches[0].credits === credits ? matches : [];

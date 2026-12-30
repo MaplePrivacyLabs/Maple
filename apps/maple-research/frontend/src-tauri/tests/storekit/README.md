@@ -95,10 +95,13 @@ nix develop --no-update-lock-file .#apple -c \
   --only MapleStoreKitUITests/test11CreditCheckoutWithConflictingSubscription \
   --only MapleStoreKitUITests/test12CreditConfirmationAfterCommit \
   --only MapleStoreKitUITests/test13CreditCheckoutDuringSlowSubscription \
-  --only MapleStoreKitUITests/test14CreditRecoveryWithoutAnotherTap
+  --only MapleStoreKitUITests/test14CreditRecoveryWithoutAnotherTap \
+  --only MapleStoreKitUITests/test15CreditDeliveryAfterRejectedReceipt \
+  --only MapleStoreKitUITests/test16CreditMissingNativeReply \
+  --only MapleStoreKitUITests/test17CreditMissingFinishReply
 ```
 
-`--fixture-certificate` without `--only` selects all fourteen default cases. Bootstrap mode
+`--fixture-certificate` without `--only` selects all seventeen default cases. Bootstrap mode
 rejects acknowledgment cases. `--fixture-external` supports an explicitly owned
 manual fixture for **one purchase case per invocation**; restart that server with
 a fresh journal between cases. Both runner and XCTest reject stale journals.
@@ -134,6 +137,19 @@ Case 13 holds the expired subscription response open while selecting and buying
 Case 14 restores billing after an outage and waits for automatic confirmation
 without retry or relaunch. Selecting a different pack must leave Buy disabled
 until the original payment is confirmed exactly once.
+Case 15 rejects each device receipt after a signed test order is recorded
+and withholds its first delivery lookup. Two separate 20,000-credit orders
+must each confirm automatically on the second check. The test compares exact
+StoreKit IDs to the journal and verifies an empty queue on relaunch.
+Case 16 drops the native reply after payment. It checks that the app can
+recover the verified unfinished order without a second sheet and show the
+balance without guessing how much that tap added. The optional system sheet
+case also exercises the delayed delivery check.
+Case 17 drops the response after a successful native finish. It requires the
+same order to reach success, a single grant and an empty queue after relaunch.
+The native tests also hide the lookup sequences while leaving the real
+StoreKit test order live. A separate observer checks the unfinished queue
+before and after the explicit finish.
 
 Artifacts under `.local/storekit-harness/<timestamp>/<case>/` include the exact
 test configuration, log, `.xcresult`, screenshots, public certificate, fixture

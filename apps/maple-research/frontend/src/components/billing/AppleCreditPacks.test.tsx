@@ -390,11 +390,12 @@ describe("one-time Apple purchases", () => {
     expect(screen.text()).not.toContain("credits added");
   });
 
-  for (const status of ["pending", "cancelled"] as const) {
+  for (const status of ["pending", "cancelled", "reconciled"] as const) {
     test(`${status} does not claim credits were added`, async () => {
       const screen = await mount({ purchase: async () => ({ status }) });
       await screen.click("Buy for 22,90 €");
       expect(screen.text().includes("Purchase pending")).toBe(status === "pending");
+      expect(screen.text().includes("Apple purchases checked")).toBe(status === "reconciled");
       expect(screen.text()).not.toContain("credits added");
     });
   }

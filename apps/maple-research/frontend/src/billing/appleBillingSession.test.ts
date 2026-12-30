@@ -177,6 +177,231 @@ describe("consumable credit delivery", () => {
   const productId = "cloud.opensecret.maple.dev.credits.20000";
   const credit = { ...transaction, productId };
   const grant = { product_id: productId, credits: 20000 };
+  const sandbox = { ...credit, isAutoRenewable: false, creditEnvironment: "Sandbox" };
+  const delivered = {
+    acknowledged_transaction_id: sandbox.transactionId,
+    environment: sandbox.creditEnvironment,
+    credit_purchase: grant,
+    api_credit_balance: 25000
+  };
+
+  test("recovers the exact webhook delivery after a rejected device receipt without a restart", async () => {
+    const f = fixture();
+    f.result({ status: "success", transaction: sandbox });
+    const routes: string[] = [];
+    const session = f.session({
+      fetch: async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        routes.push(path.split("/").pop()!);
+        if (path.endsWith("/account-token")) return json({ app_account_token: accountToken });
+        if (path.endsWith("/transactions")) return json({ code: "apple_transaction_invalid" }, 400);
+        expect(path).toBe("/v1/maple/subscription/apple/credit-delivery");
+        expect(init!.method).toBe("POST");
+        expect(JSON.parse(init!.body as string)).toEqual({
+          transaction_id: sandbox.transactionId,
+          environment: "Sandbox",
+          product_id: productId
+        });
+        return json({ delivery: delivered });
+      }
+    });
+    const purchase = await session.purchase(productId);
+    expect(purchase).toMatchObject({ status: "success", acknowledgement: delivered });
+    expect(routes).toEqual(["account-token", "transactions", "credit-delivery"]);
+    expect(f.notifications).toEqual([delivered]);
+    expect(f.purchases).toHaveLength(1);
+    expect(f.finished).toEqual([sandbox.transactionId]);
+    session.dispose();
+  });
+
+  test("a rejected revision stays blocked while the same order can be confirmed later by the webhook", async () => {
+    const f = fixture();
+    f.list([]);
+    let posted = 0;
+    let checked = 0;
+    let visible = false;
+    const session = f.session({
+      fetch: async (input) => {
+        if (String(input).endsWith("/transactions")) {
+          posted++;
+          return json({}, 400);
+        }
+        checked++;
+        return json({ delivery: visible ? delivered : null });
+      }
+    });
+    const first = session.acknowledge(sandbox);
+    await expect(first).rejects.toBeInstanceOf(StoreKitCreditPendingError);
+    expect(f.finished).toEqual([]);
+    expect(f.notifications).toEqual([]);
+    visible = true;
+    // StoreKit skipped the ID on the second pass. The retained revision must
+    // carry its verified environment without reposting the rejected JWS.
+    await expect(session.recover()).resolves.toEqual([delivered]);
+    expect(f.finished).toEqual([sandbox.transactionId]);
+    expect(f.notifications).toEqual([delivered]);
+    expect([posted, checked]).toEqual([1, 3]);
+    session.dispose();
+  });
+
+  test("listener and purchase share one delivery lookup and one finish when the response is lost", async () => {
+    const f = fixture();
+    f.result({ status: "success", transaction: sandbox });
+    f.list([]);
+    const checking = deferred<void>();
+    const pending = deferred<Response>();
+    const session = f.session({
+      fetch: async (input) => {
+        if (String(input).endsWith("/account-token"))
+          return json({ app_account_token: accountToken });
+        if (String(input).endsWith("/transactions")) throw new TypeError("response interrupted");
+        checking.resolve();
+        return pending.promise;
+      }
+    });
+    await session.start();
+    const purchase = session.purchase(productId);
+    await checking.promise;
+    f.emit(sandbox);
+    pending.resolve(json({ delivery: delivered }));
+    await expect(purchase).resolves.toEqual({ status: "success", acknowledgement: delivered });
+    expect(f.finished).toEqual([sandbox.transactionId]);
+    expect(f.notifications).toEqual([delivered]);
+    expect(f.purchases).toHaveLength(1);
+    expect(f.errors).toEqual([]);
+    session.dispose();
+  });
+
+  test("disposal during delivery lookup cannot publish or finish the old account's receipt", async () => {
+    const f = fixture();
+    const checking = deferred<void>();
+    const pending = deferred<Response>();
+    const session = f.session({
+      fetch: async (input) => {
+        if (String(input).endsWith("/transactions")) return json({}, 400);
+        checking.resolve();
+        return pending.promise;
+      }
+    });
+    const confirmation = session.acknowledge(sandbox);
+    await checking.promise;
+    f.advance("account-b");
+    session.dispose();
+    pending.resolve(json({ delivery: delivered }));
+    await expect(confirmation).rejects.toBeInstanceOf(AppleBillingSessionChangedError);
+    expect(f.finished).toEqual([]);
+    expect(f.notifications).toEqual([]);
+  });
+
+  test("an older billing server without a delivery route still accepts a safe signed replay", async () => {
+    const f = fixture();
+    let submitted = 0;
+    const ack = { ...response(), credit_purchase: grant, api_credit_balance: 20000 };
+    const session = f.session({
+      fetch: async (input) => {
+        if (String(input).endsWith("/credit-delivery")) return json({}, 404);
+        return ++submitted === 1 ? json({}, 503) : json(ack);
+      }
+    });
+    await expect(session.acknowledge(sandbox)).resolves.toEqual(ack);
+    expect(f.finished).toEqual([sandbox.transactionId]);
+    expect(submitted).toBe(2);
+    session.dispose();
+  });
+
+  test("ownership, authentication, rate limits and a wrong order never trigger a lookup", async () => {
+    for (const status of [401, 403, 409, 429, 200]) {
+      const f = fixture();
+      const calls: string[] = [];
+      const session = f.session({
+        fetch: async (url) => {
+          calls.push(String(url).split("/").pop()!);
+          return json({ ...response("41"), credit_purchase: grant }, status);
+        }
+      });
+      await expect(session.acknowledge(sandbox)).rejects.toThrow();
+      expect(calls).toEqual(status === 401 ? ["transactions", "transactions"] : ["transactions"]);
+      expect(f.finished).toEqual([]);
+      expect(f.notifications).toEqual([]);
+      session.dispose();
+    }
+  });
+
+  test("missing or revoked credit environment disables the independent lookup", async () => {
+    for (const env of [undefined, "Xcode"]) {
+      const f = fixture();
+      const session = f.session({
+        fetch: async (url) => {
+          f.calls.push({ url: String(url), init: {} });
+          return json({}, 400);
+        }
+      });
+      await expect(
+        session.acknowledge({ ...sandbox, creditEnvironment: env })
+      ).rejects.toBeInstanceOf(AppleBillingApiError);
+      expect(f.calls).toHaveLength(1);
+      expect(f.finished).toEqual([]);
+      session.dispose();
+    }
+  });
+
+  test("a lost native purchase callback reconciles signed unfinished credits without opening another sheet", async () => {
+    const f = fixture();
+    const queries: unknown[] = [];
+    const scan = f.bridge.getSignedTransactions;
+    f.bridge.getSignedTransactions = async (recoverCredit) => {
+      queries.push(recoverCredit);
+      return scan(recoverCredit);
+    };
+    f.list([
+      {
+        ...transaction,
+        transactionId: "31",
+        originalTransactionId: "31",
+        isAutoRenewable: true,
+        jws: "other-plan"
+      },
+      sandbox
+    ]);
+    let sheets = 0;
+    f.bridge.purchase = async () => {
+      sheets++;
+      throw new Error("native reply lost");
+    };
+    const session = f.session({
+      fetch: async (input) => {
+        if (String(input).endsWith("/account-token"))
+          return json({ app_account_token: accountToken });
+        if (String(input).endsWith("/transactions")) return json({}, 400);
+        return json({ delivery: delivered });
+      }
+    });
+    await expect(session.purchase(productId)).resolves.toEqual({ status: "reconciled" });
+    expect(queries).toEqual([{ productId, appAccountToken: accountToken }]);
+    f.list([]);
+    await session.recover();
+    expect(queries).toEqual([{ productId, appAccountToken: accountToken }, undefined]);
+    expect(sheets).toBe(1);
+    expect(f.finished).toEqual([sandbox.transactionId]);
+    expect(f.notifications).toEqual([delivered]);
+    session.dispose();
+  });
+
+  test("a missing native callback cannot turn an empty or unverified queue into success", async () => {
+    for (const unfinishedTransactionIds of [[], [sandbox.transactionId]]) {
+      const f = fixture();
+      f.bridge.purchase = async () => {
+        throw new Error("native error");
+      };
+      f.bridge.getSignedTransactions = async () => ({ transactions: [], unfinishedTransactionIds });
+      const session = f.session();
+      await expect(session.purchase(productId)).rejects.toThrow();
+      expect(f.calls).toHaveLength(1);
+      expect(f.finished).toEqual([]);
+      expect(f.notifications).toEqual([]);
+      session.dispose();
+    }
+  });
 
   test("leaving checkout before the account token arrives never opens a delayed sheet", async () => {
     const f = fixture();
@@ -328,11 +553,15 @@ describe("consumable credit delivery", () => {
     session.dispose();
   });
 
-  test("only verified subscription conflicts are unrelated to the credit queue", async () => {
+  test("only definitive verified subscription rejections are unrelated to the credit queue", async () => {
     for (const [tx, status, blocks] of [
       [{ ...transaction, isAutoRenewable: true }, 409, false],
+      [{ ...transaction, isAutoRenewable: true }, 400, false],
+      [{ ...transaction, isAutoRenewable: true }, 401, true],
+      [{ ...transaction, isAutoRenewable: true }, 429, true],
       [{ ...transaction, isAutoRenewable: true }, 503, true],
       [transaction, 409, true],
+      [transaction, 400, true],
       [{ ...credit, isAutoRenewable: false }, 409, true],
       [{ ...credit, isAutoRenewable: true }, 409, true]
     ] as const) {
@@ -440,6 +669,46 @@ describe("consumable credit delivery", () => {
     return { ...f, session };
   }
 
+  test("lost JSON or an unreadable plan snapshot requires a separate exact delivery", async () => {
+    for (const responseBody of [
+      new Response('{"acknowledged_transaction_id":'),
+      json({ ...response(), credit_purchase: grant, used_tokens: "unreadable" })
+    ]) {
+      const f = fixture();
+      const session = f.session({
+        fetch: async (url) => {
+          if (String(url).endsWith("/transactions")) return responseBody;
+          return json({ delivery: delivered });
+        }
+      });
+      await expect(session.acknowledge(sandbox)).resolves.toEqual(delivered);
+      expect(f.finished).toEqual([sandbox.transactionId]);
+      expect(f.notifications).toEqual([delivered]);
+      session.dispose();
+    }
+  });
+
+  test("never accepts a contradictory grant, even when an independent grant would be available", async () => {
+    for (const wrong of [
+      { ...grant, credits: 20001 },
+      { ...grant, product_id: "other.credits.20000" },
+      undefined
+    ]) {
+      const f = fixture();
+      const session = f.session({
+        fetch: async (url) => {
+          if (String(url).endsWith("/transactions"))
+            return json({ ...response(), credit_purchase: wrong });
+          return json({ delivery: delivered });
+        }
+      });
+      await expect(session.acknowledge(sandbox)).rejects.toBeInstanceOf(AppleBillingApiError);
+      expect(f.finished).toEqual([]);
+      expect(f.notifications).toEqual([]);
+      session.dispose();
+    }
+  });
+
   for (const interruption of ["response lost", "body interrupted", "status unavailable"]) {
     test(`recovers a committed credit when ${interruption} without another order`, async () => {
       const ack = { ...response(), credit_purchase: grant, api_credit_balance: 25000 };
@@ -508,6 +777,29 @@ describe("consumable credit delivery", () => {
     f.session.dispose();
   });
 
+  test("losing the finish reply after delivery only repeats the same native command", async () => {
+    const ack = { ...response(), credit_purchase: grant, api_credit_balance: 25000 };
+    let submits = 0;
+    const f = creditFixture(() => {
+      submits++;
+      return json(ack);
+    });
+    const finishes: string[] = [];
+    f.bridge.finishTransaction = async (id) => {
+      finishes.push(id);
+      if (finishes.length === 1) throw new Error("lost finish reply");
+    };
+    await expect(f.session.purchase(productId)).resolves.toEqual({
+      status: "success",
+      acknowledgement: ack
+    });
+    expect(finishes).toEqual([credit.transactionId, credit.transactionId]);
+    expect(f.notifications).toEqual([ack]);
+    expect(f.purchases).toHaveLength(1);
+    expect(submits).toBe(1);
+    f.session.dispose();
+  });
+
   test("a confirmed grant survives a failed StoreKit finish without resubmitting or buying", async () => {
     const ack = { ...response(), credit_purchase: grant, api_credit_balance: 25000 };
     let attempts = 0;
@@ -517,11 +809,12 @@ describe("consumable credit delivery", () => {
     });
     let finishes = 0;
     f.bridge.finishTransaction = async (id) => {
-      if (++finishes === 1) throw new Error("private native failure");
+      if (++finishes <= 2) throw new Error("private native failure");
       f.finished.push(id);
     };
     await expect(f.session.purchase(productId)).rejects.toBeInstanceOf(StoreKitCreditPendingError);
     expect(f.notifications).toEqual([ack]);
+    expect(finishes).toBe(2);
     f.list([]);
     expect(await f.session.recover()).toEqual([ack]);
     expect(f.finished).toEqual([credit.transactionId]);
@@ -1116,6 +1409,8 @@ describe("authenticated Apple billing session", () => {
             commands.push({ command, args });
             if (command === "plugin:iap|purchase") return { status: "success", transaction };
             if (command === "plugin:iap|finish_transaction") return undefined;
+            if (command === "plugin:iap|get_signed_transactions")
+              return { transactions: [], unfinishedTransactionIds: [] };
             throw new Error("unexpected IPC command");
           }
         }
@@ -1125,6 +1420,12 @@ describe("authenticated Apple billing session", () => {
     const session = f.session({ bridge: storeKit });
     try {
       expect((await session.purchase(transaction.productId)).status).toBe("success");
+      const recoverCredit = {
+        productId: "cloud.opensecret.maple.dev.credits.20000",
+        appAccountToken: accountToken
+      };
+      await storeKit.getSignedTransactions(recoverCredit);
+      await storeKit.getSignedTransactions();
       expect(commands).toEqual([
         {
           command: "plugin:iap|purchase",
@@ -1133,7 +1434,9 @@ describe("authenticated Apple billing session", () => {
         {
           command: "plugin:iap|finish_transaction",
           args: { transactionId: transaction.transactionId }
-        }
+        },
+        { command: "plugin:iap|get_signed_transactions", args: { recoverCredit } },
+        { command: "plugin:iap|get_signed_transactions", args: {} }
       ]);
     } finally {
       session.dispose();

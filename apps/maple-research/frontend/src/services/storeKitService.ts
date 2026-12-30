@@ -17,12 +17,19 @@ export interface SignedStoreKitTransaction {
   productId: string;
   /** Only a verified StoreKit transaction can positively identify a subscription. */
   isAutoRenewable?: boolean;
+  /** Only present for a verified, non-revoked consumable. */
+  creditEnvironment?: string;
   jws: string;
 }
 
 export interface StoreKitTransactions {
   transactions: SignedStoreKitTransaction[];
   unfinishedTransactionIds: string[];
+}
+
+interface CreditPurchaseRequest {
+  productId: string;
+  appAccountToken: string;
 }
 
 export type StoreKitPurchaseResult =
@@ -33,7 +40,7 @@ export type StoreKitPurchaseResult =
 export interface StoreKitBridge {
   getProducts(productIds: string[]): Promise<StoreKitProduct[]>;
   purchase(productId: string, appAccountToken: string): Promise<StoreKitPurchaseResult>;
-  getSignedTransactions(): Promise<StoreKitTransactions>;
+  getSignedTransactions(recoverCredit?: CreditPurchaseRequest): Promise<StoreKitTransactions>;
   finishTransaction(transactionId: string): Promise<void>;
   sync(): Promise<void>;
   getStorefront(): Promise<string | null>;
@@ -52,7 +59,8 @@ export const storeKit: StoreKitBridge = {
   },
   purchase: (productId, appAccountToken) =>
     invoke("plugin:iap|purchase", { productId, appAccountToken }),
-  getSignedTransactions: () => invoke("plugin:iap|get_signed_transactions"),
+  getSignedTransactions: (recoverCredit) =>
+    invoke("plugin:iap|get_signed_transactions", recoverCredit ? { recoverCredit } : {}),
   finishTransaction: (transactionId) => invoke("plugin:iap|finish_transaction", { transactionId }),
   sync: () => invoke("plugin:iap|sync"),
   async getStorefront() {
@@ -119,6 +127,7 @@ interface ObservedRevision<Acknowledgement> {
   jws: string;
   productId: string;
   isAutoRenewable: boolean;
+  creditEnvironment?: string;
   acknowledgement?: Acknowledgement;
   request?: RevisionRequest<Acknowledgement>;
 }
@@ -150,7 +159,8 @@ export class StoreKitRecovery<
       signedTransaction: string,
       transactionId: string,
       productId: string,
-      isAutoRenewable: boolean
+      isAutoRenewable: boolean,
+      creditEnvironment?: string
     ) => Promise<Acknowledgement>
   ) {}
 
@@ -173,6 +183,7 @@ export class StoreKitRecovery<
     originalTransactionId,
     productId,
     isAutoRenewable,
+    creditEnvironment,
     jws
   }: SignedStoreKitTransaction): Promise<Acknowledgement> {
     this.assertActive();
@@ -183,7 +194,7 @@ export class StoreKitRecovery<
     }
     let revision = recovery.revisions.get(jws);
     if (!revision) {
-      revision = { jws, productId, isAutoRenewable: isAutoRenewable === true };
+      revision = { jws, productId, isAutoRenewable: isAutoRenewable === true, creditEnvironment };
       recovery.revisions.set(jws, revision);
     }
     if (revision.request) return revision.request.promise;
@@ -213,7 +224,13 @@ export class StoreKitRecovery<
     const previous = this.chainSubmissions.get(originalTransactionId) ?? Promise.resolve();
     const submission = previous.then(() => {
       this.assertActive();
-      return this.submit(revision.jws, transactionId, revision.productId, revision.isAutoRenewable);
+      return this.submit(
+        revision.jws,
+        transactionId,
+        revision.productId,
+        revision.isAutoRenewable,
+        revision.creditEnvironment
+      );
     });
     const settled = submission.then(
       () => undefined,
@@ -271,15 +288,22 @@ export class StoreKitRecovery<
         try {
           await this.bridge.finishTransaction(transactionId);
         } catch (error) {
-          // The grant is already acknowledged. Retain it so a later retry only
-          // repeats finish, and don't tell the user that confirmation failed.
           if (
-            this.active &&
-            ready.every((r) => !r.isAutoRenewable && r.productId.includes(".credits."))
+            !this.active ||
+            !ready.every((r) => !r.isAutoRenewable && r.productId.includes(".credits."))
           ) {
+            throw error;
+          }
+          // A native reply can disappear after StoreKit finished the order.
+          // Repeat only the idempotent finish for this already confirmed ID.
+          // A new revision must go through billing before another finish.
+          if (recovery.revisions.size !== ready.length) throw new StoreKitCreditPendingError();
+          try {
+            await this.bridge.finishTransaction(transactionId);
+          } catch (retryError) {
+            if (!this.active) throw retryError;
             throw new StoreKitCreditPendingError();
           }
-          throw error;
         }
         this.assertActive();
         for (const revision of ready) {
@@ -308,9 +332,13 @@ export class StoreKitRecovery<
     return false;
   }
 
-  async recover(onCreditScan?: (clear: boolean) => void): Promise<Acknowledgement[]> {
+  async recover(
+    onCreditScan?: (clear: boolean) => void,
+    recoverCredit?: CreditPurchaseRequest
+  ): Promise<Acknowledgement[]> {
     this.assertActive();
-    const { transactions, unfinishedTransactionIds } = await this.bridge.getSignedTransactions();
+    const { transactions, unfinishedTransactionIds } =
+      await this.bridge.getSignedTransactions(recoverCredit);
     this.assertActive();
     const candidates = [...transactions];
     const listedIds = new Set(candidates.map(({ transactionId }) => transactionId));
@@ -324,6 +352,7 @@ export class StoreKitRecovery<
             originalTransactionId: recovery.originalTransactionId,
             productId: latest.productId,
             isAutoRenewable: latest.isAutoRenewable,
+            creditEnvironment: latest.creditEnvironment,
             jws: latest.jws
           });
         }
@@ -331,7 +360,14 @@ export class StoreKitRecovery<
     }
     // Register every observed revision before waiting. A slow or conflicting
     // transaction must not prevent another subscription from submitting and finishing.
-    const requests = candidates.map(async (candidate) => this.acknowledgeRevision(candidate));
+    // A missing credit checkout callback should not wait on a separate
+    // subscription. Keep unknown types and unverified IDs fail-closed.
+    const queue = !recoverCredit
+      ? candidates
+      : candidates.filter(
+          (tx) => tx.isAutoRenewable !== true || tx.productId.includes(".credits.")
+        );
+    const requests = queue.map(async (candidate) => this.acknowledgeRevision(candidate));
     // Don't hold a separate credit purchase behind network calls for verified
     // subscriptions. An unverified ID still has to fail closed below.
     onCreditScan?.(
@@ -344,7 +380,7 @@ export class StoreKitRecovery<
     );
     const failures = results.flatMap((result, index) =>
       result.status === "rejected"
-        ? [{ transactionId: candidates[index].transactionId, error: result.reason as unknown }]
+        ? [{ transactionId: queue[index].transactionId, error: result.reason as unknown }]
         : []
     );
     // StoreKit can report an unfinished ID without a verified payload. We

@@ -40,8 +40,14 @@ impl<R: Runtime> Iap<R> {
             .map_err(Into::into)
     }
     pub async fn get_signed_transactions(&self) -> Result<SignedTransactionsResponse> {
+        self.query_transactions(None).await
+    }
+    pub(crate) async fn query_transactions(
+        &self,
+        recover_credit: Option<PurchaseRequest>,
+    ) -> Result<SignedTransactionsResponse> {
         self.0
-            .run_mobile_plugin_async("getSignedTransactions", serde_json::json!({}))
+            .run_mobile_plugin_async("getSignedTransactions", TransactionQuery { recover_credit })
             .await
             .map_err(Into::into)
     }

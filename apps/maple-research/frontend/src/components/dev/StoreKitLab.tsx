@@ -30,6 +30,27 @@ const productIds = [
 ];
 const fixtureOrigin = "http://127.0.0.1:38863";
 
+// Only this loopback lab simulates Sandbox delivery for a local Xcode order.
+// The original signed Xcode transaction still has to pass fixture verification.
+function fixtureTransaction(tx: SignedStoreKitTransaction) {
+  return tx.creditEnvironment === "Xcode" ? { ...tx, creditEnvironment: "Sandbox" } : tx;
+}
+
+const fixtureBridge: typeof storeKit = {
+  ...storeKit,
+  async purchase(id, token) {
+    const result = await storeKit.purchase(id, token);
+    return result.status === "success"
+      ? { ...result, transaction: fixtureTransaction(result.transaction) }
+      : result;
+  },
+  async getSignedTransactions(recoverCredit) {
+    const result = await storeKit.getSignedTransactions(recoverCredit);
+    return { ...result, transactions: result.transactions.map(fixtureTransaction) };
+  },
+  onTransaction: (receive) => storeKit.onTransaction((tx) => receive(fixtureTransaction(tx)))
+};
+
 function localSigningMetadata(
   transaction: SignedStoreKitTransaction,
   certificateSource: "verified_purchase" | "verified_recovery"
@@ -69,16 +90,19 @@ async function fixtureRequest<T>(path: string, body?: unknown): Promise<T> {
   return response.json();
 }
 
+type CheckoutMode = "normal" | "dropReply" | "dropFinish";
+
 /** A fixture-only screen loaded by main.tsx after the native simulator guard. */
 export default function StoreKitLab() {
-  const [checkout, setCheckout] = useState(false);
-  return checkout ? <FixtureCheckout /> : <Diagnostics onCheckout={() => setCheckout(true)} />;
+  const [checkout, setCheckout] = useState<CheckoutMode | null>(null);
+  return checkout ? <FixtureCheckout mode={checkout} /> : <Diagnostics onCheckout={setCheckout} />;
 }
 
 // Exercise the shipped checkout, account lifecycle and strict billing response
 // parser against only the loopback verifier. No SDK credentials enter the lab.
-function FixtureCheckout() {
+function FixtureCheckout({ mode }: { mode: CheckoutMode }) {
   const [balance, setBalance] = useState(0);
+  const [finishDropped, setFinishDropped] = useState(false);
   const catalog = useStoreKitCatalog(creditIds);
   const offers = creditPacks.flatMap((pack) => {
     const item = catalog.products.find((product) => product.productId === pack.product_id);
@@ -89,6 +113,24 @@ function FixtureCheckout() {
   const reset = useCallback(() => setBalance(0), []);
   const userId = "fixture";
   const lifecycle = useMemo(() => {
+    let dropFinish = mode === "dropFinish";
+    const bridge: typeof storeKit = {
+      ...fixtureBridge,
+      async purchase(id, token) {
+        const result = await fixtureBridge.purchase(id, token);
+        if (mode === "dropReply" && result.status === "success")
+          throw new Error("fixture_native_reply_dropped");
+        return result;
+      },
+      async finishTransaction(id) {
+        await fixtureBridge.finishTransaction(id);
+        if (dropFinish) {
+          dropFinish = false;
+          setFinishDropped(true);
+          throw new Error("fixture_finish_reply_dropped");
+        }
+      }
+    };
     const readIdentity = () => ({ principalId: userId, apiOrigin: fixtureOrigin, revision: 1 });
     return new AppleBillingLifecycle({
       readIdentity,
@@ -99,7 +141,7 @@ function FixtureCheckout() {
           billingUrl: fixtureOrigin,
           allowInsecureLoopback: true,
           readIdentity,
-          bridge: storeKit,
+          bridge,
           auth: { generateThirdPartyToken: async () => ({ token: "fixture-only" }) },
           fetch: async (input, init) => {
             if (new URL(String(input)).origin !== fixtureOrigin) throw new Error("fixture_origin");
@@ -118,7 +160,7 @@ function FixtureCheckout() {
         if (ack.api_credit_balance !== undefined) setBalance(ack.api_credit_balance);
       }
     });
-  }, []);
+  }, [mode]);
   return (
     <AppleBillingRuntime lifecycle={lifecycle} userId={userId} onAccountChange={reset}>
       <main className="h-dvh space-y-4 overflow-y-auto bg-background px-4 pb-8 pt-16 text-foreground">
@@ -127,12 +169,13 @@ function FixtureCheckout() {
         </p>
         <CreditBalanceCard balance={balance} />
         <AppleCreditCheckout catalog={catalog} offers={offers} isGuest={false} />
+        {finishDropped && <p>Test finish reply dropped</p>}
       </main>
     </AppleBillingRuntime>
   );
 }
 
-function Diagnostics({ onCheckout }: { onCheckout: () => void }) {
+function Diagnostics({ onCheckout }: { onCheckout: (mode: CheckoutMode) => void }) {
   const [products, setProducts] = useState<StoreKitProduct[]>([]);
   const [busy, setBusy] = useState(false);
   const [showCertificate, setShowCertificate] = useState(false);
@@ -399,8 +442,14 @@ function Diagnostics({ onCheckout }: { onCheckout: () => void }) {
         >
           Purchase credits
         </button>
-        <button className={buttonClass} disabled={busy} onClick={onCheckout}>
+        <button className={buttonClass} disabled={busy} onClick={() => onCheckout("normal")}>
           Credit checkout
+        </button>
+        <button className={buttonClass} disabled={busy} onClick={() => onCheckout("dropReply")}>
+          Drop checkout reply
+        </button>
+        <button className={buttonClass} disabled={busy} onClick={() => onCheckout("dropFinish")}>
+          Drop finish reply
         </button>
       </div>
       {products.map((product) => (

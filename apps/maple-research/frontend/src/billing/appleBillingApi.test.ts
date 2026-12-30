@@ -2,6 +2,7 @@ import { expect, mock, spyOn, test } from "bun:test";
 import {
   AppleBillingApiError,
   fetchAppleAccountToken,
+  fetchAppleCreditDelivery,
   submitAppleTransaction,
   type AppleBillingRequestOptions,
   type AppleTransactionResponse
@@ -12,6 +13,118 @@ const accountToken = "11111111-2222-4333-8444-555555555555";
 const transactionId = "18446744073709551615";
 const signedTransaction = "fake-signed-transaction-canary";
 const token = "fake-bearer-token-canary";
+
+const productId = "cloud.opensecret.maple.dev.credits.20000";
+const delivery = {
+  acknowledged_transaction_id: transactionId,
+  environment: "Sandbox",
+  credit_purchase: { product_id: productId, credits: 20000 },
+  api_credit_balance: 54321
+};
+
+test("checks delivery with only the exact order selectors and projects no plan data", async () => {
+  const fetch = mock<NonNullable<AppleBillingRequestOptions["fetch"]>>(async () =>
+    json({
+      delivery: { ...delivery, ...status(), customer: "private" }
+    })
+  );
+  const result = await fetchAppleCreditDelivery(
+    options(fetch),
+    transactionId,
+    productId,
+    "Sandbox"
+  );
+  expect(result).toEqual(delivery);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  const [url, init] = fetch.mock.calls[0];
+  expect(url).toBe(billingUrl + "/v1/maple/subscription/apple/credit-delivery");
+  expect(init).toMatchObject({
+    method: "POST",
+    cache: "no-store",
+    redirect: "error",
+    credentials: "omit"
+  });
+  expect(JSON.parse(init?.body as string)).toEqual({
+    transaction_id: transactionId,
+    product_id: productId,
+    environment: "Sandbox"
+  });
+  expect(
+    await fetchAppleCreditDelivery(
+      options(async () => json({ delivery: null })),
+      transactionId,
+      productId,
+      "Sandbox"
+    )
+  ).toBeNull();
+});
+
+test("keeps an inconsistent, malformed or cross-environment delivery unfinished", async () => {
+  for (const bad of [
+    undefined,
+    false,
+    {},
+    { ...delivery, acknowledged_transaction_id: "123" },
+    { ...delivery, acknowledged_transaction_id: Number(transactionId) },
+    { ...delivery, environment: "Production" },
+    { ...delivery, api_credit_balance: 1.25 },
+    { ...delivery, api_credit_balance: Number.MAX_SAFE_INTEGER + 1 },
+    { ...delivery, credit_purchase: { product_id: productId + ".different", credits: 100 } },
+    ...[-1, 1.5, "20000", 20001, undefined].map((credits) => ({
+      ...delivery,
+      credit_purchase: { product_id: productId, credits }
+    }))
+  ]) {
+    const error = await failure(
+      fetchAppleCreditDelivery(
+        options(async () => json({ delivery: bad })),
+        transactionId,
+        productId,
+        "Sandbox"
+      )
+    );
+    expect(["invalid_response", "transaction_mismatch"]).toContain(error.code);
+  }
+});
+
+test("rejects bad receipt selectors before HTTP, including UInt64 overflow and local test receipts", async () => {
+  const fetch = mock(async () => json({ delivery }));
+  for (const [id, sku, environment] of [
+    ["01", productId, "Sandbox"],
+    ["18446744073709551616", productId, "Sandbox"],
+    ["-1", productId, "Sandbox"],
+    [transactionId, "cloud.opensecret.maple.pro.monthly", "Sandbox"],
+    [transactionId, "another.bundle.credits.20000", "Production"],
+    [transactionId, productId, "Xcode"],
+    [transactionId, productId, "Production"],
+    [transactionId, productId, "LocalTesting"]
+  ]) {
+    expect(
+      (await failure(fetchAppleCreditDelivery(options(fetch), id, sku, environment))).code
+    ).toBe("invalid_request");
+  }
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+test("accepts only net deliveries including full and partial refunds for release products", async () => {
+  const sku = "cloud.opensecret.maple.credits.400000";
+  for (const credits of [0, 300000, 400000]) {
+    const order = {
+      ...delivery,
+      environment: "Production",
+      credit_purchase: { product_id: sku, credits },
+      api_credit_balance: -1200
+    };
+    expect(
+      await fetchAppleCreditDelivery(
+        options(async () => json({ delivery: order })),
+        transactionId,
+        sku,
+        "Production"
+      )
+    ).toEqual(order);
+  }
+});
 
 function status(): AppleTransactionResponse {
   return {

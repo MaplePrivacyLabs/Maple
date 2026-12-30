@@ -45,8 +45,10 @@ function IOSAppleBillingProvider({ children }: { children: ReactNode }) {
             allowInsecureLoopback: import.meta.env.DEV
           }),
         onAcknowledged: (status, owner) => {
-          setBillingStatus(status);
-          queryClient.setQueryData(["billingStatus", owner], status);
+          if ("is_subscribed" in status) {
+            setBillingStatus(status);
+            queryClient.setQueryData(["billingStatus", owner], status);
+          }
           // Refetch legacy readers and usage displays; none may assume the Apple
           // purchase is the selected plan (a Team or another provider can win).
           void queryClient.invalidateQueries({ queryKey: ["billingStatus"] });

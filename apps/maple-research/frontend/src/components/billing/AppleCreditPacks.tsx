@@ -153,6 +153,8 @@ export function AppleCreditCheckout({
       const result = await apple.purchase(selected.product_id, tap.signal);
       if (result.status === "pending") {
         setFeedback({ pendingProduct: selected.product_id });
+      } else if (result.status === "reconciled") {
+        setFeedback("Apple purchases checked. Your balance is shown above.");
       } else if (result.status === "success") {
         const grant = result.acknowledgement.credit_purchase;
         if (!grant || grant.product_id !== selected.product_id)

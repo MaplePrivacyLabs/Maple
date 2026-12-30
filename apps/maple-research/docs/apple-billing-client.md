@@ -17,9 +17,18 @@ Logout and account deletion synchronously suspend this work before awaiting
 other account cleanup. A failed logout can start a new session after cleanup;
 confirmed deletion retains the old account's suspension. A local one-second
 identity check reattaches recovery after SDK refresh without issuing network
-requests itself. For a verified credit purchase, a network interruption or
-HTTP 5xx triggers one replay of the same signed receipt after one second.
-The replay has a five-second HTTP deadline and never opens the purchase sheet.
+requests itself. When the system sheet returns focus, the app defers any
+automatic queue scan until checkout completes. The listener stays active.
+If the native purchase call fails, the app checks for verified unfinished
+purchases. The bridge can supply the last verified credit reply from memory
+when the same account token and pack request recovery and the order is
+missing from StoreKit's list. A normal scan never includes that extra reply.
+With no returned transaction ID the app reports a balance refresh without
+attributing a specific credit amount to that tap.
+
+For a verified credit purchase, the app checks for an existing delivery after
+a network interruption or HTTP 5xx. If it still needs confirmation it replays
+the same signed receipt once after one second, with a five-second HTTP deadline.
 A timeout or rate limit goes straight to the regular recovery schedule.
 Transient failures retry at 15, 30, 60, 120, then 300 seconds. Foreground
 and reconnect events respect that backoff. Unchanged
@@ -117,12 +126,46 @@ return the exact acknowledged ID and a matching `credit_purchase` with a
 bounded integer credit amount. Refunds can reduce that amount to zero.
 The client refreshes the owner's balance and usage, without adding the pack a
 second time on retries. A delayed confirmation keeps Buy disabled and shows
-the customer that no further purchase is needed. If only StoreKit finish
-failed, the current session retains the acknowledgement and retries finish.
+the customer that no further purchase is needed.
+
+The native bridge retains verified credit transactions in memory for an
+explicit [StoreKit finish](https://developer.apple.com/documentation/storekit/transaction/finish()).
+The transaction may be missing from a later StoreKit query. A missing ID
+alone cannot establish delivery or completion. Billing must acknowledge the
+exact order and every observed revision before finish. After finish returns,
+the bridge drops the handle and remembers up to 32 recent credit IDs so a
+lost response can be retried safely. A new verified revision takes priority.
+An unverified update removes the handle, cached reply and completion marker.
+The client retries a failed credit finish once immediately if no new revision
+arrived, then retains its acknowledgement for scheduled recovery.
+
 **Retry confirmation** rechecks unfinished purchases
 without starting a new charge. Finished consumables are absent from current
 entitlements. Signing back into the same Maple account retrieves its durable
 balance.
+
+### Independent delivery check
+
+An Apple notification can deliver the order before the device can confirm it.
+For a verified, unrevoked consumable, the app can check the exact delivery
+through authenticated `POST /v1/maple/subscription/apple/credit-delivery`.
+It sends only the StoreKit environment, string transaction ID and product ID.
+After HTTP 400 from the receipt submission, it checks immediately and once
+more after 1.8 seconds, allowing the notification time to arrive. Further
+checks follow the regular backoff while the rejected receipt stays suppressed.
+An unreadable success body or a malformed plan snapshot after a matching
+grant also requires independent delivery evidence. A contradictory pack
+or quantity fails validation. Rejections specific to a verified subscription
+(HTTP 400 or 409) stay in subscription recovery without blocking credits.
+Each check has a three-second deadline. An ownership conflict, authentication
+failure or mismatched transaction ID never starts this fallback.
+
+Only a matching, committed delivery for the current account permits finish.
+An empty result or a balance increase alone proves nothing. The lookup also
+checks the environment and validates the pack and net quantity. It refreshes
+the balance without replacing the customer's selected plan. Roll out the
+billing route first. An older server's 404 leaves the receipt pending and
+does not prevent the normal transient-error replay.
 
 ## Validation boundaries
 

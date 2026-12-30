@@ -1,4 +1,5 @@
 import type { AppleCreditPack, BillingStatus, BillingSubscription } from "./billingApi";
+import { isAppleCreditProduct } from "./appleCreditPacks";
 
 export interface AppleBillingRequestOptions {
   billingUrl: string;
@@ -17,10 +18,20 @@ export interface AppleAccountTokenResponse {
 
 export type AppleSubscriptionHint = BillingSubscription;
 
-export type AppleTransactionResponse = BillingStatus & {
+type AppleSubmission = BillingStatus & {
   acknowledged_transaction_id: string;
   credit_purchase?: AppleCreditPack;
 };
+
+/** A receipt lookup proves delivery only. It has no authority over the plan. */
+export interface AppleCreditDelivery {
+  acknowledged_transaction_id: string;
+  environment: string;
+  credit_purchase: AppleCreditPack;
+  api_credit_balance: number;
+}
+
+export type AppleTransactionResponse = AppleSubmission | AppleCreditDelivery;
 
 export type AppleBillingErrorCode =
   | "invalid_configuration"
@@ -47,7 +58,26 @@ export class AppleBillingApiError extends Error {
   }
 }
 
+/** HTTP succeeded but no usable body or plan snapshot arrived. This error
+ * cannot acknowledge a purchase. The independent delivery check still can. */
+export class AppleIncompleteResponseError extends AppleBillingApiError {
+  constructor() {
+    super("invalid_response");
+  }
+}
+
 const decimalId = /^(?:0|[1-9][0-9]*)$/;
+const maxTransactionId = "18446744073709551615";
+
+function validTransactionId(id: string): boolean {
+  return (
+    typeof id === "string" &&
+    decimalId.test(id) &&
+    (id.length < maxTransactionId.length ||
+      (id.length === maxTransactionId.length && id <= maxTransactionId))
+  );
+}
+
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
 function requestUrl(options: AppleBillingRequestOptions, path: string): string {
@@ -94,7 +124,7 @@ function httpError(status: number): AppleBillingApiError {
 async function request(
   options: AppleBillingRequestOptions,
   path: string,
-  signedTransaction?: string
+  post?: Record<string, string>
 ): Promise<unknown> {
   const url = requestUrl(options, path);
   if (typeof options.token !== "string" || !options.token || /\s/.test(options.token)) {
@@ -127,7 +157,7 @@ async function request(
     // Promise.race observes a losing operation's later rejection, while the
     // composed signal stops it before reading a late response body.
     const body = await Promise.race([
-      fetchResponse(options, url, controller.signal, signedTransaction),
+      fetchResponse(options, url, controller.signal, post),
       interrupted
     ]);
     assertNotAborted(options.signal);
@@ -148,20 +178,18 @@ async function fetchResponse(
   options: AppleBillingRequestOptions,
   url: string,
   signal: AbortSignal,
-  signedTransaction?: string
+  post?: Record<string, string>
 ): Promise<unknown> {
   let response: Response;
   try {
     response = await (options.fetch ?? globalThis.fetch)(url, {
-      method: signedTransaction === undefined ? "GET" : "POST",
+      method: post === undefined ? "GET" : "POST",
       headers: {
         Authorization: `Bearer ${options.token}`,
         Accept: "application/json",
-        ...(signedTransaction === undefined ? {} : { "Content-Type": "application/json" })
+        ...(post === undefined ? {} : { "Content-Type": "application/json" })
       },
-      ...(signedTransaction === undefined
-        ? {}
-        : { body: JSON.stringify({ signed_transaction: signedTransaction }) }),
+      ...(post === undefined ? {} : { body: JSON.stringify(post) }),
       signal,
       credentials: "omit",
       redirect: "error",
@@ -190,7 +218,7 @@ async function fetchResponse(
     // Fetch can resolve with headers and still lose the body mid-response.
     // Malformed JSON and invalid grants must continue to fail validation.
     if (error instanceof TypeError) throw new AppleBillingApiError("network_error");
-    throw new AppleBillingApiError("invalid_response");
+    throw new AppleIncompleteResponseError();
   }
 }
 
@@ -244,15 +272,47 @@ function creditPack(value: unknown): AppleCreditPack {
   return { product_id: string(pack.product_id), credits };
 }
 
+function matchingCredit(value: unknown, expectedProductId: string): AppleCreditPack {
+  const purchase = creditPack(value);
+  // Refunds may reduce a grant, but it can never exceed the signed pack size.
+  const size = Number(expectedProductId.split(".").at(-1));
+  if (
+    purchase.product_id !== expectedProductId ||
+    !Number.isSafeInteger(size) ||
+    size <= 0 ||
+    purchase.credits > size
+  )
+    invalidResponse();
+  return purchase;
+}
+
 function transactionResponse(
   body: unknown,
   expectedId: string,
   expectedProductId?: string
-): AppleTransactionResponse {
+): AppleSubmission {
   const value = record(body);
   const acknowledgedId = string(value.acknowledged_transaction_id);
-  if (!decimalId.test(acknowledgedId)) invalidResponse();
+  if (!validTransactionId(acknowledgedId)) invalidResponse();
   if (acknowledgedId !== expectedId) throw new AppleBillingApiError("transaction_mismatch");
+  const purchase = expectedProductId?.includes(".credits.")
+    ? matchingCredit(value.credit_purchase, expectedProductId)
+    : undefined;
+  if (!purchase && value.credit_purchase !== undefined) invalidResponse();
+  try {
+    const status = billingSnapshot(value);
+    return {
+      ...status,
+      acknowledged_transaction_id: acknowledgedId,
+      ...(purchase && { credit_purchase: purchase })
+    };
+  } catch (error) {
+    if (purchase && error instanceof AppleBillingApiError) throw new AppleIncompleteResponseError();
+    throw error;
+  }
+}
+
+function billingSnapshot(value: Record<string, unknown>): BillingStatus {
   const provider = value.payment_provider;
   if (
     provider !== null &&
@@ -263,8 +323,7 @@ function transactionResponse(
   ) {
     invalidResponse();
   }
-  const result: AppleTransactionResponse = {
-    acknowledged_transaction_id: acknowledgedId,
+  const result: BillingStatus = {
     payment_provider: provider,
     is_subscribed: boolean(value.is_subscribed),
     stripe_customer_id: nullable(value.stripe_customer_id ?? null, string),
@@ -290,21 +349,6 @@ function transactionResponse(
   if (value.ios_credit_packs !== undefined) {
     if (!Array.isArray(value.ios_credit_packs)) invalidResponse();
     result.ios_credit_packs = value.ios_credit_packs.map(creditPack);
-  }
-  if (expectedProductId?.includes(".credits.")) {
-    const purchase = creditPack(value.credit_purchase);
-    // Refunds may reduce a grant, but it can never exceed the signed pack size.
-    const size = Number(expectedProductId.split(".").at(-1));
-    if (
-      purchase.product_id !== expectedProductId ||
-      !Number.isSafeInteger(size) ||
-      size <= 0 ||
-      purchase.credits > size
-    )
-      invalidResponse();
-    result.credit_purchase = purchase;
-  } else if (value.credit_purchase !== undefined) {
-    invalidResponse();
   }
   if (value.api_credit_balance !== undefined) {
     result.api_credit_balance = number(value.api_credit_balance);
@@ -350,23 +394,64 @@ export async function fetchAppleAccountToken(
   return { app_account_token: token };
 }
 
+/** Read an earlier Apple-verified grant. Never infer delivery from balance changes. */
+export async function fetchAppleCreditDelivery(
+  options: AppleBillingRequestOptions,
+  transactionId: string,
+  productId: string,
+  environment: string
+): Promise<AppleCreditDelivery | null> {
+  if (
+    !validTransactionId(transactionId) ||
+    !isAppleCreditProduct(productId) ||
+    (productId.startsWith("cloud.opensecret.maple.dev.") && environment !== "Sandbox") ||
+    (environment !== "Sandbox" && environment !== "Production")
+  ) {
+    throw new AppleBillingApiError("invalid_request");
+  }
+  const body = record(
+    await request(options, "/v1/maple/subscription/apple/credit-delivery", {
+      transaction_id: transactionId,
+      product_id: productId,
+      environment
+    })
+  );
+  if (body.delivery === null) return null;
+  const delivery = record(body.delivery);
+  if (
+    delivery.acknowledged_transaction_id !== transactionId ||
+    delivery.environment !== environment
+  ) {
+    throw new AppleBillingApiError("transaction_mismatch");
+  }
+  const balance = number(delivery.api_credit_balance);
+  if (!Number.isSafeInteger(balance)) invalidResponse();
+  return {
+    acknowledged_transaction_id: transactionId,
+    environment,
+    credit_purchase: matchingCredit(delivery.credit_purchase, productId),
+    api_credit_balance: balance
+  };
+}
+
 export async function submitAppleTransaction(
   options: AppleBillingRequestOptions & {
     signedTransaction: string;
     expectedTransactionId: string;
     expectedProductId?: string;
   }
-): Promise<AppleTransactionResponse> {
+): Promise<AppleSubmission> {
   if (
     typeof options.signedTransaction !== "string" ||
     !options.signedTransaction.trim() ||
-    typeof options.expectedTransactionId !== "string" ||
-    !decimalId.test(options.expectedTransactionId)
+    !validTransactionId(options.expectedTransactionId)
   ) {
     throw new AppleBillingApiError("invalid_request");
   }
   return transactionResponse(
-    await request(options, "/v1/maple/subscription/apple/transactions", options.signedTransaction),
+    await request(options, "/v1/maple/subscription/apple/transactions", {
+      signed_transaction: options.signedTransaction
+    }),
     options.expectedTransactionId,
     options.expectedProductId
   );

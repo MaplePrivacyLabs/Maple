@@ -510,6 +510,33 @@ test('a held account conflict leaves the credit endpoint available until the hos
   assert.equal((await status()).acknowledged_transactions.length, 1);
 });
 
+test('webhook delivery is read-only and matches only the committed transaction, environment and pack', async (t) => {
+  const fixture = await runningFixture(t);
+  const mode = await fixture.request('/__test__/mode', {
+    method: 'POST', headers: controlHeaders, body: { mode: 'webhook_only' },
+  });
+  assert.equal(mode.status, 200);
+  const id = '9007199254740995';
+  const productId = FIXTURE_PRODUCTS[3];
+  const lookup = (overrides = {}) => fixture.request('/v1/maple/subscription/apple/credit-delivery', {
+    method: 'POST', body: { transaction_id: id, environment: 'Sandbox', product_id: productId, ...overrides },
+  });
+  assert.deepEqual((await lookup()).body, { delivery: null });
+  const signed = signedTransaction({ type: 'Consumable', quantity: 1, productId,
+    transactionId: id, originalTransactionId: id });
+  const rejection = await fixture.request(transactionRoute, { method: 'POST', body: { signed_transaction: signed } });
+  assert.equal(rejection.status, 400);
+  assert.equal((await lookup({ environment: 'Production' })).status, 400);
+  assert.deepEqual((await lookup({ product_id: FIXTURE_PRODUCTS[4] })).body, { delivery: null });
+  assert.deepEqual((await lookup({ transaction_id: '2' })).body, { delivery: null });
+  assert.deepEqual((await lookup()).body, { delivery: null });
+  assert.deepEqual((await lookup()).body.delivery, {
+    acknowledged_transaction_id: id, environment: 'Sandbox',
+    credit_purchase: { product_id: productId, credits: 20000 }, api_credit_balance: 20000,
+  });
+  assert.equal((await fixture.request('/__test__/status', { headers: controlHeaders })).body.acknowledged_transactions.length, 1);
+});
+
 test('post-commit failure requires the same receipt and grants each order once', async (t) => {
   const fixture = await runningFixture(t);
   const mode = await fixture.request('/__test__/mode', {

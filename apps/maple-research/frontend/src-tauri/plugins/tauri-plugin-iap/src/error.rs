@@ -4,6 +4,8 @@ pub enum Error {
     Mobile(#[from] tauri::plugin::mobile::PluginInvokeError),
     #[error("invalid_transaction_id")]
     InvalidTransactionId,
+    #[error("invalid_credit_recovery")]
+    InvalidCreditRecovery,
 }
 
 impl serde::Serialize for Error {
