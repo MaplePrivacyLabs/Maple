@@ -185,8 +185,11 @@ async function fetchResponse(
     const body: unknown = await response.json();
     assertNotAborted(signal);
     return body;
-  } catch {
+  } catch (error) {
     assertNotAborted(signal);
+    // Fetch can resolve with headers and still lose the body mid-response.
+    // Malformed JSON and invalid grants must continue to fail validation.
+    if (error instanceof TypeError) throw new AppleBillingApiError("network_error");
     throw new AppleBillingApiError("invalid_response");
   }
 }

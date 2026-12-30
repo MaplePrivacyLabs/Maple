@@ -85,6 +85,13 @@ export interface StoreKitRecoveryFailure {
   error: unknown;
 }
 
+/** A verified credit receipt is retained for confirmation or final StoreKit finish. */
+export class StoreKitCreditPendingError extends Error {
+  constructor() {
+    super("storekit_credit_pending");
+  }
+}
+
 export class StoreKitRecoveryError<
   Acknowledgement extends StoreKitAcknowledgement = StoreKitAcknowledgement
 > extends Error {
@@ -261,7 +268,19 @@ export class StoreKitRecovery<
         // All revisions observed before this invocation are acknowledged. A
         // revision arriving during the native call cannot retract that call;
         // it stays queued for its own submission and a subsequent finish.
-        await this.bridge.finishTransaction(transactionId);
+        try {
+          await this.bridge.finishTransaction(transactionId);
+        } catch (error) {
+          // The grant is already acknowledged. Retain it so a later retry only
+          // repeats finish, and don't tell the user that confirmation failed.
+          if (
+            this.active &&
+            ready.every((r) => !r.isAutoRenewable && r.productId.includes(".credits."))
+          ) {
+            throw new StoreKitCreditPendingError();
+          }
+          throw error;
+        }
         this.assertActive();
         for (const revision of ready) {
           recovery.revisions.delete(revision.jws);

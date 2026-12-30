@@ -2,6 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from "react-test-renderer";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { appleCreditPacks, creditOffers } from "@/billing/appleCreditPacks";
+import { CREDIT_CONFIRMATION_PENDING } from "@/billing/appleBillingLifecycle";
 import type { BillingStatus } from "@/billing/billingApi";
 import { AppleBillingContext, type AppleBillingContextValue } from "@/billing/useAppleBilling";
 import { mapleAppVariant, nativeCallbackScheme } from "@/config/mapleAppVariant";
@@ -180,6 +181,7 @@ describe("one-time Apple purchases", () => {
       renderer.root.findAllByType("button").find((b) => content(b) === label)!;
     return {
       button,
+      alerts: () => renderer.root.findAllByProps({ role: "alert" }),
       purchases,
       fetch,
       get retries() {
@@ -278,6 +280,20 @@ describe("one-time Apple purchases", () => {
     expect(screen.purchases).toEqual([]);
     await screen.update({ creditRecoveryError: null });
     expect(screen.button("Buy for 22,90 €").props.disabled).toBe(false);
+  });
+
+  test("delayed confirmation is a status and blocks another order until recovery", async () => {
+    const screen = await mount({ creditRecoveryError: CREDIT_CONFIRMATION_PENDING });
+    expect(screen.alerts()).toHaveLength(0);
+    expect(screen.text()).toContain("You don’t need to buy again");
+    expect(screen.button("Buy for 22,90 €").props.disabled).toBe(true);
+    await screen.click("Buy for 22,90 €");
+    expect(screen.purchases).toEqual([]);
+    await screen.update({ creditRecoveryError: null, lastCreditPurchase: packs[0] });
+    expect(screen.text()).not.toContain("Retry confirmation");
+    expect(screen.button("Buy for 22,90 €").props.disabled).toBe(false);
+    await screen.update({ creditRecoveryError: "Different account" });
+    expect(screen.alerts()).toHaveLength(1);
   });
 
   test("only a new matching credit confirmation replaces Ask to Buy feedback", async () => {

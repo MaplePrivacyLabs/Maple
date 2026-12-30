@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Check, Loader2 } from "lucide-react";
 import {
+  CREDIT_CONFIRMATION_PENDING,
   appleBillingErrorMessage,
   appleCreditRecoveryError
 } from "@/billing/appleBillingLifecycle";
@@ -95,6 +96,8 @@ export function AppleCreditCheckout({
   const selected =
     selectedId === null ? offers[0] : offers.find((offer) => offer.product_id === selectedId);
   const busy = purchasing || apple.busy;
+  const issue = apple.creditRecoveryError ?? error;
+  const confirming = issue === CREDIT_CONFIRMATION_PENDING;
   const disabled = busy || checking || !apple.ready || !selected || !!apple.creditRecoveryError;
   const purchase = async () => {
     if (disabled || !selected || inFlight.current) return;
@@ -197,17 +200,20 @@ export function AppleCreditCheckout({
           </Button>
         </div>
       )}
-      {feedback && (
+      {feedback && !issue && (
         <p role="status" className="text-sm">
           {typeof feedback === "string"
             ? feedback
             : "Purchase pending. If Apple approves it, credits will be added automatically."}
         </p>
       )}
-      {(apple.creditRecoveryError || error) && (
+      {issue && (
         <div className="space-y-2">
-          <p role="alert" className="text-sm text-destructive">
-            {apple.creditRecoveryError ?? error}
+          <p
+            role={confirming ? "status" : "alert"}
+            className={confirming ? "text-sm" : "text-sm text-destructive"}
+          >
+            {issue}
           </p>
           <Button type="button" variant="outline" disabled={busy} onClick={() => void retry()}>
             Retry confirmation

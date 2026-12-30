@@ -92,10 +92,11 @@ nix develop --no-update-lock-file .#apple -c \
   --only MapleStoreKitUITests/test07CreditCheckoutRetryAndBalance \
   --only MapleStoreKitUITests/test08BuyAllCreditPacks \
   --only MapleStoreKitUITests/test09CreditApprovalAndRecovery \
-  --only MapleStoreKitUITests/test11CreditCheckoutWithConflictingSubscription
+  --only MapleStoreKitUITests/test11CreditCheckoutWithConflictingSubscription \
+  --only MapleStoreKitUITests/test12CreditConfirmationAfterCommit
 ```
 
-`--fixture-certificate` without `--only` selects all eleven cases. Bootstrap mode
+`--fixture-certificate` without `--only` selects all twelve cases. Bootstrap mode
 rejects acknowledgment cases. `--fixture-external` supports an explicitly owned
 manual fixture for **one purchase case per invocation**; restart that server with
 a fresh journal between cases. Both runner and XCTest reject stale journals.
@@ -122,6 +123,10 @@ Case 11 leaves an expired subscription owned by another account unfinished.
 The fixture rejects that receipt with HTTP 409. Credit checkout stays available,
 blocks a duplicate during a credit outage, and finishes only the credit order
 after retry.
+Case 12 commits each of two separate 20,000-credit orders and then returns
+HTTP 503 on the first confirmation of each order. It requires automatic
+recovery in the same checkout, one grant per order, a balance of 40,000
+and no unfinished purchases after relaunch.
 
 Artifacts under `.local/storekit-harness/<timestamp>/<case>/` include the exact
 test configuration, log, `.xcresult`, screenshots, public certificate, fixture

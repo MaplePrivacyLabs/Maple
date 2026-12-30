@@ -482,6 +482,28 @@ test('consumables require a token and unique purchase identity, never a subscrip
   assert.equal(readFileSync(fixture.journalPath, 'utf8').trim().split('\n').length, 2);
 });
 
+test('post-commit failure requires the same receipt and grants each order once', async (t) => {
+  const fixture = await runningFixture(t);
+  const mode = await fixture.request('/__test__/mode', {
+    method: 'POST', headers: controlHeaders, body: { mode: 'fail_after_credit_commit' },
+  });
+  assert.equal(mode.status, 200);
+  for (const [id, balance] of [['3100', 20000], ['3101', 40000]]) {
+    const signed = signedTransaction({ type: 'Consumable', quantity: 1, productId: FIXTURE_PRODUCTS[3],
+      transactionId: id, originalTransactionId: id });
+    const submit = () => fixture.request(transactionRoute, {
+      method: 'POST', body: { signed_transaction: signed },
+    });
+    assert.equal((await submit()).status, 503);
+    const journal = await fixture.request('/__test__/status', { headers: controlHeaders });
+    assert.equal(journal.body.acknowledged_transactions.at(-1).transaction_id, id);
+    const replay = await submit();
+    assert.equal(replay.status, 200);
+    assert.equal(replay.body.acknowledged_transaction_id, id);
+    assert.equal(replay.body.api_credit_balance, balance);
+  }
+});
+
 test('the Dev fixture accepts only its own signed products and journal', async (t) => {
   const bundleId = FIXTURE_BUNDLE_ID + '.dev';
   const fixture = await runningFixture(t, undefined, false, bundleId);

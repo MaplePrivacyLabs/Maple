@@ -254,7 +254,8 @@ export function createFixtureServer({
           && request.headers['x-maple-fixture-control'] === 'storekit-harness', 'harness_control_required', 403);
         if (request.method === 'POST' && request.url === '/__test__/mode') {
           const body = await readJson(request);
-          rejectUnless(Object.keys(body).length === 1 && ['ok', 'unavailable'].includes(body.mode), 'invalid_mode');
+          rejectUnless(Object.keys(body).length === 1
+            && ['ok', 'unavailable', 'fail_after_credit_commit'].includes(body.mode), 'invalid_mode');
           mode = body.mode;
           send(200, { mode });
           return;
@@ -271,16 +272,20 @@ export function createFixtureServer({
       }
       if (request.method === 'POST' && request.url === '/v1/maple/subscription/apple/transactions') {
         rejectUnless(verify !== undefined, 'fixture_certificate_not_configured', 503);
-        rejectUnless(mode === 'ok', 'fixture_temporarily_unavailable', 503);
+        rejectUnless(mode !== 'unavailable', 'fixture_temporarily_unavailable', 503);
         const body = await readJson(request);
-        rejectUnless(mode === 'ok', 'fixture_temporarily_unavailable', 503);
+        rejectUnless(mode !== 'unavailable', 'fixture_temporarily_unavailable', 503);
         rejectUnless(Object.keys(body).length === 1 && typeof body.signed_transaction === 'string', 'invalid_transaction_request');
         const record = verify(body.signed_transaction);
+        const replay = journal.records.has(record.transaction_id);
         journal.acknowledge(record);
         lastRejection = null;
         const ack = { acknowledged_transaction_id: record.transaction_id, payment_provider: 'stripe', fixture_only: true };
         const credits = selected.credits.get(record.product_id);
         if (credits) {
+          // Mirror a durable credit grant followed by a failed status response.
+          // Only a replay of that same receipt can acknowledge this purchase.
+          rejectUnless(mode !== 'fail_after_credit_commit' || replay, 'credit_response_unavailable', 503);
           // Only the fixture's durable, unique transaction IDs contribute to this simulated balance.
           const balance = [...journal.records.values()].reduce(
             (total, row) => total + (selected.credits.get(row.product_id) ?? 0), 0,

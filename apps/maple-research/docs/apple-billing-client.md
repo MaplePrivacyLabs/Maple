@@ -17,8 +17,12 @@ Logout and account deletion synchronously suspend this work before awaiting
 other account cleanup. A failed logout can start a new session after cleanup;
 confirmed deletion retains the old account's suspension. A local one-second
 identity check reattaches recovery after SDK refresh without issuing network
-requests itself. Transient confirmation failures retry at 15, 30, 60, 120,
-then 300 seconds; foreground/reconnect events respect that backoff. Unchanged
+requests itself. For a verified credit purchase, a network interruption or
+HTTP 5xx triggers one replay of the same signed receipt after one second.
+The replay has a five-second HTTP deadline and never opens the purchase sheet.
+A timeout or rate limit goes straight to the regular recovery schedule.
+Transient failures retry at 15, 30, 60, 120, then 300 seconds. Foreground
+and reconnect events respect that backoff. Unchanged
 transactions rejected with HTTP 400/409 are not automatically resubmitted.
 That in-memory suppression belongs to the Maple account and API origin and
 survives an SDK credential refresh. New signed state for the transaction or
@@ -103,7 +107,10 @@ Each purchase is quantity one and uses the account token. Credit receipts must
 return the exact acknowledged ID and a matching `credit_purchase` with a
 bounded integer credit amount. Refunds can reduce that amount to zero.
 The client refreshes the owner's balance and usage, without adding the pack a
-second time on retries. **Retry confirmation** rechecks unfinished purchases
+second time on retries. A delayed confirmation keeps Buy disabled and shows
+the customer that no further purchase is needed. If only StoreKit finish
+failed, the current session retains the acknowledgement and retries finish.
+**Retry confirmation** rechecks unfinished purchases
 without starting a new charge. Finished consumables are absent from current
 entitlements. Signing back into the same Maple account retrieves its durable
 balance.

@@ -6,7 +6,7 @@ import {
   type AppleBillingSession
 } from "./appleBillingSession";
 import { AppleBillingApiError, type AppleTransactionResponse } from "./appleBillingApi";
-import { StoreKitRecoveryError } from "@/services/storeKitService";
+import { StoreKitCreditPendingError, StoreKitRecoveryError } from "@/services/storeKitService";
 import { AppleBillingRetryPolicy, shouldRetryAppleBilling } from "./appleBillingRetryPolicy";
 
 type Session = Pick<
@@ -38,6 +38,9 @@ interface Options {
 
 const RETRY_DELAYS = [15_000, 30_000, 60_000, 120_000, 300_000];
 
+export const CREDIT_CONFIRMATION_PENDING =
+  "Apple approved your purchase. Maple is confirming your credits automatically. You don’t need to buy again.";
+
 function recoveryCauses(error: unknown): unknown[] {
   if (error instanceof StoreKitRecoveryError && error.failures.length > 0) {
     return error.failures.flatMap((failure) => recoveryCauses(failure.error));
@@ -52,6 +55,9 @@ function publicMessage(causes: unknown[]): string {
   }
   if (causes.some((error) => error instanceof AppleBillingSessionChangedError)) {
     return "Your account changed. Please try again.";
+  }
+  if (causes.length && causes.every((error) => error instanceof StoreKitCreditPendingError)) {
+    return CREDIT_CONFIRMATION_PENDING;
   }
   return "We couldn't confirm your Apple purchases. Your purchases are saved by Apple; try again when you're connected.";
 }
