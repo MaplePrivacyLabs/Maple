@@ -450,6 +450,24 @@ final class MapleStoreKitUITests: XCTestCase {
         let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let purchase = system.buttons["Purchase"].firstMatch
 
+        // SpringBoard can remove transient elements as the sheet slides in.
+        // Read a single snapshot per attempt so a disappearing index cannot
+        // fail the test or mix labels from two different payment sheets.
+        func requireSheet(_ matches: ([String]) -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            repeat {
+                var pending = [try system.snapshot()]
+                var labels: [String] = []
+                while let element = pending.popLast() {
+                    if element.elementType == .staticText { labels.append(element.label) }
+                    pending.append(contentsOf: element.children)
+                }
+                if matches(labels) { return }
+                try await Task.sleep(for: .milliseconds(100))
+            } while ContinuousClock.now < deadline
+            throw HarnessFailure.configurationNotApplied
+        }
+
         func captureSheet(_ name: String) async throws {
             // The accessibility tree is ready before the sheet finishes animating.
             // Delay the attachment only. Assertions above use the actual UI state.
@@ -465,11 +483,11 @@ final class MapleStoreKitUITests: XCTestCase {
             await fulfillment(of: [ready], timeout: 15)
             pay.tap()
             XCTAssertTrue(purchase.waitForExistence(timeout: 15))
-            let labels = system.staticTexts.allElementsBoundByIndex.map { $0.label }
-            guard labels.contains("Xcode"), labels.contains("20,000 Maple credits"),
-                  labels.contains("$23.00"), labels.contains("One-time charge"),
-                  labels.contains(where: { $0.contains("You will not be charged") })
-            else { throw HarnessFailure.configurationNotApplied }
+            try await requireSheet { labels in
+                labels.contains("Xcode") && labels.contains("20,000 Maple credits")
+                    && labels.contains("$23.00") && labels.contains("One-time charge")
+                    && labels.contains(where: { $0.contains("You will not be charged") })
+            }
             let records = try journalRecords(try await fixtureJSON("/__test__/status"))
             XCTAssertTrue(records.isEmpty)
         }
@@ -484,9 +502,9 @@ final class MapleStoreKitUITests: XCTestCase {
         purchase.tap()
         let dismiss = system.buttons["OK"].firstMatch
         XCTAssertTrue(dismiss.waitForExistence(timeout: 15))
-        let result = system.staticTexts.allElementsBoundByIndex.map { $0.label }
-        guard result.contains(where: { $0.contains("Environment: Xcode") && $0.contains("successful") })
-        else { throw HarnessFailure.configurationNotApplied }
+        try await requireSheet { labels in
+            labels.contains(where: { $0.contains("Environment: Xcode") && $0.contains("successful") })
+        }
         try await captureSheet("success")
         dismiss.tap()
         XCTAssertTrue(app.staticTexts["20,000"].waitForExistence(timeout: 20))
