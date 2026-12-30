@@ -176,7 +176,8 @@ jobs:
           uv venv --python 3.11 .venv
           export PATH="$PWD/.venv/bin:$PWD/.venv/Scripts:$PATH"
           uv pip install --only-binary :all: maturin==1.17.0
-          args=(-i python --auditwheel check)
+          # Match the proven plugin workflow: auditwheel only applies to Linux compat.
+          args=(-i python)
           if [[ -n "$COMPATIBILITY" ]]; then
             uv pip install --only-binary :all: ziglang==0.15.2
             args=(-i python3.11 --zig --compatibility "$COMPATIBILITY" --auditwheel check)
