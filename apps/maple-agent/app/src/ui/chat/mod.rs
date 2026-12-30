@@ -4089,8 +4089,10 @@ impl ChatScreen {
     }
 
     /// The host rewound the task: put the prompt's text back where the
-    /// user can edit it, and reload the transcript. If the user switched
-    /// tasks while the rewind ran, the text waits as that task's draft.
+    /// user can edit it, and reload the transcript. The cut transcript and
+    /// the restored composer are the feedback, so no notice is set. If
+    /// the user switched tasks while the rewind ran, the text waits as
+    /// that task's draft.
     fn finish_rewind(&mut self, task: &str, text: String, cx: &mut Context<Self>) {
         let draft_target = crate::settings::ComposerDraftTarget::Session {
             id: task.to_string(),
@@ -4100,7 +4102,6 @@ impl ChatScreen {
                 composer.update(cx, |input, cx| input.set_text(&text, cx));
             }
             self.reload_timeline(task, cx);
-            self.notice = Some(UiText::key("chat-rewound"));
         }
         // The composer's observer saves the draft too, but don't depend on
         // when it flushes; the rewound prompt is the draft now.

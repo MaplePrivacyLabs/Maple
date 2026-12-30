@@ -328,7 +328,7 @@ chat-rewind 4f6c511681f793c5
 chat-rewind-actions-kept e9365d743121f89c
 chat-rewind-attachments 862d2de8b41bb92f
 chat-rewind-before-compaction d0be722e641a9d64
-chat-rewind-body c91bb56f3221f70e
+chat-rewind-body 16a2884a96ff63f0
 chat-rewind-busy 567494864cbc237e
 chat-rewind-draft-replaced 53452f95dc7997c4
 chat-rewind-label e7063d818225f9ff
@@ -337,7 +337,6 @@ chat-rewind-title 8369a08f662a49fe
 chat-rewind-unsupported-task d1d814a3d1b55965
 chat-rewinding 673debddbeaaffeb
 chat-rewinding-wait fcbe5d5c36002b99
-chat-rewound 1e421720f0a607ce
 chat-runtime-start-failed 9947accdbc6dd68b
 chat-runtime-starting c2c0812013b25505
 chat-scratch-switched-computers dbc287b83f851b24

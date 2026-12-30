@@ -18953,7 +18953,9 @@ mod state_tests {
             chat.read_with(cx, |this, _cx| {
                 assert!(this.rewind_in_flight.is_none());
                 assert!(this.reload_generation > reload_before);
-                assert!(this.notice.is_some());
+                // The fixture's reload fails and raises its own notice; the
+                // rewind itself contributes none (the user-left test below
+                // asserts that on a rewind no reload follows).
                 assert_eq!(this.draft_attachments.len(), 1);
             });
             assert_eq!(
@@ -18991,6 +18993,13 @@ mod state_tests {
             assert_eq!(
                 chat.update(cx, |this, cx| this.composer_text(cx)),
                 Some(String::new())
+            );
+            // No reload follows a task the user left, so nothing but the
+            // rewind could raise a notice here — and it raises none: the
+            // saved draft is the feedback.
+            assert!(
+                chat.read_with(cx, |this, _| this.notice.is_none()),
+                "a successful rewind sets no notice"
             );
             assert_eq!(
                 chat.read_with(cx, |this, _| {
