@@ -2000,37 +2000,6 @@ impl ChatScreen {
                     )
                 },
             )
-            .when(
-                !self.dictation_preview.is_empty() && self.current_dictation().is_some(),
-                |container| {
-                    // Anchor the wrapped text to the bottom and clip only
-                    // complete lines above it. Short speech grows naturally.
-                    let line = px(20.);
-                    container.child(
-                        div()
-                            .mx_4()
-                            .mt_3()
-                            .flex_none()
-                            .flex()
-                            .flex_col()
-                            .justify_end()
-                            .max_h(line * 3.)
-                            .overflow_hidden()
-                            .debug_selector(|| "dictation-preview".to_string())
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w_full()
-                                    .whitespace_normal()
-                                    .text_sm()
-                                    .line_height(line)
-                                    .text_color(gpui::rgb(theme::text_secondary()))
-                                    .debug_selector(|| "dictation-words".to_string())
-                                    .child(self.dictation_preview.clone()),
-                            ),
-                    )
-                },
-            )
             .when(fills, |container| container.flex_1().min_h_0())
             .map(|container| theme::plate(container, theme::RADIUS_XL))
             .bg(gpui::rgb(theme::bg_input()))

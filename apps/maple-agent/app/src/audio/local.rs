@@ -160,11 +160,12 @@ impl Transcript {
     }
 
     fn preview(&self) -> String {
-        let text = format!("{} {}", self.committed, self.partial);
-        // Let the composer wrap by measured width. Retire old text in blocks
-        // so adding a word doesn't shift the start of every visible line.
-        let start = text.len().saturating_sub(1024) / 512 * 512;
-        text[text.ceil_char_boundary(start)..].trim().to_owned()
+        // Keep earlier words available when the user expands mid-recording.
+        match (self.committed.is_empty(), self.partial.is_empty()) {
+            (true, _) => self.partial.clone(),
+            (_, true) => self.committed.clone(),
+            _ => format!("{} {}", self.committed, self.partial),
+        }
     }
 }
 
@@ -257,12 +258,11 @@ mod tests {
     }
 
     #[test]
-    fn preview_bounds_do_not_truncate_final_text() {
+    fn expanded_preview_retains_earlier_words() {
         let mut t = Transcript::default();
         let long = "é".repeat(2000);
         t.apply(vec![Event::Commit(words(&long))]);
-        assert!((1024..1536).contains(&t.preview().len()));
-        assert!(long.ends_with(&t.preview()));
+        assert_eq!(t.preview(), long);
         assert_eq!(t.committed, long);
     }
 

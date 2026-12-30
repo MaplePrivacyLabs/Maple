@@ -225,7 +225,7 @@ impl ChatScreen {
                         let draft = this
                             .composer
                             .as_ref()
-                            .map(|composer| composer.read(cx).text())
+                            .map(|composer| composer.read(cx).draft_text())
                             .unwrap_or_default();
                         this.queue_edit = Some(QueueEdit {
                             queue_id: held_id.clone(),

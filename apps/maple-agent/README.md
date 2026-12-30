@@ -138,7 +138,9 @@ agent runtime; its desktop Agent page points users to Maple Work.
 - The microphone previews English dictation on this computer with
   [TinyASR](https://github.com/dkaraush/tinyasr). First use downloads
   about 34 MiB from GitHub into the system cache. Click again when ready
-  to start. The preview grows to three lines and follows the newest words.
+  to start. Live speech follows your typed draft in the same editor. The
+  compact editor shows up to three lines while dictating. Expand to read more.
+  Editing inside the live words stops dictation and keeps your changes.
   Use the square to stop and edit, or the arrow to stop and send the
   finished transcript together with your draft.
   Audio stays on this computer. To send recordings to Maple for transcription,

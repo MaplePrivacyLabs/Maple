@@ -29,7 +29,7 @@ pub(super) struct DictationSend {
 impl ChatScreen {
     pub(super) fn current_dictation(&self) -> Option<u64> {
         let session = self.composer_view.dictation_session.as_ref()?;
-        (session.origin_session == self.selected_session
+        (session.origin_session == self.sidebar_selection()
             && session.origin_queue_edit.as_deref()
                 == self.queue_edit.as_ref().map(|edit| edit.queue_id.as_str()))
         .then_some(session.op_id)
@@ -56,17 +56,37 @@ impl ChatScreen {
         }
     }
 
+    pub(super) fn preview_dictation(&mut self, op_id: u64, text: &str, cx: &mut Context<Self>) {
+        if self.current_dictation() == Some(op_id)
+            && let Some(composer) = self.composer.clone()
+        {
+            composer.update(cx, |input, cx| input.update_dictation(text, false, cx));
+        }
+    }
+
     pub(super) fn complete_dictation(
         &mut self,
         result: Result<String, UiText>,
         cx: &mut Context<Self>,
     ) {
+        self.local_stop = None;
         let send = self
             .composer_view
             .dictation_send
             .take()
-            .is_some_and(|target| self.dictation_send_target(cx).as_ref() == Some(&target));
+            .is_some_and(|target| self.dictation_send_target(cx).as_ref() == Some(&target))
+            && self
+                .composer
+                .as_ref()
+                .is_some_and(|c| !c.read(cx).dictation_edit_in_progress());
+        let same_target = self.current_dictation().is_some();
         let session = self.composer_view.dictation_session.take();
+        if same_target
+            && !result.as_ref().is_ok_and(|text| !text.trim().is_empty())
+            && let Some(composer) = self.composer.clone()
+        {
+            composer.update(cx, |input, cx| input.discard_dictation(cx));
+        }
         match result {
             Ok(text) if text.trim().is_empty() => self.notice = Some(UiText::key("chat-no-speech")),
             Ok(text) => {
@@ -100,7 +120,7 @@ impl ChatScreen {
         self.composer_view.dictation_op_seq = self.composer_view.dictation_op_seq.wrapping_add(1);
         let session = super::action_intents::DictationSession {
             op_id: self.composer_view.dictation_op_seq,
-            origin_session: self.selected_session.clone(),
+            origin_session: self.sidebar_selection(),
             origin_queue_edit: self.queue_edit.as_ref().map(|edit| edit.queue_id.clone()),
         };
         self.composer_view.dictation_session = Some(session.clone());
@@ -157,7 +177,15 @@ impl ChatScreen {
                     continue;
                 };
                 this.update(cx, |this, cx| {
-                    if this.local_stop.is_none() || this.transcribing {
+                    if this.local_stop.is_none()
+                        || this.transcribing
+                        || this
+                            .composer_view
+                            .dictation_session
+                            .as_ref()
+                            .map(|s| s.op_id)
+                            != Some(session.op_id)
+                    {
                         return;
                     }
                     if this.recording_starting {
@@ -165,7 +193,7 @@ impl ChatScreen {
                         this.recording = true;
                         this.composer_view.recording_since = Some(crate::ui::motion::now());
                     }
-                    this.dictation_preview = text;
+                    this.preview_dictation(session.op_id, &text, cx);
                     cx.notify();
                 })
                 .ok();
@@ -181,8 +209,6 @@ impl ChatScreen {
                 {
                     return;
                 }
-                this.local_stop = None;
-                this.dictation_preview.clear();
                 this.recording_starting = false;
                 this.recording = false;
                 this.transcribing = false;
@@ -281,7 +307,7 @@ impl ChatScreen {
     ) {
         let same_target = match session {
             Some(origin) => {
-                origin.origin_session == self.selected_session
+                origin.origin_session == self.sidebar_selection()
                     && origin.origin_queue_edit
                         == self.queue_edit.as_ref().map(|edit| edit.queue_id.clone())
             }
@@ -291,15 +317,7 @@ impl ChatScreen {
             let Some(composer) = self.composer.clone() else {
                 return;
             };
-            composer.update(cx, |input, cx| {
-                let current = input.text_ref().trim_end().to_string();
-                let text = if current.is_empty() {
-                    transcript.to_string()
-                } else {
-                    format!("{current} {transcript}")
-                };
-                input.set_text(&text, cx);
-            });
+            composer.update(cx, |input, cx| input.update_dictation(transcript, true, cx));
             return;
         }
         // If dictation began inside a queue edit that was since cancelled or

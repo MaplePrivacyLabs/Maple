@@ -101,6 +101,9 @@ struct ImeBaseline {
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
+    /// The one provisional range in the real editor. The snapshot shares
+    /// storage with content until the next edit.
+    dictation: Option<(Range<usize>, SharedString)>,
     placeholder: SharedString,
     placeholder_key: Option<&'static str>,
     /// When a translated placeholder last changed to another, so the new
@@ -276,6 +279,7 @@ impl TextInput {
         Self {
             focus_handle: cx.focus_handle(),
             content: "".into(),
+            dictation: None,
             placeholder_key: None,
             placeholder: SharedString::from(placeholder.to_string()),
             placeholder_changed: None,
@@ -447,6 +451,14 @@ impl TextInput {
         self
     }
 
+    fn visible_line_limit(&self) -> usize {
+        if self.dictation.is_some() {
+            3
+        } else {
+            self.max_lines
+        }
+    }
+
     /// Fill the parent's height (used while the composer is expanded).
     pub fn set_fill_height(&mut self, fill: bool, cx: &mut Context<Self>) {
         if self.fill_height != fill {
@@ -465,7 +477,7 @@ impl TextInput {
         let (layout, bounds) = (self.last_layout.as_ref()?, self.last_bounds.as_ref()?);
         let text = layout
             .height()
-            .min(layout.line_height * self.max_lines as f32);
+            .min(layout.line_height * self.visible_line_limit() as f32);
         Some((bounds.size.height, text))
     }
 
@@ -479,7 +491,7 @@ impl TextInput {
         self.last_layout.as_ref().map_or(px(0.), |layout| {
             let text = layout
                 .height()
-                .min(layout.line_height * self.max_lines as f32);
+                .min(layout.line_height * self.visible_line_limit() as f32);
             (text - layout.line_height).max(px(0.))
         })
     }
@@ -553,6 +565,98 @@ impl TextInput {
         handler: impl Fn(String, &mut Window, &mut Context<TextInput>) + 'static,
     ) {
         self.on_enter = Some(Box::new(handler));
+    }
+
+    /// Persist typed edits immediately but wait for the final recognition
+    /// before saving speech. This also keeps task changes free of duplicates.
+    pub(crate) fn draft_text(&self) -> String {
+        let mut draft = self.text();
+        if let Some((span, previous)) = &self.dictation
+            && previous == &self.content
+        {
+            draft.replace_range(span.clone(), "");
+        }
+        draft
+    }
+
+    pub(crate) fn dictation_edit_in_progress(&self) -> bool {
+        self.marked_range.is_some() || self.dictation_edited()
+    }
+
+    pub(crate) fn dictation_edited(&self) -> bool {
+        self.dictation
+            .as_ref()
+            .is_some_and(|(_, previous)| previous != &self.content)
+    }
+
+    pub(crate) fn discard_dictation(&mut self, cx: &mut Context<Self>) {
+        if self.dictation.is_some() {
+            self.update_dictation("", true, cx);
+        }
+    }
+
+    /// Replace only the words owned by the recognizer. Provisional revisions
+    /// share one undo step, the normal editor selection, wrapping and scrolling.
+    pub(crate) fn update_dictation(&mut self, words: &str, finished: bool, cx: &mut Context<Self>) {
+        if self.dictation_edit_in_progress() {
+            if finished && self.dictation.take().is_some() {
+                self.refresh_spelling();
+                cx.notify();
+            }
+            return;
+        }
+        let words = words.trim();
+        self.measure_cache = None;
+        let span = if let Some((span, _)) = self.dictation.take() {
+            span
+        } else {
+            if words.is_empty() {
+                return;
+            }
+            if self.vim.is_some() {
+                self.finish_vim_lifecycle(LifecycleEvent::ExternalDraftReplacement, cx);
+                self.forget_edits();
+            } else {
+                self.record_edit(false);
+                self.last_edit = None;
+            }
+            self.content.len()..self.content.len()
+        };
+        let mut text = self.content[..span.start].to_owned();
+        if !text.is_empty() && !words.is_empty() && !text.ends_with(char::is_whitespace) {
+            text.push(' ');
+        }
+        text.push_str(words);
+        let end = text.len();
+        text.push_str(&self.content[span.end..]);
+        let move_offset = |i: usize| {
+            if i >= span.end {
+                end + (i - span.end)
+            } else {
+                i.min(span.start)
+            }
+        };
+        let selection =
+            move_offset(self.selected_range.start)..move_offset(self.selected_range.end);
+        let reversed = self.selection_reversed;
+        self.content = text.into();
+        if !finished {
+            self.dictation = Some((span.start..end, self.content.clone()));
+        }
+        self.forget_text_positions(cx);
+        self.selected_range = selection;
+        self.selection_reversed = reversed;
+        self.keep_cursor_visible = true;
+        if let Some(vim) = &mut self.vim {
+            vim.reset_after_external_text(&self.content, self.selected_range.end, false);
+        }
+        self.apply_vim_selection();
+        if finished {
+            self.refresh_spelling();
+        } else {
+            self.misspelled.clear();
+        }
+        cx.notify();
     }
 
     pub fn text(&self) -> String {
@@ -679,6 +783,7 @@ impl TextInput {
     }
 
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.discard_dictation(cx);
         let normalized;
         let text = if self.segmented_code {
             let Some(value) = code::normalize(text, 0) else {
@@ -709,6 +814,7 @@ impl TextInput {
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.dictation = None;
         self.finish_vim_lifecycle(LifecycleEvent::SendOrClear, cx);
         self.forget_edits();
         self.content = "".into();
@@ -971,9 +1077,23 @@ impl TextInput {
 
         self.cursor_affinity = CursorAffinity::Upstream;
         self.vertical_goal_x = None;
+        let previous = self.content.clone();
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
                 .into();
+        if let Some((span, rendered)) = &mut self.dictation
+            && *rendered == previous
+        {
+            if range.end <= span.start {
+                span.start = span.start - range.len() + new_text.len();
+                span.end = span.end - range.len() + new_text.len();
+                *rendered = self.content.clone();
+            } else if range.start >= span.end {
+                *rendered = self.content.clone();
+            }
+            // Edits inside the recognized span invalidate it, so the
+            // composer keeps the correction and stops the microphone.
+        }
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.last_edit = kind.map(|kind| EditAnchor {
             kind,
@@ -2938,7 +3058,7 @@ impl Element for TextElement {
                                 .sum::<usize>()
                         })
                         .unwrap_or(1)
-                        .clamp(1, input.max_lines);
+                        .clamp(1, input.visible_line_limit());
                     let font = font.clone();
                     entity.update(cx, |input, _| {
                         input.measure_cache =
@@ -3706,6 +3826,44 @@ mod tests {
                 assert_eq!(input.text(), "ERASE draft");
                 assert_eq!(input.selected_range, selection);
             }
+        });
+    }
+
+    #[gpui::test]
+    fn dictation_revises_only_its_own_words(cx: &mut TestAppContext) {
+        let input = cx.new(|cx| TextInput::new("", cx).multiline(8));
+        input.update(cx, |input, cx| {
+            input.set_text("Café ☕\n", cx);
+            input.update_dictation("buy", false, cx);
+            input.update_dictation("buy tea", false, cx);
+            assert_eq!(input.text(), "Café ☕\nbuy tea");
+            input.replace_range(0..0, "At ", cx);
+            let end = input.text_ref().len();
+            input.replace_range(end..end, " please", cx);
+            input.update_dictation("buy coffee", false, cx);
+            assert_eq!(input.text(), "At Café ☕\nbuy coffee please");
+            assert_eq!(input.draft_text(), "At Café ☕\n please");
+            input.update_dictation("buy coffee", true, cx);
+            assert_eq!(input.draft_text(), "At Café ☕\nbuy coffee please");
+            assert_eq!(input.visible_line_limit(), 8);
+        });
+    }
+
+    #[gpui::test]
+    fn dictation_respects_corrections_and_undo(cx: &mut TestAppContext) {
+        let input = cx.new(|cx| TextInput::new("", cx).multiline(8));
+        input.update(cx, |input, cx| {
+            input.set_text("Do this:", cx);
+            input.update_dictation("call", false, cx);
+            input.update_dictation("call Sarah", true, cx);
+            input.undo_last(cx);
+            assert_eq!(input.text(), "Do this:");
+            input.update_dictation("call Sarah", false, cx);
+            let end = input.text_ref().len();
+            input.replace_range(end - 5..end, "Sam", cx);
+            assert!(input.dictation_edited());
+            input.update_dictation("call Sarah later", true, cx);
+            assert_eq!(input.text(), "Do this: call Sam");
         });
     }
 

@@ -994,7 +994,6 @@ pub struct ChatScreen {
     whisper_dictation: bool,
     /// Present for the lifetime of a local capture, independent of settings changes.
     local_stop: Option<std::sync::mpsc::Sender<()>>,
-    dictation_preview: String,
     /// Finalizing a transcript.
     transcribing: bool,
     /// Text-to-speech in progress.
@@ -1592,7 +1591,19 @@ impl ChatScreen {
     /// The composer text moved: refresh the derived state the render path
     /// reads (send button enablement, slash palette rows).
     fn composer_changed(&mut self, composer: &Entity<TextInput>, cx: &mut Context<Self>) {
-        let text = composer.read(cx).text();
+        if composer.read(cx).dictation_edited() {
+            // A correction inside the live words belongs to the user. Cancel
+            // the decoder before a late result can overwrite their edit.
+            self.local_stop = None;
+            self.composer_view.dictation_send = None;
+            self.composer_view.dictation_session = None;
+            self.composer_view.recording_since = None;
+            self.recording = false;
+            self.transcribing = false;
+            composer.update(cx, |input, cx| input.discard_dictation(cx));
+            cx.notify();
+        }
+        let text = composer.read(cx).draft_text();
         self.sync_live_composer_draft(&text, text.is_empty());
         let has_text = !text.trim().is_empty();
         let entries = match text.strip_prefix('/') {
@@ -1883,7 +1894,6 @@ impl ChatScreen {
             speech_generation: 0,
             whisper_dictation: settings.whisper_dictation,
             local_stop: None,
-            dictation_preview: String::new(),
             tts_voice: settings.tts_voice,
             tts_speed: settings.tts_speed,
         }
@@ -5806,6 +5816,14 @@ impl ChatScreen {
     ) {
         use composer_policy::{SubmitDecision, resolve_submit};
 
+        // Enter follows the arrow, never submitting a speculative revision.
+        if self.local_stop.is_some() {
+            if let Some(op_id) = self.current_dictation() {
+                self.stop_and_send(op_id, cx);
+            }
+            return;
+        }
+
         // A catalog would drop the reply's transcript rows. Leave it first
         // before deriving submit policy so startup/runtime gates apply cleanly.
         if self.loading_session.is_none() && !self.is_host_unavailable() {
@@ -7240,7 +7258,9 @@ impl ChatScreen {
         self.stop_speech(cx);
         self.composer_view.dictation_send = None;
         self.local_stop = None;
-        self.dictation_preview.clear();
+        if let Some(composer) = self.composer.clone() {
+            composer.update(cx, |input, cx| input.discard_dictation(cx));
+        }
         self.composer_view.dictation_session = None;
         if self.recording || self.recording_starting {
             self.recording_starting = false;

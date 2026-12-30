@@ -695,32 +695,49 @@ fn local_dictation_preview_stays_in_its_composer_without_remote_speech(cx: &mut 
             origin_queue_edit: None,
         });
         this.recording = true;
-        this.dictation_preview = "Call Sarah".into();
-        cx.notify();
-    });
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("dictation-preview").is_some());
-    chat.update(cx, |this, cx| {
-        assert!(
-            this.composer
-                .as_ref()
-                .unwrap()
-                .read(cx)
-                .text_ref()
-                .is_empty()
+        this.composer_draft_target =
+            crate::settings::ComposerDraftTarget::Session { id: "s1".into() };
+        this.composer
+            .clone()
+            .unwrap()
+            .update(cx, |input, cx| input.set_text("Reminder:", cx));
+        this.preview_dictation(1, "Call Sara", cx);
+        this.preview_dictation(1, "Call Sarah", cx);
+        assert_eq!(
+            this.composer_text(cx).as_deref(),
+            Some("Reminder: Call Sarah")
         );
-        this.selected_session = Some("s2".into());
         cx.notify();
     });
     cx.run_until_parked();
-    assert!(cx.debug_bounds("dictation-preview").is_none());
+    chat.update(cx, |this, cx| {
+        assert_eq!(
+            this.composer_draft_for_test(&this.composer_draft_target),
+            Some("Reminder:")
+        );
+        this.loading_session = Some("s2".into());
+        this.loading_generation = this.selection_generation;
+        this.switch_composer_draft(
+            crate::settings::ComposerDraftTarget::Session { id: "s2".into() },
+            cx,
+        );
+        this.preview_dictation(1, "Call Sarah now", cx);
+        this.complete_dictation(Ok("Call Sarah now.".into()), cx);
+        assert_eq!(this.composer_text(cx).as_deref(), Some(""));
+        assert_eq!(
+            this.composer_draft_for_test(&crate::settings::ComposerDraftTarget::Session {
+                id: "s1".into()
+            }),
+            Some("Reminder: Call Sarah now.")
+        );
+    });
 }
 
 #[gpui::test]
 fn dictation_wraps_three_lines_and_sends_only_after_finishing(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let (stop, stopped) = std::sync::mpsc::channel();
-    let (chat, cx) = open_composer_window(cx, |this, _| {
+    let (chat, cx) = open_composer_window(cx, |this, cx| {
         this.composer_view.dictation_session = Some(action_intents::DictationSession {
             op_id: 7,
             origin_session: this.selected_session.clone(),
@@ -728,20 +745,37 @@ fn dictation_wraps_three_lines_and_sends_only_after_finishing(cx: &mut TestAppCo
         });
         this.recording = true;
         this.local_stop = Some(stop);
-        this.dictation_preview = "A short thought".into();
+        this.preview_dictation(7, "A short thought", cx);
     });
-    let short = cx.debug_bounds("dictation-preview").unwrap();
-    assert_eq!(short.size.height, px(20.));
+    let size = |cx: &mut VisualTestContext| {
+        chat.read_with(cx, |this, app| {
+            this.composer
+                .as_ref()
+                .unwrap()
+                .read(app)
+                .drawn_and_text_height()
+                .unwrap()
+        })
+    };
+    let (short, _) = size(cx);
+    let long = "Here is a long thought that should wrap naturally. ".repeat(60);
     chat.update(cx, |this, cx| {
-        this.dictation_preview = "Here is a long thought that should wrap naturally. ".repeat(20);
+        this.preview_dictation(7, &long, cx);
         cx.notify();
     });
     cx.run_until_parked();
-    let preview = cx.debug_bounds("dictation-preview").unwrap();
-    let words = cx.debug_bounds("dictation-words").unwrap();
-    assert_eq!(preview.size.height, px(60.));
-    assert!(words.size.height > preview.size.height);
-    assert_eq!(words.bottom(), preview.bottom());
+    let (compact, natural) = size(cx);
+    assert_eq!(natural, short * 3.);
+    assert_eq!(compact, natural);
+    chat.update(cx, |this, cx| this.toggle_composer_expanded(cx));
+    cx.run_until_parked();
+    assert!(size(cx).0 > compact);
+    chat.update(cx, |this, cx| {
+        assert_eq!(this.composer_text(cx).unwrap(), long.trim());
+        this.toggle_composer_expanded(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(size(cx).0, compact);
     let send = cx.debug_bounds("dictation-send").unwrap();
     assert!(cx.debug_bounds("record-voice").unwrap().right() <= send.left());
     cx.simulate_click(send.center(), Default::default());

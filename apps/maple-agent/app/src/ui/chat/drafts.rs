@@ -151,6 +151,7 @@ impl ChatScreen {
         if self.queue_edit.is_none()
             && let Some(composer) = &self.composer
         {
+            composer.update(cx, |input, cx| input.discard_dictation(cx));
             let outgoing = composer.read(cx).text();
             let stored = self
                 .composer_drafts
