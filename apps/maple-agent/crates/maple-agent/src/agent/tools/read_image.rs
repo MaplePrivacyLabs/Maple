@@ -107,8 +107,9 @@ pub(super) fn read_image_extension(setup: ReadImageFor) -> Arc<dyn Extension> {
                 .content
                 .iter()
                 .any(|block| matches!(block, Content::Image(_)));
-            // Switched off in Settings → Tools, read_image cannot help: `read`
-            // keeps Pi's own note that the model cannot see the image.
+            // Switched off in Settings → Tools, read_image cannot help: leave
+            // `read`'s own result (and its `imageUnsupportedByModel` detail)
+            // untouched.
             let offered = context
                 .active_tools()
                 .iter()

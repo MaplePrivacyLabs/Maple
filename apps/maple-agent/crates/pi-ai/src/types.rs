@@ -71,11 +71,6 @@ pub struct ToolCall {
     /// Pi's `argumentsError`. `arguments` is then empty, and validation fails with this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arguments_error: Option<String>,
-    /// The argument JSON received so far, while [`crate::apply_event`] follows the call
-    /// as it streams; `arguments` holds its parse. `None` once the call has ended. Never
-    /// saved.
-    #[serde(skip)]
-    pub partial_json: Option<String>,
 }
 
 /// Content of user messages and tool results.
@@ -144,7 +139,6 @@ impl AssistantContent {
             name: name.into(),
             arguments,
             arguments_error: None,
-            partial_json: None,
         })
     }
 }
@@ -166,6 +160,10 @@ pub struct Cost {
     pub cache_read: f64,
     pub cache_write: f64,
     pub total: f64,
+    /// True when `total` was reported directly by the provider (e.g. OpenRouter billing)
+    /// rather than computed from the model's catalog rates.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub total_from_provider: bool,
 }
 
 /// Token usage of one provider response. `reasoning` is a subset of `output`.
@@ -210,6 +208,8 @@ impl Usage {
                 cache_read: self.cost.cache_read + other.cost.cache_read,
                 cache_write: self.cost.cache_write + other.cost.cache_write,
                 total: self.cost.total + other.cost.total,
+                total_from_provider: self.cost.total_from_provider
+                    && other.cost.total_from_provider,
             },
         }
     }
@@ -540,6 +540,7 @@ impl ModelCost {
         usage.cost.cache_write = per_token(self.cache_write, usage.cache_write);
         usage.cost.total =
             usage.cost.input + usage.cost.output + usage.cost.cache_read + usage.cost.cache_write;
+        usage.cost.total_from_provider = false;
     }
 }
 
@@ -561,6 +562,19 @@ pub enum MaxTokensField {
     MaxTokens,
 }
 
+/// Whether to send `prompt_cache_key` in OpenAI-compatible requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PromptCacheKeyMode {
+    /// Send `prompt_cache_key` only when the endpoint is `api.openai.com`.
+    #[default]
+    Auto,
+    /// Always send `prompt_cache_key` when a `session_id` is provided.
+    Enabled,
+    /// Never send `prompt_cache_key`.
+    Disabled,
+}
+
 /// What an OpenAI-compatible endpoint accepts beyond the common request shape.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -577,6 +591,13 @@ pub struct ModelCompat {
     /// Send tools that ask for constrained sampling in strict mode. Being compatible
     /// with OpenAI does not imply it, so it is off unless a model turns it on.
     pub supports_strict_mode: bool,
+    /// Send `content: ""` instead of `content: null` on tool-call-only assistant messages.
+    pub requires_non_null_assistant_content: bool,
+    /// Send `"tools": []` when there are no active tools but the transcript contains tool
+    /// calls or tool results (for proxies such as older LiteLLM in front of Anthropic).
+    pub requires_tools_with_tool_history: bool,
+    /// Control whether `prompt_cache_key` is included in requests.
+    pub prompt_cache_key_mode: PromptCacheKeyMode,
     /// Send the request's session id in session-affinity headers, so the provider routes
     /// a session's requests to where its prompt is cached.
     pub send_session_affinity_headers: bool,
@@ -592,6 +613,9 @@ impl Default for ModelCompat {
             supports_reasoning_effort: true,
             supports_mid_conversation_system_messages: false,
             supports_strict_mode: false,
+            requires_non_null_assistant_content: false,
+            requires_tools_with_tool_history: false,
+            prompt_cache_key_mode: PromptCacheKeyMode::Auto,
             send_session_affinity_headers: false,
             session_affinity_format: SessionAffinityFormat::OpenAi,
         }
@@ -899,5 +923,67 @@ mod tests {
     fn timestamps_never_repeat_within_a_process() {
         let stamps: Vec<Timestamp> = (0..1_000).map(|_| now_ms()).collect();
         assert!(stamps.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn compat_new_flags_round_trip_with_defaults() {
+        let default = ModelCompat::default();
+        assert!(!default.requires_non_null_assistant_content);
+        assert!(!default.requires_tools_with_tool_history);
+        assert_eq!(default.prompt_cache_key_mode, PromptCacheKeyMode::Auto);
+
+        for (raw, mode) in [
+            ("auto", PromptCacheKeyMode::Auto),
+            ("enabled", PromptCacheKeyMode::Enabled),
+            ("disabled", PromptCacheKeyMode::Disabled),
+        ] {
+            let compat: ModelCompat = serde_json::from_value(json!({
+                "requiresNonNullAssistantContent": true,
+                "requiresToolsWithToolHistory": true,
+                "promptCacheKeyMode": raw,
+            }))
+            .unwrap();
+            assert!(compat.requires_non_null_assistant_content);
+            assert!(compat.requires_tools_with_tool_history);
+            assert_eq!(compat.prompt_cache_key_mode, mode);
+            let back: ModelCompat =
+                serde_json::from_value(serde_json::to_value(&compat).unwrap()).unwrap();
+            assert_eq!(back, compat);
+        }
+    }
+
+    #[test]
+    fn cost_total_from_provider_serialization_and_combination() {
+        let mut usage = Usage {
+            input: 1_000_000,
+            ..Usage::default()
+        };
+        assert!(!usage.cost.total_from_provider);
+        assert!(
+            serde_json::to_value(usage.cost)
+                .unwrap()
+                .get("totalFromProvider")
+                .is_none()
+        );
+
+        usage.cost.total_from_provider = true;
+        assert_eq!(
+            serde_json::to_value(usage.cost).unwrap()["totalFromProvider"],
+            true
+        );
+
+        // ModelCost::apply resets total_from_provider back to false.
+        model().apply_cost(&mut usage);
+        assert!(!usage.cost.total_from_provider);
+
+        let mut a = Usage::default();
+        let mut b = Usage::default();
+        a.cost.total_from_provider = true;
+        b.cost.total_from_provider = true;
+        assert!(a.add(&b).cost.total_from_provider);
+
+        b.cost.total_from_provider = false;
+        assert!(!a.add(&b).cost.total_from_provider);
+        assert!(!b.add(&a).cost.total_from_provider);
     }
 }

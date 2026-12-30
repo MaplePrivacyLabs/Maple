@@ -76,6 +76,11 @@ fn make_strict(schema: &mut Value) -> Result<(), String> {
     {
         return Err(format!("{keyword} schemas are unsupported"));
     }
+    // OpenAI strict mode rejects nodes without a type; a bare enum counts as typed, a bare const does not.
+    if !object.contains_key("type") && !object.contains_key("anyOf") && !object.contains_key("enum")
+    {
+        return Err("schemas without a type are unsupported".into());
+    }
     if let Some(any_of) = object.get_mut("anyOf") {
         let variants = any_of
             .as_array_mut()
@@ -253,9 +258,55 @@ mod tests {
                 json!({ "type": "object", "properties": { "a": { "type": "array", "items": [{ "type": "string" }] } } }),
                 "tuple schemas are unsupported",
             ),
+            (
+                json!({ "type": "object", "properties": { "a": { "type": "array", "items": {} } } }),
+                "schemas without a type are unsupported",
+            ),
+            (
+                json!({ "type": "object", "properties": { "a": {} } }),
+                "schemas without a type are unsupported",
+            ),
+            (
+                json!({ "type": "object", "properties": { "a": { "const": "v" } } }),
+                "schemas without a type are unsupported",
+            ),
         ] {
             assert_eq!(make_strict_json_schema(&schema).unwrap_err(), reason);
         }
+
+        // A bare enum counts as typed in strict mode.
+        let bare_enum = json!({
+            "type": "object",
+            "properties": { "mode": { "enum": ["a", "b"] } },
+            "required": ["mode"]
+        });
+        let strict = make_strict_json_schema(&bare_enum).unwrap();
+        assert_eq!(strict["properties"]["mode"], json!({ "enum": ["a", "b"] }));
+        assert_eq!(strict["additionalProperties"], false);
+    }
+
+    #[test]
+    fn untyped_nodes_fall_back_under_prefer_and_fail_under_require() {
+        let untyped = json!({
+            "type": "object",
+            "properties": { "items": { "type": "array", "items": {} } },
+            "required": ["items"]
+        });
+        let prefer = Tool::new("t", "", untyped.clone()).with_constrained_sampling(
+            ConstrainedSampling::JsonSchema {
+                strict: StrictSampling::Prefer,
+            },
+        );
+        assert_eq!(resolve_strict_sampling(&prefer, true), Ok(None));
+        let require = Tool::new("t", "", untyped).with_constrained_sampling(
+            ConstrainedSampling::JsonSchema {
+                strict: StrictSampling::Require,
+            },
+        );
+        assert_eq!(
+            resolve_strict_sampling(&require, true).unwrap_err(),
+            "Tool \"t\" requires JSON-schema constrained sampling, but schemas without a type are unsupported."
+        );
     }
 
     #[test]

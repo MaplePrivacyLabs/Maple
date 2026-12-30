@@ -481,6 +481,58 @@ async fn a_session_file_is_imported_next_to_the_current_one() {
 }
 
 #[tokio::test]
+async fn import_from_jsonl_cleans_up_copy_when_session_cwd_is_missing() {
+    let host = Host::new();
+    let elsewhere = host._root.path().join("elsewhere");
+    let gone = host._root.path().join("gone");
+    let mut stored = SessionManager::create_in(gone.to_string_lossy(), &elsewhere);
+    stored.append_message(SessionMessage::Llm(Message::User(UserMessage::text(
+        "orphaned",
+    ))));
+    let source = stored.session_file().unwrap().to_path_buf();
+    drop(stored);
+
+    let runtime = host.runtime(None).await;
+    host.chat(&runtime.session(), "current").await;
+    let dir = runtime
+        .session()
+        .session_file()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let expected_dest = dir.join(source.file_name().unwrap());
+
+    // First import fails because the recorded cwd does not exist, and must remove its copy.
+    assert!(matches!(
+        runtime.import_from_jsonl(&source, None).await,
+        Err(AgentSessionError::MissingSessionCwd(_))
+    ));
+    assert!(
+        !expected_dest.exists(),
+        "failed import left stray copy at {}",
+        expected_dest.display()
+    );
+
+    // Retrying with a fallback cwd succeeds at the exact filename (no -1 duplicate).
+    runtime
+        .import_from_jsonl(&source, Some(&host.project.to_string_lossy()))
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime.session().session_file().as_deref(),
+        Some(expected_dest.as_path())
+    );
+    assert!(
+        runtime
+            .session()
+            .messages()
+            .iter()
+            .any(|message| message.text() == "orphaned")
+    );
+}
+
+#[tokio::test]
 async fn a_stored_session_whose_folder_is_gone_needs_another() {
     let host = Host::new();
     // A session recorded in a folder that is no longer there.

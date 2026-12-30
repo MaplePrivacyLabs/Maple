@@ -20,7 +20,7 @@ fn compaction_counts_characters_over_four_as_pis_compaction_does() {
     assert_eq!(estimate_tokens(&image), 1_200);
 
     // A command counts its text and output, and a summary its own text, without the
-    // framing the model reads them in.
+    // framing the model reads them in. Excluded `!!` commands count as 0.
     let bash = SessionMessage::BashExecution(BashExecutionMessage {
         command: "make".into(),
         output: "error: x".into(),
@@ -28,10 +28,23 @@ fn compaction_counts_characters_over_four_as_pis_compaction_does() {
         cancelled: false,
         truncated: false,
         full_output_path: None,
+        full_output_error: None,
         timestamp: 0,
         exclude_from_context: false,
     });
     assert_eq!(estimate_tokens(&bash), 3);
+    let excluded_bash = SessionMessage::BashExecution(BashExecutionMessage {
+        command: "make".into(),
+        output: "error: x".into(),
+        exit_code: Some(2),
+        cancelled: false,
+        truncated: false,
+        full_output_path: None,
+        full_output_error: None,
+        timestamp: 0,
+        exclude_from_context: true,
+    });
+    assert_eq!(estimate_tokens(&excluded_bash), 0);
     let summary = SessionMessage::CompactionSummary(CompactionSummaryMessage {
         summary: "did things".into(),
         tokens_before: 0,

@@ -1,9 +1,9 @@
 //! `find`: files whose names match a glob, natively, where Pi runs fd.
 //!
 //! The search follows fd's rules as Pi runs it: hidden files are found, ignore files
-//! are respected, a pattern without `/` matches names and one with `/` matches paths
-//! from the search folder, at any depth, and a pattern without capitals ignores case.
-//! Folders end with `/`. Results come in path order.
+//! are respected, a pattern without `/` matches names at any depth, a relative pattern
+//! with `/` is anchored at the search folder, and a pattern without capitals ignores
+//! case. Folders end with `/`. Results come in path order.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -16,9 +16,12 @@ use pi_agent_core::{AgentTool, AgentToolResult, ToolError, ToolInvocation};
 use pi_ai::{Content, Tool};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
 
 use super::ToolContext;
-use super::path_utils::resolve_to_cwd;
+use super::path_utils::{
+    PathLookup, find_existing, local_entry, lookup_failure, try_read_candidates,
+};
 use super::truncate::{DEFAULT_MAX_BYTES, format_size, truncate_head};
 use super::walk::{relative_slash_path, run_blocking, walker};
 
@@ -138,17 +141,39 @@ struct PatternMatcher {
 
 impl PatternMatcher {
     fn new(pattern: &str) -> io::Result<Self> {
-        // `./` is the search folder.
-        let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+        Self::new_for_platform(pattern, cfg!(windows))
+    }
+
+    fn new_for_platform(pattern: &str, is_windows: bool) -> io::Result<Self> {
+        // On Windows `\` is a path separator; on POSIX it stays a glob escape character.
+        let owned = if is_windows {
+            pattern.replace('\\', "/")
+        } else {
+            pattern.to_string()
+        };
+        // Strip repeated leading `./` segments.
+        let mut pattern = owned.as_str();
+        while let Some(rest) = pattern.strip_prefix("./") {
+            pattern = rest;
+        }
+        let is_windows_drive = is_windows
+            && pattern.len() >= 3
+            && pattern.as_bytes()[0].is_ascii_alphabetic()
+            && &pattern.as_bytes()[1..3] == b":/";
+        // Trailing `/**` becomes `/**/*` so `src/**` (and `/root/src/**`) does not match
+        // the directory itself.
+        let rewrite_subtree = |pattern: &str| match pattern.strip_suffix("/**") {
+            Some(prefix) => format!("{prefix}/**/*"),
+            None => pattern.to_string(),
+        };
         let (glob, target) = if !pattern.contains('/') {
             (pattern.to_string(), Target::Name)
-        } else if pattern.starts_with('/') || Path::new(pattern).is_absolute() {
-            (pattern.to_string(), Target::AbsolutePath)
-        } else if pattern.starts_with("**/") {
-            (pattern.to_string(), Target::PathFromRoot)
+        } else if pattern.starts_with('/') || is_windows_drive || Path::new(pattern).is_absolute() {
+            (rewrite_subtree(pattern), Target::AbsolutePath)
         } else {
-            // As Pi has fd do, a path pattern matches at any depth.
-            (format!("**/{pattern}"), Target::PathFromRoot)
+            // Relative path patterns are anchored at the search directory (like grep's
+            // glob).
+            (rewrite_subtree(pattern), Target::PathFromRoot)
         };
         let glob = GlobBuilder::new(&glob)
             .literal_separator(true)
@@ -202,6 +227,7 @@ pub struct FindTool {
     declaration: Tool,
     cwd: PathBuf,
     operations: Arc<dyn FindOperations>,
+    is_custom_ops: bool,
     context: ToolContext,
 }
 
@@ -216,6 +242,7 @@ struct FindParams {
 
 impl FindTool {
     pub fn new(cwd: impl Into<PathBuf>, options: FindToolOptions, context: ToolContext) -> Self {
+        let is_custom_ops = options.operations.is_some();
         Self {
             declaration: Tool::new(
                 "find",
@@ -228,7 +255,7 @@ impl FindTool {
                     "properties": {
                         "pattern": {
                             "type": "string",
-                            "description": "Glob pattern to match files, e.g. '*.ts', '**/*.json', or 'src/**/*.spec.ts'"
+                            "description": "Glob pattern relative to the search directory, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth"
                         },
                         "path": {
                             "type": "string",
@@ -246,23 +273,61 @@ impl FindTool {
             operations: options
                 .operations
                 .unwrap_or_else(|| Arc::new(LocalFindOperations)),
+            is_custom_ops,
             context,
         }
     }
 
-    async fn find(&self, params: FindParams) -> Result<AgentToolResult, ToolError> {
+    async fn find(
+        &self,
+        params: FindParams,
+        cancel: &CancellationToken,
+    ) -> Result<AgentToolResult, ToolError> {
         let cwd = self.context.cwd().unwrap_or_else(|| self.cwd.clone());
         let path = params.path.as_deref().filter(|path| !path.is_empty());
-        let root = resolve_to_cwd(path.unwrap_or("."), &cwd);
+        let candidates = try_read_candidates(path.unwrap_or("."), &cwd)?;
+        let lookup = if self.is_custom_ops {
+            find_existing(
+                candidates,
+                |candidate| {
+                    let ops = self.operations.clone();
+                    async move { Ok(ops.exists(&candidate).await.then_some(())) }
+                },
+                cancel,
+            )
+            .await?
+        } else {
+            find_existing(candidates, local_entry, cancel).await?
+        };
+        if cancel.is_cancelled() {
+            return Err("Operation aborted".into());
+        }
+        let (root, checked_exists) = match lookup {
+            PathLookup::Failed { candidate, error } => {
+                return Err(lookup_failure(&candidate, &error).into());
+            }
+            PathLookup::Missing { candidate, .. } => {
+                return Err(
+                    format!("Path not found: {}", candidate.absolute_path.display()).into(),
+                );
+            }
+            PathLookup::Found { candidate, .. } => (candidate.absolute_path, self.is_custom_ops),
+            PathLookup::Unchecked { candidate } => (candidate.absolute_path, false),
+        };
         let limit = params
             .limit
-            .map_or(DEFAULT_LIMIT, |limit| limit.max(1.0) as usize);
-        if !self.operations.exists(&root).await {
+            .filter(|limit| limit.is_finite())
+            .map_or(DEFAULT_LIMIT, |limit| limit.floor().max(1.0) as usize);
+        if !checked_exists && !self.operations.exists(&root).await {
             return Err(format!("Path not found: {}", root.display()).into());
         }
+        if cancel.is_cancelled() {
+            return Err("Operation aborted".into());
+        }
+        // Request one result past the limit to tell "exactly N" apart from "more than N".
         let options = FindGlobOptions {
             ignore: IGNORED.iter().map(|glob| glob.to_string()).collect(),
-            limit,
+            limit: limit.saturating_add(1),
         };
         let results = self
             .operations
@@ -272,16 +337,29 @@ impl FindTool {
             return Ok(AgentToolResult::text("No files found matching pattern"));
         }
 
-        let relativized: Vec<String> = results
-            .iter()
-            .map(|result| relativize(result, &root))
-            .collect();
+        let result_limit_reached = results.len() > limit;
+        let mut stored_results = Vec::new();
+        let mut output_bytes = 0usize;
+        let mut result_count = 0usize;
+        for result in results.iter().take(limit) {
+            let rel = relativize(result, &root);
+            if output_bytes.saturating_sub(1) <= DEFAULT_MAX_BYTES {
+                stored_results.push(rel.clone());
+            }
+            output_bytes += rel.len() + 1;
+            result_count += 1;
+        }
+
         // The result limit already caps the lines, so only bytes are limited here.
-        let truncation = truncate_head(&relativized.join("\n"), usize::MAX, DEFAULT_MAX_BYTES);
+        let mut truncation =
+            truncate_head(&stored_results.join("\n"), usize::MAX, DEFAULT_MAX_BYTES);
+        truncation.total_lines = result_count;
+        truncation.total_bytes = output_bytes.saturating_sub(1);
+
         let mut output = truncation.content.clone();
         let mut details = Map::new();
         let mut notices = Vec::new();
-        if relativized.len() >= limit {
+        if result_limit_reached {
             notices.push(format!(
                 "{limit} results limit reached. Use limit={} for more, or refine pattern",
                 limit.saturating_mul(2)
@@ -319,9 +397,35 @@ impl AgentTool for FindTool {
         if invocation.cancel.is_cancelled() {
             return Err("Operation aborted".into());
         }
+        let cancel = invocation.cancel.clone();
         tokio::select! {
             _ = invocation.cancel.cancelled() => Err("Operation aborted".into()),
-            result = self.find(params) => result,
+            result = self.find(params, &cancel) => result,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_backslashes_and_repeated_dot_slash_normalize_correctly() {
+        let win = PatternMatcher::new_for_platform(r"src\**\*.rs", true).unwrap();
+        assert!(win.is_match(Path::new("/root/src/a/lib.rs"), "src/a/lib.rs"));
+        assert!(!win.is_match(Path::new("/root/pkg/src/a/lib.rs"), "pkg/src/a/lib.rs"));
+
+        let stripped = PatternMatcher::new_for_platform("././src/*.rs", false).unwrap();
+        assert!(stripped.is_match(Path::new("/root/src/main.rs"), "src/main.rs"));
+        assert!(!stripped.is_match(Path::new("/root/pkg/src/main.rs"), "pkg/src/main.rs"));
+
+        // Trailing /** matches contents, not the directory itself (relative and absolute).
+        let subtree = PatternMatcher::new_for_platform("src/**", false).unwrap();
+        assert!(!subtree.is_match(Path::new("/root/src"), "src"));
+        assert!(subtree.is_match(Path::new("/root/src/main.rs"), "src/main.rs"));
+
+        let abs_subtree = PatternMatcher::new_for_platform("/root/src/**", false).unwrap();
+        assert!(!abs_subtree.is_match(Path::new("/root/src"), "src"));
+        assert!(abs_subtree.is_match(Path::new("/root/src/main.rs"), "src/main.rs"));
     }
 }

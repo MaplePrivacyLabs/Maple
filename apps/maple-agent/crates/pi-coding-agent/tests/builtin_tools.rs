@@ -233,3 +233,52 @@ async fn the_settings_command_prefix_reaches_bash() {
         .unwrap();
     assert_eq!(output.trim(), "prefixed");
 }
+
+#[tokio::test]
+async fn read_image_on_non_vision_model_records_details_without_warning_text() {
+    use base64::Engine;
+    let dir = tempfile::tempdir().unwrap();
+    let png = base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==")
+        .unwrap();
+    std::fs::write(dir.path().join("pixel.png"), &png).unwrap();
+
+    let mut text_only = pi_ai::faux::FauxProvider::default_model();
+    text_only.input = vec![pi_ai::InputModality::Text];
+    let harness = Harness::with_model(text_only.clone());
+    harness
+        .faux
+        .push_message(vec![faux_tool_call("read", json!({"path": "pixel.png"}))]);
+    harness.faux.push_text("Done.");
+    let cwd = dir.path().to_path_buf();
+    let session = harness
+        .session_with(|options| {
+            with_builtins(options);
+            options.cwd = cwd.clone();
+        })
+        .await;
+
+    type CapturedResult = (Vec<pi_ai::Content>, Option<serde_json::Value>);
+    let tool_end: Arc<Mutex<Option<CapturedResult>>> = Arc::default();
+    let sink = tool_end.clone();
+    session.subscribe(move |event| {
+        if let AgentSessionEvent::Agent(AgentEvent::ToolExecutionEnd { result, .. }) = event {
+            *sink.lock().unwrap() = Some((result.content.clone(), result.details.clone()));
+        }
+    });
+    session
+        .prompt("Read pixel.png", PromptOptions::default())
+        .await
+        .unwrap();
+
+    let (content, details) = tool_end.lock().unwrap().clone().unwrap();
+    let note = content_text(&content);
+    assert_eq!(note, "Read image file pixel.png [image/png]");
+    assert!(!note.contains("does not support images"));
+    assert!(
+        content
+            .iter()
+            .any(|block| matches!(block, pi_ai::Content::Image(_)))
+    );
+    assert_eq!(details.unwrap()["imageUnsupportedByModel"], text_only.id);
+}

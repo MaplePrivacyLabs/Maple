@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 
@@ -6,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Map;
 use tokio::sync::mpsc;
 
-use crate::json::{parse_streaming_json, parse_tool_call_arguments};
+use crate::json::ToolCallArgumentsStream;
 use crate::types::{
     AssistantContent, AssistantMessage, Model, StopReason, TextContent, ThinkingContent, ToolCall,
     Usage, now_ms,
@@ -17,7 +18,8 @@ use crate::types::{
 /// A stream starts with `Start`, carries block events in content order and ends with
 /// `Done` or `Error`, whose message is the authoritative result. A request that fails
 /// before generation may end with `Error` alone. Block events carry deltas; apply them
-/// with [`apply_event`] to follow the response as it grows.
+/// with [`AssistantMessageAccumulator`] (or [`apply_event`] when incremental tool-call
+/// argument parsing is not needed) to follow the response as it grows.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AssistantMessageEvent {
@@ -73,9 +75,9 @@ impl AssistantMessageEvent {
 
 /// Apply a block event to a response in progress.
 ///
-/// A tool call that is still streaming keeps the argument JSON received so far in
-/// `partial_json`, and its `arguments` are what that JSON parses to. A fragment that
-/// arrives after its call ended shows in the final message.
+/// This stateless helper ignores `ToolCallDelta` events and populates tool-call arguments
+/// only at `ToolCallEnd`. Use [`AssistantMessageAccumulator`] for incremental streaming
+/// of tool-call argument deltas in linear time (keeping parser state off [`ToolCall`]).
 pub fn apply_event(partial: &mut AssistantMessage, event: &AssistantMessageEvent) {
     match event {
         AssistantMessageEvent::Start { message }
@@ -91,17 +93,9 @@ pub fn apply_event(partial: &mut AssistantMessage, event: &AssistantMessageEvent
                 name: name.clone(),
                 arguments: Map::new(),
                 arguments_error: None,
-                partial_json: Some(String::new()),
             }))
         }
-        AssistantMessageEvent::ToolCallDelta { index, delta } => {
-            if let Some(AssistantContent::ToolCall(call)) = partial.content.get_mut(*index)
-                && let Some(json) = &mut call.partial_json
-            {
-                json.push_str(delta);
-                call.arguments = parse_streaming_json(json);
-            }
-        }
+        AssistantMessageEvent::ToolCallDelta { .. } => {}
         AssistantMessageEvent::TextDelta { index, delta } => {
             if let Some(AssistantContent::Text(text)) = partial.content.get_mut(*index) {
                 text.text.push_str(delta);
@@ -118,6 +112,89 @@ pub fn apply_event(partial: &mut AssistantMessage, event: &AssistantMessageEvent
             }
         }
         AssistantMessageEvent::TextEnd { .. } | AssistantMessageEvent::ThinkingEnd { .. } => {}
+    }
+}
+
+/// Stateful accumulator that applies [`AssistantMessageEvent`]s to an [`AssistantMessage`]
+/// while keeping per-tool-call [`ToolCallArgumentsStream`] parser state off the
+/// [`ToolCall`] blocks.
+#[derive(Debug)]
+pub struct AssistantMessageAccumulator {
+    partial: AssistantMessage,
+    tool_args: HashMap<usize, ToolCallArgumentsStream>,
+}
+
+impl AssistantMessageAccumulator {
+    pub fn new(initial: AssistantMessage) -> Self {
+        Self {
+            partial: initial,
+            tool_args: HashMap::new(),
+        }
+    }
+
+    pub fn message(&self) -> &AssistantMessage {
+        &self.partial
+    }
+
+    pub fn into_message(self) -> AssistantMessage {
+        self.partial
+    }
+
+    pub fn apply(&mut self, event: &AssistantMessageEvent) {
+        match event {
+            AssistantMessageEvent::Start { message }
+            | AssistantMessageEvent::Done { message }
+            | AssistantMessageEvent::Error { message } => {
+                self.partial = message.clone();
+                self.tool_args.clear();
+            }
+            AssistantMessageEvent::TextStart { .. } => {
+                self.partial.content.push(AssistantContent::text(""));
+            }
+            AssistantMessageEvent::ThinkingStart { .. } => {
+                self.partial.content.push(AssistantContent::thinking(""));
+            }
+            AssistantMessageEvent::ToolCallStart { index, id, name } => {
+                self.partial
+                    .content
+                    .push(AssistantContent::ToolCall(ToolCall {
+                        id: id.clone(),
+                        name: name.clone(),
+                        arguments: Map::new(),
+                        arguments_error: None,
+                    }));
+                self.tool_args
+                    .insert(*index, ToolCallArgumentsStream::new());
+            }
+            AssistantMessageEvent::ToolCallDelta { index, delta } => {
+                if let Some(stream) = self.tool_args.get_mut(index)
+                    && let Some(arguments) = stream.append_if_changed(delta)
+                    && let Some(AssistantContent::ToolCall(call)) =
+                        self.partial.content.get_mut(*index)
+                {
+                    call.arguments = arguments.clone();
+                }
+            }
+            AssistantMessageEvent::TextDelta { index, delta } => {
+                if let Some(AssistantContent::Text(text)) = self.partial.content.get_mut(*index) {
+                    text.text.push_str(delta);
+                }
+            }
+            AssistantMessageEvent::ThinkingDelta { index, delta } => {
+                if let Some(AssistantContent::Thinking(thinking)) =
+                    self.partial.content.get_mut(*index)
+                {
+                    thinking.thinking.push_str(delta);
+                }
+            }
+            AssistantMessageEvent::ToolCallEnd { index, tool_call } => {
+                self.tool_args.remove(index);
+                if let Some(block) = self.partial.content.get_mut(*index) {
+                    *block = AssistantContent::ToolCall(tool_call.clone());
+                }
+            }
+            AssistantMessageEvent::TextEnd { .. } | AssistantMessageEvent::ThinkingEnd { .. } => {}
+        }
     }
 }
 
@@ -218,8 +295,8 @@ pub struct AssistantMessageBuilder {
     sender: AssistantStreamSender,
     partial: AssistantMessage,
     open: Option<OpenBlock>,
-    /// Raw argument JSON for each tool-call block, by content index.
-    arguments: Vec<(usize, String)>,
+    /// Incremental argument streams for each tool-call block, by content index.
+    arguments: Vec<(usize, ToolCallArgumentsStream)>,
     started: bool,
 }
 
@@ -330,9 +407,8 @@ impl AssistantMessageBuilder {
                 name: name.clone(),
                 arguments: Map::new(),
                 arguments_error: None,
-                partial_json: None,
             }));
-        self.arguments.push((index, String::new()));
+        self.arguments.push((index, ToolCallArgumentsStream::new()));
         self.open = Some(OpenBlock::ToolCall(index));
         self.send(AssistantMessageEvent::ToolCallStart { index, id, name });
         index
@@ -356,8 +432,8 @@ impl AssistantMessageBuilder {
         if delta.is_empty() {
             return;
         }
-        if let Some((_, raw)) = self.arguments.iter_mut().find(|(at, _)| *at == index) {
-            raw.push_str(delta);
+        if let Some((_, stream)) = self.arguments.iter_mut().find(|(at, _)| *at == index) {
+            stream.push_delta(delta);
             self.send(AssistantMessageEvent::ToolCallDelta {
                 index,
                 delta: delta.to_string(),
@@ -371,22 +447,24 @@ impl AssistantMessageBuilder {
     /// text is parsed strictly: malformed arguments leave no repaired prefix, and the call
     /// carries the error instead, which validation reports to the model.
     fn finish_tool_call(&mut self, index: usize, complete: bool) -> Option<ToolCall> {
-        let raw = self
+        let stream = self
             .arguments
-            .iter()
+            .iter_mut()
             .find(|(at, _)| *at == index)
-            .map(|(_, raw)| raw.clone())?;
-        let AssistantContent::ToolCall(call) = self.partial.content.get_mut(index)? else {
-            return None;
-        };
-        (call.arguments, call.arguments_error) = if complete {
-            match parse_tool_call_arguments(&raw) {
+            .map(|(_, stream)| stream)?;
+        let (arguments, arguments_error) = if complete {
+            match stream.finish() {
                 Ok(arguments) => (arguments, None),
                 Err(error) => (Map::new(), Some(error)),
             }
         } else {
-            (parse_streaming_json(&raw), None)
+            (stream.partial_unthrottled(), None)
         };
+        let AssistantContent::ToolCall(call) = self.partial.content.get_mut(index)? else {
+            return None;
+        };
+        call.arguments = arguments;
+        call.arguments_error = arguments_error;
         Some(call.clone())
     }
 
@@ -565,32 +643,26 @@ mod tests {
         builder.tool_call_delta(call, "!\"}");
         let message = builder.finish(StopReason::ToolUse, Usage::default());
 
-        let mut partial = AssistantMessage::empty(&model());
+        let mut acc = AssistantMessageAccumulator::new(AssistantMessage::empty(&model()));
         let mut seen = Vec::new();
         for event in collect(stream).await {
-            apply_event(&mut partial, &event);
-            if let Some(AssistantContent::ToolCall(call)) = partial.content.first() {
-                seen.push((
-                    Value::Object(call.arguments.clone()),
-                    call.partial_json.clone(),
-                ));
+            acc.apply(&event);
+            if let Some(AssistantContent::ToolCall(call)) = acc.message().content.first() {
+                seen.push(Value::Object(call.arguments.clone()));
             }
         }
         let sent = json!({ "path": "a.txt", "content": "hi" });
         assert_eq!(
             seen[..4],
             [
-                (json!({}), Some(String::new())),
-                (json!({ "path": "a.t" }), Some("{\"path\":\"a.t".into())),
-                (
-                    sent.clone(),
-                    Some("{\"path\":\"a.txt\",\"content\":\"hi".into())
-                ),
-                (sent.clone(), None),
+                json!({}),
+                json!({ "path": "a.t" }),
+                sent.clone(),
+                sent.clone(),
             ]
         );
-        assert_eq!(seen[seen.len() - 2], (sent, None));
-        assert_eq!(partial, message);
+        assert_eq!(seen[seen.len() - 2], sent);
+        assert_eq!(acc.message(), &message);
         assert_eq!(
             message.tool_calls().next().unwrap().arguments["content"],
             "hi!"

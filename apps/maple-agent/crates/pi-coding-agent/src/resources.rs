@@ -14,6 +14,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::settings::Settings;
+use crate::tools::path_utils::{is_path_within, paths_equal, resource_path_key};
 
 /// Where resources live.
 #[derive(Clone, Debug, PartialEq)]
@@ -119,28 +120,34 @@ fn context_file_in(dir: &Path) -> Option<ContextFile> {
 /// a linked worktree inside the main checkout, the main checkout's file that the
 /// worktree's own shadows is left out, as in Pi: both stand for the same repository.
 pub fn load_context_files(cwd: &Path, agent_dir: &Path) -> Vec<ContextFile> {
-    let mut files: Vec<ContextFile> = context_file_in(agent_dir).into_iter().collect();
+    let mut files: Vec<ContextFile> = Vec::new();
+    // Keyed by real path and platform casing: the agent dir can name an ancestor's file
+    // through a symlink or, on Windows, in different casing, and the same file must be
+    // injected only once.
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    if let Some(global) = context_file_in(agent_dir) {
+        seen_keys.insert(resource_path_key(&global.path));
+        files.push(global);
+    }
     let shadowed = shadowed_context_file(cwd);
-    let mut ancestors: Vec<ContextFile> = cwd
-        .ancestors()
-        .filter_map(|dir| {
-            let file = context_file_in(dir)?;
-            // The folder's real path names the file, not the file's own: a worktree's
-            // file that links to the main checkout's resolves to the shadowed one.
-            let is_shadowed = shadowed.as_ref().is_some_and(|shadowed| {
-                file.path
-                    .file_name()
-                    .is_some_and(|name| canonical(dir).join(name) == *shadowed)
-            });
-            (!is_shadowed).then_some(file)
-        })
-        .collect();
-    ancestors.reverse();
-    for file in ancestors {
-        if !files.iter().any(|existing| existing.path == file.path) {
-            files.push(file);
+    let mut ancestors: Vec<ContextFile> = Vec::new();
+    for dir in cwd.ancestors() {
+        let Some(file) = context_file_in(dir) else {
+            continue;
+        };
+        // The folder's real path names the file, not the file's own: a worktree's file
+        // that links to the main checkout's resolves to the shadowed one.
+        let is_shadowed = shadowed.as_ref().is_some_and(|shadowed| {
+            file.path
+                .file_name()
+                .is_some_and(|name| paths_equal(&canonical(dir).join(name), shadowed))
+        });
+        if !is_shadowed && seen_keys.insert(resource_path_key(&file.path)) {
+            ancestors.push(file);
         }
     }
+    ancestors.reverse();
+    files.extend(ancestors);
     files
 }
 
@@ -201,12 +208,12 @@ fn shadowed_context_file(cwd: &Path) -> Option<PathBuf> {
     let main_root = common_git_dir.parent()?;
     // Not an ordinary checkout, whose worktree is the main one, nor a worktree beside the
     // main checkout.
-    if worktree_root == main_root || !worktree_root.starts_with(main_root) {
+    if !is_path_within(main_root, &worktree_root) || paths_equal(&worktree_root, main_root) {
         return None;
     }
     // The shared git folder must be the main checkout's own `.git`, not a bare layout's
     // or a submodule's.
-    if canonical(&main_root.join(".git")) != common_git_dir {
+    if !paths_equal(&canonical(&main_root.join(".git")), &common_git_dir) {
         return None;
     }
     let own = context_file_in(&worktree_root)?;
@@ -403,10 +410,13 @@ fn project_agents_skill_dirs(cwd: &Path, paths: &ResourcePaths) -> Vec<PathBuf> 
     let mut dirs = Vec::new();
     for dir in cwd.ancestors() {
         let skills = dir.join(".agents").join("skills");
-        if Some(&skills) != user.as_ref() {
+        if user
+            .as_deref()
+            .is_none_or(|user| !paths_equal(&skills, user))
+        {
             dirs.push(skills);
         }
-        if Some(dir) == repo_root {
+        if repo_root.is_some_and(|root| paths_equal(dir, root)) {
             break;
         }
     }
@@ -467,8 +477,7 @@ pub fn load_skills(
     let mut skills: Vec<Skill> = Vec::new();
     let mut files = HashSet::new();
     for skill in found {
-        let real = fs::canonicalize(&skill.file_path).unwrap_or_else(|_| skill.file_path.clone());
-        if !files.insert(real) {
+        if !files.insert(resource_path_key(&skill.file_path)) {
             continue;
         }
         if let Some(winner) = skills.iter().find(|existing| existing.name == skill.name) {
@@ -536,7 +545,7 @@ pub fn format_skills_for_prompt(skills: &[Skill], how_to_load: &str) -> String {
     let mut lines = vec![
         "The following skills provide specialized instructions for specific tasks.".to_string(),
         format!("{how_to_load} when the task matches its description."),
-        "When a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.".into(),
+        "Resolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.".into(),
         String::new(),
         "<available_skills>".into(),
     ];
@@ -673,7 +682,7 @@ fn prefix_ignore_rule(line: &str, prefix: &str) -> Option<String> {
 struct Search<'a> {
     root: &'a Path,
     rules: Vec<String>,
-    seen: HashSet<PathBuf>,
+    seen: HashSet<String>,
 }
 
 impl<'a> Search<'a> {
@@ -688,10 +697,7 @@ impl<'a> Search<'a> {
     /// Read `dir`'s ignore files, and match what `dir` holds against the rules so far;
     /// `None` when `dir` was searched already, as a folder linked from inside itself is.
     fn enter(&mut self, dir: &Path) -> Option<Gitignore> {
-        if !self
-            .seen
-            .insert(fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
-        {
+        if !self.seen.insert(resource_path_key(dir)) {
             return None;
         }
         let prefix: String = dir
@@ -813,7 +819,11 @@ pub fn load_prompt_templates(
     );
     load_template_paths(cwd, extra, &mut templates, &mut diagnostics);
     let mut unique: Vec<PromptTemplate> = Vec::new();
+    let mut files = HashSet::new();
     for template in templates {
+        if !files.insert(resource_path_key(&template.file_path)) {
+            continue;
+        }
         if let Some(winner) = unique
             .iter()
             .find(|existing| existing.name == template.name)
@@ -882,32 +892,57 @@ pub fn parse_skill_block(text: &str) -> Option<ParsedSkillBlock> {
     })
 }
 
-/// Split arguments on whitespace, keeping quoted strings together.
+/// Split arguments on whitespace, keeping quoted strings together. Quotes only open at
+/// the start of an argument so apostrophes inside words stay literal; `\"` and `\'`
+/// escape a matching quote inside a quoted string, and an unclosed quote is re-read as
+/// literal text.
 pub fn parse_command_args(input: &str) -> Vec<String> {
+    let chars: Vec<char> = input.chars().collect();
     let mut args = Vec::new();
     let mut current = String::new();
     // Whether an argument has started, so empty quotes (`""` or `''`) keep their place,
     // as in Pi.
     let mut started = false;
-    let mut quote = None;
-    for ch in input.chars() {
-        match quote {
-            Some(open) if ch == open => quote = None,
-            Some(_) => current.push(ch),
-            None if ch == '"' || ch == '\'' => {
-                quote = Some(ch);
-                started = true;
-            }
-            None if ch.is_whitespace() => {
-                if std::mem::take(&mut started) {
-                    args.push(std::mem::take(&mut current));
-                }
-            }
-            None => {
+    let mut quote: Option<char> = None;
+    // Where the open quote started, so an unclosed quote can be re-read as literal text.
+    let mut quote_start = 0;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(open) = quote {
+            if ch == '\\' && chars.get(i + 1) == Some(&open) {
+                // A backslash before the open quote's character keeps it as text.
+                current.push(open);
+                i += 1;
+            } else if ch == open {
+                quote = None;
+            } else {
                 current.push(ch);
-                started = true;
             }
+        } else if (ch == '"' || ch == '\'') && !started {
+            // Quotes only open at the start of an argument, so apostrophes inside words
+            // stay literal.
+            quote = Some(ch);
+            quote_start = i;
+            started = true;
+        } else if ch.is_whitespace() {
+            if std::mem::take(&mut started) {
+                args.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+            started = true;
         }
+
+        if quote.is_some() && i == chars.len() - 1 {
+            // Unclosed quote: keep the quote character as text and parse the rest
+            // normally (`current` was empty when the quote opened because quotes only
+            // open a new argument).
+            quote = None;
+            current = chars[quote_start].to_string();
+            i = quote_start;
+        }
+        i += 1;
     }
     if started {
         args.push(current);
@@ -1073,14 +1108,15 @@ impl Resources {
         let mut skills = Vec::new();
         scan_skill_paths(cwd, skill_paths, &mut skills, &mut self.diagnostics);
         for skill in skills {
-            let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
             match self
                 .skills
                 .iter()
                 .find(|existing| existing.name == skill.name)
             {
                 // The same file found again.
-                Some(winner) if real(&winner.file_path) == real(&skill.file_path) => {}
+                Some(winner)
+                    if resource_path_key(&winner.file_path)
+                        == resource_path_key(&skill.file_path) => {}
                 Some(winner) => self.diagnostics.push(diagnostic(
                     &skill.file_path,
                     format!(
@@ -1100,7 +1136,9 @@ impl Resources {
                 .iter()
                 .find(|existing| existing.name == template.name)
             {
-                Some(winner) if winner.file_path == template.file_path => {}
+                Some(winner)
+                    if resource_path_key(&winner.file_path)
+                        == resource_path_key(&template.file_path) => {}
                 Some(winner) => self.diagnostics.push(diagnostic(
                     &template.file_path,
                     format!(
@@ -1294,6 +1332,9 @@ mod tests {
         let prompt = format_skills_for_prompt(&skills, "Use the read tool to load a skill's file");
         assert!(prompt.contains("<name>review</name>"));
         assert!(!prompt.contains("Deploy_It"));
+        assert!(prompt.contains(
+            "Resolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls."
+        ));
     }
 
     #[test]
@@ -1634,5 +1675,56 @@ mod tests {
         assert!(untrusted.prompt_templates.is_empty());
         assert_eq!(untrusted.context_files.len(), 1);
         assert_eq!(untrusted.context_files[0].content, "Context");
+    }
+
+    #[test]
+    fn command_args_keep_apostrophes_escaped_quotes_and_unclosed_quotes() {
+        assert_eq!(
+            parse_command_args("why doesn't the user's cache work"),
+            ["why", "doesn't", "the", "user's", "cache", "work"]
+        );
+        assert_eq!(
+            parse_command_args(r#""quoted \"text\"" 'it\'s here'"#),
+            [r#"quoted "text""#, "it's here"]
+        );
+        assert_eq!(
+            parse_command_args(r#""C:\dir\file" '\\server\share'"#),
+            [r"C:\dir\file", r"\\server\share"]
+        );
+        assert_eq!(
+            parse_command_args("'tis the season"),
+            ["'tis", "the", "season"]
+        );
+        assert_eq!(parse_command_args(r#""C:\dir\""#), [r#""C:\dir\""#]);
+        assert_eq!(parse_command_args("\""), ["\""]);
+        // Multi-byte UTF-8 before and after an unclosed quote never panics.
+        assert_eq!(
+            parse_command_args("café 'naïve 🚀"),
+            ["café", "'naïve", "🚀"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn context_files_dedupe_symlinks_between_agent_dir_and_ancestors() {
+        let (root, cwd, _paths) = layout();
+        let repo = root.path().join("repo");
+        write(&repo.join("AGENTS.md"), "shared");
+
+        // Symlinked agent_dir pointing to an ancestor directory loads AGENTS.md once.
+        let linked_agent = root.path().join("agent-link");
+        std::os::unix::fs::symlink(&repo, &linked_agent).unwrap();
+        let files = load_context_files(&cwd, &linked_agent);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].content, "shared");
+
+        // Symlinked ancestor AGENTS.md pointing to agent_dir/AGENTS.md loads it once.
+        let real_agent = root.path().join("real-agent");
+        write(&real_agent.join("AGENTS.md"), "global-linked");
+        fs::remove_file(repo.join("AGENTS.md")).unwrap();
+        std::os::unix::fs::symlink(real_agent.join("AGENTS.md"), repo.join("AGENTS.md")).unwrap();
+        let files = load_context_files(&cwd, &real_agent);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].content, "global-linked");
     }
 }

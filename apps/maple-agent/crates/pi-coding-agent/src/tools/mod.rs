@@ -16,7 +16,7 @@ mod image;
 mod ls;
 mod mutation_queue;
 pub(crate) mod output;
-mod path_utils;
+pub(crate) mod path_utils;
 mod read;
 mod shell;
 mod truncate;
@@ -39,7 +39,9 @@ pub use edit::{
     EDIT_GUIDELINES, EDIT_SNIPPET, EditOperations, EditTool, EditToolOptions, LocalEditOperations,
 };
 pub use edit_diff::{
-    Edit, apply_edits_to_normalized_content, generate_diff_string, generate_unified_patch,
+    AppliedEdits, Edit, EditDiff, TextReplacement, apply_edits_to_normalized_content,
+    apply_replacements_to_original, generate_diff_string, generate_edit_diff,
+    generate_unified_patch,
 };
 pub use find::{
     FIND_SNIPPET, FindGlobOptions, FindOperations, FindTool, FindToolOptions, LocalFindOperations,
@@ -50,15 +52,15 @@ pub use image::{
     normalize_prompt_images, normalize_tool_result_images, process_image, resize_image,
 };
 pub use ls::{LS_SNIPPET, LocalLsOperations, LsOperations, LsTool, LsToolOptions};
-pub use mutation_queue::with_file_mutation_queue;
+pub use mutation_queue::{with_file_mutation_queue, with_file_mutation_queues};
 pub use output::{OutputAccumulator, OutputSnapshot, write_output_file, write_output_file_in};
 pub use path_utils::{expand_path, resolve_read_path, resolve_to_cwd};
 pub use read::{
     LocalReadOperations, READ_GUIDELINES, READ_SNIPPET, ReadOperations, ReadTool, ReadToolOptions,
 };
 pub use shell::{
-    CommandTransport, ShellConfig, env_var, kill_process_tree, kill_tracked_children,
-    powershell_config, set_env_var, shell_config, shell_env,
+    CommandTransport, SHELL_COMMAND_ENV_VAR, ShellConfig, env_var, kill_process_tree,
+    kill_tracked_children, powershell_config, set_env_var, shell_config, shell_env,
 };
 pub use truncate::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, GREP_MAX_LINE_LENGTH, MiddleTruncation, TruncatedBy,

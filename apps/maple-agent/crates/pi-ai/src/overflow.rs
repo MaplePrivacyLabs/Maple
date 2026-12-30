@@ -9,10 +9,12 @@ static OVERFLOW: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
         r"(?i)prompt (?:is )?too long",
         r"(?i)prompt exceeds max length",
-        r"(?i)request_too_large",
+        r"(?i)(?:^|[^a-z0-9_])request_too_large(?:[^a-z0-9_]|$)",
+        r"(?i)decoded body exceeds \d+ bytes",
         r"(?i)input is too long for requested model",
         r"(?i)exceeds the context window",
         r"(?i)exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\d,]+ tokens?|\s*\([\d,]+\))",
+        r"(?i)context window exceeded",
         r"(?i)input token count.*exceeds the maximum",
         r"(?i)maximum prompt length is \d+",
         r"(?i)reduce the length of the messages",
@@ -100,6 +102,10 @@ static ACCOUNT_LIMIT: LazyLock<Regex> = LazyLock::new(|| {
         r"|insufficient_quota|out of budget|quota exceeded|billing",
         r"|subscription_sharing_usage_limit_exceeded",
         r"|subscription_sharing_workplace_individual_usage_limit_exceeded",
+        r#"|"code"\s*:\s*"?1308(?:[^0-9]|$)"#,
+        r"|reached (?:your monthly|today's) .*?(?:allowance|limit)",
+        r"|Monthly Google AI Ultra allowance reached",
+        r"|is not available on the Google AI Ultra plan",
     ))
     .expect("pattern compiles")
 });
@@ -107,23 +113,35 @@ static ACCOUNT_LIMIT: LazyLock<Regex> = LazyLock::new(|| {
 static RETRYABLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)overloaded|server_busy|servers are currently busy|high demand|at capacity",
-        r"|rate.?limit|too many requests",
+        r"|admission ceiling",
+        r"|rate.?limit|too many requests|^throttling error:|rate increased too quickly",
         // A status code, but not digits inside a longer word or number, such as a
         // request id or a byte count.
-        r"|(?:^|[^a-z0-9])(?:429|500|502|503|504|520|524)(?:[^a-z0-9]|$)",
-        r"|service.?(?:is.?)?(?:temporarily.?)?unavailable|server.?error|internal.?error",
-        r"|provider.?returned.?(?:an.?)?error|exceeded request buffer limit while retrying upstream",
+        r"|(?:^|[^a-z0-9])(?:429|500|502|503|504|520|524|525)(?:[^a-z0-9]|$)",
+        r"|service.?(?:is.?)?(?:temporarily.?)?unavailable",
+        r"|provider.?(?:is.?)?temporarily.?unavailable",
+        r"|server.?error|internal.?error",
+        r"|provider.?returned.?(?:an.?)?error",
+        r#"|"type"\s*:\s*"api_error""#,
+        r"|exceeded request buffer limit while retrying upstream",
         r"|unable to forward upstream|upstream.?request.?failed|upstream_stream_read_error",
-        r"|stream was interrupted|http/?2 stream failed",
-        r"|network.?error|connection.?(?:error|refused|lost|reset)",
+        r"|stream was interrupted|http/?2 stream failed|upstream.?sse.?stream.?failed",
+        r"|network.?error|connection.?(?:error|refused|lost|reset|closed)",
         r"|other side closed|fetch failed|request to \S+ failed, reason:",
         r"|getaddrinfo|ENOTFOUND|EAI_AGAIN|upstream.?connect",
-        r"|reset before headers|socket hang up|socket connection was closed|timed? ?out",
-        r"|terminated|websocket.?(?:closed|error)",
+        r"|(?:^|[^a-z0-9_])(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE)(?:[^a-z0-9_]|$)",
+        r"|reset before headers|socket hang up|socket connection was closed|timed? out|timeout",
+        r"|terminated|schema_enforcement_failed",
+        r"|websocket.?(?:closed|error|connection.?limit.?reached)",
         r"|ended without|stream ended|http2 request did not get a response",
-        r"|stream disconnected before completion",
+        r"|provider finish_reason: error|provider stopped with: error",
+        r"|provider stopped with: malformed_response",
+        r"|returned an empty response|stopped before completing the response",
+        r"|stream disconnected before completion|cut short after the reply had begun",
+        r"|ended the response before it was complete|connection to the provider was reset",
+        r"|reported a failure while generating the response",
         r"|pending stream has been canceled|retry delay",
-        r"|retry your request|try your request again|ResourceExhausted",
+        r"|retry your request|try your request again|repeat the request later|ResourceExhausted",
         r"|subscription_sharing_(?:usage|user)_unavailable",
         r"|error sending request|error decoding response body|broken pipe",
     ))
@@ -367,5 +385,93 @@ mod tests {
         assert_eq!(retry_delay_ms(2_000, 60_000, 3), 8_000);
         assert_eq!(retry_delay_ms(2_000, 60_000, 10), 60_000);
         assert_eq!(retry_delay_ms(2_000, 60_000, 200), 60_000);
+    }
+
+    #[test]
+    fn overflow_handles_litellm_opencode_and_identifier_boundaries() {
+        for error in [
+            "litellm.ContextWindowExceededError: Context Window exceeded for given call.",
+            "400: {\"message\":\"Upstream request failed: [invalid_request_error] decoded body exceeds 50331648 bytes\"}",
+            "request_too_large",
+            "413 {\"error\":{\"type\":\"request_too_large\",\"message\":\"Request exceeds the maximum size\"}}",
+            "error: request_too_large!",
+        ] {
+            assert!(is_context_overflow(&failed(error), None), "{error}");
+        }
+        for error in [
+            "my_plugin_request_too_large_flag",
+            "request_too_large_1",
+            "a_request_too_large",
+            "foo_request_too_large_bar",
+            "request_too_large2",
+        ] {
+            assert!(!is_context_overflow(&failed(error), None), "{error}");
+        }
+    }
+
+    #[test]
+    fn zhipu_1308_and_google_ai_ultra_limits_are_not_retried() {
+        for error in [
+            r#"429 {"code":"1308","message":"Usage limit reached"}"#,
+            r#"429 {"code":1308}"#,
+            "429 rate limit exceeded: You have reached your monthly Gemini allowance.",
+            "429 rate limit exceeded: You have reached today's usage limit.",
+            "429 rate limit exceeded: Monthly Google AI Ultra allowance reached",
+            "429 rate limit exceeded: This model is not available on the Google AI Ultra plan",
+        ] {
+            assert!(!is_retryable_error(&failed(error)), "{error}");
+        }
+        for error in [
+            r#"429 {"code":"13080","message":"temporary"}"#,
+            "429 req_1308 too many requests",
+        ] {
+            assert!(is_retryable_error(&failed(error)), "{error}");
+        }
+    }
+
+    #[test]
+    fn additional_transient_wordings_and_boundaries() {
+        for error in [
+            "525 SSL Handshake Failed",
+            "waited 73.4s in queue, reaching this model's admission ceiling of 60s",
+            "Throttling error: Too many tokens, please wait before trying again.",
+            "Your request rate increased too quickly",
+            "The provider is temporarily unavailable. Retry shortly.",
+            r#"{"type":"error","error":{"type":"api_error","message":"Unable to complete"}}"#,
+            "upstream_error: upstream SSE stream failed",
+            "Connection closed.",
+            "read ECONNRESET",
+            "write EPIPE",
+            "connect ETIMEDOUT 1.2.3.4:443",
+            "ECONNABORTED",
+            "ECONNREFUSED",
+            "schema_enforcement_failed",
+            "Responses websocket connection limit reached",
+            "websocket_connection_limit_reached",
+            "Provider finish_reason: error",
+            "Provider stopped with: error",
+            "Provider stopped with: malformed_response",
+            "Provider returned an empty response",
+            "The model stopped before completing the response.",
+            "Claude Code's stream from Anthropic was cut short after the reply had begun",
+            "The provider ended the response before it was complete.",
+            "The connection to the provider was reset",
+            "The provider reported a failure while generating the response",
+            "Unable to process request. Repeat the request later.",
+        ] {
+            assert!(is_retryable_error(&failed(error)), "{error}");
+        }
+        for error in [
+            "provider unavailable",
+            "EXECONNRESET",
+            "ETIMEDOUTX",
+            "ERR_EPIPE_ID",
+            "connection limit reached",
+            "ValidationError: message mentions Throttling error: mid-string",
+            "Provider stopped with: MALFORMED_FUNCTION_CALL",
+            "Provider finish_reason: content_filter",
+        ] {
+            assert!(!is_retryable_error(&failed(error)), "{error}");
+        }
     }
 }

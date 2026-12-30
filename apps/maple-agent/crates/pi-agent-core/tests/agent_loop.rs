@@ -931,7 +931,6 @@ async fn run_tool_call_applies_the_same_gates_outside_the_loop() {
         name: "echo".into(),
         arguments: json!({ "text": "hi" }).as_object().cloned().unwrap(),
         arguments_error: None,
-        partial_json: None,
     };
     let allowed = run_tool_call(
         &call,
@@ -1011,4 +1010,293 @@ async fn finalize_message_replaces_what_the_transcript_and_later_requests_see() 
         pi_agent_core::AgentEvent::MessageEnd { message: Message::Assistant(reply) } if reply.text() == "[redacted]"
     ));
     assert!(ended);
+}
+
+#[tokio::test]
+async fn sequential_aborted_batch_answers_every_tool_call_without_running_later_gates() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TrackingHooks {
+        before: Arc<Mutex<Vec<String>>>,
+        after: Arc<Mutex<Vec<String>>>,
+    }
+    #[async_trait]
+    impl AgentHooks<Message> for TrackingHooks {
+        async fn before_tool_call(
+            &self,
+            call: pi_agent_core::BeforeToolCall<'_, Message>,
+            _cancel: &CancellationToken,
+        ) -> Result<Option<BeforeToolCallResult>, pi_agent_core::ToolError> {
+            self.before.lock().unwrap().push(call.tool_call.id.clone());
+            Ok(None)
+        }
+        async fn after_tool_call(
+            &self,
+            call: pi_agent_core::AfterToolCall<'_, Message>,
+            _cancel: &CancellationToken,
+        ) -> Result<Option<pi_agent_core::AfterToolCallResult>, pi_agent_core::ToolError> {
+            self.after.lock().unwrap().push(call.tool_call.id.clone());
+            Ok(None)
+        }
+    }
+
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    let second_runs = Arc::new(AtomicUsize::new(0));
+    let second_counter = second_runs.clone();
+
+    let first_tool = FnTool::new(
+        Tool::new("first", "Cancels run", json!({ "type": "object" })),
+        move |_| {
+            let trigger = trigger.clone();
+            async move {
+                trigger.cancel();
+                Ok(AgentToolResult::text("first done"))
+            }
+        },
+    )
+    .shared();
+    let second_tool = FnTool::new(
+        Tool::new("second", "Must not run", json!({ "type": "object" })),
+        move |_| {
+            let second_counter = second_counter.clone();
+            async move {
+                second_counter.fetch_add(1, Ordering::SeqCst);
+                Ok(AgentToolResult::text("second done"))
+            }
+        },
+    )
+    .shared();
+
+    let faux = FauxProvider::new();
+    faux.push_message(vec![
+        AssistantContent::tool_call("c1", "first", json!({})),
+        AssistantContent::tool_call("c2", "second", json!({})),
+        AssistantContent::tool_call("c3", "unknown_tool", json!({ "bad": 123 })),
+    ]);
+
+    let before = Arc::new(Mutex::new(Vec::new()));
+    let after = Arc::new(Mutex::new(Vec::new()));
+    let mut cfg = config(&faux);
+    cfg.tool_execution = pi_agent_core::ToolExecutionMode::Sequential;
+    cfg.hooks = Arc::new(TrackingHooks {
+        before: before.clone(),
+        after: after.clone(),
+    });
+    let sink = RecordingSink::default();
+    let messages = run_agent_loop(
+        vec![user("go")],
+        context(vec![first_tool, second_tool]),
+        cfg,
+        &sink,
+        &cancel,
+    )
+    .await;
+
+    let results: Vec<&pi_ai::ToolResultMessage> = messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::ToolResult(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0].tool_call_id, "c1");
+    assert!(!results[0].is_error);
+    assert_eq!(pi_ai::content_text(&results[0].content), "first done");
+    for (result, id) in [(results[1], "c2"), (results[2], "c3")] {
+        assert_eq!(result.tool_call_id, id);
+        assert!(result.is_error);
+        assert_eq!(pi_ai::content_text(&result.content), "Operation aborted");
+    }
+
+    // All three calls emit start and end events.
+    let events = sink.events.lock().unwrap();
+    let starts: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            pi_agent_core::AgentEvent::ToolExecutionStart { tool_call_id, .. } => {
+                Some(tool_call_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let ends: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            pi_agent_core::AgentEvent::ToolExecutionEnd { tool_call_id, .. } => {
+                Some(tool_call_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts, ["c1", "c2", "c3"]);
+    assert_eq!(ends, ["c1", "c2", "c3"]);
+
+    // Later calls never invoked before_tool_call, after_tool_call, or execute.
+    assert_eq!(*before.lock().unwrap(), ["c1"]);
+    assert_eq!(*after.lock().unwrap(), ["c1"]);
+    assert_eq!(second_runs.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn parallel_aborted_batch_answers_every_tool_call_in_order() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CancelOnFirstGate {
+        cancel: CancellationToken,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+    #[async_trait]
+    impl AgentHooks<Message> for CancelOnFirstGate {
+        async fn before_tool_call(
+            &self,
+            call: pi_agent_core::BeforeToolCall<'_, Message>,
+            _cancel: &CancellationToken,
+        ) -> Result<Option<BeforeToolCallResult>, pi_agent_core::ToolError> {
+            self.seen.lock().unwrap().push(call.tool_call.id.clone());
+            if call.tool_call.id == "p1" {
+                self.cancel.cancel();
+            }
+            Ok(None)
+        }
+    }
+
+    let cancel = CancellationToken::new();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let counter = runs.clone();
+    let tool = FnTool::new(
+        Tool::new("work", "Work", json!({ "type": "object" })),
+        move |_| {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(AgentToolResult::text("ok"))
+            }
+        },
+    )
+    .shared();
+
+    let faux = FauxProvider::new();
+    faux.push_message(vec![
+        AssistantContent::tool_call("p1", "work", json!({})),
+        AssistantContent::tool_call("p2", "work", json!({})),
+        AssistantContent::tool_call("p3", "work", json!({})),
+    ]);
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut cfg = config(&faux);
+    cfg.tool_execution = pi_agent_core::ToolExecutionMode::Parallel;
+    cfg.hooks = Arc::new(CancelOnFirstGate {
+        cancel: cancel.clone(),
+        seen: seen.clone(),
+    });
+    let sink = RecordingSink::default();
+    let messages = run_agent_loop(vec![user("go")], context(vec![tool]), cfg, &sink, &cancel).await;
+
+    let results: Vec<&pi_ai::ToolResultMessage> = messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::ToolResult(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        results
+            .iter()
+            .map(|r| r.tool_call_id.as_str())
+            .collect::<Vec<_>>(),
+        ["p1", "p2", "p3"]
+    );
+    for result in results {
+        assert!(result.is_error);
+        assert_eq!(pi_ai::content_text(&result.content), "Operation aborted");
+    }
+
+    let events = sink.events.lock().unwrap();
+    let starts: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            pi_agent_core::AgentEvent::ToolExecutionStart { tool_call_id, .. } => {
+                Some(tool_call_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let ends: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            pi_agent_core::AgentEvent::ToolExecutionEnd { tool_call_id, .. } => {
+                Some(tool_call_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts, ["p1", "p2", "p3"]);
+    assert_eq!(ends, ["p1", "p2", "p3"]);
+
+    // Only p1 entered before_tool_call, and none executed.
+    assert_eq!(*seen.lock().unwrap(), ["p1"]);
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn run_tool_call_with_precancelled_token_aborts_without_hooks_or_execute() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PanicGate;
+    #[async_trait]
+    impl AgentHooks<Message> for PanicGate {
+        async fn before_tool_call(
+            &self,
+            _call: pi_agent_core::BeforeToolCall<'_, Message>,
+            _cancel: &CancellationToken,
+        ) -> Result<Option<BeforeToolCallResult>, pi_agent_core::ToolError> {
+            panic!("before_tool_call must not run when already cancelled");
+        }
+    }
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let counter = runs.clone();
+    let tool = FnTool::new(
+        Tool::new("echo", "Echo", json!({ "type": "object" })),
+        move |_| {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(AgentToolResult::text("hi"))
+            }
+        },
+    )
+    .shared();
+
+    let assistant = AssistantMessage::empty(&FauxProvider::default_model());
+    let ctx = context(vec![tool]);
+    let tools = ctx.tools.clone();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let call = pi_ai::ToolCall {
+        id: "cancelled/1".into(),
+        name: "echo".into(),
+        arguments: json!({}).as_object().cloned().unwrap(),
+        arguments_error: None,
+    };
+    let outcome = run_tool_call(
+        &call,
+        RunToolCall {
+            tools: &tools,
+            assistant_message: &assistant,
+            context: &ctx,
+            hooks: &PanicGate,
+            cancel: &cancel,
+            updates: ToolUpdates::none(),
+        },
+    )
+    .await;
+    assert!(outcome.is_error);
+    assert_eq!(
+        pi_ai::content_text(&outcome.result.content),
+        "Operation aborted"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
 }

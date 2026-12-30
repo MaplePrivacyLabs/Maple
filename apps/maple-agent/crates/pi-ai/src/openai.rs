@@ -5,7 +5,7 @@
 //! transport is the host's: a plain HTTP client, an in-process proxy or a test double.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,8 +26,8 @@ use crate::transcript::{
 };
 use crate::types::{
     AssistantContent, AssistantMessage, Content, Context, MaxTokensField, Message, Model,
-    SamplingParams, SessionAffinityFormat, StopReason, ThinkingLevel, Tool, ToolResultMessage,
-    Usage,
+    PromptCacheKeyMode, SamplingParams, SessionAffinityFormat, StopReason, ThinkingLevel, Tool,
+    ToolResultMessage, Usage,
 };
 
 pub const API: &str = "openai-completions";
@@ -139,19 +139,21 @@ async fn run(
         }
     };
     if let Some(hook) = &options.on_response {
-        let headers = response
-            .headers
-            .iter()
-            .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
-            .collect();
         hook(ProviderResponse {
             status: response.status,
-            headers,
+            headers: lowercase_headers(&response.headers),
         })
         .await;
     }
     let on_event = options.on_provider_stream_event.as_ref();
     read_events(model, response.body, builder, &cancel, on_event).await;
+}
+
+fn lowercase_headers(headers: &[(String, String)]) -> BTreeMap<String, String> {
+    headers
+        .iter()
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+        .collect()
 }
 
 /// How long a response may take to start when the request does not say, as the OpenAI
@@ -179,6 +181,16 @@ async fn send(
             Ok(response) => return Ok(response),
             Err(failure) => failure,
         };
+        if let Some(status) = failure.status
+            && !options.cancel.is_cancelled()
+            && let Some(hook) = &options.on_response
+        {
+            hook(ProviderResponse {
+                status,
+                headers: lowercase_headers(&failure.headers),
+            })
+            .await;
+        }
         if retry_index >= max_retries || !failure.is_retryable() {
             return Err((StopReason::Error, failure.message));
         }
@@ -433,10 +445,13 @@ pub fn build_request_body(
         Value::Array(convert_messages(model, context)),
     );
     body.insert("stream".into(), json!(true));
-    // OpenAI caches a session's prompts together under its key.
-    if model.base_url.contains("api.openai.com")
-        && let Some(session_id) = session_id(options)
-    {
+    // OpenAI (and compatible proxies when enabled) caches a session's prompts under its key.
+    let send_prompt_cache_key = match compat.prompt_cache_key_mode {
+        PromptCacheKeyMode::Enabled => true,
+        PromptCacheKeyMode::Disabled => false,
+        PromptCacheKeyMode::Auto => model.base_url.contains("api.openai.com"),
+    };
+    if send_prompt_cache_key && let Some(session_id) = session_id(options) {
         let key: String = session_id.chars().take(PROMPT_CACHE_KEY_CHARS).collect();
         body.insert("prompt_cache_key".into(), json!(key));
     }
@@ -465,6 +480,8 @@ pub fn build_request_body(
             .map(|tool| tool_declaration(tool, compat.supports_strict_mode))
             .collect::<Result<Vec<Value>, String>>()?;
         body.insert("tools".into(), Value::Array(tools));
+    } else if compat.requires_tools_with_tool_history && has_tool_history(&context.messages) {
+        body.insert("tools".into(), Value::Array(Vec::new()));
     }
     if let Some(choice) = options.tool_choice {
         body.insert("tool_choice".into(), json!(choice));
@@ -479,6 +496,14 @@ pub fn build_request_body(
     let level = model.clamp_thinking_level(level);
     body.extend(sampling_params(model, level, &options.sampling_params));
     Ok(Value::Object(body))
+}
+
+fn has_tool_history(messages: &[Message]) -> bool {
+    messages.iter().any(|message| match message {
+        Message::ToolResult(_) => true,
+        Message::Assistant(assistant) => assistant.tool_calls().next().is_some(),
+        _ => false,
+    })
 }
 
 /// The model's sampling parameters, its parameters for `level` over them, and the
@@ -643,7 +668,15 @@ fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
                 if text.is_empty() && calls.is_empty() {
                     continue;
                 }
-                let mut entry = json!({ "role": "assistant", "content": if text.is_empty() { Value::Null } else { json!(text) } });
+                let empty_content = if model.compat.requires_non_null_assistant_content {
+                    json!("")
+                } else {
+                    Value::Null
+                };
+                let mut entry = json!({
+                    "role": "assistant",
+                    "content": if text.is_empty() { empty_content } else { json!(text) },
+                });
                 if let Some(field) =
                     reasoning_field.filter(|field| REASONING_FIELDS.contains(field))
                 {
@@ -763,6 +796,8 @@ struct StreamState {
     /// Tool calls with a made-up id because the server had not sent one yet.
     made_up_ids: HashSet<usize>,
     finish_reason: Option<String>,
+    /// OpenRouter's `native_finish_reason`, kept across chunks for OpenRouter models.
+    native_finish_reason: Option<String>,
 }
 
 /// Read the server-sent events of a streamed completion into `builder`.
@@ -786,14 +821,17 @@ async fn read_events(
             chunk = body.next() => chunk,
         };
         match chunk {
-            None => ended = true,
+            None => {
+                ended = true;
+                events.finish();
+            }
             Some(Err(error)) => {
                 builder.fail(StopReason::Error, error);
                 return;
             }
             Some(Ok(chunk)) => events.push(&decoder.decode(&chunk)),
         }
-        while let Some(event) = events.next(ended) {
+        while let Some(event) = events.next() {
             if event.data == "[DONE]" {
                 break 'read;
             }
@@ -836,13 +874,39 @@ async fn read_events(
     };
     match stop_reason(&finish_reason) {
         Ok(stop_reason) => {
+            if stop_reason == StopReason::Stop
+                && let Some(native) = state.native_finish_reason.as_deref()
+                && native.eq_ignore_ascii_case("malformed_response")
+                && !has_visible_output(builder.partial())
+            {
+                builder.fail(
+                    StopReason::Error,
+                    format!(
+                        "OpenRouter returned an empty response (native_finish_reason: {native})"
+                    ),
+                );
+                return;
+            }
             let usage = builder.partial().usage;
             builder.finish(stop_reason, usage);
         }
-        Err(error) => {
+        Err(mut error) => {
+            if let Some(native) = state.native_finish_reason.as_deref()
+                && native != finish_reason
+            {
+                error.push_str(&format!(" (native_finish_reason: {native})"));
+            }
             builder.fail(StopReason::Error, error);
         }
     }
+}
+
+fn has_visible_output(message: &AssistantMessage) -> bool {
+    message.content.iter().any(|block| match block {
+        AssistantContent::ToolCall(_) => true,
+        AssistantContent::Text(text) => !text.text.trim().is_empty(),
+        AssistantContent::Thinking(_) => false,
+    })
 }
 
 /// One server-sent event.
@@ -851,54 +915,86 @@ struct ServerEvent {
     data: String,
 }
 
-/// Reads server-sent events as the OpenAI SDK's decoder does: lines end at `\n`, `\r\n`
-/// or `\r`, an event's `data:` lines join until a blank line, and an event left open
-/// when the stream ends still counts.
+/// Decodes server-sent events in a single linear pass: lines end at `\n`, `\r\n` or `\r`,
+/// an event's `data:` lines join until a blank line, and an event left open when the
+/// stream ends still counts. Only newly pushed text is scanned, so large events arriving
+/// in many small chunks cost time linear in total size.
 #[derive(Default)]
 struct EventReader {
-    text: String,
-    /// The last line ended at a `\r` that ended the text, so a `\n` next belongs to it.
-    after_return: bool,
+    pending_line: String,
+    /// The last non-empty push ended with `\r`, so a leading `\n` next completes CRLF.
+    skip_leading_lf: bool,
     name: Option<String>,
     data: Vec<String>,
+    ready: VecDeque<ServerEvent>,
     /// Lines that are not server-sent events, such as a JSON error body.
     stray: String,
 }
 
 impl EventReader {
-    fn push(&mut self, mut text: &str) {
-        if self.after_return && !text.is_empty() {
-            self.after_return = false;
-            text = text.strip_prefix('\n').unwrap_or(text);
+    fn push(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
         }
-        self.text.push_str(text);
-    }
-
-    /// The next whole event, or once the stream has `ended` the one it left open.
-    fn next(&mut self, ended: bool) -> Option<ServerEvent> {
-        while let Some(line) = self.next_line(ended) {
-            if line.is_empty() {
-                if let Some(event) = self.dispatch() {
-                    return Some(event);
-                }
-            } else {
-                self.field(&line);
-            }
-        }
-        if ended { self.dispatch() } else { None }
-    }
-
-    fn next_line(&mut self, ended: bool) -> Option<String> {
-        let Some(end) = self.text.find(['\r', '\n']) else {
-            // The last line may come without its newline.
-            return (ended && !self.text.is_empty()).then(|| std::mem::take(&mut self.text));
+        let bytes = text.as_bytes();
+        let mut start = if self.skip_leading_lf && bytes[0] == b'\n' {
+            1
+        } else {
+            0
         };
-        let line = self.text[..end].to_string();
-        let rest = &self.text[end..];
-        let newline = if rest.starts_with("\r\n") { 2 } else { 1 };
-        self.after_return = rest == "\r";
-        self.text.drain(..end + newline);
-        Some(line)
+        self.skip_leading_lf = false;
+        let mut index = start;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if byte != b'\r' && byte != b'\n' {
+                index += 1;
+                continue;
+            }
+            if self.pending_line.is_empty() {
+                self.decode_line(&text[start..index]);
+            } else {
+                self.pending_line.push_str(&text[start..index]);
+                let line = std::mem::take(&mut self.pending_line);
+                self.decode_line(&line);
+            }
+            if byte == b'\r' {
+                if index + 1 == bytes.len() {
+                    self.skip_leading_lf = true;
+                } else if bytes[index + 1] == b'\n' {
+                    index += 1;
+                }
+            }
+            index += 1;
+            start = index;
+        }
+        if start < bytes.len() {
+            self.pending_line.push_str(&text[start..]);
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.pending_line.is_empty() {
+            let line = std::mem::take(&mut self.pending_line);
+            self.decode_line(&line);
+        }
+        self.skip_leading_lf = false;
+        if let Some(event) = self.dispatch() {
+            self.ready.push_back(event);
+        }
+    }
+
+    fn next(&mut self) -> Option<ServerEvent> {
+        self.ready.pop_front()
+    }
+
+    fn decode_line(&mut self, line: &str) {
+        if line.is_empty() {
+            if let Some(event) = self.dispatch() {
+                self.ready.push_back(event);
+            }
+        } else {
+            self.field(line);
+        }
     }
 
     fn field(&mut self, line: &str) {
@@ -989,6 +1085,14 @@ fn apply_chunk(
             apply_tool_call_delta(call, builder, state);
         }
     }
+    if is_openrouter_model(&model.provider, &model.base_url)
+        && let Some(native) = choice
+            .get("native_finish_reason")
+            .and_then(Value::as_str)
+            .filter(|reason| !reason.is_empty())
+    {
+        state.native_finish_reason = Some(native.to_string());
+    }
     if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
         state.finish_reason = Some(reason.to_string());
     }
@@ -1067,6 +1171,62 @@ fn tool_call_id(builder: &AssistantMessageBuilder, index: usize) -> Option<&str>
     }
 }
 
+/// OpenRouter by provider ID (survives baseUrl overrides) or by host (covers regional endpoints).
+pub(crate) fn is_openrouter_model(provider: &str, base_url: &str) -> bool {
+    provider == "openrouter" || base_url.contains("openrouter.ai")
+}
+
+fn valid_cost(value: Option<&Value>) -> Option<f64> {
+    value
+        .and_then(Value::as_f64)
+        .filter(|cost| cost.is_finite() && *cost >= 0.0)
+}
+
+/// Replace the catalog total with OpenRouter's billed cost when the response carries
+/// complete, valid accounting.
+pub(crate) fn apply_openrouter_reported_cost(usage: &mut Usage, reported: &Value) {
+    let Some(cost) = valid_cost(reported.get("cost")) else {
+        return;
+    };
+    match reported.get("is_byok").and_then(Value::as_bool) {
+        Some(false) => {
+            usage.cost.total = cost;
+            usage.cost.total_from_provider = true;
+        }
+        Some(true) => {
+            let Some(details) = reported.get("cost_details").and_then(Value::as_object) else {
+                return;
+            };
+            let upstream = match details.get("upstream_inference_cost") {
+                Some(Value::Null) => {
+                    let Some(prompt) = valid_cost(details.get("upstream_inference_prompt_cost"))
+                    else {
+                        return;
+                    };
+                    let Some(completions) =
+                        valid_cost(details.get("upstream_inference_completions_cost"))
+                    else {
+                        return;
+                    };
+                    prompt + completions
+                }
+                other => {
+                    let Some(upstream) = valid_cost(other) else {
+                        return;
+                    };
+                    upstream
+                }
+            };
+            if !upstream.is_finite() || upstream < 0.0 {
+                return;
+            }
+            usage.cost.total = cost + upstream;
+            usage.cost.total_from_provider = true;
+        }
+        None => {}
+    }
+}
+
 /// Reported usage, priced with the model's costs. OpenAI and OpenRouter report cache
 /// hits in `prompt_tokens_details`, DeepSeek as `prompt_cache_hit_tokens` and Kimi at the
 /// top; OpenRouter reports cache writes beside its hits. Both are part of the prompt.
@@ -1080,16 +1240,23 @@ fn parse_usage(model: &Model, reported: &Value) -> Usage {
         .unwrap_or(0);
     let cache_write = number("/prompt_tokens_details/cache_write_tokens").unwrap_or(0);
     let input = prompt.saturating_sub(cache_read + cache_write);
+    let reasoning = number("/completion_tokens_details/reasoning_tokens")
+        .filter(|&count| count > 0)
+        .or_else(|| number("/reasoning_tokens"))
+        .or_else(|| number("/completion_tokens_details/reasoning_tokens"));
     let mut usage = Usage {
         input,
         output,
         cache_read,
         cache_write,
-        reasoning: number("/completion_tokens_details/reasoning_tokens"),
+        reasoning,
         total_tokens: input + output + cache_read + cache_write,
         ..Usage::default()
     };
     model.apply_cost(&mut usage);
+    if is_openrouter_model(&model.provider, &model.base_url) {
+        apply_openrouter_reported_cost(&mut usage, reported);
+    }
     usage
 }
 
@@ -1126,6 +1293,38 @@ impl Utf8Decoder {
     }
 }
 
+#[cfg(any(feature = "reqwest", test))]
+const MAX_CAUSE_DEPTH: usize = 5;
+
+/// Walk `error`'s source chain up to [`MAX_CAUSE_DEPTH`] levels and append the deepest
+/// cause when it adds detail not already present in the outer message.
+#[cfg(any(feature = "reqwest", test))]
+fn error_with_cause(error: &(dyn std::error::Error + 'static)) -> String {
+    let outer = error.to_string();
+    let mut deepest: Option<&(dyn std::error::Error + 'static)> = None;
+    let mut current = error.source();
+    for _ in 0..MAX_CAUSE_DEPTH {
+        let Some(cause) = current else {
+            break;
+        };
+        deepest = Some(cause);
+        current = cause.source();
+    }
+    let Some(deepest) = deepest else {
+        return outer;
+    };
+    let detail = deepest.to_string();
+    let detail = detail.trim();
+    if detail.is_empty() || outer.contains(detail) {
+        return outer;
+    }
+    if outer.is_empty() {
+        detail.to_string()
+    } else {
+        format!("{outer}: {detail}")
+    }
+}
+
 #[cfg(feature = "reqwest")]
 struct ReqwestTransport {
     client: reqwest::Client,
@@ -1143,7 +1342,10 @@ impl HttpTransport for ReqwestTransport {
         for (name, value) in &request.headers {
             builder = builder.header(name.as_str(), value.as_str());
         }
-        let response = builder.send().await.map_err(|error| error.to_string())?;
+        let response = builder
+            .send()
+            .await
+            .map_err(|error| error_with_cause(&error))?;
         let status = response.status().as_u16();
         let headers = response
             .headers()
@@ -1152,7 +1354,7 @@ impl HttpTransport for ReqwestTransport {
             .collect();
         let body = response
             .bytes_stream()
-            .map(|chunk| chunk.map_err(|error| error.to_string()))
+            .map(|chunk| chunk.map_err(|error| error_with_cause(&error)))
             .boxed();
         Ok(HttpResponse {
             status,
@@ -2535,5 +2737,494 @@ mod tests {
         let bytes = "é".as_bytes();
         assert_eq!(decoder.decode(&bytes[..1]), "");
         assert_eq!(decoder.decode(&bytes[1..]), "é");
+    }
+
+    #[tokio::test]
+    async fn on_response_fires_for_http_errors_and_retries_but_not_transport_or_abort() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let options = StreamOptions {
+            max_retries: Some(2),
+            on_response: Some(Arc::new(move |response: ProviderResponse| {
+                log.lock().unwrap().push(response);
+                async {}.boxed()
+            })),
+            ..StreamOptions::default()
+        };
+        let transport = SequenceTransport::new(vec![
+            rate_limited("1"),
+            Reply::Status(200, vec![("X-Ok", "yes")], REPLY),
+        ]);
+        let reply = reply_with(transport, options).await;
+        assert_eq!(reply.stop_reason, StopReason::Stop);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                ProviderResponse {
+                    status: 429,
+                    headers: [("retry-after-ms".to_string(), "1".to_string())].into(),
+                },
+                ProviderResponse {
+                    status: 200,
+                    headers: [("x-ok".to_string(), "yes".to_string())].into(),
+                },
+            ]
+        );
+
+        // Non-retried 400 invokes on_response once.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let options = StreamOptions {
+            max_retries: Some(2),
+            on_response: Some(Arc::new(move |response: ProviderResponse| {
+                log.lock().unwrap().push(response);
+                async {}.boxed()
+            })),
+            ..StreamOptions::default()
+        };
+        let transport = SequenceTransport::new(vec![Reply::Status(
+            400,
+            vec![("X-Err", "1")],
+            "{\"error\":{\"message\":\"bad\"}}",
+        )]);
+        let reply = reply_with(transport, options).await;
+        assert_eq!(reply.stop_reason, StopReason::Error);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [ProviderResponse {
+                status: 400,
+                headers: [("x-err".to_string(), "1".to_string())].into(),
+            }]
+        );
+
+        // Transport failure and timeout invoke on_response zero times.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let options = StreamOptions {
+            timeout_ms: Some(20),
+            max_retries: Some(1),
+            on_response: Some(Arc::new(move |response: ProviderResponse| {
+                log.lock().unwrap().push(response);
+                async {}.boxed()
+            })),
+            ..StreamOptions::default()
+        };
+        let transport = SequenceTransport::new(vec![Reply::Fail("conn refused"), Reply::Hang]);
+        let reply = reply_with(transport, options).await;
+        assert_eq!(reply.stop_reason, StopReason::Error);
+        assert!(seen.lock().unwrap().is_empty());
+
+        // Cancel during error body read does not invoke on_response.
+        struct HangingErrorBody;
+        #[async_trait]
+        impl HttpTransport for HangingErrorBody {
+            async fn post(
+                &self,
+                _request: HttpRequest,
+                _cancel: CancellationToken,
+            ) -> Result<HttpResponse, String> {
+                Ok(HttpResponse {
+                    status: 500,
+                    headers: vec![("X-Fail".into(), "1".into())],
+                    body: futures_util::stream::pending().boxed(),
+                })
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let cancel = CancellationToken::new();
+        let options = StreamOptions {
+            cancel: cancel.clone(),
+            on_response: Some(Arc::new(move |response: ProviderResponse| {
+                log.lock().unwrap().push(response);
+                async {}.boxed()
+            })),
+            ..StreamOptions::default()
+        };
+        let stream = OpenAiCompletions::new(Arc::new(HangingErrorBody)).stream(
+            &model(),
+            Context::default(),
+            options,
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancel.cancel();
+        let reply = stream.result().await;
+        assert_eq!(reply.stop_reason, StopReason::Aborted);
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn compat_controls_assistant_content_prompt_cache_key_and_empty_tools() {
+        let mut m = model();
+        let mut call = AssistantMessage::empty(&m);
+        call.content = vec![AssistantContent::tool_call("c1", "read", json!({}))];
+        let result = ToolResultMessage {
+            tool_call_id: "c1".into(),
+            tool_name: "read".into(),
+            content: vec![Content::text("ok")],
+            details: None,
+            usage: None,
+            is_error: false,
+            timestamp: 0,
+        };
+        let with_history = Context::from_messages(vec![
+            Message::User(UserMessage::text("hi")),
+            Message::Assistant(call),
+            Message::ToolResult(result),
+        ]);
+
+        // Default: null assistant content and omitted tools.
+        let default_msgs = convert_messages(&m, &with_history);
+        assert_eq!(default_msgs[1]["content"], Value::Null);
+        let default_body = build_request_body(&m, &with_history, &in_session("sess-1")).unwrap();
+        assert!(default_body.get("tools").is_none());
+        assert!(default_body.get("prompt_cache_key").is_none());
+
+        // Enabled compat flags: empty-string content, tools: [] with history, prompt_cache_key on custom URL.
+        m.compat.requires_non_null_assistant_content = true;
+        m.compat.requires_tools_with_tool_history = true;
+        m.compat.prompt_cache_key_mode = PromptCacheKeyMode::Enabled;
+        let msgs = convert_messages(&m, &with_history);
+        assert_eq!(msgs[1]["content"], json!(""));
+        let body = build_request_body(&m, &with_history, &in_session("sess-1")).unwrap();
+        assert_eq!(body["tools"], json!([]));
+        assert_eq!(body["prompt_cache_key"], "sess-1");
+
+        // No tool history still omits tools even when requires_tools_with_tool_history is true.
+        let plain = Context::from_messages(vec![Message::User(UserMessage::text("hi"))]);
+        let plain_body = build_request_body(&m, &plain, &in_session("sess-1")).unwrap();
+        assert!(plain_body.get("tools").is_none());
+
+        // Disabled mode omits prompt_cache_key even on api.openai.com.
+        let mut openai = model();
+        openai.base_url = "https://api.openai.com/v1".into();
+        openai.compat.prompt_cache_key_mode = PromptCacheKeyMode::Disabled;
+        let disabled_body = build_request_body(&openai, &plain, &in_session("sess-1")).unwrap();
+        assert!(disabled_body.get("prompt_cache_key").is_none());
+    }
+
+    #[test]
+    fn parse_usage_reads_top_level_reasoning_tokens_fallback() {
+        let m = model();
+        let top = parse_usage(
+            &m,
+            &json!({ "prompt_tokens": 10, "completion_tokens": 5, "reasoning_tokens": 3 }),
+        );
+        assert_eq!(top.reasoning, Some(3));
+
+        let zero_nested = parse_usage(
+            &m,
+            &json!({
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "completion_tokens_details": { "reasoning_tokens": 0 },
+                "reasoning_tokens": 4
+            }),
+        );
+        assert_eq!(zero_nested.reasoning, Some(4));
+
+        let nonzero_nested = parse_usage(
+            &m,
+            &json!({
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "completion_tokens_details": { "reasoning_tokens": 7 },
+                "reasoning_tokens": 4
+            }),
+        );
+        assert_eq!(nonzero_nested.reasoning, Some(7));
+    }
+
+    #[test]
+    fn openrouter_reported_cost_overrides_total_for_billed_and_byok() {
+        let mut or_model = model();
+        or_model.provider = "openrouter".into();
+        or_model.base_url = "https://openrouter.ai/api/v1".into();
+
+        // Non-BYOK: overrides total and sets total_from_provider while keeping component costs.
+        let billed = parse_usage(
+            &or_model,
+            &json!({
+                "prompt_tokens": 1_000_000,
+                "completion_tokens": 500_000,
+                "cost": 0.0123,
+                "is_byok": false
+            }),
+        );
+        assert_eq!(billed.cost.input, 1.0);
+        assert_eq!(billed.cost.output, 1.0);
+        assert_eq!(billed.cost.total, 0.0123);
+        assert!(billed.cost.total_from_provider);
+
+        // BYOK with upstream_inference_cost.
+        let byok = parse_usage(
+            &or_model,
+            &json!({
+                "prompt_tokens": 100,
+                "completion_tokens": 50,
+                "cost": 0.001,
+                "is_byok": true,
+                "cost_details": { "upstream_inference_cost": 0.004 }
+            }),
+        );
+        assert!((byok.cost.total - 0.005).abs() < 1e-12);
+        assert!(byok.cost.total_from_provider);
+
+        // BYOK with upstream_inference_cost: null falls back to prompt + completions.
+        let byok_split = parse_usage(
+            &or_model,
+            &json!({
+                "prompt_tokens": 100,
+                "completion_tokens": 50,
+                "cost": 0.001,
+                "is_byok": true,
+                "cost_details": {
+                    "upstream_inference_cost": null,
+                    "upstream_inference_prompt_cost": 0.002,
+                    "upstream_inference_completions_cost": 0.003
+                }
+            }),
+        );
+        assert!((byok_split.cost.total - 0.006).abs() < 1e-12);
+        assert!(byok_split.cost.total_from_provider);
+
+        // Missing or invalid cost_details falls back to catalog cost.
+        let byok_missing = parse_usage(
+            &or_model,
+            &json!({
+                "prompt_tokens": 1_000_000,
+                "completion_tokens": 0,
+                "cost": 0.001,
+                "is_byok": true
+            }),
+        );
+        assert_eq!(byok_missing.cost.total, 1.0);
+        assert!(!byok_missing.cost.total_from_provider);
+
+        // Non-OpenRouter model ignores usage.cost.
+        let other = parse_usage(
+            &model(),
+            &json!({
+                "prompt_tokens": 1_000_000,
+                "completion_tokens": 0,
+                "cost": 0.0123,
+                "is_byok": false
+            }),
+        );
+        assert_eq!(other.cost.total, 1.0);
+        assert!(!other.cost.total_from_provider);
+    }
+
+    #[tokio::test]
+    async fn openrouter_native_finish_reason_and_empty_malformed_stop() {
+        let mut or_model = model();
+        or_model.provider = "openrouter".into();
+        or_model.base_url = "https://openrouter.ai/api/v1".into();
+
+        let run_or = |m: Model, chunks: Vec<&'static str>| async move {
+            OpenAiCompletions::new(transport(200, chunks))
+                .stream(&m, Context::default(), StreamOptions::default())
+                .result()
+                .await
+        };
+
+        // Error finish reason appends native_finish_reason when different.
+        let err = run_or(
+            or_model.clone(),
+            vec![
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"error\",\"native_finish_reason\":\"MALFORMED_RESPONSE\"}]}\n\n",
+            ],
+        )
+        .await;
+        assert_eq!(err.stop_reason, StopReason::Error);
+        assert_eq!(
+            err.error_message.as_deref(),
+            Some("Provider finish_reason: error (native_finish_reason: MALFORMED_RESPONSE)")
+        );
+        assert!(is_retryable_error(&err));
+
+        // Equal native_finish_reason is not duplicated.
+        let same = run_or(
+            or_model.clone(),
+            vec![
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"error\",\"native_finish_reason\":\"error\"}]}\n\n",
+            ],
+        )
+        .await;
+        assert_eq!(
+            same.error_message.as_deref(),
+            Some("Provider finish_reason: error")
+        );
+
+        // Non-OpenRouter ignores native_finish_reason.
+        let non_or = run_or(
+            model(),
+            vec![
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"error\",\"native_finish_reason\":\"MALFORMED_RESPONSE\"}]}\n\n",
+            ],
+        )
+        .await;
+        assert_eq!(
+            non_or.error_message.as_deref(),
+            Some("Provider finish_reason: error")
+        );
+
+        // Empty stop with MALFORMED_RESPONSE (thinking-only or whitespace text) becomes retryable error.
+        let thinking_only = run_or(
+            or_model.clone(),
+            vec![
+                "data: {\"choices\":[{\"delta\":{\"reasoning\":\"hmm\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"   \"},\"finish_reason\":\"stop\",\"native_finish_reason\":\"MALFORMED_RESPONSE\"}]}\n\n",
+            ],
+        )
+        .await;
+        assert_eq!(thinking_only.stop_reason, StopReason::Error);
+        assert_eq!(
+            thinking_only.error_message.as_deref(),
+            Some(
+                "OpenRouter returned an empty response (native_finish_reason: MALFORMED_RESPONSE)"
+            )
+        );
+        assert!(is_retryable_error(&thinking_only));
+
+        // Visible text or tool call keeps Stop.
+        let with_text = run_or(
+            or_model.clone(),
+            vec![
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\",\"native_finish_reason\":\"MALFORMED_RESPONSE\"}]}\n\n",
+            ],
+        )
+        .await;
+        assert_eq!(with_text.stop_reason, StopReason::Stop);
+
+        let with_tool = run_or(
+            or_model.clone(),
+            vec![
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"stop\",\"native_finish_reason\":\"MALFORMED_RESPONSE\"}]}\n\n",
+            ],
+        )
+        .await;
+        assert_eq!(with_tool.stop_reason, StopReason::Stop);
+
+        // Other native_finish_reason keeps Stop even without visible text.
+        let other_native = run_or(
+            or_model,
+            vec![
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\",\"native_finish_reason\":\"STOP\"}]}\n\n",
+            ],
+        )
+        .await;
+        assert_eq!(other_native.stop_reason, StopReason::Stop);
+    }
+
+    #[test]
+    fn event_reader_splits_at_every_chunk_size_and_scales_linearly() {
+        let payload = "event: msg\r\ndata: line1\r\ndata: line2\r\n\r\ndata: tail";
+        for chunk_size in 1..=payload.len() {
+            let mut reader = EventReader::default();
+            let mut collected = Vec::new();
+            for chunk in payload.as_bytes().chunks(chunk_size) {
+                reader.push(std::str::from_utf8(chunk).unwrap());
+                while let Some(event) = reader.next() {
+                    collected.push((event.name, event.data));
+                }
+            }
+            reader.finish();
+            while let Some(event) = reader.next() {
+                collected.push((event.name, event.data));
+            }
+            assert_eq!(
+                collected,
+                [
+                    (Some("msg".into()), "line1\nline2".into()),
+                    (None, "tail".into()),
+                ],
+                "chunk_size={chunk_size}"
+            );
+        }
+
+        // 1 MiB single data line arriving in 4 KiB chunks completes rapidly in linear time.
+        let big_body = "a".repeat(1024 * 1024);
+        let big_event = format!("data: {big_body}\n\n");
+        let started = std::time::Instant::now();
+        let mut reader = EventReader::default();
+        for chunk in big_event.as_bytes().chunks(4096) {
+            reader.push(std::str::from_utf8(chunk).unwrap());
+        }
+        reader.finish();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "1 MiB SSE line took {elapsed:?}, expected linear time"
+        );
+        let event = reader.next().expect("decoded event");
+        assert_eq!(event.data.len(), 1024 * 1024);
+    }
+
+    #[test]
+    fn error_with_cause_walks_source_chain_up_to_depth_5_and_deduplicates() {
+        #[derive(Debug)]
+        struct Chain {
+            msg: String,
+            source: Option<Box<Chain>>,
+        }
+        impl std::fmt::Display for Chain {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.msg)
+            }
+        }
+        impl std::error::Error for Chain {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.source.as_deref().map(|s| s as _)
+            }
+        }
+
+        let no_source = Chain {
+            msg: "connection error".into(),
+            source: None,
+        };
+        assert_eq!(error_with_cause(&no_source), "connection error");
+
+        let nested = Chain {
+            msg: "error sending request".into(),
+            source: Some(Box::new(Chain {
+                msg: "client error".into(),
+                source: Some(Box::new(Chain {
+                    msg: "connect ECONNREFUSED 127.0.0.1:8080".into(),
+                    source: None,
+                })),
+            })),
+        };
+        assert_eq!(
+            error_with_cause(&nested),
+            "error sending request: connect ECONNREFUSED 127.0.0.1:8080"
+        );
+
+        // Deduplicates when outer already contains the deepest cause.
+        let dup = Chain {
+            msg: "request failed: connection refused".into(),
+            source: Some(Box::new(Chain {
+                msg: "connection refused".into(),
+                source: None,
+            })),
+        };
+        assert_eq!(error_with_cause(&dup), "request failed: connection refused");
+
+        // Stops at depth 5.
+        let mut deep = Chain {
+            msg: "depth 6".into(),
+            source: None,
+        };
+        for d in (1..=5).rev() {
+            deep = Chain {
+                msg: format!("depth {d}"),
+                source: Some(Box::new(deep)),
+            };
+        }
+        let root = Chain {
+            msg: "outer".into(),
+            source: Some(Box::new(deep)),
+        };
+        assert_eq!(error_with_cause(&root), "outer: depth 5");
     }
 }

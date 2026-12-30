@@ -8,9 +8,12 @@ use pi_agent_core::{AgentTool, AgentToolResult, ToolError, ToolInvocation};
 use pi_ai::{Content, Tool};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
 
 use super::ToolContext;
-use super::path_utils::resolve_to_cwd;
+use super::path_utils::{
+    PathLookup, find_existing, local_entry, lookup_failure, try_read_candidates,
+};
 use super::truncate::{DEFAULT_MAX_BYTES, format_size, truncate_head};
 
 pub const LS_SNIPPET: &str = "List directory contents";
@@ -61,6 +64,7 @@ pub struct LsTool {
     declaration: Tool,
     cwd: PathBuf,
     operations: Arc<dyn LsOperations>,
+    is_custom_ops: bool,
     context: ToolContext,
 }
 
@@ -74,6 +78,7 @@ struct LsParams {
 
 impl LsTool {
     pub fn new(cwd: impl Into<PathBuf>, options: LsToolOptions, context: ToolContext) -> Self {
+        let is_custom_ops = options.operations.is_some();
         Self {
             declaration: Tool::new(
                 "ls",
@@ -99,19 +104,56 @@ impl LsTool {
             operations: options
                 .operations
                 .unwrap_or_else(|| Arc::new(LocalLsOperations)),
+            is_custom_ops,
             context,
         }
     }
 
-    async fn list(&self, params: LsParams) -> Result<AgentToolResult, ToolError> {
+    async fn list(
+        &self,
+        params: LsParams,
+        cancel: &CancellationToken,
+    ) -> Result<AgentToolResult, ToolError> {
         let cwd = self.context.cwd().unwrap_or_else(|| self.cwd.clone());
         let path = params.path.as_deref().filter(|path| !path.is_empty());
-        let dir = resolve_to_cwd(path.unwrap_or("."), &cwd);
+        let candidates = try_read_candidates(path.unwrap_or("."), &cwd)?;
+        let lookup = if self.is_custom_ops {
+            find_existing(
+                candidates,
+                |candidate| {
+                    let ops = self.operations.clone();
+                    async move { Ok(ops.exists(&candidate).await.then_some(())) }
+                },
+                cancel,
+            )
+            .await?
+        } else {
+            find_existing(candidates, local_entry, cancel).await?
+        };
+        if cancel.is_cancelled() {
+            return Err("Operation aborted".into());
+        }
+        let (dir, checked_exists) = match lookup {
+            PathLookup::Failed { candidate, error } => {
+                return Err(lookup_failure(&candidate, &error).into());
+            }
+            PathLookup::Missing { candidate, .. } => {
+                return Err(
+                    format!("Path not found: {}", candidate.absolute_path.display()).into(),
+                );
+            }
+            PathLookup::Found { candidate, .. } => (candidate.absolute_path, self.is_custom_ops),
+            PathLookup::Unchecked { candidate } => (candidate.absolute_path, false),
+        };
         let limit = params
             .limit
-            .map_or(DEFAULT_LIMIT, |limit| limit.max(1.0) as usize);
-        if !self.operations.exists(&dir).await {
+            .filter(|limit| limit.is_finite())
+            .map_or(DEFAULT_LIMIT, |limit| limit.floor().max(1.0) as usize);
+        if !checked_exists && !self.operations.exists(&dir).await {
             return Err(format!("Path not found: {}", dir.display()).into());
+        }
+        if cancel.is_cancelled() {
+            return Err("Operation aborted".into());
         }
         if !self.operations.is_directory(&dir).await? {
             return Err(format!("Not a directory: {}", dir.display()).into());
@@ -188,9 +230,10 @@ impl AgentTool for LsTool {
         if invocation.cancel.is_cancelled() {
             return Err("Operation aborted".into());
         }
+        let cancel = invocation.cancel.clone();
         tokio::select! {
             _ = invocation.cancel.cancelled() => Err("Operation aborted".into()),
-            result = self.list(params) => result,
+            result = self.list(params, &cancel) => result,
         }
     }
 }

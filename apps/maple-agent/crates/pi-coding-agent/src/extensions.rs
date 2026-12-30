@@ -387,7 +387,9 @@ pub struct BeforeProviderHeaders {
     pub headers: BTreeMap<String, Option<String>>,
 }
 
-/// The start of a response to a session's provider request, before its body is read.
+/// Fired for each provider HTTP response, including error responses and retried attempts.
+/// Successful responses fire before the body is read. Coverage depends on provider and
+/// transport.
 #[derive(Clone, Debug)]
 pub struct AfterProviderResponse {
     pub status: u16,

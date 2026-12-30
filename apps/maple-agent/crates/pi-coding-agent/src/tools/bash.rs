@@ -23,8 +23,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::output::{OutputAccumulator, OutputSnapshot};
 use super::shell::{
-    CommandTransport, ShellConfig, kill_process_tree, powershell_config, set_env_var, shell_config,
-    shell_env, track_child, untrack_child,
+    CachedShellConfig, CommandTransport, SHELL_COMMAND_ENV_VAR, ShellConfig, env_var,
+    kill_process_tree, powershell_config, set_env_var, shell_config, shell_env, track_child,
+    untrack_child,
 };
 use super::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncatedBy, format_size};
 use super::{PREFER_STRICT, ToolContext};
@@ -39,6 +40,9 @@ const EXIT_STDIO_GRACE: Duration = Duration::from_millis(100);
 /// Run first in every PowerShell command, so its output is UTF-8.
 const POWERSHELL_UTF8_PREFIX: &str =
     "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n";
+/// Appended for Windows PowerShell 5.1 so redirected native stderr does not turn a zero
+/// native exit code into exit 1.
+const WINDOWS_POWERSHELL_EXIT_SUFFIX: &str = "\n;\nif ($?) { exit 0 }\nif (($LASTEXITCODE -eq 0) -and (\"$($Error[0].FullyQualifiedErrorId)\" -like \"NativeCommandError*\")) { exit 0 }\nexit 1";
 
 pub const BASH_SNIPPET: &str = "Execute bash commands (ls, grep, find, etc.)";
 pub const POWERSHELL_SNIPPET: &str = "Execute PowerShell commands";
@@ -73,6 +77,13 @@ pub enum ExecError {
     Aborted,
     /// Stopped after this many seconds.
     TimedOut(f64),
+    /// The shell itself exited before the timeout, but background processes it started
+    /// kept writing output until the timeout hit.
+    TimedOutAfterExit {
+        timeout: f64,
+        exit_code: i32,
+        after_seconds: f64,
+    },
     Failed(String),
 }
 
@@ -101,6 +112,7 @@ enum LocalShell {
 #[derive(Clone, Debug)]
 pub struct LocalShellOperations {
     shell: LocalShell,
+    shell_cache: CachedShellConfig,
 }
 
 impl LocalShellOperations {
@@ -108,14 +120,41 @@ impl LocalShellOperations {
     pub fn bash(shell_path: Option<PathBuf>) -> Self {
         Self {
             shell: LocalShell::Bash { shell_path },
+            shell_cache: CachedShellConfig::new(),
         }
     }
 
     pub fn powershell() -> Self {
         Self {
             shell: LocalShell::PowerShell,
+            shell_cache: CachedShellConfig::new(),
         }
     }
+}
+
+fn is_windows_powershell_5(shell: &Path) -> bool {
+    let text = shell.to_string_lossy();
+    let name = text.rsplit(['/', '\\']).next().unwrap_or(&text);
+    name.eq_ignore_ascii_case("powershell.exe")
+}
+
+fn powershell_command(shell: &Path, command: &str) -> String {
+    let suffix = if is_windows_powershell_5(shell) && !command.ends_with('`') {
+        WINDOWS_POWERSHELL_EXIT_SUFFIX
+    } else {
+        ""
+    };
+    format!("{POWERSHELL_UTF8_PREFIX}{command}{suffix}")
+}
+
+fn with_powershell_telemetry_optout(
+    env: Option<BTreeMap<String, String>>,
+) -> BTreeMap<String, String> {
+    let mut env = env.unwrap_or_else(shell_env);
+    if env_var(&env, "POWERSHELL_TELEMETRY_OPTOUT").is_none() {
+        set_env_var(&mut env, "POWERSHELL_TELEMETRY_OPTOUT", "1");
+    }
+    env
 }
 
 #[async_trait]
@@ -124,23 +163,34 @@ impl BashOperations for LocalShellOperations {
         &self,
         command: &str,
         cwd: &Path,
-        options: ExecOptions,
+        mut options: ExecOptions,
     ) -> Result<Option<i32>, ExecError> {
         let timeout = resolve_timeout(options.timeout).map_err(ExecError::Failed)?;
         if options.cancel.is_cancelled() {
             return Err(ExecError::Aborted);
         }
         let (config, shell_name, command) = match &self.shell {
-            LocalShell::Bash { shell_path } => (
-                shell_config(shell_path.as_deref()).map_err(ExecError::Failed)?,
-                "bash",
-                command.to_string(),
-            ),
-            LocalShell::PowerShell => (
-                powershell_config().map_err(ExecError::Failed)?,
-                "PowerShell",
-                format!("{POWERSHELL_UTF8_PREFIX}{command}"),
-            ),
+            LocalShell::Bash { shell_path } => {
+                let shell_path = shell_path.clone();
+                (
+                    self.shell_cache
+                        .resolve_async(move || shell_config(shell_path.as_deref()))
+                        .await
+                        .map_err(ExecError::Failed)?,
+                    "bash",
+                    command.to_string(),
+                )
+            }
+            LocalShell::PowerShell => {
+                let config = self
+                    .shell_cache
+                    .resolve_async(powershell_config)
+                    .await
+                    .map_err(ExecError::Failed)?;
+                let command = powershell_command(&config.shell, command);
+                options.env = Some(with_powershell_telemetry_optout(options.env));
+                (config, "PowerShell", command)
+            }
         };
         if tokio::fs::metadata(cwd).await.is_err() {
             return Err(ExecError::Failed(format!(
@@ -204,6 +254,10 @@ async fn run_local(
     timeout: Option<Duration>,
     options: ExecOptions,
 ) -> Result<Option<i32>, ExecError> {
+    let mut env = options.env.unwrap_or_else(shell_env);
+    if config.transport == CommandTransport::Env {
+        set_env_var(&mut env, SHELL_COMMAND_ENV_VAR, command);
+    }
     let mut process = tokio::process::Command::new(&config.shell);
     process.args(&config.args);
     if config.transport == CommandTransport::Argv {
@@ -212,10 +266,10 @@ async fn run_local(
     process
         .current_dir(cwd)
         .env_clear()
-        .envs(options.env.unwrap_or_else(shell_env))
+        .envs(env)
         .stdin(match config.transport {
             CommandTransport::Stdin => Stdio::piped(),
-            CommandTransport::Argv => Stdio::null(),
+            CommandTransport::Argv | CommandTransport::Env => Stdio::null(),
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -230,6 +284,7 @@ async fn run_local(
             config.shell.display()
         ))
     })?;
+    let started_at = tokio::time::Instant::now();
     let pid = child.id();
     let mut guard = TreeGuard::new(pid);
     let activity = Arc::new(Notify::new());
@@ -277,6 +332,7 @@ async fn run_local(
     // Reaped: from here the pid may belong to another process, so nothing is killed
     // through it, and a background job the command left keeps running.
     guard.release();
+    let shell_exited_after = (!aborted && !timed_out).then(|| started_at.elapsed());
 
     // The shell has exited. Collect output until both streams close, or until they have
     // been quiet for a moment: a background process may hold them open, and output it
@@ -315,7 +371,16 @@ async fn run_local(
         return Err(ExecError::Aborted);
     }
     if timed_out {
-        return Err(ExecError::TimedOut(options.timeout.unwrap_or_default()));
+        let timeout_secs = options.timeout.unwrap_or_default();
+        if let Some(elapsed) = shell_exited_after {
+            let after_seconds = (elapsed.as_secs_f64() * 10.0).round() / 10.0;
+            return Err(ExecError::TimedOutAfterExit {
+                timeout: timeout_secs,
+                exit_code: exit_code(status),
+                after_seconds,
+            });
+        }
+        return Err(ExecError::TimedOut(timeout_secs));
     }
     Ok(Some(exit_code(status)))
 }
@@ -604,10 +669,14 @@ fn send_update(dirty: &AtomicBool, output: &Mutex<OutputAccumulator>, updates: &
 
 fn snapshot_details(snapshot: &OutputSnapshot) -> Option<Value> {
     snapshot.truncation.truncated.then(|| {
-        json!({
-            "truncation": snapshot.truncation,
-            "fullOutputPath": snapshot.full_output_path,
-        })
+        let mut map = serde_json::Map::new();
+        map.insert("truncation".to_string(), json!(snapshot.truncation));
+        if let Some(path) = &snapshot.full_output_path {
+            map.insert("fullOutputPath".to_string(), json!(path));
+        } else if let Some(error) = &snapshot.full_output_error {
+            map.insert("fullOutputError".to_string(), json!(error));
+        }
+        Value::Object(map)
     })
 }
 
@@ -620,26 +689,29 @@ fn format_output(snapshot: &OutputSnapshot, empty_text: &str, last_line_bytes: u
         snapshot.content.clone()
     };
     if truncation.truncated {
-        let full = snapshot.full_output_path.as_ref().map_or_else(
-            || "(could not be saved)".to_string(),
-            |path| path.display().to_string(),
-        );
+        let full = if let Some(path) = &snapshot.full_output_path {
+            format!("Full output: {}", path.display())
+        } else if let Some(error) = &snapshot.full_output_error {
+            format!("Could not save the full output: {error}")
+        } else {
+            "Full output: (could not be saved)".to_string()
+        };
         let end = truncation.total_lines;
         let start = end.saturating_sub(truncation.output_lines) + 1;
         if truncation.last_line_partial {
             text.push_str(&format!(
-                "\n\n[Showing last {} of line {end} (line is {}). Full output: {full}]",
+                "\n\n[Showing last {} of line {start} (line is {}). {full}]",
                 format_size(truncation.output_bytes),
                 format_size(last_line_bytes)
             ));
         } else if truncation.truncated_by == Some(TruncatedBy::Lines) {
             text.push_str(&format!(
-                "\n\n[Showing lines {start}-{end} of {}. Full output: {full}]",
+                "\n\n[Showing lines {start}-{end} of {}. {full}]",
                 truncation.total_lines
             ));
         } else {
             text.push_str(&format!(
-                "\n\n[Showing lines {start}-{end} of {} ({} limit). Full output: {full}]",
+                "\n\n[Showing lines {start}-{end} of {} ({} limit). {full}]",
                 truncation.total_lines,
                 format_size(DEFAULT_MAX_BYTES)
             ));
@@ -680,13 +752,18 @@ impl AgentTool for ShellTool {
             &self.context.output_file_prefix(self.name),
             self.output_dir.clone(),
         )));
+        let accepting_output = Arc::new(AtomicBool::new(true));
         let throttle = Arc::new(Mutex::new(Some(UpdateThrottle::start(
             output.clone(),
             invocation.updates.clone(),
         ))));
         let on_data: OnData = {
-            let (output, throttle) = (output.clone(), throttle.clone());
+            let (output, throttle, accepting_output) =
+                (output.clone(), throttle.clone(), accepting_output.clone());
             Arc::new(move |data: &[u8]| {
+                if !accepting_output.load(Ordering::Acquire) {
+                    return;
+                }
                 output
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
@@ -714,11 +791,13 @@ impl AgentTool for ShellTool {
             )
             .await;
 
-        let (snapshot, last_line_bytes) = {
-            let mut output = output.lock().unwrap_or_else(|error| error.into_inner());
-            output.finish();
-            (output.snapshot(true), output.last_line_bytes())
-        };
+        accepting_output.store(false, Ordering::Release);
+        {
+            output
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .finish();
+        }
         if let Some(throttle) = throttle
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -726,12 +805,13 @@ impl AgentTool for ShellTool {
         {
             throttle.finish();
         }
-        // The kept output reaches the model either way; a failed save loses only the
-        // rest, and the note says the file could not be saved.
-        let _ = output
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .close_file();
+        // The file path is only final after closing: a write can still fail while the
+        // file flushes. Take the final snapshot after close_file().
+        let (snapshot, last_line_bytes) = {
+            let mut output = output.lock().unwrap_or_else(|error| error.into_inner());
+            let _ = output.close_file();
+            (output.snapshot(false), output.last_line_bytes())
+        };
 
         let exit_code = match result {
             Ok(code) => code,
@@ -742,6 +822,13 @@ impl AgentTool for ShellTool {
                     ExecError::TimedOut(seconds) => {
                         format!("Command timed out after {seconds} seconds")
                     }
+                    ExecError::TimedOutAfterExit {
+                        timeout,
+                        exit_code,
+                        after_seconds,
+                    } => format!(
+                        "Command timed out after {timeout} seconds. The shell exited with code {exit_code} after {after_seconds} seconds, but background processes it started kept writing output until the timeout."
+                    ),
                     ExecError::Failed(message) => return Err(message.into()),
                 };
                 return Err(append_status(&text, &status).into());

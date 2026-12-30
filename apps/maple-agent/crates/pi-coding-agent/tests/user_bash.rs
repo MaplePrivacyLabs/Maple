@@ -118,6 +118,7 @@ async fn a_command_joins_the_conversation_with_its_output_cleaned() {
             cancelled: false,
             truncated: false,
             full_output_path: None,
+            full_output_error: None,
         }
     );
     assert_eq!(
@@ -254,6 +255,7 @@ async fn a_command_that_ends_during_a_run_is_added_after_it() {
         cancelled: false,
         truncated: false,
         full_output_path: None,
+        full_output_error: None,
     };
     session.record_bash_result("ls", &result, false);
     assert!(session.has_pending_bash_messages());
@@ -282,4 +284,72 @@ async fn commands_run_in_the_session_folder_with_the_local_shell() {
         .unwrap();
     assert_eq!(result.output, "marker\nab");
     assert_eq!(result.exit_code, Some(3));
+}
+
+#[tokio::test]
+async fn user_bash_tracks_discarded_output_over_rolling_buffer() {
+    struct OwnedChunks(Vec<Vec<u8>>);
+    #[async_trait]
+    impl BashOperations for OwnedChunks {
+        async fn exec(
+            &self,
+            _command: &str,
+            _cwd: &Path,
+            options: ExecOptions,
+        ) -> Result<Option<i32>, ExecError> {
+            for chunk in &self.0 {
+                (options.on_data)(chunk);
+            }
+            Ok(Some(0))
+        }
+    }
+
+    let harness = Harness::new();
+    let session = harness.session().await;
+    let first = vec![b'a'; 64 * 1024];
+    let second = vec![b'b'; 44 * 1024];
+    let result = session
+        .execute_bash(
+            "big",
+            BashCommandOptions {
+                operations: Some(Arc::new(OwnedChunks(vec![first, second]))),
+                ..BashCommandOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(result.truncated);
+    assert!(result.full_output_error.is_none());
+    let path = result.full_output_path.unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), (64 + 44) * 1024);
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn user_bash_surfaces_full_output_error_on_failed_explicit_output_dir() {
+    let harness = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing-output-dir");
+    let session = harness
+        .session_with(|options| options.tool_options.output_dir = Some(missing))
+        .await;
+    let shell = Scripted::new(vec![b"large output line\n"; 3000], Some(0));
+    let result = session
+        .execute_bash(
+            "overflow",
+            BashCommandOptions {
+                operations: Some(shell),
+                ..BashCommandOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(result.truncated);
+    assert!(result.full_output_path.is_none());
+    assert!(result.full_output_error.is_some());
+    assert!(
+        last_llm_text(&session.messages()).contains("Could not save the full output: "),
+        "{}",
+        last_llm_text(&session.messages())
+    );
 }

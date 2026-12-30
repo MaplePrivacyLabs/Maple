@@ -10,19 +10,17 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::edit_diff::{
-    Edit, apply_edits_to_normalized_content, detect_line_ending, generate_diff_string,
-    generate_unified_patch, normalize_to_lf, restore_line_endings, split_bom,
+    Edit, apply_edits_to_normalized_content, apply_replacements_to_original, generate_edit_diff,
+    normalize_to_lf, split_bom,
 };
-use super::mutation_queue::with_file_mutation_queue;
-use super::path_utils::resolve_to_cwd;
+use super::mutation_queue::with_file_mutation_queues;
+use super::path_utils::{FileLookup, PathCandidate, find_file, try_read_candidates};
 use super::{PREFER_STRICT, ToolContext};
 
 pub const EDIT_SNIPPET: &str = "Make precise file edits with exact text replacement, including multiple disjoint edits in one call";
-pub const EDIT_GUIDELINES: [&str; 4] = [
-    "Use edit for precise changes (edits[].oldText must match exactly)",
-    "When changing multiple separate locations in one file, use one edit call with multiple entries in edits[] instead of multiple edit calls",
-    "Each edits[].oldText is matched against the original file, not after earlier edits are applied. Do not emit overlapping or nested edits. Merge nearby changes into one edit.",
-    "Keep edits[].oldText as small as possible while still being unique in the file. Do not pad with large unchanged regions.",
+pub const EDIT_GUIDELINES: [&str; 2] = [
+    "Use edit for targeted changes. Batch changes to one file in a single call.",
+    "Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.",
 ];
 
 /// Where files are edited. Replace it to edit them somewhere else, for example over
@@ -31,7 +29,8 @@ pub const EDIT_GUIDELINES: [&str; 4] = [
 pub trait EditOperations: Send + Sync {
     async fn read_file(&self, path: &Path) -> std::io::Result<Vec<u8>>;
     async fn write_file(&self, path: &Path, content: &str) -> std::io::Result<()>;
-    /// Fails when the file cannot be both read and written.
+    /// Fails when the file cannot be both read and written. Return `ErrorKind::NotFound`
+    /// for a missing path so the tool tries fallback spellings.
     async fn access(&self, path: &Path) -> std::io::Result<()>;
 }
 
@@ -68,6 +67,7 @@ pub struct EditTool {
     declaration: Tool,
     cwd: PathBuf,
     operations: Arc<dyn EditOperations>,
+    is_custom_ops: bool,
     context: ToolContext,
 }
 
@@ -93,6 +93,7 @@ fn is_single_edit(value: &Value) -> bool {
 
 impl EditTool {
     pub fn new(cwd: impl Into<PathBuf>, options: EditToolOptions, context: ToolContext) -> Self {
+        let is_custom_ops = options.operations.is_some();
         Self {
             declaration: Tool::new(
                 "edit",
@@ -131,14 +132,14 @@ impl EditTool {
             operations: options
                 .operations
                 .unwrap_or_else(|| Arc::new(LocalEditOperations)),
+            is_custom_ops,
             context,
         }
     }
 
     async fn edit(
         &self,
-        path: &str,
-        absolute: &Path,
+        candidates: Vec<PathCandidate>,
         edits: &[Edit],
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<AgentToolResult, ToolError> {
@@ -152,32 +153,61 @@ impl EditTool {
             }
         };
         check()?;
-        if let Err(error) = self.operations.access(absolute).await {
-            check()?;
-            return Err(format!("Could not edit file: {path}. {error}.").into());
-        }
+        let lookup = find_file(
+            candidates,
+            |candidate| {
+                let ops = self.operations.clone();
+                async move { ops.access(&candidate).await }
+            },
+            self.is_custom_ops,
+            cancel,
+        )
+        .await?;
         check()?;
+        let candidate = match lookup {
+            FileLookup::Ok(candidate) => candidate,
+            FileLookup::Failed { candidate, error } => {
+                return Err(
+                    format!("Could not edit file: {}. {error}.", candidate.spelling).into(),
+                );
+            }
+        };
+        let shown = &candidate.spelling;
+        let absolute = &candidate.absolute_path;
+
         let raw = String::from_utf8_lossy(&self.operations.read_file(absolute).await?).into_owned();
         check()?;
         let (bom, content) = split_bom(&raw);
-        let ending = detect_line_ending(content);
         let normalized = normalize_to_lf(content);
-        let (base, new) = apply_edits_to_normalized_content(&normalized, edits, path)?;
+        let applied = apply_edits_to_normalized_content(&normalized, edits, shown)?;
+        // Diff before writing, so diff computation cannot fail after the write.
+        let edit_diff = generate_edit_diff(
+            shown,
+            &applied.base_content,
+            &applied.new_content,
+            &applied.replacements,
+            4,
+        );
         check()?;
-        let final_content = format!("{bom}{}", restore_line_endings(&new, ending));
+        let final_content = if content == normalized {
+            format!("{bom}{}", applied.new_content)
+        } else {
+            format!(
+                "{bom}{}",
+                apply_replacements_to_original(content, &applied.replacements)
+            )
+        };
         self.operations.write_file(absolute, &final_content).await?;
         check()?;
-        let (diff, first_changed_line) = generate_diff_string(&base, &new, 4);
-        let patch = generate_unified_patch(path, &base, &new, 4);
         Ok(AgentToolResult {
             content: vec![Content::text(format!(
-                "Successfully replaced {} block(s) in {path}.",
+                "Successfully replaced {} block(s) in {shown}.",
                 edits.len()
             ))],
             details: Some(json!({
-                "diff": diff,
-                "patch": patch,
-                "firstChangedLine": first_changed_line,
+                "diff": edit_diff.diff,
+                "patch": edit_diff.patch,
+                "firstChangedLine": edit_diff.first_changed_line,
             })),
             ..AgentToolResult::default()
         })
@@ -245,11 +275,16 @@ impl AgentTool for EditTool {
             })
             .collect();
         let cwd = self.context.cwd().unwrap_or_else(|| self.cwd.clone());
-        let absolute = resolve_to_cwd(&params.path, &cwd);
-        with_file_mutation_queue(
-            &absolute,
-            self.edit(&params.path, &absolute, &edits, &invocation.cancel),
+        let candidates = try_read_candidates(&params.path, &cwd)?;
+        let candidate_paths: Vec<PathBuf> = candidates
+            .iter()
+            .map(|candidate| candidate.absolute_path.clone())
+            .collect();
+        with_file_mutation_queues(
+            &candidate_paths,
+            self.edit(candidates, &edits, &invocation.cancel),
         )
         .await
+        .map_err(|error| ToolError::from(error.to_string()))?
     }
 }

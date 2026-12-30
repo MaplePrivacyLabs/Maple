@@ -151,7 +151,9 @@ async fn read_sends_images_by_their_bytes_not_their_names() {
         .await
         .unwrap();
     assert!(
-        matches!(&result.content[0], Content::Text(note) if note.text.starts_with("Read image file [image/png]"))
+        matches!(&result.content[0], Content::Text(note) if note.text.starts_with("Read image file image.txt [image/png]")),
+        "{:?}",
+        result.content[0]
     );
     assert!(
         matches!(&result.content[1], Content::Image(image) if image.mime_type == "image/png" && !image.data.is_empty())
@@ -189,7 +191,10 @@ async fn read_converts_a_bmp_to_png() {
         .await
         .unwrap();
     let note = text(&result);
-    assert!(note.contains("Read image file [image/png]"), "{note}");
+    assert!(
+        note.contains("Read image file image.bmp [image/png]"),
+        "{note}"
+    );
     assert!(
         note.contains("[Image converted from image/bmp to image/png.]"),
         "{note}"
@@ -883,7 +888,13 @@ async fn find_matches_names_paths_and_folders_like_fd() {
         async move { text(&call(tool, json!({ "pattern": pattern })).await.unwrap()) }
     };
     assert_eq!(found("*.rs").await, "crates/a/src/lib.rs\nsrc/main.rs");
-    assert_eq!(found("src/*.rs").await, "crates/a/src/lib.rs\nsrc/main.rs");
+    assert_eq!(found("src/*.rs").await, "src/main.rs");
+    assert_eq!(
+        found("**/src/*.rs").await,
+        "crates/a/src/lib.rs\nsrc/main.rs"
+    );
+    assert_eq!(found("./src/*.rs").await, "src/main.rs");
+    assert_eq!(found("././src/*.rs").await, "src/main.rs");
     assert_eq!(found("./*.md").await, "README.md");
     assert_eq!(found("crates/**/lib.rs").await, "crates/a/src/lib.rs");
     assert_eq!(found("src").await, "crates/a/src/\nsrc/");
@@ -947,7 +958,268 @@ async fn find_relativizes_what_custom_operations_return() {
     assert_eq!(text(&result), "src/a.rs\nsrc/\nrel/b.rs");
     let asked = operations.asked.lock().unwrap().clone().unwrap();
     assert_eq!(asked.ignore, ["**/node_modules/**", "**/.git/**"]);
-    assert_eq!(asked.limit, 10);
+    assert_eq!(asked.limit, 11);
+    assert!(result.details.is_none());
+}
+
+#[tokio::test]
+async fn grep_streams_merged_context_exact_limit_and_lone_cr() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("overlap.txt"),
+        "l1\nmatch a\nl3\nmatch b\nl5\n",
+    )
+    .unwrap();
+    let tool = grep_tool(dir.path());
+    // Overlapping context lines are merged (line 3 appears once).
+    let merged = call(
+        &tool,
+        json!({"pattern": "match", "path": "overlap.txt", "context": 2}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        text(&merged),
+        "overlap.txt-1- l1\noverlap.txt:2: match a\noverlap.txt-3- l3\noverlap.txt:4: match b\noverlap.txt-5- l5"
+    );
+    assert!(merged.details.is_none());
+
+    // Exact limit (2 matches, limit=2) produces NO matchLimitReached notice.
+    let exact = call(
+        &tool,
+        json!({"pattern": "match", "path": "overlap.txt", "limit": 2}),
+    )
+    .await
+    .unwrap();
+    assert!(exact.details.is_none());
+
+    // Limit=1 with context=2 shows the second match inside trailing context as `-`, and sets matchLimitReached.
+    let trailing = call(
+        &tool,
+        json!({"pattern": "match", "path": "overlap.txt", "limit": 1, "context": 2}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        text(&trailing),
+        "overlap.txt-1- l1\noverlap.txt:2: match a\noverlap.txt-3- l3\noverlap.txt-4- match b\n\n\
+         [1 matches limit reached. Use limit=2 for more, or refine pattern]"
+    );
+    assert_eq!(trailing.details.unwrap()["matchLimitReached"], 1);
+
+    // Lone CR is preserved inside lines while CRLF is stripped.
+    fs::write(
+        dir.path().join("cr.txt"),
+        "ctx\r\nbefore\rprogress match\r\nafter\r\n",
+    )
+    .unwrap();
+    let cr = call(
+        &tool,
+        json!({"pattern": "match", "path": "cr.txt", "context": 1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        text(&cr),
+        "cr.txt-1- ctx\ncr.txt:2: before\rprogress match\ncr.txt-3- after"
+    );
+}
+
+#[tokio::test]
+async fn grep_normalizes_dot_slash_globs_and_bounds_large_output() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::create_dir_all(dir.path().join("pkg/src")).unwrap();
+    fs::write(dir.path().join("src/a.rs"), "needle\n").unwrap();
+    fs::write(dir.path().join("pkg/src/b.rs"), "needle\n").unwrap();
+
+    let tool = grep_tool(dir.path());
+    let dot_slash = call(&tool, json!({"pattern": "needle", "glob": "./src/*.rs"}))
+        .await
+        .unwrap();
+    assert_eq!(text(&dot_slash), "src/a.rs:1: needle");
+
+    let negated = call(&tool, json!({"pattern": "needle", "glob": "!./src/**"}))
+        .await
+        .unwrap();
+    assert_eq!(text(&negated), "pkg/src/b.rs:1: needle");
+
+    // Large output past 50KB reports exact totals and still detects matchLimitReached.
+    let big_content: String = (1..=300)
+        .map(|i| format!("hit-{i:03} {}\n", "a".repeat(250)))
+        .collect();
+    fs::write(dir.path().join("big.txt"), big_content).unwrap();
+    let big = call(
+        &tool,
+        json!({"pattern": "hit-", "path": "big.txt", "limit": 250}),
+    )
+    .await
+    .unwrap();
+    let details = big.details.unwrap();
+    assert_eq!(details["matchLimitReached"], 250);
+    assert_eq!(details["truncation"]["totalLines"], 250);
+    assert!(details["truncation"]["truncated"].as_bool().unwrap());
+}
+
+#[tokio::test]
+async fn find_and_ls_clamp_limit_and_check_exact_result_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.txt", "b.txt"] {
+        fs::write(dir.path().join(name), "").unwrap();
+    }
+    let find = find_tool(dir.path());
+    let ls = ls_tool(dir.path());
+
+    for bad_limit in [0.0, -5.0, 0.5, 1.9] {
+        let f = call(&find, json!({"pattern": "*.txt", "limit": bad_limit}))
+            .await
+            .unwrap();
+        assert_eq!(f.details.unwrap()["resultLimitReached"], 1);
+        let l = call(&ls, json!({"limit": bad_limit})).await.unwrap();
+        assert_eq!(l.details.unwrap()["entryLimitReached"], 1);
+    }
+
+    // Exact match count (2 files, limit=2) does not set resultLimitReached.
+    let exact = call(&find, json!({"pattern": "*.txt", "limit": 2}))
+        .await
+        .unwrap();
+    assert_eq!(text(&exact), "a.txt\nb.txt");
+    assert!(exact.details.is_none());
+}
+
+#[tokio::test]
+async fn write_keeps_at_and_unicode_spaces_and_file_tools_find_fallbacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = WriteTool::new(dir.path(), WriteToolOptions::default(), context());
+
+    // `write` preserves leading `@` and Unicode spaces verbatim.
+    call(
+        &write,
+        json!({"path": "@types/global.txt", "content": "ok"}),
+    )
+    .await
+    .unwrap();
+    assert!(dir.path().join("@types/global.txt").exists());
+
+    let unicode_name = "my\u{3000}note.txt";
+    call(
+        &write,
+        json!({"path": unicode_name, "content": "unicode body\n"}),
+    )
+    .await
+    .unwrap();
+    assert!(dir.path().join(unicode_name).exists());
+
+    // Screenshot fallback works across read and edit, reporting resolved spelling.
+    let real_name = "Screenshot 2024-01-01 at 10.00.00\u{202F}AM.txt";
+    let typed_name = "Screenshot 2024-01-01 at 10.00.00 AM.txt";
+    fs::write(dir.path().join(real_name), "hello\r\nworld\n").unwrap();
+
+    let read_res = call(&read_tool(dir.path()), json!({"path": typed_name}))
+        .await
+        .unwrap();
+    assert_eq!(text(&read_res), "hello\r\nworld\n");
+
+    let edit_res = call(
+        &edit_tool(dir.path()),
+        json!({"path": typed_name, "edits": [{"oldText": "world", "newText": "edited"}]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        text(&edit_res),
+        format!("Successfully replaced 1 block(s) in {real_name}.")
+    );
+    // Untouched CRLF on line 1 is preserved, while line 2 keeps LF.
+    assert_eq!(
+        fs::read_to_string(dir.path().join(real_name)).unwrap(),
+        "hello\r\nedited\n"
+    );
+
+    // Fallback works for directory paths in ls, find, and grep too.
+    let real_dir = "Folder 10.00.00\u{202F}AM.d";
+    let typed_dir = "Folder 10.00.00 AM.d";
+    fs::create_dir(dir.path().join(real_dir)).unwrap();
+    fs::write(dir.path().join(real_dir).join("item.txt"), "findme\n").unwrap();
+
+    assert_eq!(
+        text(
+            &call(&ls_tool(dir.path()), json!({"path": typed_dir}))
+                .await
+                .unwrap()
+        ),
+        "item.txt"
+    );
+    assert_eq!(
+        text(
+            &call(
+                &find_tool(dir.path()),
+                json!({"pattern": "*.txt", "path": typed_dir})
+            )
+            .await
+            .unwrap()
+        ),
+        "item.txt"
+    );
+    assert_eq!(
+        text(
+            &call(
+                &grep_tool(dir.path()),
+                json!({"pattern": "findme", "path": typed_dir})
+            )
+            .await
+            .unwrap()
+        ),
+        "item.txt:1: findme"
+    );
+}
+
+#[tokio::test]
+async fn custom_read_operations_do_not_call_access_twice_on_fallback_hit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingRead {
+        target: PathBuf,
+        access_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ReadOperations for CountingRead {
+        async fn read_file(&self, _path: &Path) -> std::io::Result<Vec<u8>> {
+            Ok(b"content".to_vec())
+        }
+        async fn access(&self, path: &Path) -> std::io::Result<()> {
+            self.access_calls.fetch_add(1, Ordering::SeqCst);
+            if path == self.target {
+                Ok(())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "not found",
+                ))
+            }
+        }
+    }
+
+    let root = PathBuf::from("/remote");
+    let ops = Arc::new(CountingRead {
+        target: root.join("Screenshot 10.00.00\u{202F}AM.txt"),
+        access_calls: AtomicUsize::new(0),
+    });
+    let tool = ReadTool::new(
+        &root,
+        ReadToolOptions {
+            operations: Some(ops.clone()),
+            ..ReadToolOptions::default()
+        },
+        context(),
+    );
+    let result = call(&tool, json!({"path": "Screenshot 10.00.00 AM.txt"}))
+        .await
+        .unwrap();
+    assert_eq!(text(&result), "content");
+    // 1st probe (written) -> NotFound; 2nd probe (AM/PM) -> Ok; no redundant 3rd access call!
+    assert_eq!(ops.access_calls.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

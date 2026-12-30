@@ -125,6 +125,9 @@ pub fn estimate_tokens(message: &SessionMessage) -> u64 {
             })
             .sum(),
         SessionMessage::BashExecution(bash) => {
+            if bash.exclude_from_context {
+                return 0;
+            }
             bash.command.chars().count() + bash.output.chars().count()
         }
         SessionMessage::CompactionSummary(summary) => summary.summary.chars().count(),
@@ -1519,5 +1522,98 @@ mod tests {
         };
         let error = compact(&preparation, &summarizer, None).await.unwrap_err();
         assert!(error.contains("token cap"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn summarize_branch_thinks_at_the_given_level_on_a_model_that_reasons() {
+        use pi_ai::ThinkingLevel;
+        let mut session = SessionManager::in_memory("/work");
+        session.append_message(user("explore a branch"));
+        session.append_message(assistant(vec![AssistantContent::text("explored")]));
+        let mut plain = FauxProvider::default_model();
+        plain.reasoning = false;
+        let cases = [
+            (
+                FauxProvider::default_model(),
+                ThinkingLevel::Xhigh,
+                Some(ThinkingLevel::Xhigh),
+            ),
+            (FauxProvider::default_model(), ThinkingLevel::Off, None),
+            (plain, ThinkingLevel::Xhigh, None),
+        ];
+        for (model, level, sent) in cases {
+            let faux = FauxProvider::with_model(model.clone());
+            faux.push_text("## Goal\nbranch summary");
+            let summarizer = Summarizer {
+                model: &model,
+                stream_fn: &faux,
+                options: StreamOptions {
+                    reasoning: Some(level),
+                    ..StreamOptions::default()
+                },
+                max_retries: 0,
+                retry_base_ms: 1,
+                retry_max_ms: 60_000,
+                on_retry: None,
+            };
+            summarize_branch(&session.branch(), &summarizer, &settings(1), 0, None, false)
+                .await
+                .unwrap();
+            let requests = faux.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(
+                requests[0].options.reasoning, sent,
+                "{level:?} on {}",
+                model.id
+            );
+        }
+    }
+
+    #[test]
+    fn excluded_bash_messages_do_not_count_in_context_estimates_or_cut_points() {
+        let make_bash = |exclude_from_context: bool| {
+            SessionMessage::BashExecution(crate::messages::BashExecutionMessage {
+                command: "cat big.log".into(),
+                output: "x".repeat(800),
+                exit_code: Some(0),
+                cancelled: false,
+                truncated: false,
+                full_output_path: None,
+                full_output_error: None,
+                timestamp: 10,
+                exclude_from_context,
+            })
+        };
+        let excluded = make_bash(true);
+        let included = make_bash(false);
+        assert_eq!(estimate_tokens(&excluded), 0);
+        assert!(estimate_tokens(&included) > 200);
+
+        let anchor = reply("done", 1_000);
+        assert_eq!(
+            estimate_context_tokens(&[user("hi"), anchor.clone(), excluded.clone()]),
+            1_000
+        );
+        assert_eq!(
+            estimate_context_tokens(&[user("hi"), anchor.clone(), included.clone()]),
+            1_000 + estimate_tokens(&included)
+        );
+
+        let mut session = SessionManager::in_memory("/work");
+        session.append_message(user("hi"));
+        session.append_message(anchor);
+        session.append_message(excluded.clone());
+        assert_eq!(projected_tokens(&session), 1_000);
+
+        // Excluded !! output must not consume keep_recent_tokens during cut-point selection.
+        let mut with_excluded = three_turns();
+        with_excluded.append_message(excluded);
+        let without_excluded = three_turns();
+        let prep_without = prepare_compaction(&without_excluded.branch(), &settings(250)).unwrap();
+        let prep_with = prepare_compaction(&with_excluded.branch(), &settings(250)).unwrap();
+        assert_eq!(
+            prep_with.messages_to_summarize.len(),
+            prep_without.messages_to_summarize.len()
+        );
     }
 }

@@ -267,13 +267,20 @@ pub fn resize_image(
 
     loop {
         let resized = image.resize_exact(width, height, FilterType::Lanczos3);
-        let candidates = std::iter::once((encode_png(&resized), "image/png")).chain(
-            qualities
-                .iter()
-                .map(|quality| (encode_jpeg(&resized, *quality), "image/jpeg")),
-        );
-        for (encoded, mime_type) in candidates {
-            let Some(encoded) = encoded else { continue };
+        let png = encode_png(&resized).map(|bytes| (bytes, "image/png"));
+        let first_jpeg = encode_jpeg(&resized, qualities[0]).map(|bytes| (bytes, "image/jpeg"));
+        // Prefer the smaller of PNG and JPEG at the configured quality; lower JPEG quality
+        // only if neither fits.
+        let preferred: [Option<(Vec<u8>, &str)>; 2] = match (&png, &first_jpeg) {
+            (Some((png_bytes, _)), Some((jpeg_bytes, _))) if jpeg_bytes.len() < png_bytes.len() => {
+                [first_jpeg, png]
+            }
+            _ => [png, first_jpeg],
+        };
+        let lower_jpegs = qualities[1..]
+            .iter()
+            .map(|quality| encode_jpeg(&resized, *quality).map(|bytes| (bytes, "image/jpeg")));
+        for (encoded, mime_type) in preferred.into_iter().chain(lower_jpegs).flatten() {
             if base64_len(encoded.len()) < options.max_bytes {
                 return Some(ResizedImage {
                     data: BASE64.encode(encoded),
@@ -581,5 +588,34 @@ mod tests {
             process_image(&png, "image/png", true, &ImageResizeOptions::default()).unwrap();
         assert_eq!(processed.data, PNG_1X1);
         assert!(processed.hints.is_empty());
+    }
+
+    #[test]
+    fn resize_picks_the_smaller_of_png_and_jpeg() {
+        // Photo-like noisy/gradient image: JPEG is much smaller than PNG.
+        let mut photo = RgbImage::new(400, 300);
+        let mut state: u32 = 0x1234_5678;
+        for (x, y, pixel) in photo.enumerate_pixels_mut() {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let noise = (state >> 24) as u8;
+            let r = ((x * 255 / 400) as u8).wrapping_add(noise / 3);
+            let g = ((y * 255 / 300) as u8).wrapping_add((state >> 16) as u8 / 3);
+            let b = (((x + y) * 255 / 700) as u8).wrapping_add((state >> 8) as u8 / 3);
+            *pixel = Rgb([r, g, b]);
+        }
+        let photo_png = encode_png(&DynamicImage::ImageRgb8(photo)).unwrap();
+        let options = ImageResizeOptions {
+            max_width: 300,
+            max_height: 300,
+            ..ImageResizeOptions::default()
+        };
+        let resized_photo = resize_image(&photo_png, "image/png", &options).unwrap();
+        assert_eq!(resized_photo.mime_type, "image/jpeg");
+
+        // Solid-color image: PNG is much smaller than JPEG.
+        let solid = DynamicImage::ImageRgb8(RgbImage::from_pixel(400, 300, Rgb([20, 40, 60])));
+        let solid_png = encode_png(&solid).unwrap();
+        let resized_solid = resize_image(&solid_png, "image/png", &options).unwrap();
+        assert_eq!(resized_solid.mime_type, "image/png");
     }
 }

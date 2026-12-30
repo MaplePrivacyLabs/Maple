@@ -22,7 +22,10 @@ use crate::classifier::{
     Calibration, ClassifierAnswer, ClassifierContext, ClassifierModel, ClassifierOptions,
     ClassifierQuestion, ClassifierResult, ClassifierStopReason, ClassifyFn,
 };
-use crate::openai::{HttpRequest, HttpTransport, truncate_error_text};
+use crate::openai::{
+    HttpRequest, HttpTransport, apply_openrouter_reported_cost, is_openrouter_model,
+    truncate_error_text,
+};
 use crate::provider::ProviderResponse;
 use crate::provider_retry::RequestFailure;
 use crate::types::Usage;
@@ -145,7 +148,7 @@ fn request_headers(model: &ClassifierModel, options: &ClassifierOptions) -> Vec<
 
 /// How one attempt ended.
 enum Attempt {
-    Replied(Map<String, Value>, ProviderResponse),
+    Replied(Map<String, Value>),
     /// May be retried, as the failure's kind allows.
     Failed(RequestFailure),
     /// Not retried: the transport failed, or the reply was no JSON object.
@@ -153,8 +156,9 @@ enum Attempt {
 }
 
 /// Post the classification as Pi's `postClassifierRequest` does: the payload hook, then
-/// attempts with a fresh timeout each, retried as Pi retries provider requests, then
-/// the response hook. The reply's body, or the error the result fails with.
+/// attempts with a fresh timeout each (invoking `on_response` right after headers arrive
+/// on every HTTP response before reading the body), retried as Pi retries provider
+/// requests. Returns the reply's body, or the error the result fails with.
 async fn post(
     transport: &dyn HttpTransport,
     model: &ClassifierModel,
@@ -174,12 +178,7 @@ async fn post(
     let mut retry_index = 0;
     loop {
         let failure = match attempt(transport, request.clone(), options).await {
-            Attempt::Replied(body, response) => {
-                if let Some(hook) = &options.on_response {
-                    hook(response).await;
-                }
-                return Ok(body);
-            }
+            Attempt::Replied(body) => return Ok(body),
             Attempt::Fatal(error) => return Err(error),
             Attempt::Failed(failure) => failure,
         };
@@ -208,6 +207,19 @@ async fn attempt(
             Err(error) => return Attempt::Fatal(error),
         };
         let (status, headers) = (response.status, response.headers);
+        if !options.cancel.is_cancelled()
+            && let Some(hook) = &options.on_response
+        {
+            let lower = headers
+                .iter()
+                .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+                .collect();
+            hook(ProviderResponse {
+                status,
+                headers: lower,
+            })
+            .await;
+        }
         let text = match read_body(response.body).await {
             Ok(text) => text,
             Err(error) => return Attempt::Fatal(error),
@@ -224,11 +236,7 @@ async fn attempt(
         let Ok(Value::Object(body)) = serde_json::from_str::<Value>(&text) else {
             return Attempt::Fatal(format!("{LABEL} returned an unexpected response"));
         };
-        let headers = headers
-            .into_iter()
-            .map(|(name, value)| (name.to_ascii_lowercase(), value))
-            .collect();
-        Attempt::Replied(body, ProviderResponse { status, headers })
+        Attempt::Replied(body)
     };
     let timeout = async {
         match options.timeout_ms {
@@ -375,32 +383,42 @@ fn parse_answers(
 }
 
 /// Usage from `{ input_tokens, output_tokens }`, priced at the model's costs, as Pi reads
-/// it; none when neither is given. Maple's `cached_tokens` count among the input tokens
-/// and are read out of them as cache reads, as Chat Completions usage is read.
+/// it; none when neither is given. `input_tokens_details.{cached_tokens, cache_write_tokens}`
+/// (and a top-level `cached_tokens` fallback) count among `input_tokens` and are split out
+/// as cache reads and cache writes, clamped to `input_tokens`.
 fn parse_usage(model: &ClassifierModel, value: &Value) -> Option<Usage> {
     let usage = value.as_object()?;
     if usage.get("input_tokens").is_none() && usage.get("output_tokens").is_none() {
         return None;
     }
-    let count = |key: &str| {
-        usage
-            .get(key)
+    let positive_u64 = |entry: Option<&Value>| {
+        entry
             .and_then(Value::as_f64)
             .filter(|count| count.is_finite() && *count > 0.0)
             .map_or(0, |count| count as u64)
     };
-    let cached = count("cached_tokens");
-    let output = count("output_tokens");
-    let all_input = count("input_tokens");
-    let cache_read = cached.min(all_input);
+    let all_input = positive_u64(usage.get("input_tokens"));
+    let output = positive_u64(usage.get("output_tokens"));
+    let cache_read = positive_u64(
+        value
+            .pointer("/input_tokens_details/cached_tokens")
+            .or_else(|| usage.get("cached_tokens")),
+    )
+    .min(all_input);
+    let cache_write = positive_u64(value.pointer("/input_tokens_details/cache_write_tokens"))
+        .min(all_input.saturating_sub(cache_read));
     let mut parsed = Usage {
-        input: all_input - cache_read,
+        input: all_input - cache_read - cache_write,
         output,
         cache_read,
+        cache_write,
         total_tokens: all_input + output,
         ..Usage::default()
     };
     model.apply_cost(&mut parsed);
+    if is_openrouter_model(&model.provider, &model.base_url) {
+        apply_openrouter_reported_cost(&mut parsed, value);
+    }
     Some(parsed)
 }
 
@@ -730,5 +748,160 @@ mod tests {
         cancel.cancel();
         let result = classification.await.unwrap();
         assert_eq!(result.stop_reason, ClassifierStopReason::Aborted);
+    }
+
+    #[tokio::test]
+    async fn on_response_fires_for_retries_invalid_json_and_body_errors_not_transport() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let transport = Replies::new(vec![
+            Ok((503, vec![("Retry-After-Ms", "1")], "overloaded".to_string())),
+            Ok((200, vec![("X-Ok", "yes")], REPLY.to_string())),
+        ]);
+        let options = ClassifierOptions {
+            on_response: Some(Arc::new(move |response: ProviderResponse| {
+                log.lock().unwrap().push(response);
+                Box::pin(async {})
+            })),
+            ..ClassifierOptions::default()
+        };
+        let result = classify(transport, context(), options).await;
+        assert!(!result.is_failure());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                ProviderResponse {
+                    status: 503,
+                    headers: [("retry-after-ms".to_string(), "1".to_string())].into(),
+                },
+                ProviderResponse {
+                    status: 200,
+                    headers: [("x-ok".to_string(), "yes".to_string())].into(),
+                },
+            ]
+        );
+
+        // 200 with invalid JSON still reports status 200 before body parse failure.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let transport = Replies::new(vec![Ok((200, vec![], "not json".to_string()))]);
+        let options = ClassifierOptions {
+            on_response: Some(Arc::new(move |response: ProviderResponse| {
+                log.lock().unwrap().push(response);
+                Box::pin(async {})
+            })),
+            ..ClassifierOptions::default()
+        };
+        let result = classify(transport, context(), options).await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Error);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(seen.lock().unwrap()[0].status, 200);
+
+        // 200 whose body fails mid-read still reports status 200.
+        struct BrokenBody;
+        #[async_trait]
+        impl HttpTransport for BrokenBody {
+            async fn post(
+                &self,
+                _request: HttpRequest,
+                _cancel: CancellationToken,
+            ) -> Result<HttpResponse, String> {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![("X-Stream".into(), "broken".into())],
+                    body: futures_util::stream::iter([Err("stream reset".to_string())]).boxed(),
+                })
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let options = ClassifierOptions {
+            on_response: Some(Arc::new(move |response: ProviderResponse| {
+                log.lock().unwrap().push(response);
+                Box::pin(async {})
+            })),
+            ..ClassifierOptions::default()
+        };
+        let result = SystemOne::new(Arc::new(BrokenBody))
+            .classify(&model(), context(), options)
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Error);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [ProviderResponse {
+                status: 200,
+                headers: [("x-stream".to_string(), "broken".to_string())].into(),
+            }]
+        );
+
+        // Transport error invokes on_response zero times.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let transport = Replies::new(vec![Err("connection refused")]);
+        let options = ClassifierOptions {
+            on_response: Some(Arc::new(move |response: ProviderResponse| {
+                log.lock().unwrap().push(response);
+                Box::pin(async {})
+            })),
+            ..ClassifierOptions::default()
+        };
+        let result = classify(transport, context(), options).await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Error);
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn parse_usage_splits_input_tokens_details_and_applies_openrouter_cost() {
+        let m = model();
+        let detailed = parse_usage(
+            &m,
+            &json!({
+                "input_tokens": 100,
+                "output_tokens": 10,
+                "input_tokens_details": { "cached_tokens": 30, "cache_write_tokens": 20 }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                detailed.input,
+                detailed.cache_read,
+                detailed.cache_write,
+                detailed.output,
+                detailed.total_tokens
+            ),
+            (50, 30, 20, 10, 110)
+        );
+
+        // Details exceeding input_tokens clamp cleanly without underflow.
+        let clamped = parse_usage(
+            &m,
+            &json!({
+                "input_tokens": 100,
+                "output_tokens": 5,
+                "input_tokens_details": { "cached_tokens": 80, "cache_write_tokens": 50 }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            (clamped.input, clamped.cache_read, clamped.cache_write),
+            (0, 80, 20)
+        );
+
+        // OpenRouter reported billed cost overrides total and sets total_from_provider.
+        let mut or_model = model();
+        or_model.provider = "openrouter".into();
+        let or_usage = parse_usage(
+            &or_model,
+            &json!({
+                "input_tokens": 100,
+                "output_tokens": 5,
+                "cost": 0.0042,
+                "is_byok": false
+            }),
+        )
+        .unwrap();
+        assert_eq!(or_usage.cost.total, 0.0042);
+        assert!(or_usage.cost.total_from_provider);
     }
 }

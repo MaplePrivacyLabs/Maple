@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::mutation_queue::with_file_mutation_queue;
-use super::path_utils::resolve_to_cwd;
+use super::path_utils::try_resolve_to_cwd;
 use super::{PREFER_STRICT, ToolContext};
 
 pub const WRITE_SNIPPET: &str = "Create or overwrite files";
@@ -100,7 +100,7 @@ impl AgentTool for WriteTool {
         let params: WriteParams = serde_json::from_value(invocation.args)
             .map_err(|error| format!("Invalid arguments: {error}"))?;
         let cwd = self.context.cwd().unwrap_or_else(|| self.cwd.clone());
-        let absolute = resolve_to_cwd(&params.path, &cwd);
+        let absolute = try_resolve_to_cwd(&params.path, &cwd)?;
         let cancel = invocation.cancel;
         // An abort is noticed between steps, so a write that started finishes before
         // the next change to the file begins.
@@ -127,5 +127,6 @@ impl AgentTool for WriteTool {
             )))
         })
         .await
+        .map_err(|error| ToolError::from(error.to_string()))?
     }
 }

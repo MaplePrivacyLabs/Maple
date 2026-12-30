@@ -106,6 +106,10 @@ pub(crate) fn estimate_context_tokens(messages: &[Message]) -> u64 {
 
 /// Room left in the window beside the estimate, for its error.
 const CONTEXT_SAFETY_TOKENS: u64 = 4_096;
+/// Ratio of estimated input tokens reserved for provider tokenizer overcounts (e.g. OpenRouter).
+const CONTEXT_SAFETY_RATIO: f64 = 0.15;
+/// Floor below which the 15% ratio margin falls back to the fixed 4,096-token margin.
+const MIN_OUTPUT_WITH_RATIO_MARGIN: u64 = 32_768;
 
 /// `max_tokens`, lowered so the estimated input and the output stay inside the model's
 /// context window with a safety margin, but never below one token.
@@ -117,11 +121,21 @@ pub(crate) fn clamp_max_tokens_to_context(
     if model.context_window == 0 {
         return max_tokens.max(1);
     }
-    let available = model
+    let input = estimate_context_tokens(&context.messages);
+    let margin = CONTEXT_SAFETY_TOKENS.max(((input as f64) * CONTEXT_SAFETY_RATIO).ceil() as u64);
+    let mut room = model
         .context_window
-        .saturating_sub(estimate_context_tokens(&context.messages))
-        .saturating_sub(CONTEXT_SAFETY_TOKENS);
-    max_tokens.min(available.max(1))
+        .saturating_sub(input)
+        .saturating_sub(margin);
+    if room < MIN_OUTPUT_WITH_RATIO_MARGIN {
+        room = MIN_OUTPUT_WITH_RATIO_MARGIN.min(
+            model
+                .context_window
+                .saturating_sub(input)
+                .saturating_sub(CONTEXT_SAFETY_TOKENS),
+        );
+    }
+    max_tokens.min(room.max(1))
 }
 
 #[cfg(test)]
@@ -232,5 +246,41 @@ mod tests {
             ..model
         };
         assert_eq!(clamp_max_tokens_to_context(&unknown, &full, 8_000), 8_000);
+    }
+
+    #[test]
+    fn ratio_margin_applies_on_large_windows_with_floor_fallback() {
+        let large = Model {
+            context_window: 200_000,
+            max_tokens: 128_000,
+            ..model()
+        };
+        // 15% of 100k = 15k -> room = 85k >= 32,768.
+        let half = Context::from_messages(vec![user("a", 0), reply(100_000, 1)]);
+        assert_eq!(clamp_max_tokens_to_context(&large, &half, 128_000), 85_000);
+
+        // 15% of 150k = 22.5k -> room = 27.5k < 32,768, falls back to min(32,768, 200k - 150k - 4,096).
+        let high = Context::from_messages(vec![user("a", 0), reply(150_000, 1)]);
+        assert_eq!(clamp_max_tokens_to_context(&large, &high, 128_000), 32_768);
+
+        // Nearly full: fallback gives 200k - 180k - 4,096 = 15,904.
+        let near_full = Context::from_messages(vec![user("a", 0), reply(180_000, 1)]);
+        assert_eq!(
+            clamp_max_tokens_to_context(&large, &near_full, 128_000),
+            15_904
+        );
+
+        // Small 32k window: fallback gives 32,768 - 10,000 - 4,096 = 18,672.
+        let small = Model {
+            context_window: 32_768,
+            max_tokens: 32_768,
+            ..model()
+        };
+        let ten_k = Context::from_messages(vec![user("a", 0), reply(10_000, 1)]);
+        assert_eq!(clamp_max_tokens_to_context(&small, &ten_k, 32_768), 18_672);
+
+        // Full or overfull window clamps to 1.
+        let overfull = Context::from_messages(vec![user("a", 0), reply(250_000, 1)]);
+        assert_eq!(clamp_max_tokens_to_context(&large, &overfull, 128_000), 1);
     }
 }

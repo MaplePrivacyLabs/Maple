@@ -522,6 +522,9 @@ const ABORTED: &str = "Operation aborted";
 
 /// Find the tool, prepare and validate the arguments, and run the gate.
 async fn prepare_tool_call<M: AgentMessage>(scope: CallScope<'_, M>, call: &ToolCall) -> Prepared {
+    if scope.cancel.is_cancelled() {
+        return Prepared::Immediate(failed(call, ABORTED));
+    }
     let Some(tool) = scope
         .tools
         .iter()
@@ -659,10 +662,12 @@ pub struct RunToolCall<'a, M: AgentMessage> {
     pub updates: ToolUpdates,
 }
 
-/// Run one call through the same steps as a model-issued call: argument preparation,
-/// validation, `before_tool_call`, execution and `after_tool_call`. It emits no events
-/// and appends nothing; tools that call other tools use it so the gates apply to those
-/// calls too. Failures come back as error outcomes.
+/// Run one call through the same steps as a model-issued call: cancellation check,
+/// argument preparation, validation, `before_tool_call`, execution and `after_tool_call`.
+/// If `run.cancel` is already cancelled, returns an `"Operation aborted"` error outcome
+/// immediately without lookup or hooks. It emits no events and appends nothing; tools that
+/// call other tools use it so the gates apply to those calls too. Failures come back as
+/// error outcomes.
 pub async fn run_tool_call<M: AgentMessage>(
     call: &ToolCall,
     run: RunToolCall<'_, M>,
@@ -811,9 +816,6 @@ async fn execute_sequential<M: AgentMessage>(
         let message = result_message(&outcome);
         messages.push(emit_message(wrap::<M>(message), &*config.hooks, sink).await);
         outcomes.push(outcome);
-        if cancel.is_cancelled() {
-            break;
-        }
     }
     ToolBatch {
         messages,
@@ -866,9 +868,6 @@ async fn execute_parallel<M: AgentMessage>(
                     (index, outcome)
                 });
             }
-        }
-        if cancel.is_cancelled() {
-            break;
         }
     }
 

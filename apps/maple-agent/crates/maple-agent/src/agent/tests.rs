@@ -403,7 +403,7 @@ async fn a_task_runs_saves_and_comes_back_after_a_restart() {
         })
         .unwrap();
     assert!(system.contains("You are Maple."), "{system}");
-    assert!(system.contains("operating inside Maple"), "{system}");
+    assert!(system.contains("running inside Maple"), "{system}");
 
     let events = harness.recorder.run_events(&run.run_id);
     assert!(matches!(
@@ -2198,7 +2198,7 @@ async fn a_model_without_vision_looks_at_images_through_read_image() {
 }
 
 /// With read_image switched off in Settings → Tools, `read` keeps Pi's own
-/// note for a model that cannot see the image.
+/// image result and `imageUnsupportedByModel` detail for a non-vision model.
 #[tokio::test]
 async fn read_keeps_its_own_note_while_read_image_is_off() {
     use base64::Engine as _;
@@ -2223,9 +2223,19 @@ async fn read_keeps_its_own_note_while_read_image_is_off() {
     let task = harness.create_task().await;
     let mut run = harness.send(&task, "What is in shot.png?").await;
     assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
-    let text = pi_ai::content_text(&first_tool_result(&harness.faux.requests()[1]).content);
+    let result = first_tool_result(&harness.faux.requests()[1]);
+    let text = pi_ai::content_text(&result.content);
     assert!(!text.contains("read_image"), "{text}");
-    assert!(text.contains("does not support images"), "{text}");
+    assert_eq!(text, "Read image file shot.png [image/png]");
+    assert_eq!(
+        result
+            .details
+            .as_ref()
+            .and_then(|details| details.get("imageUnsupportedByModel")),
+        Some(&json!("glm-5-3")),
+        "{:?}",
+        result.details
+    );
 }
 
 #[tokio::test]
