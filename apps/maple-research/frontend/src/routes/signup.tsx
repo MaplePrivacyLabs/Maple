@@ -89,7 +89,7 @@ function SignupPage() {
   const isSubmittingRef = useRef(false);
   // Set right before a full-page handoff so the authenticated-redirect
   // effect doesn't navigate in-page after the browser is already leaving.
-  const leavingPage = useRef(false);
+  const leavingPageRef = useRef(false);
   const turnstileContainerRef = useRef<HTMLDivElement | null>(null);
   const turnstileRef = useRef<TurnstileHandle | null>(null);
 
@@ -119,7 +119,7 @@ function SignupPage() {
   // Redirect if already logged in (but not if we're showing guest credentials)
   useEffect(() => {
     if (
-      !leavingPage.current &&
+      !leavingPageRef.current &&
       shouldRedirectAuthenticatedSignup({
         isAuthenticated: !!os.auth.user,
         isGuestSignup: signUpMethod === "guest",
@@ -157,7 +157,7 @@ function SignupPage() {
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (isSubmittingRef.current || leavingPage.current) return;
+    if (isSubmittingRef.current || leavingPageRef.current) return;
     isSubmittingRef.current = true;
     setIsLoading(true);
     setError(null);
@@ -186,7 +186,7 @@ function SignupPage() {
       if (turnstile?.addedScript) {
         // Cloudflare's script must not stay loaded in the signed-in tab, so
         // leave the page completely instead of navigating within it.
-        leavingPage.current = true;
+        leavingPageRef.current = true;
         window.location.assign(signupSuccessPath(selected_plan, next, code));
       } else {
         setTimeout(() => {
@@ -308,7 +308,7 @@ function SignupPage() {
 
   const handleGuestSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (isSubmittingRef.current || leavingPage.current) return;
+    if (isSubmittingRef.current || leavingPageRef.current) return;
     isSubmittingRef.current = true;
 
     // Blur the active element (password input) to prevent conflicts with password managers
@@ -363,7 +363,7 @@ function SignupPage() {
     setShowGuestCredentials(false);
     if (turnstileRef.current?.addedScript) {
       // Same reason as email signup: don't keep Cloudflare's script in the tab.
-      leavingPage.current = true;
+      leavingPageRef.current = true;
       window.location.assign("/pricing");
       return;
     }
@@ -535,7 +535,7 @@ function SignupPage() {
         ) : (
           <AppleAuthProvider
             onSuccess={() => {
-              leavingPage.current = true;
+              leavingPageRef.current = true;
             }}
             onError={(error) => setError(error.message)}
             redirectAfterLogin={(plan) => {

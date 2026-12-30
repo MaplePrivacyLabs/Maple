@@ -276,7 +276,8 @@ async function renderSignupRoute() {
   await act(async () => {
     view = create(<RouterProvider router={router} />, {
       // Host-element refs receive whatever this returns; null by default.
-      createNodeMock: (element) => ({ host: element.type })
+      createNodeMock: (element) =>
+        element.type === "canvas" ? { getContext: () => null } : { host: element.type }
     });
   });
   renderer = view;

@@ -56,7 +56,7 @@ function LoginPage() {
   const { next, selected_plan, code } = Route.useSearch();
   // Set right before a full-page handoff so the authenticated-redirect
   // effect doesn't navigate in-page after the browser is already leaving.
-  const leavingPage = useRef(false);
+  const leavingPageRef = useRef(false);
   const [loginMethod, setLoginMethod] = useState<LoginMethod>(null);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -68,7 +68,7 @@ function LoginPage() {
 
   // Redirect if already logged in
   useEffect(() => {
-    if (os.auth.user && !leavingPage.current) {
+    if (os.auth.user && !leavingPageRef.current) {
       if (selected_plan) {
         navigate({
           to: "/pricing",
@@ -422,7 +422,7 @@ function LoginPage() {
         ) : (
           <AppleAuthProvider
             onSuccess={() => {
-              leavingPage.current = true;
+              leavingPageRef.current = true;
             }}
             onError={(error) => setError(error.message)}
             redirectAfterLogin={(plan) => {

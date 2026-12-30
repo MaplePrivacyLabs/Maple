@@ -1054,7 +1054,8 @@ describe("AppleAuthProvider", () => {
     function renderWithContainer(element: ReactElement): Promise<void> {
       return act(async () => {
         renderer = create(element, {
-          createNodeMock: (node) => ({ host: node.type })
+          createNodeMock: (element) =>
+            element.type === "canvas" ? { getContext: () => null } : { host: element.type }
         });
       });
     }
