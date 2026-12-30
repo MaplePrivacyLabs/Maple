@@ -1,6 +1,7 @@
 use super::{ChatScreen, theme, tr, widgets};
 use crate::settings;
-use gpui::{Animation, AnimationExt, Context, Div, div, prelude::*, px};
+use crate::ui::motion;
+use gpui::{Context, Div, div, prelude::*, px};
 use sha2::{Digest, Sha256};
 
 #[derive(Default)]
@@ -49,18 +50,21 @@ fn account_key(user: &str) -> String {
     format!("{:x}", Sha256::digest(user.as_bytes()))
 }
 
-fn referral_icon(reduce_motion: bool) -> Div {
+fn referral_icon(phase: f32) -> Div {
+    // Sweep for one second, then rest for four. Phase zero is also the reduced-motion frame.
+    let progress = phase * 5.;
     div()
         .relative()
         .flex_none()
         .size(px(32.))
+        .mt(px(3.))
         .rounded(theme::RADIUS_MD)
         .overflow_hidden()
         .bg(gpui::rgb(0xff9771))
         .flex()
         .items_center()
         .justify_center()
-        .when(!reduce_motion, |badge| {
+        .when(progress > 0. && progress < 1., |badge| {
             badge.child(
                 div()
                     .absolute()
@@ -68,11 +72,7 @@ fn referral_icon(reduce_motion: bool) -> Div {
                     .h_full()
                     .w(px(10.))
                     .bg(gpui::rgba(0xffffff55))
-                    .with_animation(
-                        "referral-shine",
-                        Animation::new(crate::ui::motion::REFERRAL_SHINE),
-                        |shine, progress| shine.left(px(42. * progress - 10.)),
-                    ),
+                    .left(px(42. * progress - 10.)),
             )
         })
         .child(crate::ui::icons::icon("users", px(18.), 0x321a12))
@@ -154,9 +154,14 @@ impl ChatScreen {
                         .p_1()
                         .gap_2()
                         .justify_start()
+                        .items_start()
                         .tab_index(6)
                         .on_key_down(Self::sidebar_button_key_down)
-                        .child(referral_icon(cx.reduce_motion()))
+                        .child(motion::ticker(
+                            "referral-shine",
+                            motion::REFERRAL_SHINE,
+                            |phase| referral_icon(phase).into_any_element(),
+                        ))
                         .child(
                             div()
                                 .flex()

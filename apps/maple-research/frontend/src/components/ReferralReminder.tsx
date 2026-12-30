@@ -40,7 +40,7 @@ function ReferralCard({ userId, desktop }: { userId: string; desktop: boolean })
   const content = (
     <>
       <span
-        className="referral-icon grid size-8 shrink-0 place-items-center rounded-lg bg-[hsl(var(--maple-primary))] text-[#321a12]"
+        className="referral-icon mt-[3px] grid size-8 shrink-0 place-items-center rounded-lg bg-[hsl(var(--maple-primary))] text-[#321a12]"
         aria-hidden
       >
         <Users size={18} />
@@ -57,7 +57,7 @@ function ReferralCard({ userId, desktop }: { userId: string; desktop: boolean })
     </>
   );
   const action =
-    "flex min-w-0 flex-1 items-center gap-2 rounded-md p-2 text-sm font-medium hover:bg-muted";
+    "flex min-w-0 flex-1 items-start gap-2 rounded-md p-2 text-sm font-medium hover:bg-muted";
   return (
     <div className="mx-3 mb-2 flex shrink-0 items-center rounded-xl border border-[hsl(var(--maple-primary)/0.5)] bg-card p-1">
       {desktop ? (

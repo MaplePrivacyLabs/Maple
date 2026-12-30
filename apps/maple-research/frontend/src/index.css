@@ -543,7 +543,7 @@
     position: absolute;
     inset: 0;
     background: linear-gradient(110deg, transparent 25%, #ffffff80, transparent 75%);
-    animation: referral-shine 950ms ease-in-out both;
+    animation: referral-shine 5s ease-in-out infinite;
   }
 }
 
@@ -551,6 +551,7 @@
   from {
     transform: translateX(-100%);
   }
+  20%,
   to {
     transform: translateX(100%);
   }

@@ -47,8 +47,8 @@ pub const LISTENING_BREATH: Duration = Duration::from_millis(1400);
 /// step with [`LISTENING_BREATH`] so the two never pulse together.
 pub const LISTENING_WAVE: Duration = Duration::from_millis(1130);
 
-/// One glint across the referral icon when the reminder first appears.
-pub const REFERRAL_SHINE: Duration = Duration::from_millis(950);
+/// A pass across the referral icon followed by a quiet interval.
+pub const REFERRAL_SHINE: Duration = Duration::from_secs(5);
 
 /// One kind of motion. Everything of that kind takes its timing from the
 /// token, so editing a token here retunes every animation that uses it.
