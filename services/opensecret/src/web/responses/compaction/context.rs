@@ -1330,7 +1330,8 @@ mod tests {
             .unwrap();
         assert!(body.context_management.is_none());
         assert!(body.max_output_tokens.is_none());
-        let (policy, enabled) = super::super::policy_for(&body).unwrap();
+        let (policy, enabled) =
+            super::super::policy_for(&body, crate::model_config::ModelPlan::Paid).unwrap();
         assert!(enabled);
         assert_eq!(policy.trigger_tokens, 103_219);
 

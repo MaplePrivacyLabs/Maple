@@ -181,6 +181,7 @@ pub enum ContextManagement {
 
 pub(super) fn policy_for(
     body: &ResponsesCreateRequest,
+    model_plan: crate::model_config::ModelPlan,
 ) -> Result<(CompactionPolicy, bool), ApiError> {
     let window = model_max_ctx(&body.model);
     let output = body
@@ -192,9 +193,20 @@ pub(super) fn policy_for(
     }
     let mut policy = CompactionPolicy::from_context_window(window, output, 2_048.min(window / 16));
     let enabled = match body.context_management.as_deref() {
-        None => true,
+        // Automatic compaction is Paid-only (H-04): Free accounts are already
+        // capped well below default compaction triggers and must not spawn
+        // background summary helpers.
+        None => model_plan.is_paid(),
         Some([]) => false,
         Some([ContextManagement::Compaction { compact_threshold }]) => {
+            if !model_plan.is_paid() {
+                return Err(ApiError::InvalidCompletionRequest(
+                    crate::web::openai::ChatRequestPolicyError::new(
+                        Some("context_management"),
+                        "Context compaction is only available on paid plans.",
+                    ),
+                ));
+            }
             if let Some(threshold) = compact_threshold {
                 if *threshold == 0 || *threshold > window {
                     return Err(ApiError::BadRequest);
@@ -795,7 +807,7 @@ async fn prepare_prompt_inner(
     billing_policy: CompactionBillingPolicy,
     mut force: bool,
 ) -> Result<PreparedPrompt, ApiError> {
-    let (mut policy, enabled) = policy_for(executor.body)?;
+    let (mut policy, enabled) = policy_for(executor.body, executor.routing.model_plan())?;
     if force {
         policy.keep_recent_tokens = 0;
     }
