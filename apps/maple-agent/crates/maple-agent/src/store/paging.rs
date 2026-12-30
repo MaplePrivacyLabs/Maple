@@ -196,6 +196,15 @@ pub struct TaskHistoryStamp {
     pub last_seq: i64,
 }
 
+/// The entry a visible row was created by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowEntry {
+    pub entry_id: String,
+    /// The entry is older than the latest compaction's first kept entry, so
+    /// a task loaded from the store does not hold it in its session.
+    pub before_context_start: bool,
+}
+
 #[derive(Clone, Copy)]
 enum Direction {
     Before,
@@ -274,34 +283,40 @@ impl Store {
     /// conversation. Fails when the epoch is not the task's current one, when
     /// a transcript rebuild is pending, or when no visible row has that
     /// sequence number.
-    pub fn row_entry_id(
+    pub fn row_entry(
         &self,
         account: AccountId,
         task: &str,
         rows_epoch: i64,
         row_seq: i64,
-    ) -> StoreResult<String> {
+    ) -> StoreResult<RowEntry> {
         validate_task(task)?;
         if rows_epoch < 0 || row_seq < 1 {
             return Err(StoreError::InvalidInput);
         }
         self.read(|tx| {
             let key = super::tasks::task_key_tx(tx, account, task)?;
-            let (epoch, pending): (i64, Option<i64>) = tx.query_row(
-                "SELECT rows_epoch,rebuild_epoch FROM tasks WHERE id=?1",
+            let (epoch, pending, context_start): (i64, Option<i64>, Option<i64>) = tx.query_row(
+                "SELECT rows_epoch,rebuild_epoch,context_start_seq FROM tasks WHERE id=?1",
                 params![key.0],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
             if epoch != rows_epoch || pending.is_some() {
                 return Err(StoreError::EpochChanged);
             }
-            tx.query_row(
-                "SELECT e.entry_id FROM timeline_rows r JOIN entries e ON e.task_id = r.task_id AND e.seq = r.entry_seq WHERE r.task_id=?1 AND r.epoch=?2 AND r.row_seq=?3 AND r.hidden=0",
-                params![key.0, rows_epoch, row_seq],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or(StoreError::NotFound)
+            let (entry_id, entry_seq): (String, i64) = tx
+                .query_row(
+                    "SELECT e.entry_id,e.seq FROM timeline_rows r JOIN entries e ON e.task_id = r.task_id AND e.seq = r.entry_seq WHERE r.task_id=?1 AND r.epoch=?2 AND r.row_seq=?3 AND r.hidden=0",
+                    params![key.0, rows_epoch, row_seq],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?
+                .ok_or(StoreError::NotFound)?;
+            let before_context_start = context_start.is_some_and(|start| entry_seq < start);
+            Ok(RowEntry {
+                entry_id,
+                before_context_start,
+            })
         })
     }
 

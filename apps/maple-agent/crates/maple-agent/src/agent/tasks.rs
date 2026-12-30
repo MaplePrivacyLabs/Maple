@@ -1184,9 +1184,9 @@ impl AgentRuntimeHandle {
             .map_err(|_| REWIND_BUSY_ERROR.to_string())?;
         let guard = runtime.begin_rewind(&session_id)?;
         let store = self.store()?;
-        let entry_id = store
+        let target = store
             .store()
-            .row_entry_id(store.account(), &session_id, rows_epoch, row_seq)
+            .row_entry(store.account(), &session_id, rows_epoch, row_seq)
             .map_err(|error| match error {
                 crate::store::StoreError::NotFound
                 | crate::store::StoreError::EpochChanged
@@ -1196,6 +1196,7 @@ impl AgentRuntimeHandle {
                     "The rewind failed".to_string()
                 }
             })?;
+        let entry_id = target.entry_id;
         let session = match runtime.loaded_session(&session_id).await {
             Some(session) => session,
             None => {
@@ -1208,6 +1209,12 @@ impl AgentRuntimeHandle {
         let before = session.with_session(|manager| {
             let branch = manager.branch();
             let Some(index) = branch.iter().position(|entry| entry.id == entry_id) else {
+                // A session loaded from the store starts at the latest
+                // compaction's first kept entry, so an older prompt is
+                // missing from it rather than followed by the compaction.
+                if target.before_context_start {
+                    return Err(REWIND_BEFORE_COMPACTION_ERROR);
+                }
                 return Err(REWIND_TARGET_CHANGED_ERROR);
             };
             if !matches!(

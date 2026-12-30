@@ -4905,6 +4905,36 @@ async fn rewind_before_the_latest_compaction_is_refused() {
 }
 
 #[tokio::test]
+async fn rewind_before_the_latest_compaction_is_refused_after_a_restart() {
+    let (mut harness, task) = long_task().await;
+    harness.faux.push_text("Compaction summary.");
+    harness.handle.compact_session(task.clone()).await.unwrap();
+    harness.faux.push_text("Reply after compaction.");
+    let mut run = harness.send(&task, "Prompt after compaction").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    harness.restart().await;
+    harness.start().await;
+
+    let (store, account) = harness.handle.test_persistence().unwrap();
+    let before = store.task_history_stamp(account, &task).unwrap();
+    let oldest = user_prompt_rows(&harness, &task)
+        .await
+        .into_iter()
+        .find(|(text, _, _)| text.starts_with(OLDEST_MESSAGE))
+        .expect("the pre-compaction prompt is still visible");
+    let error = harness
+        .handle
+        .rewind_session(task.clone(), oldest.1, oldest.2)
+        .await
+        .unwrap_err();
+    assert_eq!(error, super::REWIND_BEFORE_COMPACTION_ERROR);
+    assert_eq!(
+        store.task_history_stamp(account, &task).unwrap().last_seq,
+        before.last_seq
+    );
+}
+
+#[tokio::test]
 async fn a_second_rewind_works_like_the_first() {
     let harness = Harness::new().await;
     let task = harness.create_task().await;

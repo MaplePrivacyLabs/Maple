@@ -72,8 +72,8 @@ pub use paging::{
     MAX_CONFIG_REVISION, NavigationGetTasksReply, NavigationGroupPage, NavigationGroupQuery,
     NavigationProjectGroup, NavigationProjectPage, NavigationSearchQuery, NavigationTaskPage,
     NavigationTaskQuery, OpenTaskPage, OpenTaskPageRequest, PageTransport, ProjectSummary,
-    ProjectTaskCursors, RowRange, RowRangeRequest, RowReader, TaskFactsReply, TaskHistoryStamp,
-    TaskSummary, TimelineRow, TransportCaps,
+    ProjectTaskCursors, RowEntry, RowRange, RowRangeRequest, RowReader, TaskFactsReply,
+    TaskHistoryStamp, TaskSummary, TimelineRow, TransportCaps,
 };
 pub use paths::{FilesystemKind, StorePaths};
 pub use persistence::{PersistenceFailure, PersistenceFailureReason, PersistenceStatus};
