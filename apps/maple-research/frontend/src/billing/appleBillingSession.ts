@@ -3,6 +3,7 @@ import { isIOS } from "@/utils/platform";
 import { AppleBillingRetryPolicy } from "./appleBillingRetryPolicy";
 import {
   storeKit,
+  StoreKitCreditPendingError,
   StoreKitRecovery,
   type SignedStoreKitTransaction,
   type StoreKitBridge
@@ -38,6 +39,13 @@ export class AppleSubscriptionConflictError extends AppleBillingApiError {
   }
 }
 
+function temporaryConfirmationFailure(error: unknown): error is AppleBillingApiError {
+  return (
+    error instanceof AppleBillingApiError &&
+    (error.code === "network_error" || error.code === "unavailable")
+  );
+}
+
 export interface AppleBillingSessionOptions {
   userId: string;
   openSecretApiUrl: string;
@@ -66,7 +74,7 @@ export type AppleBillingPurchaseResult =
  * the same user. SDK refresh also advances revision: create a fresh session and
  * recover after refresh rather than adopting the new credentials in place.
  *
- * No background retries, UI mounting, provider selection, or JWS persistence.
+ * Longer retries belong to the lifecycle. No JWS is persisted here.
  */
 export class AppleBillingSession {
   private readonly options: AppleBillingSessionOptions;
@@ -116,14 +124,20 @@ export class AppleBillingSession {
         this.retryPolicy.assertMaySubmit(expectedTransactionId, signedTransaction);
         let response: AppleTransactionResponse;
         try {
-          response = await this.request((request) =>
-            submitAppleTransaction({
-              ...request,
-              signedTransaction,
-              expectedTransactionId,
-              expectedProductId
-            })
-          );
+          const submit = (timeoutMs?: number) =>
+            this.request((request) =>
+              submitAppleTransaction({
+                ...request,
+                signedTransaction,
+                expectedTransactionId,
+                expectedProductId,
+                timeoutMs
+              })
+            );
+          response =
+            !isAutoRenewable && expectedProductId.includes(".credits.")
+              ? await this.confirmCredit(submit)
+              : await submit();
         } catch (error) {
           this.assertCurrent();
           // Preserve the error's scope on listener delivery and cached retries alike.
@@ -142,6 +156,42 @@ export class AppleBillingSession {
         return response;
       }
     );
+  }
+
+  private async confirmCredit(
+    submit: (timeoutMs?: number) => Promise<AppleTransactionResponse>
+  ): Promise<AppleTransactionResponse> {
+    // The webhook or the first POST can have committed before the response is
+    // available. Replay only the same signed revision, inside StoreKitRecovery's
+    // single flight. Never start a second StoreKit purchase or infer a grant.
+    try {
+      return await submit();
+    } catch (error) {
+      this.assertCurrent();
+      if (!temporaryConfirmationFailure(error)) throw error;
+      // A deadline or rate limit already warrants the lifecycle's longer backoff.
+      if (error.status === 429 || (error.code === "unavailable" && error.status === null)) {
+        throw new StoreKitCreditPendingError();
+      }
+    }
+    const { signal } = this.abort;
+    await new Promise<void>((resolve) => {
+      const resume = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", resume);
+        resolve();
+      };
+      const timer = setTimeout(resume, 1_000);
+      signal.addEventListener("abort", resume, { once: true });
+    });
+    this.assertCurrent();
+    try {
+      return await submit(5_000);
+    } catch (error) {
+      this.assertCurrent();
+      if (!temporaryConfirmationFailure(error)) throw error;
+      throw new StoreKitCreditPendingError();
+    }
   }
 
   /** Also use immediately before publishing results returned by this session. */
@@ -261,8 +311,19 @@ export class AppleBillingSession {
     return request;
   }
 
-  async purchase(productId: string): Promise<AppleBillingPurchaseResult> {
+  async purchase(
+    productId: string,
+    beforeSheet?: AbortSignal
+  ): Promise<AppleBillingPurchaseResult> {
     const token = await this.getAccountToken();
+    // Cancellation is only valid before invoking StoreKit. Once the sheet is
+    // presented, any successful transaction must be reconciled even offscreen.
+    if (beforeSheet?.aborted) return { status: "cancelled" };
+    // A StoreKit update (e.g. Ask to Buy approval) can arrive after the scan
+    // or while fetching the account token. Check again before opening a sheet.
+    if (productId.includes(".credits.") && this.recovery.hasPendingCredit) {
+      throw new StoreKitCreditPendingError();
+    }
     const result = await this.native(() => this.options.bridge.purchase(productId, token));
     if (result.status !== "success") return result;
     if (result.transaction.productId !== productId) {
@@ -293,7 +354,7 @@ export class AppleBillingSession {
   }
 
   /** Register before initial enumeration so launch-time delivery cannot race it. */
-  async start(): Promise<AppleTransactionResponse[]> {
+  async start(onCreditScan?: (clear: boolean) => void): Promise<AppleTransactionResponse[]> {
     this.assertCurrent();
     if (!this.listenerRequest) {
       const request = this.listen();
@@ -304,7 +365,7 @@ export class AppleBillingSession {
     }
     await this.listenerRequest;
     this.assertCurrent();
-    return this.recover();
+    return this.recovery.recover(onCreditScan);
   }
 
   private async listen(): Promise<void> {

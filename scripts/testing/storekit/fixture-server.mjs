@@ -222,6 +222,7 @@ export function createFixtureServer({
   const journal = new AcknowledgementJournal(journalPath, selected);
   let mode = 'ok';
   let lastRejection = null;
+  const heldConflicts = new Set();
   const server = createServer(async (request, response) => {
     const send = (status, body) => {
       response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -254,13 +255,18 @@ export function createFixtureServer({
           && request.headers['x-maple-fixture-control'] === 'storekit-harness', 'harness_control_required', 403);
         if (request.method === 'POST' && request.url === '/__test__/mode') {
           const body = await readJson(request);
-          rejectUnless(Object.keys(body).length === 1 && ['ok', 'unavailable'].includes(body.mode), 'invalid_mode');
+          rejectUnless(Object.keys(body).length === 1
+            && ['ok', 'unavailable', 'fail_after_credit_commit', 'hold_account_conflict'].includes(body.mode), 'invalid_mode');
           mode = body.mode;
+          if (mode !== 'hold_account_conflict') {
+            for (const release of heldConflicts) release();
+          }
           send(200, { mode });
           return;
         }
         if (request.method === 'GET' && request.url === '/__test__/status') {
           send(200, { fixture_only: true, bundle_id: bundleId, bootstrap_only: bootstrapOnly, mode,
+            ...(mode === 'hold_account_conflict' && { held_conflicts: heldConflicts.size }),
             acknowledged_transactions: [...journal.records.values()], last_rejection: lastRejection });
           return;
         }
@@ -271,16 +277,20 @@ export function createFixtureServer({
       }
       if (request.method === 'POST' && request.url === '/v1/maple/subscription/apple/transactions') {
         rejectUnless(verify !== undefined, 'fixture_certificate_not_configured', 503);
-        rejectUnless(mode === 'ok', 'fixture_temporarily_unavailable', 503);
+        rejectUnless(mode !== 'unavailable', 'fixture_temporarily_unavailable', 503);
         const body = await readJson(request);
-        rejectUnless(mode === 'ok', 'fixture_temporarily_unavailable', 503);
+        rejectUnless(mode !== 'unavailable', 'fixture_temporarily_unavailable', 503);
         rejectUnless(Object.keys(body).length === 1 && typeof body.signed_transaction === 'string', 'invalid_transaction_request');
         const record = verify(body.signed_transaction);
+        const replay = journal.records.has(record.transaction_id);
         journal.acknowledge(record);
         lastRejection = null;
         const ack = { acknowledged_transaction_id: record.transaction_id, payment_provider: 'stripe', fixture_only: true };
         const credits = selected.credits.get(record.product_id);
         if (credits) {
+          // Mirror a durable credit grant followed by a failed status response.
+          // Only a replay of that same receipt can acknowledge this purchase.
+          rejectUnless(mode !== 'fail_after_credit_commit' || replay, 'credit_response_unavailable', 503);
           // Only the fixture's durable, unique transaction IDs contribute to this simulated balance.
           const balance = [...journal.records.values()].reduce(
             (total, row) => total + (selected.credits.get(row.product_id) ?? 0), 0,
@@ -304,6 +314,21 @@ export function createFixtureServer({
         // Only fixed fixture error codes reach host diagnostics, never error
         // messages, request bodies, signed transactions, tokens, or headers.
         lastRejection = { status, code };
+        if (mode === 'hold_account_conflict' && code === 'wrong_account_token') {
+          // The host can prove checkout finished before the stale subscription
+          // response arrived. Always bound the wait if a test exits early.
+          await new Promise((resolve) => {
+            const release = () => {
+              clearTimeout(timeout);
+              heldConflicts.delete(release);
+              response.off('close', release);
+              resolve();
+            };
+            const timeout = setTimeout(release, 25_000);
+            heldConflicts.add(release);
+            response.once('close', release);
+          });
+        }
       }
       send(status, { error: code });
     }

@@ -85,6 +85,13 @@ export interface StoreKitRecoveryFailure {
   error: unknown;
 }
 
+/** A verified credit receipt is retained for confirmation or final StoreKit finish. */
+export class StoreKitCreditPendingError extends Error {
+  constructor() {
+    super("storekit_credit_pending");
+  }
+}
+
 export class StoreKitRecoveryError<
   Acknowledgement extends StoreKitAcknowledgement = StoreKitAcknowledgement
 > extends Error {
@@ -261,7 +268,19 @@ export class StoreKitRecovery<
         // All revisions observed before this invocation are acknowledged. A
         // revision arriving during the native call cannot retract that call;
         // it stays queued for its own submission and a subsequent finish.
-        await this.bridge.finishTransaction(transactionId);
+        try {
+          await this.bridge.finishTransaction(transactionId);
+        } catch (error) {
+          // The grant is already acknowledged. Retain it so a later retry only
+          // repeats finish, and don't tell the user that confirmation failed.
+          if (
+            this.active &&
+            ready.every((r) => !r.isAutoRenewable && r.productId.includes(".credits."))
+          ) {
+            throw new StoreKitCreditPendingError();
+          }
+          throw error;
+        }
         this.assertActive();
         for (const revision of ready) {
           recovery.revisions.delete(revision.jws);
@@ -279,7 +298,17 @@ export class StoreKitRecovery<
     }
   }
 
-  async recover(): Promise<Acknowledgement[]> {
+  /** An unknown type, including a retained revision, could be an unfinished payment. */
+  get hasPendingCredit(): boolean {
+    for (const recovery of this.transactions.values()) {
+      for (const revision of recovery.revisions.values()) {
+        if (!revision.isAutoRenewable || revision.productId.includes(".credits.")) return true;
+      }
+    }
+    return false;
+  }
+
+  async recover(onCreditScan?: (clear: boolean) => void): Promise<Acknowledgement[]> {
     this.assertActive();
     const { transactions, unfinishedTransactionIds } = await this.bridge.getSignedTransactions();
     this.assertActive();
@@ -302,9 +331,13 @@ export class StoreKitRecovery<
     }
     // Register every observed revision before waiting. A slow or conflicting
     // transaction must not prevent another subscription from submitting and finishing.
-    const results = await Promise.allSettled(
-      candidates.map(async (candidate) => this.acknowledgeRevision(candidate))
+    const requests = candidates.map(async (candidate) => this.acknowledgeRevision(candidate));
+    // Don't hold a separate credit purchase behind network calls for verified
+    // subscriptions. An unverified ID still has to fail closed below.
+    onCreditScan?.(
+      !this.hasPendingCredit && unfinishedTransactionIds.every((id) => listedIds.has(id))
     );
+    const results = await Promise.allSettled(requests);
     this.assertActive();
     const acknowledgements = results.flatMap((result) =>
       result.status === "fulfilled" ? [result.value] : []

@@ -1,6 +1,6 @@
 import { expect, mock, spyOn, test } from "bun:test";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { AppleBillingRuntime } from "./AppleBillingProvider";
 import { refreshAppleCreditBalance } from "./useUsage";
 import { AppleBillingLifecycle } from "./appleBillingLifecycle";
@@ -35,6 +35,32 @@ test("credit acknowledgement replaces the purchaser's balance, preserves setting
   refreshAppleCreditBalance(client, "a", 0);
   expect(client.getQueryData<typeof original>(key)).toEqual({ ...original, balance: 0 });
   client.clear();
+});
+
+test("a cold balance request that started before a grant cannot replace the new balance", async () => {
+  const client = new QueryClient();
+  const queryKey = ["apiCreditBalance", "a"];
+  let finishFirst!: (value: { balance: number }) => void;
+  const first = new Promise<{ balance: number }>((resolve) => {
+    finishFirst = resolve;
+  });
+  let calls = 0;
+  const observer = new QueryObserver(client, {
+    queryKey,
+    queryFn: async () => (++calls === 1 ? first : { balance: 20123 })
+  });
+  const unsubscribe = observer.subscribe(() => {});
+  try {
+    expect(observer.getCurrentResult().isLoading).toBe(true);
+    refreshAppleCreditBalance(client, "a", 20123);
+    finishFirst({ balance: 123 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(client.getQueryData<{ balance: number }>(queryKey)).toEqual({ balance: 20123 });
+    expect(calls).toBe(2);
+  } finally {
+    unsubscribe();
+    client.clear();
+  }
 });
 
 test("provider preserves current purchase feedback across busy updates and revokes old owner actions", async () => {

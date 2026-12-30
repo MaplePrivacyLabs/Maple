@@ -6,7 +6,7 @@ import {
   type AppleBillingSession
 } from "./appleBillingSession";
 import { AppleBillingApiError, type AppleTransactionResponse } from "./appleBillingApi";
-import { StoreKitRecoveryError } from "@/services/storeKitService";
+import { StoreKitCreditPendingError, StoreKitRecoveryError } from "@/services/storeKitService";
 import { AppleBillingRetryPolicy, shouldRetryAppleBilling } from "./appleBillingRetryPolicy";
 
 type Session = Pick<
@@ -18,6 +18,9 @@ export interface AppleBillingLifecycleState {
   ownerKey: string | null;
   ready: boolean;
   busy: boolean;
+  creditBusy: boolean;
+  /** A tap can wait for local enumeration. False discards it, even if recovery later succeeds. */
+  creditScan?: Promise<boolean>;
   recoveryError: string | null;
   creditRecoveryError: string | null;
   lastCreditPurchase?: AppleTransactionResponse["credit_purchase"];
@@ -38,6 +41,9 @@ interface Options {
 
 const RETRY_DELAYS = [15_000, 30_000, 60_000, 120_000, 300_000];
 
+export const CREDIT_CONFIRMATION_PENDING =
+  "Apple approved your purchase. Maple is confirming your credits automatically. You don’t need to buy again.";
+
 function recoveryCauses(error: unknown): unknown[] {
   if (error instanceof StoreKitRecoveryError && error.failures.length > 0) {
     return error.failures.flatMap((failure) => recoveryCauses(failure.error));
@@ -52,6 +58,9 @@ function publicMessage(causes: unknown[]): string {
   }
   if (causes.some((error) => error instanceof AppleBillingSessionChangedError)) {
     return "Your account changed. Please try again.";
+  }
+  if (causes.length && causes.every((error) => error instanceof StoreKitCreditPendingError)) {
+    return CREDIT_CONFIRMATION_PENDING;
   }
   return "We couldn't confirm your Apple purchases. Your purchases are saved by Apple; try again when you're connected.";
 }
@@ -80,6 +89,7 @@ export class AppleBillingLifecycle {
   private stopped = true;
   private readonly suspensions = new Map<string, number>();
   private operations = 0;
+  private creditBlockers = 0;
   private recovering: Promise<AppleTransactionResponse[]> | null = null;
   private retryAt: number | null = null;
   private failures = 0;
@@ -93,6 +103,7 @@ export class AppleBillingLifecycle {
     ownerKey: null,
     ready: false,
     busy: false,
+    creditBusy: false,
     recoveryError: null,
     creditRecoveryError: null
   };
@@ -117,6 +128,8 @@ export class AppleBillingLifecycle {
       next.ownerKey === this.state.ownerKey &&
       next.ready === this.state.ready &&
       next.busy === this.state.busy &&
+      next.creditBusy === this.state.creditBusy &&
+      next.creditScan === this.state.creditScan &&
       next.lastCreditPurchase === this.state.lastCreditPurchase &&
       next.recoveryError === this.state.recoveryError &&
       next.creditRecoveryError === this.state.creditRecoveryError
@@ -167,6 +180,7 @@ export class AppleBillingLifecycle {
     this.session = null;
     this.identity = null;
     this.operations = 0;
+    this.creditBlockers = 0;
     this.recovering = null;
     this.retryAt = null;
     this.failures = 0;
@@ -174,6 +188,8 @@ export class AppleBillingLifecycle {
       ownerKey: null,
       ready: false,
       busy: false,
+      creditBusy: false,
+      creditScan: undefined,
       recoveryError: null,
       creditRecoveryError: null,
       lastCreditPurchase: undefined
@@ -292,15 +308,36 @@ export class AppleBillingLifecycle {
 
   private async run<T>(
     session: Session,
-    operation: () => Promise<T>,
-    clearsRecovery = false
+    operation: (onCreditScan: (clear: boolean) => void) => Promise<T>,
+    kind: "purchase" | "restore" | "recovery" = "purchase"
   ): Promise<T> {
+    const clearsRecovery = kind !== "purchase";
     const failureVersion = this.failureVersion;
     const creditFailureVersion = this.creditFailureVersion;
+    let scanned: ((clear: boolean) => void) | undefined;
+    const creditScan =
+      kind === "recovery" && this.creditBlockers === 0
+        ? new Promise<boolean>((resolve) => {
+            scanned = resolve;
+          })
+        : undefined;
     this.operations++;
-    this.publish({ busy: true });
+    this.creditBlockers++;
+    this.publish({ busy: true, creditBusy: true, creditScan });
+    // Only automatic enumeration can release its own credit lock early. A
+    // concurrent purchase, restore or later session keeps its own lock.
+    let blocksCredits = true;
+    const onCreditScan = (clear: boolean) => {
+      if (!blocksCredits || !this.current(session)) return;
+      if (clear) {
+        blocksCredits = false;
+        this.creditBlockers--;
+      }
+      this.publish({ creditBusy: this.creditBlockers > 0, creditScan: undefined });
+      scanned?.(clear);
+    };
     try {
-      const result = await operation();
+      const result = await operation(onCreditScan);
       if (!this.current(session)) throw new AppleBillingSessionChangedError();
       if (clearsRecovery && this.failureVersion === failureVersion) {
         this.failures = 0;
@@ -316,9 +353,15 @@ export class AppleBillingLifecycle {
       }
       throw error;
     } finally {
+      scanned?.(false);
       if (this.session === session) {
         this.operations--;
-        this.publish({ busy: this.operations > 0 });
+        if (blocksCredits) this.creditBlockers--;
+        this.publish({
+          busy: this.operations > 0,
+          creditBusy: this.creditBlockers > 0,
+          creditScan: undefined
+        });
       }
     }
   }
@@ -329,7 +372,7 @@ export class AppleBillingLifecycle {
     if (!session || !this.current(session))
       return Promise.reject(new AppleBillingSessionChangedError());
     this.retryAt = null;
-    const request = this.run(session, () => session.start(), true);
+    const request = this.run(session, (onCreditScan) => session.start(onCreditScan), "recovery");
     this.recovering = request;
     void request
       .finally(() => {
@@ -352,19 +395,23 @@ export class AppleBillingLifecycle {
     await this.recover();
   };
 
-  purchase = async (productId: string): Promise<AppleBillingPurchaseResult> => {
+  purchase = async (
+    productId: string,
+    beforeSheet?: AbortSignal
+  ): Promise<AppleBillingPurchaseResult> => {
     const session = this.requiredSession();
-    if (this.state.busy) throw new Error("apple_billing_busy");
-    if (productId.includes(".credits.") && this.state.creditRecoveryError) {
+    const credit = productId.includes(".credits.");
+    if (credit ? this.state.creditBusy : this.state.busy) throw new Error("apple_billing_busy");
+    if (credit && this.state.creditRecoveryError) {
       throw new Error("apple_credit_recovery_incomplete");
     }
-    return this.run(session, () => session.purchase(productId));
+    return this.run(session, () => session.purchase(productId, beforeSheet));
   };
 
   restore = async (): Promise<AppleTransactionResponse[]> => {
     const session = this.requiredSession();
     if (this.state.busy) throw new Error("apple_billing_busy");
-    return this.run(session, () => session.restore(), true);
+    return this.run(session, () => session.restore(), "restore");
   };
 }
 

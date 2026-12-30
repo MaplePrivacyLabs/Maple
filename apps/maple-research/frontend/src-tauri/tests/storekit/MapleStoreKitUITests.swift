@@ -550,6 +550,106 @@ final class MapleStoreKitUITests: XCTestCase {
         XCTAssertEqual(storeKitStatus(app)?["unfinishedTransactionIds"] as? [String], [String(old.id)])
     }
 
+    func test12CreditConfirmationAfterCommit() async throws {
+        try await requireFreshFixture()
+        try await fixtureMode("fail_after_credit_commit")
+        button("Credit checkout").tap()
+        let pay = button("Buy for $23.00")
+        XCTAssertTrue(pay.waitForExistence(timeout: 15))
+        for (index, balance) in ["20,000", "40,000"].enumerated() {
+            pay.tap()
+            // The first response for each transaction fails *after* the grant.
+            // Recover in this checkout without Retry, relaunch or a new order.
+            guard app.staticTexts[balance].waitForExistence(timeout: 12) else {
+                XCTFail("The confirmed credit balance did not appear automatically")
+                return
+            }
+            assertText("20,000 credits added")
+            XCTAssertFalse(button("Retry confirmation").exists)
+            XCTAssertTrue(pay.isEnabled)
+            let purchases = session.allTransactions()
+            XCTAssertEqual(purchases.count, index + 1)
+            let records = try journalRecords(try await fixtureJSON("/__test__/status"))
+            XCTAssertEqual(records.count, index + 1)
+            XCTAssertEqual(Set(records.compactMap { $0["transaction_id"] as? String }),
+                           Set(purchases.map { String($0.identifier) }))
+        }
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(button("List transactions").waitForExistence(timeout: 30))
+        button("List transactions").tap()
+        assertJSON("unfinishedCount", number: 0)
+    }
+
+    func test13CreditCheckoutDuringSlowSubscription() async throws {
+        try await requireFreshFixture()
+        app.terminate()
+        _ = try await session.buyProduct(identifier: proMonthly, options: [.appAccountToken(UUID())])
+        try session.expireSubscription(productIdentifier: proMonthly)
+        try await fixtureMode("hold_account_conflict")
+        app.launch()
+        XCTAssertTrue(button("Credit checkout").waitForExistence(timeout: 30))
+        button("Credit checkout").tap()
+        let pack = app.switches["40,000 credits for $46.00"]
+        XCTAssertTrue(pack.waitForExistence(timeout: 15))
+        var held = 0
+        for _ in 0..<50 {
+            held = try await fixtureJSON("/__test__/status")["held_conflicts"] as? Int ?? 0
+            if held > 0 { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertGreaterThan(held, 0)
+        XCTAssertTrue(pack.isEnabled)
+        pack.tap()
+        let pay = button("Buy for $46.00")
+        XCTAssertTrue(pay.waitForExistence(timeout: 5))
+        XCTAssertTrue(pay.isEnabled)
+        pay.tap()
+        XCTAssertTrue(app.staticTexts["40,000"].waitForExistence(timeout: 10))
+        let state = try await fixtureJSON("/__test__/status")
+        XCTAssertGreaterThan(state["held_conflicts"] as? Int ?? 0, 0)
+        let records = try journalRecords(state)
+        XCTAssertEqual(records.count, 1)
+        XCTAssertEqual(records.first?["product_id"] as? String, "\(bundle).credits.40000")
+        try await fixtureMode("ok")
+        assertText("40,000 credits added")
+        XCTAssertFalse(button("Retry confirmation").exists)
+        XCTAssertEqual(session.allTransactions().count, 2)
+    }
+
+    func test14CreditRecoveryWithoutAnotherTap() async throws {
+        try await requireFreshFixture()
+        try await fixtureMode("unavailable")
+        button("Credit checkout").tap()
+        let pay = button("Buy for $23.00")
+        XCTAssertTrue(pay.waitForExistence(timeout: 15))
+        pay.tap()
+        let retry = button("Retry confirmation")
+        XCTAssertTrue(retry.waitForExistence(timeout: 15))
+        assertText("Maple is confirming your credits automatically")
+        XCTAssertFalse(pay.isEnabled)
+        let otherPack = app.switches["40,000 credits for $46.00"]
+        XCTAssertTrue(otherPack.isEnabled)
+        otherPack.tap()
+        let next = button("Buy for $46.00")
+        XCTAssertTrue(next.waitForExistence(timeout: 5))
+        XCTAssertFalse(next.isEnabled)
+        try await fixtureMode("ok")
+        // No Retry, new purchase, navigation or relaunch.
+        XCTAssertTrue(app.staticTexts["20,000"].waitForExistence(timeout: 45))
+        XCTAssertTrue(retry.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(next.isEnabled)
+        let records = try journalRecords(try await fixtureJSON("/__test__/status"))
+        XCTAssertEqual(records.count, 1)
+        XCTAssertEqual(records.first?["product_id"] as? String, "\(bundle).credits.20000")
+        XCTAssertEqual(session.allTransactions().count, 1)
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(button("List transactions").waitForExistence(timeout: 30))
+        button("List transactions").tap()
+        assertJSON("unfinishedCount", number: 0)
+    }
+
     private func captureCheckout(_ name: String) {
         let preview = XCTAttachment(screenshot: app.screenshot())
         preview.name = name

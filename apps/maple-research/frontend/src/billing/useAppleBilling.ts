@@ -5,7 +5,7 @@ import type { AppleBillingLifecycleState } from "./appleBillingLifecycle";
 
 export interface AppleBillingContextValue extends AppleBillingLifecycleState {
   available: boolean;
-  purchase(productId: string): Promise<AppleBillingPurchaseResult>;
+  purchase(productId: string, beforeSheet?: AbortSignal): Promise<AppleBillingPurchaseResult>;
   restore(): Promise<AppleTransactionResponse[]>;
   retry(): Promise<void>;
 }
@@ -19,6 +19,7 @@ export const AppleBillingContext = createContext<AppleBillingContextValue>({
   available: false,
   ready: false,
   busy: false,
+  creditBusy: false,
   recoveryError: null,
   creditRecoveryError: null,
   purchase: unavailable,

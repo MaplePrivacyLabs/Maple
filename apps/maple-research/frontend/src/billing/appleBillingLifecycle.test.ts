@@ -55,6 +55,7 @@ function fixture() {
   };
   let now = 0;
   const starts: ReturnType<typeof deferred<AppleTransactionResponse[]>>[] = [];
+  const subscriptionsOnly: Array<() => void> = [];
   const purchases: ReturnType<typeof deferred<AppleBillingPurchaseResult>>[] = [];
   const restores: ReturnType<typeof deferred<AppleTransactionResponse[]>>[] = [];
   const published: { status: AppleTransactionResponse; owner: string }[] = [];
@@ -86,7 +87,8 @@ function fixture() {
         dispose: () => {
           session.disposed = true;
         },
-        start: () => {
+        start: (onCreditScan) => {
+          subscriptionsOnly.push(() => onCreditScan?.(true));
           const d = deferred<AppleTransactionResponse[]>();
           starts.push(d);
           return d.promise;
@@ -109,6 +111,7 @@ function fixture() {
   return {
     lifecycle,
     starts,
+    subscriptionsOnly,
     purchases,
     restores,
     published,
@@ -124,6 +127,30 @@ function fixture() {
 }
 
 describe("Apple billing app lifecycle", () => {
+  test("a subscription finishing during checkout cannot release the active purchase lock", async () => {
+    const f = fixture();
+    const pack = "cloud.opensecret.maple.dev.credits.20000";
+    f.lifecycle.setUser("a");
+    await expect(f.lifecycle.purchase(pack)).rejects.toThrow("apple_billing_busy");
+    const scan = f.lifecycle.getSnapshot().creditScan;
+    f.subscriptionsOnly[0]();
+    await expect(scan!).resolves.toBe(true);
+    expect(f.lifecycle.getSnapshot().creditScan).toBeUndefined();
+    await expect(f.lifecycle.restore()).rejects.toThrow("apple_billing_busy");
+    await expect(f.lifecycle.purchase("pro")).rejects.toThrow("apple_billing_busy");
+    const purchase = f.lifecycle.purchase(pack);
+    f.subscriptionsOnly[0]();
+    f.starts[0].resolve([]);
+    await flush();
+    expect(f.lifecycle.getSnapshot()).toMatchObject({ busy: true, creditBusy: true });
+    await expect(f.lifecycle.purchase(pack)).rejects.toThrow("apple_billing_busy");
+    expect(f.purchases).toHaveLength(1);
+    f.purchases[0].resolve({ status: "cancelled" });
+    await purchase;
+    expect(f.lifecycle.getSnapshot()).toMatchObject({ busy: false, creditBusy: false });
+    f.lifecycle.dispose();
+  });
+
   test("a subscription listener cannot hide an unresolved or concurrent credit failure", async () => {
     const f = fixture();
     f.lifecycle.setUser("a");
@@ -331,12 +358,14 @@ describe("Apple billing app lifecycle", () => {
     expect(f.sessions[0].disposed).toBe(true);
     f.sessions[0].ack(acknowledgement);
     f.sessions[0].fail(new Error("SECRET_RESPONSE"));
+    f.subscriptionsOnly[0]();
     f.starts[0].reject(new Error("OLD_FAILURE"));
     await flush();
     expect(f.published).toHaveLength(0);
     expect(f.lifecycle.getSnapshot()).toMatchObject({
       ready: true,
       busy: true,
+      creditBusy: true,
       recoveryError: null
     });
     f.sessions[1].ack(acknowledgement);

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
   storeKit,
+  StoreKitCreditPendingError,
   StoreKitRecoveryError,
   type SignedStoreKitTransaction,
   type StoreKitBridge,
@@ -177,6 +178,156 @@ describe("consumable credit delivery", () => {
   const credit = { ...transaction, productId };
   const grant = { product_id: productId, credits: 20000 };
 
+  test("leaving checkout before the account token arrives never opens a delayed sheet", async () => {
+    const f = fixture();
+    const token = deferred<Response>();
+    const requested = deferred<void>();
+    const session = f.session({
+      fetch: async () => {
+        requested.resolve();
+        return token.promise;
+      }
+    });
+    const tap = new AbortController();
+    const purchase = session.purchase(productId, tap.signal);
+    await requested.promise;
+    tap.abort();
+    token.resolve(json({ app_account_token: accountToken }));
+    await expect(purchase).resolves.toEqual({ status: "cancelled" });
+    expect(f.purchases).toHaveLength(0);
+    session.dispose();
+  });
+
+  test("once a sheet opens, dismissing checkout cannot abandon its paid receipt", async () => {
+    const f = fixture();
+    const tap = new AbortController();
+    f.bridge.purchase = async () => {
+      tap.abort();
+      return { status: "success", transaction: credit };
+    };
+    const session = f.session({
+      fetch: async (url) =>
+        String(url).endsWith("/account-token")
+          ? json({ app_account_token: accountToken })
+          : json({ ...response(), credit_purchase: grant })
+    });
+    await expect(session.purchase(productId, tap.signal)).resolves.toMatchObject({
+      status: "success"
+    });
+    expect(f.finished).toEqual([credit.transactionId]);
+    session.dispose();
+  });
+
+  test("a late credit update during account-token lookup prevents a second payment sheet", async () => {
+    const f = fixture();
+    f.list([]);
+    const tokenLookup = deferred<void>();
+    const token = deferred<Response>();
+    const confirmation = deferred<Response>();
+    const recovered = deferred<void>();
+    const session = f.session({
+      onListenerRecovered: recovered.resolve,
+      fetch: async (url) => {
+        if (String(url).endsWith("/account-token")) {
+          tokenLookup.resolve();
+          return token.promise;
+        }
+        return confirmation.promise;
+      }
+    });
+    await session.start();
+    const purchase = session.purchase(productId);
+    await tokenLookup.promise;
+    f.emit({ ...credit, isAutoRenewable: false });
+    token.resolve(json({ app_account_token: accountToken }));
+    await expect(purchase).rejects.toBeInstanceOf(StoreKitCreditPendingError);
+    expect(f.purchases).toEqual([]);
+    confirmation.resolve(json({ ...response(), credit_purchase: grant }));
+    await recovered.promise;
+    expect(f.notifications).toHaveLength(1);
+    expect(f.finished).toEqual([credit.transactionId]);
+    expect(f.purchases).toEqual([]);
+    session.dispose();
+  });
+
+  test("a slow verified subscription check does not serialize credit checkout behind it", async () => {
+    const f = fixture();
+    const pendingSubscription = deferred<Response>();
+    const checking = deferred<void>();
+    f.list([{ ...transaction, isAutoRenewable: true }]);
+    f.result({
+      status: "success",
+      transaction: { ...credit, transactionId: "42", originalTransactionId: "42", jws: "pack" }
+    });
+    const lifecycle = new AppleBillingLifecycle({
+      readIdentity: f.options.readIdentity,
+      createSession: (_, onAcknowledged, onListenerError, retryPolicy, onListenerRecovered) =>
+        f.session({
+          onAcknowledged,
+          onListenerError,
+          retryPolicy,
+          onListenerRecovered,
+          fetch: async (url, init) => {
+            if (String(url).endsWith("/account-token"))
+              return json({ app_account_token: accountToken });
+            if (JSON.parse(String(init?.body)).signed_transaction === "pack") {
+              return json({ ...response("42"), credit_purchase: grant, api_credit_balance: 20000 });
+            }
+            checking.resolve();
+            return pendingSubscription.promise;
+          }
+        }),
+      onAcknowledged: (status) => f.notifications.push(status)
+    });
+    lifecycle.activate();
+    lifecycle.setUser(f.options.userId);
+    const background = lifecycle.recoverAutomatically();
+    await checking.promise;
+    expect(lifecycle.getSnapshot()).toMatchObject({ busy: true, creditBusy: false });
+    const purchase = lifecycle.purchase(productId);
+    await expect(lifecycle.purchase(productId)).rejects.toThrow("apple_billing_busy");
+    await expect(purchase).resolves.toMatchObject({ status: "success" });
+    expect(f.purchases).toHaveLength(1);
+    expect(f.finished).toEqual(["42"]);
+    expect(lifecycle.getSnapshot()).toMatchObject({ busy: true, creditBusy: false });
+    pendingSubscription.resolve(json({}, 409));
+    await expect(background).rejects.toBeInstanceOf(StoreKitRecoveryError);
+    expect(lifecycle.getSnapshot().creditRecoveryError).toBeNull();
+    expect(lifecycle.getSnapshot().recoveryError).toContain("another Maple account");
+    lifecycle.dispose();
+  });
+
+  test("unknown, unverified and retained credits never open checkout as subscription-only work", async () => {
+    for (const item of [credit, { ...credit, isAutoRenewable: true }, transaction]) {
+      const f = fixture();
+      f.list([item]);
+      const session = f.session({ fetch: async () => json({}, 409) });
+      const scans: boolean[] = [];
+      const onScan = (clear: boolean) => {
+        scans.push(clear);
+      };
+      await expect(session.start(onScan)).rejects.toBeInstanceOf(StoreKitRecoveryError);
+      f.list([]);
+      await expect(session.start(onScan)).rejects.toBeInstanceOf(StoreKitRecoveryError);
+      expect(scans).toEqual([false, false]);
+      session.dispose();
+    }
+    const f = fixture();
+    f.bridge.getSignedTransactions = async () => ({
+      transactions: [],
+      unfinishedTransactionIds: ["23"]
+    });
+    const session = f.session();
+    let released: boolean | undefined;
+    await expect(
+      session.start((clear) => {
+        released = clear;
+      })
+    ).rejects.toBeInstanceOf(StoreKitRecoveryError);
+    expect(released).toBe(false);
+    session.dispose();
+  });
+
   test("only verified subscription conflicts are unrelated to the credit queue", async () => {
     for (const [tx, status, blocks] of [
       [{ ...transaction, isAutoRenewable: true }, 409, false],
@@ -242,7 +393,7 @@ describe("consumable credit delivery", () => {
     lifecycle.setUser(f.options.userId);
     await expect(lifecycle.recoverAutomatically()).rejects.toBeInstanceOf(StoreKitRecoveryError);
     expect(lifecycle.getSnapshot().recoveryError).toContain("another Maple account");
-    expect(lifecycle.getSnapshot().creditRecoveryError).toContain("couldn't confirm");
+    expect(lifecycle.getSnapshot().creditRecoveryError).toContain("confirming your credits");
     await expect(lifecycle.purchase(productId)).rejects.toThrow();
     expect(f.purchases).toEqual([]);
     expect(f.finished).toEqual([]);
@@ -288,6 +439,158 @@ describe("consumable credit delivery", () => {
     });
     return { ...f, session };
   }
+
+  for (const interruption of ["response lost", "body interrupted", "status unavailable"]) {
+    test(`recovers a committed credit when ${interruption} without another order`, async () => {
+      const ack = { ...response(), credit_purchase: grant, api_credit_balance: 25000 };
+      let attempts = 0;
+      const f = creditFixture(() => {
+        if (++attempts > 1) return json(ack);
+        if (interruption === "response lost") throw new TypeError("fetch failed");
+        if (interruption === "body interrupted") {
+          const reply = json(ack);
+          reply.json = async () => {
+            throw new TypeError("connection closed");
+          };
+          return reply;
+        }
+        return json({}, 503);
+      });
+      const purchase = f.session.purchase(productId);
+      await expect(purchase).resolves.toEqual({ status: "success", acknowledgement: ack });
+      expect(attempts).toBe(2);
+      expect(f.purchases).toEqual([{ productId, token: accountToken }]);
+      expect(f.notifications).toEqual([ack]);
+      expect(f.finished).toEqual([credit.transactionId]);
+      f.session.dispose();
+    });
+  }
+
+  test("an account change during the credit retry delay cancels the replay and finish", async () => {
+    let attempts = 0;
+    const first = deferred<void>();
+    const f = creditFixture(() => {
+      attempts++;
+      first.resolve();
+      return json({}, 503);
+    });
+    const purchase = f.session.purchase(productId);
+    await first.promise;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    f.advance("account-b");
+    f.session.dispose();
+    await expect(purchase).rejects.toBeInstanceOf(AppleBillingSessionChangedError);
+    expect(attempts).toBe(1);
+    expect(f.finished).toEqual([]);
+    expect(f.notifications).toEqual([]);
+  });
+
+  test("purchase and listener share one retry and still check the exact receipt", async () => {
+    let attempts = 0;
+    const first = deferred<void>();
+    const f = creditFixture(() => {
+      first.resolve();
+      return ++attempts === 1
+        ? json({}, 503)
+        : json({ ...response("43"), credit_purchase: grant, api_credit_balance: 25000 });
+    });
+    f.list([]);
+    await f.session.start();
+    const purchase = f.session.purchase(productId);
+    await first.promise;
+    f.emit(credit);
+    await expect(purchase).rejects.toMatchObject({ code: "transaction_mismatch" });
+    expect(f.errors).toHaveLength(1);
+    expect(attempts).toBe(2);
+    expect(f.finished).toEqual([]);
+    expect(f.notifications).toEqual([]);
+    expect(f.purchases).toHaveLength(1);
+    f.session.dispose();
+  });
+
+  test("a confirmed grant survives a failed StoreKit finish without resubmitting or buying", async () => {
+    const ack = { ...response(), credit_purchase: grant, api_credit_balance: 25000 };
+    let attempts = 0;
+    const f = creditFixture(() => {
+      attempts++;
+      return json(ack);
+    });
+    let finishes = 0;
+    f.bridge.finishTransaction = async (id) => {
+      if (++finishes === 1) throw new Error("private native failure");
+      f.finished.push(id);
+    };
+    await expect(f.session.purchase(productId)).rejects.toBeInstanceOf(StoreKitCreditPendingError);
+    expect(f.notifications).toEqual([ack]);
+    f.list([]);
+    expect(await f.session.recover()).toEqual([ack]);
+    expect(f.finished).toEqual([credit.transactionId]);
+    expect(f.notifications).toEqual([ack]);
+    expect(f.purchases).toHaveLength(1);
+    expect(attempts).toBe(1);
+    f.session.dispose();
+  });
+
+  test("a longer outage clears on the next scheduled recovery without a new purchase or restart", async () => {
+    const f = fixture();
+    f.list([]);
+    f.result({ status: "success", transaction: credit });
+    let now = 0;
+    let attempts = 0;
+    const ack = { ...response(), credit_purchase: grant, api_credit_balance: 25000 };
+    const lifecycle = new AppleBillingLifecycle({
+      now: () => now,
+      readIdentity: f.options.readIdentity,
+      createSession: (_, onAcknowledged, onListenerError, retryPolicy, onListenerRecovered) =>
+        f.session({
+          onAcknowledged,
+          onListenerError,
+          retryPolicy,
+          onListenerRecovered,
+          fetch: async (url) => {
+            if (String(url).endsWith("/account-token"))
+              return json({ app_account_token: accountToken });
+            return ++attempts <= 2 ? json({}, 503) : json(ack);
+          }
+        }),
+      onAcknowledged: (status) => f.notifications.push(status)
+    });
+    lifecycle.activate();
+    lifecycle.setUser(f.options.userId);
+    await lifecycle.recoverAutomatically();
+    await expect(lifecycle.purchase(productId)).rejects.toBeInstanceOf(StoreKitCreditPendingError);
+    expect(lifecycle.getSnapshot().creditRecoveryError).toContain("confirming your credits");
+    await expect(lifecycle.purchase(productId)).rejects.toThrow("apple_credit_recovery_incomplete");
+    now = 14_999;
+    await lifecycle.recoverAutomatically();
+    expect(attempts).toBe(2);
+    expect(f.finished).toEqual([]);
+    now++;
+    lifecycle.tick();
+    await lifecycle.recoverAutomatically();
+    expect(lifecycle.getSnapshot().creditRecoveryError).toBeNull();
+    expect(lifecycle.getSnapshot().lastCreditPurchase).toEqual(grant);
+    expect(f.purchases).toHaveLength(1);
+    expect(attempts).toBe(3);
+    expect(f.notifications).toEqual([ack]);
+    expect(f.finished).toEqual([credit.transactionId]);
+    lifecycle.dispose();
+  });
+
+  test("does not immediately replay a rejected or rate-limited credit receipt", async () => {
+    for (const status of [400, 403, 409, 429]) {
+      let attempts = 0;
+      const f = creditFixture(() => {
+        attempts++;
+        return json({}, status);
+      });
+      await expect(f.session.purchase(productId)).rejects.toThrow();
+      expect(attempts).toBe(1);
+      expect(f.finished).toEqual([]);
+      expect(f.notifications).toEqual([]);
+      f.session.dispose();
+    }
+  });
 
   for (const credits of [20000, 15000, 0]) {
     test(`acknowledges exactly ${credits} net credits without changing the selected plan`, async () => {
