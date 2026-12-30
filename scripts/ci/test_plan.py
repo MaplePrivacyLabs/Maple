@@ -522,7 +522,7 @@ class ClientLaneTests(unittest.TestCase):
 
     def test_python_sdk_builds_the_binding_and_its_in_tree_rust_dependency(self):
         for event in (PR, QUEUE, PUSH):
-            for path in ("Cargo.toml", "Cargo.lock", "pyproject.toml", "src/lib.rs",
+            for path in ("Cargo.toml", "Cargo.lock", "pyproject.toml", "rust-toolchain.toml", "src/lib.rs",
                          "python/maple_sdk/__init__.py", "tests/test_client.py", "tests/check-wheel.sh"):
                 with self.subTest(event=event, path=path):
                     self.assertEqual(selected(["sdk/python/" + path], event), {"sdk-python"})

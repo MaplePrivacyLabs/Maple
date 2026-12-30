@@ -124,6 +124,7 @@ class SDKPublishingWorkflowTests(unittest.TestCase):
         self.assertEqual(jobs["publish"]["needs"], "attest")
         for name in ("validate", "attest", "publish"):
             self.assertIn("github.ref == 'refs/heads/master'", jobs[name]["if"])
+            self.assertIn("github.workflow_sha == github.sha", jobs[name]["if"])
             self.assertIn("github.repository == 'MaplePrivacyLabs/Maple'", jobs[name]["if"])
         self.assertIn("!inputs.dry_run", jobs["publish"]["if"])
         for name in ("validate", "build"):
@@ -137,14 +138,18 @@ class SDKPublishingWorkflowTests(unittest.TestCase):
                          {"contents": "read", "id-token": "write", "attestations": "write"})
         publish = jobs["publish"]
         self.assertEqual(publish["environment"], "sdk-pypi")
-        self.assertEqual(publish["permissions"], {"id-token": "write"})
+        self.assertEqual(publish["permissions"], {"contents": "read", "id-token": "write"})
         download, verify, upload = publish["steps"]
         self.assertTrue(download["uses"].startswith("actions/download-artifact@"))
         self.assertEqual(download["with"]["artifact-ids"], "${{ needs.attest.outputs.artifact_id }}")
+        checksum = next(step for step in jobs["attest"]["steps"] if step.get("id") == "verify")
+        self.assertEqual(checksum["env"]["LC_ALL"], "C")
+        self.assertEqual(verify["env"]["LC_ALL"], "C")
         self.assertEqual(verify["env"]["EXPECTED_DIGEST"], "${{ needs.attest.outputs.digest }}")
         self.assertEqual(verify["env"]["ATTEMPT"], "${{ needs.attest.outputs.attempt }}")
         self.assertTrue(upload["uses"].startswith("pypa/gh-action-pypi-publish@"))
-        self.assertNotIn("password", upload.get("with", {}))
+        self.assertEqual(upload["with"]["packages-dir"], download["with"]["path"])
+        self.assertNotIn("password", upload["with"])
 
     def test_all_actions_are_pinned_and_checkout_cannot_change_source(self):
         for kind in ("npm", "rust", "pypi"):

@@ -454,8 +454,9 @@ version, independent of Maple application releases. Follow the
 
 The [Python SDK](https://github.com/MaplePrivacyLabs/Maple/blob/master/sdk/python/README.md)
 provides `MapleClient` for inference requests and streaming responses on CPython
-3.11+. The wheel includes the native extension and needs no additional Python
-packages. Install it with `python -m pip install maple-sdk` and import
+3.11–3.14 with the GIL enabled. The wheel includes the native extension and
+needs no additional Python packages. Install it with
+`python -m pip install maple-sdk` and import
 `MapleClient` from `maple_sdk`.
 
 From the repository root, run `nix develop --no-update-lock-file .#ci -c just lane sdk-python`

@@ -183,9 +183,10 @@ requesting publication. Python needs no long-lived registry token or bootstrap m
 From `sdk/`, run `just publish-pypi VERSION` for a manual dry run. The version
 must match both Python manifests and advance the stable PyPI release history.
 A project lookup returning HTTP 404 allows a first release. The workflow builds
-seven CPython 3.11+ ABI wheels, one per architecture for macOS, manylinux and
-musllinux (x86-64 and ARM64), plus Windows x86-64. It installs each wheel on
-Python 3.11 and 3.14, runs the loopback tests and attests the complete set.
+seven `abi3` wheels targeting CPython 3.11–3.14 with the GIL enabled. It covers
+macOS, manylinux and musllinux (x86-64 and ARM64), plus Windows x86-64. It
+installs each wheel on Python 3.11 and 3.14, runs the loopback tests and
+attests the complete set.
 
 For an authorized publication, use `just publish-pypi VERSION false`. Review
 the source SHA and seven wheel checksums in that run's summary. After approval,

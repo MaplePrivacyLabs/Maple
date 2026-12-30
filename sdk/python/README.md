@@ -1,8 +1,9 @@
 # Maple Python SDK
 
 Use `maple_sdk` to send inference requests over an attested, encrypted session.
-The CPython 3.11+ wheel wraps the Maple Rust SDK and has no Python runtime
-dependencies.
+The `abi3` wheels wrap the Maple Rust SDK and have no Python runtime dependencies.
+They target CPython 3.11–3.14 with the GIL enabled. Free-threaded builds
+(3.13t and 3.14t) are unsupported.
 
 ## List models
 
@@ -13,12 +14,11 @@ client across requests to share the encrypted session.
 ```python
 import json
 import os
-from contextlib import closing
 
 from maple_sdk import MapleClient
 
 client = MapleClient()
-with closing(client.request("GET", "/v1/models", [], None, os.environ["MAPLE_API_KEY"])) as response:
+with client.request("GET", "/v1/models", [], None, os.environ["MAPLE_API_KEY"]) as response:
     body = b"".join(response.iter_chunks())
     if response.status != 200:
         raise RuntimeError(f"Maple returned HTTP {response.status}")
@@ -28,18 +28,30 @@ with closing(client.request("GET", "/v1/models", [], None, os.environ["MAPLE_API
 For a POST, pass header pairs and a byte string as the third and fourth
 arguments. Both `response` and `response.iter_chunks()` iterate over bytes.
 Chunk boundaries can split a JSON value or a server-sent event. Read to
-completion to detect a truncated stream. Close the response if you stop early.
+completion to detect a truncated stream. The `with` block closes the response
+even if you stop early or an exception interrupts the loop.
 
 The request deadline defaults to 300 seconds and includes the handshake and
 response headers. For server-sent events, only the idle timeout applies after
 headers arrive. Other bodies remain subject to both timeouts. Set
 `request_timeout_s` and `stream_idle_timeout_s` (default 360 seconds) on
 `request()`. To cancel a blocked request, pass a fresh `CancelToken` as
-`cancel_token` and call its `cancel()` method from another thread.
+`cancel_token` and call its `cancel()` method from another thread. Requests that
+share a token cancel together. Closing or dropping an unfinished response
+cancels its token. Closing a fully read response leaves the token usable.
 
 HTTP errors are responses with a `status` and `headers`. A request or iteration
 can raise `MapleError` with a `kind` of `Config`, `Attestation`, `Network`,
-`Protocol`, `Timeout` or `Cancelled`.
+`Protocol`, `Timeout` or `Cancelled`. After an iteration error, further calls to
+`next(response)` raise `StopIteration`.
+
+## Multiprocessing
+
+Use `spawn` or `forkserver` and create a new `MapleClient` in each worker.
+The SDK shares an async runtime across clients in a process. If the parent
+has used that runtime before `os.fork()`, the child must start a fresh
+interpreter before using Maple. Creating another client in the forked
+interpreter still reuses the inherited runtime.
 
 ## Development
 

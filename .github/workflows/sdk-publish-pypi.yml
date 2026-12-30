@@ -81,7 +81,7 @@ jobs:
     needs: validate
     name: Build and test ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -138,7 +138,7 @@ jobs:
           apk add --no-cache build-base cmake linux-headers perl python3-dev py3-pip
           python3 -I -m venv /tmp/build
           /tmp/build/bin/pip install --only-binary=:all: maturin==1.17.0
-          # Use the image's toolchain even under sdk/rust-toolchain.toml.
+          # Select the target toolchain installed in the Alpine image.
           RUSTUP_TOOLCHAIN=$(rustup show active-toolchain | cut -d' ' -f1)
           export RUSTUP_TOOLCHAIN
           cd /src/sdk/python
@@ -149,7 +149,7 @@ jobs:
       - name: Build on macOS, Windows or glibc Linux
         if: matrix.compatibility != 'musllinux_1_2'
         env:
-          # Keep sdk/rust-toolchain.toml's stable channel from shadowing the installed targets.
+          # Use the exact toolchain with the target installed above.
           RUSTUP_TOOLCHAIN: ${{ steps.rust.outputs.name }}
           TARGET: ${{ matrix.target }}
           COMPATIBILITY: ${{ matrix.compatibility }}
@@ -205,7 +205,8 @@ jobs:
       github.repository_id == '923138240' &&
       github.repository_owner_id == '322649754' &&
       github.ref == 'refs/heads/master' &&
-      github.ref_protected
+      github.ref_protected &&
+      github.workflow_sha == github.sha
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -225,6 +226,8 @@ jobs:
 
       - name: Verify all seven platforms and record the tested wheel digests
         id: verify
+        env:
+          LC_ALL: C
         run: |
           set -euo pipefail
           python3 -I - <<'PY'
@@ -270,11 +273,13 @@ jobs:
       github.repository_id == '923138240' &&
       github.repository_owner_id == '322649754' &&
       github.ref == 'refs/heads/master' &&
-      github.ref_protected
+      github.ref_protected &&
+      github.workflow_sha == github.sha
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: sdk-pypi
     permissions:
+      contents: read
       id-token: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -285,6 +290,7 @@ jobs:
 
       - name: Verify the exact bundle from this run attempt
         env:
+          LC_ALL: C
           EXPECTED_DIGEST: ${{ needs.attest.outputs.digest }}
           ATTEMPT: ${{ needs.attest.outputs.attempt }}
         run: |
@@ -295,3 +301,5 @@ jobs:
 
       - name: Publish the verified wheels with PyPI trusted publishing
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist

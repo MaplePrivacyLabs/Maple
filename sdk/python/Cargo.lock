@@ -1153,7 +1153,6 @@ dependencies = [
  "maple-sdk",
  "pyo3",
  "tokio",
- "tokio-util",
  "url",
 ]
 
@@ -2260,7 +2259,6 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
- "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

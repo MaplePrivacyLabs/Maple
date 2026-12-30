@@ -378,3 +378,72 @@ def test_non_sse_slow_consumer_hits_absolute_deadline(server, client):
     with pytest.raises(MapleError) as exc:
         next(response.iter_chunks())
     assert exc.value.kind == "Timeout"
+    with pytest.raises(StopIteration):
+        next(response)
+
+
+@pytest.mark.parametrize("method, path", [("GET", PATH), ("POST", "/v1/models?x=1")])
+def test_wrong_method_is_rejected_before_handshake(server, client, method, path):
+    with pytest.raises(MapleError) as exc:
+        client.request(method, path, [], None, KEY)
+    assert exc.value.kind == "Config"
+    assert exc.value.message == "endpoint is not allowed"
+    assert not server.handshake.entered.is_set()
+
+
+@pytest.mark.parametrize("close", [True, False])
+def test_completed_response_preserves_shared_token(server, client, close):
+    token = CancelToken()
+    first = send(client, cancel_token=token)
+    assert list(first) == server.chunks
+
+    server.after_first.release.clear()
+    second = send(client, cancel_token=token)
+    assert next(second) == server.chunks[0]
+    if close:
+        first.close()
+    else:
+        del first
+        gc.collect()
+    assert not token.is_cancelled
+    token.cancel()
+    with pytest.raises(MapleError) as exc:
+        next(second)
+    assert exc.value.kind == "Cancelled"
+
+
+def test_stream_error_is_terminal(server, client):
+    # Hold the terminal record back so the error reaches the iterator.
+    server.stream_error = True
+    server.after_first.release.clear()
+    response = send(client)
+    assert next(response) == server.chunks[0]
+    server.after_first.release.set()
+    with pytest.raises(MapleError) as exc:
+        list(response)
+    assert exc.value.kind == "Protocol"
+    for _ in range(2):
+        with pytest.raises(StopIteration):
+            next(response)
+
+
+def test_response_context_preserves_token_after_full_read(server, client):
+    token = CancelToken()
+    for _ in range(2):
+        with send(client, cancel_token=token) as response:
+            assert list(response) == server.chunks
+        assert not token.is_cancelled
+        with pytest.raises(StopIteration):
+            next(response)
+
+
+def test_response_context_closes_on_exception(server, client):
+    token = CancelToken()
+    server.after_first.release.clear()
+    response = send(client, cancel_token=token)
+    with pytest.raises(ValueError, match="stop reading"):
+        with response as entered:
+            assert entered is response
+            assert next(entered) == server.chunks[0]
+            raise ValueError("stop reading")
+    assert token.is_cancelled
