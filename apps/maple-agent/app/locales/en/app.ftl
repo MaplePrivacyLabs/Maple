@@ -73,7 +73,7 @@ settings-group-account = Account & System
 settings-filter-placeholder = Filter settings…
 settings-filter-empty = No matching sections.
 # Hidden filter terms per section: former page names and the controls that moved there. Comma-separated, matched as plain substrings.
-settings-keywords-general = defaults, language, notifications, vim, voice, speech, agent instructions, system prompt, command line, cli, maple-agent
+settings-keywords-general = dictation, defaults, language, notifications, vim, voice, speech, agent instructions, system prompt, command line, cli, maple-agent
 settings-keywords-appearance = theme, appearance, auto, dark, light, system, cloud, graphite, dracula, carbon, titanium, mecha, patina, steel, olive, enamel, gilded, motion, font, text size, tool details, summaries, christmas
 settings-keywords-shortcuts = keyboard, bindings, hotkeys
 settings-keywords-integrations = mcp, servers, coding agents, computer use, custom server
@@ -2932,3 +2932,16 @@ settings-command-line-error-task-failed = Could not finish the command line chan
 settings-billing-invite-friends = Invite friends
 settings-billing-invite-friends-description = Share your invite link and track rewards on the web.
 settings-billing-opened-the-invite-page-in-your-browser = Opened the invite page in your browser.
+
+settings-dictation-shortcut = Dictation shortcut
+settings-dictation-chord = Use one key with a modifier for dictation.
+settings-dictation-language = Dictation language
+settings-dictation-description = Audio stays on this device. Each new language pack downloads about 30–40 MiB.
+settings-dictation-ready = Ready for on-device dictation.
+# $language is the native name of the selected dictation language.
+chat-dictate-local = Dictate on this device ({ $language })
+chat-dictation-loading = Preparing on-device dictation…
+chat-dictation-stalled = Dictation stopped because speech could not be resolved. Review the draft and try again.
+chat-dictation-ready = Dictation is ready. Click the microphone again to start.
+chat-dictation-failed = Could not load the dictation pack. Check your connection and try again.
+chat-stop-and-send = Stop recording and send

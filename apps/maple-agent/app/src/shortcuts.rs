@@ -271,6 +271,9 @@ pub(super) fn validate_sequence_for_context(
     context: Option<&str>,
     strokes: &[Keystroke],
 ) -> Result<(), String> {
+    if slot_id == "chat.dictation" && (strokes.len() != 1 || !strokes[0].modifiers.modified()) {
+        return Err("Dictation requires one modified keystroke".into());
+    }
     let captures_ancestor_text_entry = context.is_none() || context == Some("Chat");
     if captures_ancestor_text_entry && strokes.first().is_some_and(Keystroke::is_ime_in_progress) {
         return Err(format!(
@@ -557,6 +560,30 @@ mod tests {
     impl Render for InputHost {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             div().w(px(500.)).h(px(240.)).child(self.input.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn dictation_shortcut_is_one_configurable_chat_chord(cx: &mut gpui::TestAppContext) {
+        let mut overrides = ShortcutOverrides::new();
+        for (binding, valid) in [
+            (Some("secondary-shift-d"), true),
+            (Some("d"), false),
+            (Some("ctrl-k d"), false),
+            (None, true),
+        ] {
+            overrides.insert("chat.dictation".into(), binding.map(str::to_owned));
+            let prepared = cx.update(|app| prepare(&overrides, app));
+            assert_eq!(prepared.is_ok(), valid);
+            if let Ok(map) = prepared {
+                let row = map
+                    .rows
+                    .iter()
+                    .find(|r| r.slot_id == "chat.dictation")
+                    .unwrap();
+                assert_eq!(row.context.as_deref(), Some("Chat"));
+                assert_eq!(row.current_sequence.is_some(), binding.is_some());
+            }
         }
     }
 

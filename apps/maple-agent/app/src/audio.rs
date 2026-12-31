@@ -1,30 +1,26 @@
 //! Microphone capture and speech playback.
 //!
-//! One thread owns the audio devices. `cpal` and `rodio` streams are not
-//! `Send` on every platform, so the UI and backend never touch them; they
-//! send commands here and await the replies. Recordings come back as 16 kHz
-//! mono 16-bit WAV, the format the Maple web app sends to Whisper.
+//! Each stream stays on its owning thread because CPAL and rodio streams
+//! are not Send everywhere. Local dictation feeds PCM to its own decoder.
+//! The shared audio thread handles playback only.
+
+pub(crate) mod local;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use crossbeam_queue::ArrayQueue;
 use std::io::Cursor;
 use std::sync::mpsc::{RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-/// Sample rate of the WAV handed to transcription.
-const RECORDING_SAMPLE_RATE: u32 = 16_000;
-
-/// Longest recording kept, so a forgotten microphone cannot grow without
-/// bound. Whisper requests carry the whole file in one body.
+/// Bound recording time even as the worker drains the stream.
 const MAX_RECORDING: Duration = Duration::from_secs(10 * 60);
 
 enum Command {
-    StartRecording(oneshot::Sender<Result<(), String>>),
-    /// Stop and return the recording as WAV bytes.
-    StopRecording(oneshot::Sender<Result<Vec<u8>, String>>),
-    /// Stop and discard the recording.
-    CancelRecording,
     /// Queue one WAV clip. A new generation replaces what is playing.
     Play {
         generation: u64,
@@ -38,9 +34,7 @@ enum Command {
         reply: oneshot::Sender<()>,
     },
     /// Stop playback and refuse clips older than `generation`.
-    StopPlayback {
-        generation: u64,
-    },
+    StopPlayback { generation: u64 },
 }
 
 /// Handle to the audio thread. Cheap to clone through an `Arc`.
@@ -68,24 +62,6 @@ impl AudioEngine {
         }
     }
 
-    pub async fn start_recording(&self) -> Result<(), String> {
-        let (reply, rx) = oneshot::channel();
-        self.send(Command::StartRecording(reply));
-        rx.await
-            .unwrap_or_else(|_| Err("The audio thread stopped".to_string()))
-    }
-
-    pub async fn stop_recording(&self) -> Result<Vec<u8>, String> {
-        let (reply, rx) = oneshot::channel();
-        self.send(Command::StopRecording(reply));
-        rx.await
-            .unwrap_or_else(|_| Err("The audio thread stopped".to_string()))
-    }
-
-    pub fn cancel_recording(&self) {
-        self.send(Command::CancelRecording);
-    }
-
     pub async fn play(&self, generation: u64, wav: Vec<u8>) -> Result<(), String> {
         let (reply, rx) = oneshot::channel();
         self.send(Command::Play {
@@ -111,9 +87,9 @@ impl AudioEngine {
 /// Samples captured so far, interleaved as the device delivers them.
 struct Recording {
     _stream: cpal::Stream,
-    samples: Arc<Mutex<Vec<f32>>>,
+    samples: Arc<ArrayQueue<f32>>,
+    failed: Arc<AtomicBool>,
     sample_rate: u32,
-    channels: u16,
 }
 
 struct Playback {
@@ -127,7 +103,6 @@ struct Playback {
 
 #[derive(Default)]
 struct AudioThread {
-    recording: Option<Recording>,
     playback: Option<Playback>,
     /// Callers waiting for a generation to finish playing.
     idle_waiters: Vec<(u64, oneshot::Sender<()>)>,
@@ -169,42 +144,6 @@ impl AudioThread {
 
     fn handle(&mut self, command: Command) {
         match command {
-            Command::StartRecording(reply) => {
-                let result = if self.recording.is_some() {
-                    Err("A recording is already running".to_string())
-                } else {
-                    start_recording().map(|recording| {
-                        self.recording = Some(recording);
-                    })
-                };
-                reply.send(result).ok();
-            }
-            Command::StopRecording(reply) => {
-                let result = match self.recording.take() {
-                    Some(recording) => {
-                        drop(recording._stream);
-                        let samples = std::mem::take(
-                            &mut *recording
-                                .samples
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-                        );
-                        let mono = downmix(&samples, recording.channels);
-                        let resampled =
-                            resample(&mono, recording.sample_rate, RECORDING_SAMPLE_RATE);
-                        if resampled.len() < RECORDING_SAMPLE_RATE as usize / 4 {
-                            Err("The recording is too short".to_string())
-                        } else {
-                            Ok(encode_wav(&resampled, RECORDING_SAMPLE_RATE))
-                        }
-                    }
-                    None => Err("No recording is running".to_string()),
-                };
-                reply.send(result).ok();
-            }
-            Command::CancelRecording => {
-                self.recording = None;
-            }
             Command::Play {
                 generation,
                 wav,
@@ -297,7 +236,7 @@ impl AudioThread {
     }
 }
 
-fn start_recording() -> Result<Recording, String> {
+fn start_recording(stopped: Arc<AtomicBool>) -> Result<Recording, String> {
     let device = cpal::default_host()
         .default_input_device()
         .ok_or_else(|| "No microphone found. Check your audio devices.".to_string())?;
@@ -306,32 +245,41 @@ fn start_recording() -> Result<Recording, String> {
         .map_err(|error| format!("The microphone could not be opened: {error}"))?;
     let config: cpal::StreamConfig = supported.config();
     let sample_rate = config.sample_rate;
-    let channels = config.channels;
-    let samples = Arc::new(Mutex::new(Vec::new()));
-    let max_samples = MAX_RECORDING.as_secs() as usize * sample_rate as usize * channels as usize;
-    let error_callback = |error| log::warn!("microphone stream error: {error}");
+    let samples = Arc::new(ArrayQueue::new(sample_rate.max(1) as usize * 3));
+    let failed = Arc::new(AtomicBool::new(false));
     let stream = match supported.sample_format() {
         cpal::SampleFormat::F32 => {
-            build_input::<f32>(&device, &config, &samples, max_samples, error_callback)
+            build_input::<f32>(&device, &config, &samples, &failed, &stopped)
+        }
+        cpal::SampleFormat::F64 => {
+            build_input::<f64>(&device, &config, &samples, &failed, &stopped)
+        }
+        cpal::SampleFormat::I24 => {
+            build_input::<cpal::I24>(&device, &config, &samples, &failed, &stopped)
+        }
+        cpal::SampleFormat::U24 => {
+            build_input::<cpal::U24>(&device, &config, &samples, &failed, &stopped)
         }
         cpal::SampleFormat::I16 => {
-            build_input::<i16>(&device, &config, &samples, max_samples, error_callback)
+            build_input::<i16>(&device, &config, &samples, &failed, &stopped)
         }
         cpal::SampleFormat::U16 => {
-            build_input::<u16>(&device, &config, &samples, max_samples, error_callback)
+            build_input::<u16>(&device, &config, &samples, &failed, &stopped)
         }
         cpal::SampleFormat::I32 => {
-            build_input::<i32>(&device, &config, &samples, max_samples, error_callback)
+            build_input::<i32>(&device, &config, &samples, &failed, &stopped)
         }
-        cpal::SampleFormat::U8 => {
-            build_input::<u8>(&device, &config, &samples, max_samples, error_callback)
+        cpal::SampleFormat::U32 => {
+            build_input::<u32>(&device, &config, &samples, &failed, &stopped)
         }
-        cpal::SampleFormat::I8 => {
-            build_input::<i8>(&device, &config, &samples, max_samples, error_callback)
-        }
+        cpal::SampleFormat::U8 => build_input::<u8>(&device, &config, &samples, &failed, &stopped),
+        cpal::SampleFormat::I8 => build_input::<i8>(&device, &config, &samples, &failed, &stopped),
         other => return Err(format!("Unsupported microphone sample format: {other}")),
     }
     .map_err(|error| format!("The microphone could not be opened: {error}"))?;
+    if stopped.load(Ordering::Acquire) {
+        return Err("Recording cancelled".into());
+    }
     stream
         .play()
         .map_err(|error| format!("The microphone could not start: {error}"))?;
@@ -339,53 +287,67 @@ fn start_recording() -> Result<Recording, String> {
         _stream: stream,
         samples,
         sample_rate,
-        channels,
+        failed,
     })
 }
 
 fn build_input<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
-    samples: &Arc<Mutex<Vec<f32>>>,
-    max_samples: usize,
-    error_callback: impl FnMut(cpal::StreamError) + Send + 'static,
+    samples: &Arc<ArrayQueue<f32>>,
+    failed: &Arc<AtomicBool>,
+    stopped: &Arc<AtomicBool>,
 ) -> Result<cpal::Stream, cpal::BuildStreamError>
 where
     T: cpal::SizedSample,
     f32: cpal::FromSample<T>,
 {
-    let samples = Arc::clone(samples);
+    let stopped = stopped.clone();
+    let samples = samples.clone();
+    let error = failed.clone();
+    let failed = failed.clone();
+    let channels = usize::from(config.channels.max(1));
     device.build_input_stream(
         config,
-        move |data: &[T], _info| {
-            let mut samples = samples
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let room = max_samples.saturating_sub(samples.len());
-            samples.extend(
-                data.iter()
-                    .take(room)
-                    .map(|sample| <f32 as cpal::FromSample<T>>::from_sample_(*sample)),
-            );
+        move |data: &[T], _| {
+            admit(data, channels, &samples, &failed, &stopped);
         },
-        error_callback,
+        move |_| error.store(true, Ordering::Release),
         None,
     )
 }
 
-/// Average interleaved channels into one.
-fn downmix(samples: &[f32], channels: u16) -> Vec<f32> {
-    let channels = usize::from(channels.max(1));
-    if channels == 1 {
-        return samples.to_vec();
+// Keep the strongest channel on multi-input interfaces with unused inputs.
+// No allocation, logging or blocking on the device callback.
+fn admit<T: cpal::SizedSample>(
+    data: &[T],
+    channels: usize,
+    samples: &ArrayQueue<f32>,
+    failed: &AtomicBool,
+    stopped: &AtomicBool,
+) where
+    f32: cpal::FromSample<T>,
+{
+    for frame in data.chunks_exact(channels) {
+        let mut mono = 0f32;
+        for &v in frame {
+            let x = <f32 as cpal::FromSample<T>>::from_sample_(v);
+            if x.is_finite() && x.abs() > mono.abs() {
+                mono = x;
+            }
+        }
+        if stopped.load(Ordering::Acquire) || failed.load(Ordering::Acquire) {
+            return;
+        }
+        if samples.push(mono.clamp(-1., 1.)).is_err() {
+            failed.store(true, Ordering::Release);
+            return;
+        }
     }
-    samples
-        .chunks_exact(channels)
-        .map(|frame| frame.iter().sum::<f32>() / channels as f32)
-        .collect()
 }
 
-/// Linear-interpolation resample. Speech to Whisper does not need better.
+/// Whole-buffer reference for the streaming resampler.
+#[cfg(test)]
 fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to || samples.is_empty() || from == 0 {
         return samples.to_vec();
@@ -402,30 +364,6 @@ fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
             current + (next - current) * fraction
         })
         .collect()
-}
-
-/// 16-bit PCM mono WAV.
-fn encode_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
-    let data_len = (samples.len() * 2) as u32;
-    let mut out = Vec::with_capacity(44 + data_len as usize);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + data_len).to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    out.extend_from_slice(&1u16.to_le_bytes()); // mono
-    out.extend_from_slice(&sample_rate.to_le_bytes());
-    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes()); // block align
-    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_len.to_le_bytes());
-    for sample in samples {
-        let value = (sample.clamp(-1., 1.) * i16::MAX as f32) as i16;
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-    out
 }
 
 #[cfg(test)]
@@ -445,9 +383,25 @@ mod tests {
     }
 
     #[test]
-    fn downmix_averages_channels() {
-        assert_eq!(downmix(&[1., 0., 0.5, 0.5], 2), vec![0.5, 0.5]);
-        assert_eq!(downmix(&[0.25, 0.75], 1), vec![0.25, 0.75]);
+    fn bounded_capture_stops_at_cutoff_and_reports_overruns() {
+        let samples = ArrayQueue::new(2);
+        let failed = AtomicBool::new(false);
+        let stopped = AtomicBool::new(false);
+        admit(
+            &[f32::NAN, 0.75, 0., f32::INFINITY],
+            2,
+            &samples,
+            &failed,
+            &stopped,
+        );
+        stopped.store(true, Ordering::Release);
+        admit(&[1f32], 1, &samples, &failed, &stopped);
+        assert!(!failed.load(Ordering::Acquire));
+        assert_eq!(samples.pop(), Some(0.75));
+        assert_eq!(samples.pop(), Some(0.));
+        stopped.store(false, Ordering::Release);
+        admit(&[1f32; 3], 1, &samples, &failed, &stopped);
+        assert!(failed.load(Ordering::Acquire));
     }
 
     #[test]
@@ -460,21 +414,5 @@ mod tests {
     #[test]
     fn resample_keeps_the_same_rate() {
         assert_eq!(resample(&[0.1, 0.2], 16_000, 16_000), vec![0.1, 0.2]);
-    }
-
-    #[test]
-    fn wav_header_describes_mono_pcm() {
-        let wav = encode_wav(&[0., 1., -1.], 16_000);
-        assert_eq!(&wav[0..4], b"RIFF");
-        assert_eq!(&wav[8..12], b"WAVE");
-        assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 1);
-        assert_eq!(
-            u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]),
-            16_000
-        );
-        assert_eq!(u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]), 6);
-        assert_eq!(wav.len(), 50);
-        assert_eq!(i16::from_le_bytes([wav[46], wav[47]]), i16::MAX);
-        assert_eq!(i16::from_le_bytes([wav[48], wav[49]]), -i16::MAX);
     }
 }

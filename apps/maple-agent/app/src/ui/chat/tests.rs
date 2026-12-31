@@ -5844,7 +5844,7 @@ mod state_tests {
         });
     }
 
-    /// The composer has one action button. It is Send, and it becomes Stop
+    /// The idle action is Dictate. It becomes Stop
     /// only while a run is active and nothing is waiting to go out. A draft
     /// turns it back into Send, including an image that is still encoding.
     /// The runtime's starting spinner stays Send too.
@@ -5873,7 +5873,8 @@ mod state_tests {
             }
         }
 
-        assert_eq!(shown(cx), "send", "an idle empty composer offers Send");
+        assert_eq!(shown(cx), "neither");
+        assert!(cx.debug_bounds("record-voice").is_some());
 
         chat.update(cx, |this, cx| {
             this.active_runs
@@ -12523,14 +12524,15 @@ mod state_tests {
         cx.executor().allow_parking();
         let screen = screen(cx);
         screen.update(cx, |this, cx| {
+            this.booting = false;
             this.toggle_recording(cx);
-            assert!(this.recording_starting);
+            assert!(this.preparing());
             // The first start has not landed: the second click must not
             // open the microphone again or stop a recording that is not
             // there yet.
             this.toggle_recording(cx);
-            assert!(this.recording_starting);
-            assert!(!this.recording);
+            assert!(this.preparing());
+            assert!(!this.recording());
         });
     }
 
@@ -15493,8 +15495,8 @@ mod state_tests {
             )
         );
 
-        // A counted `l` walks right (Add -> Model -> Integrations -> Mode), and `h` back.
-        cx.simulate_keystrokes("3 l");
+        // A counted `l` walks right (Add -> Model -> Dictate -> Integrations -> Mode), and `h` back.
+        cx.simulate_keystrokes("4 l");
         assert_eq!(row(cx).1, Some(ComposerControl::Mode));
         cx.simulate_keystrokes("h");
         assert_eq!(row(cx).1, Some(ComposerControl::Integrations));
@@ -15533,12 +15535,7 @@ mod state_tests {
             )
         );
 
-        // Dictation joins the row (between Model and Integrations) when
-        // transcription is available, derived purely without render side effects.
-        chat.update(cx, |chat, cx| {
-            chat.audio_caps.transcription = true;
-            cx.notify();
-        });
+        // Dictation is always between Model and Integrations.
         cx.simulate_keystrokes("g g 2 l");
         assert_eq!(row(cx).1, Some(ComposerControl::Dictate));
     }
@@ -17947,7 +17944,7 @@ mod state_tests {
                 .debug_bounds("navigation-loading-slot")
                 .expect("reserved inline slot");
             let header = cx.debug_bounds("chat-header").unwrap();
-            let composer = cx.debug_bounds("send-message").unwrap();
+            let composer = cx.debug_bounds("record-voice").unwrap();
             chat.update(cx, |this, cx| {
                 this.loading_session = Some("opening".into());
                 cx.notify();
@@ -17962,7 +17959,7 @@ mod state_tests {
             });
             cx.run_until_parked();
             assert_eq!(cx.debug_bounds("navigation-loading-slot"), Some(slot));
-            assert_eq!(cx.debug_bounds("send-message"), Some(composer));
+            assert_eq!(cx.debug_bounds("record-voice"), Some(composer));
         }
 
         /// The level rides on the model chip once it is known; the chip
@@ -18037,14 +18034,14 @@ mod state_tests {
                 narrow.size, wide.size,
                 "the model chip keeps its name and effort"
             );
-            let send = cx.debug_bounds("send-message").expect("Send");
+            let mic = cx.debug_bounds("record-voice").expect("Dictate");
             let bounds: Vec<_> = chips
                 .iter()
                 .filter_map(|id| cx.debug_bounds(id).map(|bounds| (*id, bounds)))
                 .collect();
             assert!(bounds.len() >= 3, "the chips render: {bounds:?}");
             for (i, (id, chip)) in bounds.iter().enumerate() {
-                assert!(chip.right() <= send.left(), "{id} reaches under Send");
+                assert!(chip.right() <= mic.left(), "{id} reaches under Dictate");
                 for (other_id, other) in &bounds[i + 1..] {
                     assert!(!chip.intersects(other), "{id} overlaps {other_id}");
                 }

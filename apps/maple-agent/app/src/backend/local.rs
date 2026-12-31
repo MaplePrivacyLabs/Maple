@@ -3489,15 +3489,6 @@ impl LocalBackend {
             .await
     }
 
-    /// Transcript text for a WAV recording.
-    pub async fn transcribe_audio(&self, user_id: &str, wav: Vec<u8>) -> Result<String, String> {
-        self.service
-            .handle_for_user(user_id)
-            .await?
-            .transcribe_audio(wav)
-            .await
-    }
-
     /// MCP servers configured for the account, with the session's enabled
     /// state for each.
     pub async fn list_session_mcp_servers(

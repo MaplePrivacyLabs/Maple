@@ -147,10 +147,14 @@ impl ChatScreen {
         if self.composer_draft_target == to {
             return;
         }
+        if self.origin().is_some() {
+            self.cancel_dictation(cx);
+        }
         let from = std::mem::replace(&mut self.composer_draft_target, to.clone());
         if self.queue_edit.is_none()
             && let Some(composer) = &self.composer
         {
+            composer.update(cx, |input, cx| input.discard_dictation(cx));
             let outgoing = composer.read(cx).text();
             let stored = self
                 .composer_drafts
@@ -201,7 +205,7 @@ impl ChatScreen {
         let text = self
             .composer
             .as_ref()
-            .map(|composer| composer.read(cx).text())
+            .map(|composer| composer.read(cx).draft_text())
             .unwrap_or_default();
         if !text.is_empty() {
             self.set_composer_draft(target, &text, false);

@@ -67,6 +67,11 @@ chat-delete-selected-tasks-title fb619289e3c15901
 chat-delete-task c34f60d6df892bcc
 chat-delete-title 6050693f1a848384
 chat-dictate 2178ffdb2c070d39
+chat-dictate-local 0c6fd9903f2c5d41
+chat-dictation-failed d58cd0ed7efb0086
+chat-dictation-loading ccb579b898504a18
+chat-dictation-ready 2f2576befbabe04e
+chat-dictation-stalled ac9974fdcaa98f0d
 chat-effort e1d2b8e59dd08a77
 chat-effort-deeper ef4f0e96b38fc7b4
 chat-effort-faster 24e0efa5f4fa8a8c
@@ -409,6 +414,7 @@ chat-status-stopped 2adaa7a3d7affb04
 chat-status-waiting 9734b0e528982b88
 chat-steer-current-run 08305435ba1930b1
 chat-stop 1ef05f0684d0533b
+chat-stop-and-send ee6490e5d1ca1376
 chat-stop-recording 9b266308b8bc857c
 chat-stop-run 7233bc9296bca9c5
 chat-store-updating 0c13492a648abdc6
@@ -1374,6 +1380,11 @@ settings-diagnostics-log 0d0ebcbfa3f59c80
 settings-diagnostics-log-description f454d7e11afdf5cc
 settings-diagnostics-log-missing 15d78ee3ec602e3b
 settings-diagnostics-show-log 3f71961c5f2e8960
+settings-dictation-chord 393e35b5bc752432
+settings-dictation-description 4a9822b0c70bd34b
+settings-dictation-language a6edd784c8fee89b
+settings-dictation-ready b0603c1270102206
+settings-dictation-shortcut 6f827d8ca31a51af
 settings-editing 6ad2627778d26148
 settings-execution-computer 4250222636729e74
 settings-filter-empty 1fc8d4598b784b50
@@ -1405,7 +1416,7 @@ settings-keywords-appearance b88aad03073e0eea
 settings-keywords-apps cf504915b2ac1282
 settings-keywords-billing d42662b1609b7f43
 settings-keywords-developer 136446487145060e
-settings-keywords-general e54172aeb1717168
+settings-keywords-general 54f33cb5e8114175
 settings-keywords-integrations ff53b7e6945ae8b0
 settings-keywords-remote 7c8f31884b6425d0
 settings-keywords-shortcuts 9fcdf7d586f8ae1a

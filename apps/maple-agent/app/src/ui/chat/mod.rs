@@ -93,6 +93,7 @@ gpui::actions!(
         ChooseProject,
         CopySelection,
         FocusSearch,
+        ToggleDictation,
         NewTask,
         NextTask,
         OpenAppSettings,
@@ -172,35 +173,6 @@ fn notification_body(
         details()
     } else {
         generic.to_owned()
-    }
-}
-
-#[cfg(test)]
-mod notification_policy_tests {
-    use super::notification_body;
-
-    #[test]
-    fn private_notifications_never_evaluate_sensitive_content() {
-        assert_eq!(
-            notification_body(false, "Open Maple to respond.", || {
-                panic!("question text must not be read for a private notification")
-            }),
-            "Open Maple to respond."
-        );
-        assert_eq!(
-            notification_body(false, "A task finished.", || {
-                panic!("task title must not be read for a private notification")
-            }),
-            "A task finished."
-        );
-    }
-
-    #[test]
-    fn opted_in_notifications_use_the_detailed_body() {
-        assert_eq!(
-            notification_body(true, "A task finished.", || "“Example” finished".into()),
-            "“Example” finished"
-        );
     }
 }
 
@@ -1015,13 +987,8 @@ pub struct ChatScreen {
     audio: Arc<crate::audio::AudioEngine>,
     /// Voice endpoints the account offers; refreshed after runtime start.
     audio_caps: maple_agent::agent::AudioCapabilities,
-    /// The microphone is open.
-    recording: bool,
-    /// The microphone is being opened; set before the async start so a
-    /// second click cannot start a second recording.
-    recording_starting: bool,
-    /// A recording is at Whisper.
-    transcribing: bool,
+    dictation: speech::DictationState,
+    dictation_language: crate::audio::local::catalog::Language,
     /// Text-to-speech in progress.
     speech: Option<SpeechState>,
     /// Backend-call bridges retained so their final drop stays on this
@@ -1617,7 +1584,12 @@ impl ChatScreen {
     /// The composer text moved: refresh the derived state the render path
     /// reads (send button enablement, slash palette rows).
     fn composer_changed(&mut self, composer: &Entity<TextInput>, cx: &mut Context<Self>) {
-        let text = composer.read(cx).text();
+        if composer.read(cx).dictation_edited() {
+            // A correction inside the live words belongs to the user. Cancel
+            // the decoder before a late result can overwrite their edit.
+            self.cancel_dictation(cx);
+        }
+        let text = composer.read(cx).draft_text();
         self.sync_live_composer_draft(&text, text.is_empty());
         let has_text = !text.trim().is_empty();
         let entries = match text.strip_prefix('/') {
@@ -1900,12 +1872,14 @@ impl ChatScreen {
             subagent_epoch: 0,
             audio: Arc::new(crate::audio::AudioEngine::new()),
             audio_caps: maple_agent::agent::AudioCapabilities::default(),
-            recording: false,
-            recording_starting: false,
-            transcribing: false,
+            dictation: Default::default(),
             speech: None,
             bridged_tasks: std::cell::RefCell::new(Vec::new()),
             speech_generation: 0,
+            dictation_language: crate::audio::local::catalog::selected(
+                settings.dictation_language.as_deref(),
+            ),
+
             tts_voice: settings.tts_voice,
             tts_speed: settings.tts_speed,
         }
@@ -3840,6 +3814,8 @@ impl ChatScreen {
         // handoff is intentionally cross-mode: Application Vim returns to its
         // proxy, while Standard mode returns to the composer.
         self.screen_focus_pending = true;
+        self.dictation_language =
+            crate::audio::local::catalog::selected(settings.dictation_language.as_deref());
         self.tts_voice.clone_from(&settings.tts_voice);
         self.tts_speed = settings.tts_speed;
         // Servers may have been added or removed in settings.
@@ -4900,15 +4876,14 @@ impl ChatScreen {
             side_thread_open: self.btw.is_some(),
             editing_queue_id: self.queue_edit.as_ref().map(|edit| edit.queue_id.clone()),
             steer_active_run_messages: self.steer_active_run_messages,
-            audio_transcription_available: self.audio_caps.transcription,
-            recording: self.recording,
-            recording_op_id: self
-                .composer_view
-                .dictation_session
-                .as_ref()
-                .map(|session| session.op_id),
-            recording_starting: self.recording_starting,
-            transcribing: self.transcribing,
+            audio_transcription_available: !self.preparing() && !self.finalizing(),
+            recording: self.recording() && self.current_dictation().is_some(),
+            recording_op_id: self.current_dictation(),
+            downloading: self.downloading() && self.current_dictation().is_some(),
+            recording_starting: self.preparing()
+                && !self.downloading()
+                && self.current_dictation().is_some(),
+            transcribing: self.finalizing() && self.current_dictation().is_some(),
             loading_session: self.loading_session.is_some(),
             host_unavailable: self.is_host_unavailable(),
             booting: self.booting,
@@ -5826,6 +5801,21 @@ impl ChatScreen {
         cx: &mut Context<Self>,
     ) {
         use composer_policy::{SubmitDecision, resolve_submit};
+
+        // Enter follows the arrow, never submitting a speculative revision.
+        if let Some(op_id) = self.current_dictation() {
+            if self.recording() {
+                self.finish_and_submit(op_id, trigger, cx);
+                return;
+            }
+            if self.finalizing() {
+                return;
+            }
+            // Never let a pending mic open after the user sent their draft.
+            if self.preparing() && !self.downloading() {
+                self.cancel_dictation(cx);
+            }
+        }
 
         // A catalog would drop the reply's transcript rows. Leave it first
         // before deriving submit policy so startup/runtime gates apply cleanly.
@@ -7206,6 +7196,7 @@ impl ChatScreen {
     }
 
     pub(crate) fn sign_out(&mut self, cx: &mut Context<Self>) {
+        self.cancel_dictation(cx);
         if self.sign_out_pending {
             return;
         }
@@ -7259,10 +7250,7 @@ impl ChatScreen {
         self.unresolved_sends.clear();
         self.sending_previews.clear();
         self.stop_speech(cx);
-        if self.recording {
-            self.recording = false;
-            self.audio.cancel_recording();
-        }
+        self.cancel_dictation(cx);
         let backend = self.backend.clone();
         let user_id = self.user_id.clone();
         self.call(
@@ -8614,6 +8602,8 @@ impl EventEmitter<crate::update::UpdateRequested> for ChatScreen {}
 impl EventEmitter<LoggedOut> for ChatScreen {}
 impl EventEmitter<SignOutFailed> for ChatScreen {}
 
+pub(crate) struct DictationReady;
+impl EventEmitter<DictationReady> for ChatScreen {}
 impl EventEmitter<OpenSettings> for ChatScreen {}
 impl EventEmitter<OpenSettingsSection> for ChatScreen {}
 impl EventEmitter<crate::ui::store_gate::RetryStorePersistence> for ChatScreen {}
@@ -8915,6 +8905,9 @@ impl Render for ChatScreen {
             .on_action(cx.listener(Self::chat_escape))
             .on_action(cx.listener(Self::copy_selection))
             .on_action(cx.listener(Self::new_task_action))
+            .on_action(cx.listener(|this, _: &ToggleDictation, _window, cx| {
+                this.toggle_recording(cx);
+            }))
             .on_action(cx.listener(Self::focus_search))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::toggle_archived))
@@ -10206,4 +10199,33 @@ fn section_label(text: impl Into<SharedString>) -> Div {
         .text_sm()
         .text_color(gpui::rgb(theme::text_muted()))
         .child(text)
+}
+
+#[cfg(test)]
+mod notification_policy_tests {
+    use super::notification_body;
+
+    #[test]
+    fn private_notifications_never_evaluate_sensitive_content() {
+        assert_eq!(
+            notification_body(false, "Open Maple to respond.", || {
+                panic!("question text must not be read for a private notification")
+            }),
+            "Open Maple to respond."
+        );
+        assert_eq!(
+            notification_body(false, "A task finished.", || {
+                panic!("task title must not be read for a private notification")
+            }),
+            "A task finished."
+        );
+    }
+
+    #[test]
+    fn opted_in_notifications_use_the_detailed_body() {
+        assert_eq!(
+            notification_body(true, "A task finished.", || "“Example” finished".into()),
+            "“Example” finished"
+        );
+    }
 }

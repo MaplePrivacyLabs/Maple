@@ -135,9 +135,32 @@ agent runtime; its desktop Agent page points users to Maple Work.
   running turn or in a turn Maple starts. Three skills, `/handoff`, `/committee`,
   and `/advisor`, teach the task when and how to delegate. See
   [`docs/external-agents.md`](docs/external-agents.md).
-- Voice: dictate a message with the microphone button, and read any
-  message aloud. Both use Maple's speech models; the voice and speed
-  are settings.
+- Maple Work transcribes speech on this computer with
+  [TinyASR](https://github.com/dkaraush/tinyasr). Dictation follows the system
+  language by default and falls back to English for unsupported locales.
+  **Settings → General → Voice → Dictation language** lets you choose a
+  language independently of the interface. Select **System** to follow the
+  computer again. A language change takes effect after the pack loads
+  successfully. A failed download preserves your previous setting.
+  Press **Cmd+D** on macOS or **Ctrl+D** on Windows and Linux to start or
+  stop dictation in Chat. Change, disable or reset this binding in Voice
+  or Keyboard Shortcuts. Both edit the same shortcut. It only works while
+  Maple Work has focus.
+  Selecting a language or using the microphone for the first time fetches any
+  missing models from GitHub (about 30–40 MiB including the voice detector).
+  GitHub can see which pack is requested. Microphone audio stays on the device.
+  Cached packs work offline and some languages share a pack.
+  During first use you can cancel setup or send typed messages.
+  Setup leaves the microphone closed. Click again when ready to start.
+  Live speech follows your typed draft in the same editor. The
+  compact editor follows the latest three lines and preserves taller drafts.
+  Expand to read more. Muted words are provisional. Switching tasks,
+  computers or opening Settings cancels capture and drops provisional words.
+  Editing inside the live words stops dictation and keeps your changes.
+  Use the square to stop and edit. The arrow and Enter both wait for the
+  final transcript before sending it with your draft. Cmd+Enter or Ctrl+Enter
+  keeps the steer shortcut for an active run.
+  Read Aloud still uses Maple's voice and speed settings.
 - The composer spell checks as you type; right-click a word for
   suggestions or to add it to your dictionary.
 - Message queue: Enter during a run queues the message for the next turn by

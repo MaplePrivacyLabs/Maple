@@ -306,7 +306,6 @@ operations! {
     model_catalog_entry(user_id: (&str), model: (&str)) -> Option<maple_agent::agent::CatalogEntry>;
     audio_capabilities(user_id: (&str)) -> maple_agent::agent::AudioCapabilities;
     synthesize_speech(user_id: (&str), text: (String), voice: (String), speed: (f32)) -> Vec<u8>;
-    transcribe_audio(user_id: (&str), wav: (Vec<u8>)) -> String;
     list_session_mcp_servers(user_id: (&str), session_id: (&str)) -> Vec<maple_agent::agent::AgentSessionMcpServer>;
     [dispatch_only] set_session_mcp_server_enabled(user_id: (&str), session_id: (&str), name: (&str), kind: (maple_agent::agent::AgentSessionIntegrationKind), enabled: (bool)) -> Vec<maple_agent::agent::AgentSessionMcpServer>;
     list_mcp_servers(user_id: (&str)) -> Vec<maple_agent::agent::AgentMcpServer>;
@@ -597,7 +596,6 @@ impl AgentBackend {
                 "audio_capabilities"
                     | "model_catalog"
                     | "synthesize_speech"
-                    | "transcribe_audio"
                     | "plan_usage"
                     | "account"
                     | "get_remote_sidebars"

@@ -1,5 +1,5 @@
 //! Voice input and output for the chat screen: microphone capture that
-//! routes through Whisper, and text-to-speech playback of messages.
+//! uses on-device TinyASR, and text-to-speech playback of messages.
 
 use crate::ui::motion::HoverBg as _;
 use std::sync::Arc;
@@ -11,60 +11,310 @@ use gpui::{
 
 use crate::ui::i18n::{UiText, tr};
 
-use super::{ChatScreen, SpeechState};
+use super::{ChatScreen, SpeechState, composer_policy::SubmitTrigger};
 use crate::ui::icons::{icon, spinner};
 use crate::ui::theme;
 
+#[derive(Clone, PartialEq)]
+enum Destination {
+    Message,
+    SideQuestion,
+    Command(String),
+}
+
+// Only send the draft the user saw when pressing the arrow. A change
+// during finalization leaves it editable.
+#[derive(PartialEq)]
+pub(super) struct DictationSend {
+    op_id: u64,
+    trigger: SubmitTrigger,
+    side_thread: Option<String>,
+    destination: Destination,
+    steer: bool,
+    draft: String,
+    attachments: Vec<u64>,
+    project: Option<String>,
+    run: Option<String>,
+}
+
+use super::action_intents::DictationSession;
+use crate::audio::local::Stop;
+
+// Only the visible chat may hold a session. The native worker also serializes
+// stream ownership across windows while a cancelled device shuts down.
+#[derive(Default)]
+pub(super) enum DictationState {
+    #[default]
+    Idle,
+    Preparing(DictationSession, Stop, bool),
+    Listening(DictationSession, Stop, std::time::Instant),
+    Finalizing(DictationSession, Stop, Option<Box<DictationSend>>),
+}
+use DictationState::*;
+
+// GPUI routes dictation to exactly one chat across all windows and computers.
+// A weak owner lets closing the window drop the stop handle immediately.
+struct DictationOwner(gpui::WeakEntity<ChatScreen>);
+impl gpui::Global for DictationOwner {}
+
 impl ChatScreen {
-    // ----- Voice: microphone to Whisper -----
+    pub(super) fn recording_since(&self) -> Option<std::time::Instant> {
+        match &self.dictation {
+            Listening(_, _, t) => Some(*t),
+            _ => None,
+        }
+    }
+    pub(super) fn recording(&self) -> bool {
+        self.recording_since().is_some()
+    }
+    pub(super) fn preparing(&self) -> bool {
+        matches!(self.dictation, Preparing(..))
+    }
+    pub(super) fn downloading(&self) -> bool {
+        matches!(self.dictation, Preparing(_, _, true))
+    }
+    pub(super) fn finalizing(&self) -> bool {
+        matches!(self.dictation, Finalizing(..))
+    }
+    pub(super) fn origin(&self) -> Option<&DictationSession> {
+        match &self.dictation {
+            Idle => None,
+            Preparing(s, ..) | Listening(s, ..) | Finalizing(s, ..) => Some(s),
+        }
+    }
+    fn dictation_op_id(&self) -> Option<u64> {
+        self.origin().map(|s| s.op_id)
+    }
+    pub(super) fn current_dictation(&self) -> Option<u64> {
+        let session = self.origin()?;
+        (session.origin_session == self.sidebar_selection()
+            && session.origin_queue_edit.as_deref()
+                == self.queue_edit.as_ref().map(|edit| edit.queue_id.as_str()))
+        .then_some(session.op_id)
+    }
+
+    fn dictation_destination(&self, text: &str) -> Destination {
+        use super::composer_policy::DraftKind;
+        match self.composer_inputs_for_text(text).draft_kind {
+            DraftKind::Empty if self.btw.is_some() => Destination::SideQuestion,
+            DraftKind::SideQuestion { .. } => Destination::SideQuestion,
+            DraftKind::PaletteCommand { name, .. } | DraftKind::SlashCommand { name, .. } => {
+                Destination::Command(name)
+            }
+            DraftKind::PlainMessage | DraftKind::Empty => Destination::Message,
+        }
+    }
+
+    fn dictation_send_target(
+        &self,
+        trigger: SubmitTrigger,
+        cx: &gpui::App,
+    ) -> Option<DictationSend> {
+        Some(DictationSend {
+            op_id: self.current_dictation()?,
+            trigger,
+            side_thread: self.btw.as_ref().map(|b| b.request_id.clone()),
+            steer: self.steer_active_run_messages,
+            destination: self.dictation_destination(self.composer.as_ref()?.read(cx).text_ref()),
+            draft: self.composer.as_ref()?.read(cx).text(),
+            attachments: self.draft_attachments.iter().map(|a| a.id).collect(),
+            project: self.project_root.clone(),
+            run: self
+                .selected_session
+                .as_ref()
+                .and_then(|id| self.active_runs.get(id))
+                .cloned(),
+        })
+    }
+
+    pub(super) fn stop_and_send(&mut self, op_id: u64, cx: &mut Context<Self>) {
+        self.finish_and_submit(op_id, SubmitTrigger::PrimaryButton, cx);
+    }
+
+    pub(super) fn finish_and_submit(
+        &mut self,
+        op_id: u64,
+        trigger: SubmitTrigger,
+        cx: &mut Context<Self>,
+    ) {
+        if self.recording()
+            && self.current_dictation() == Some(op_id)
+            && self
+                .derived_composer_controls(cx)
+                .visible_controls
+                .stop_send
+        {
+            self.finish_recording(self.dictation_send_target(trigger, cx), cx);
+        }
+    }
+
+    pub(super) fn preview_dictation(&mut self, op_id: u64, text: &str, cx: &mut Context<Self>) {
+        if self.current_dictation() == Some(op_id)
+            && let Some(composer) = self.composer.clone()
+        {
+            composer.update(cx, |input, cx| input.update_dictation(text, false, cx));
+        }
+    }
+
+    pub(super) fn complete_dictation(
+        &mut self,
+        op_id: u64,
+        result: Result<String, UiText>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dictation_op_id() != Some(op_id) {
+            return;
+        }
+        let same_target = self.current_dictation().is_some();
+        let send = match &self.dictation {
+            Finalizing(_, stop, Some(target))
+                if stop.finished()
+                    && same_target
+                    && self.dictation_send_target(target.trigger, cx).as_ref() == Some(target)
+                    && self
+                        .composer
+                        .as_ref()
+                        .is_some_and(|c| !c.read(cx).dictation_edit_in_progress()) =>
+            {
+                Some((target.trigger, target.destination.clone()))
+            }
+            _ => None,
+        };
+        self.dictation = Idle;
+        if !same_target {
+            self.cancel_dictation(cx);
+            return;
+        }
+        if let Some(composer) = self.composer.clone() {
+            composer.update(cx, |input, cx| {
+                input.update_dictation(result.as_deref().unwrap_or(""), true, cx)
+            });
+        }
+        match result {
+            Ok(text) if text.trim().is_empty() => self.notice = Some(UiText::key("chat-no-speech")),
+            Ok(_) => {
+                if let Some((trigger, destination)) = send
+                    && self.derived_composer_controls(cx).disabled_reason.is_none()
+                    && let Some(text) = self.composer_text(cx)
+                    && self.dictation_destination(&text) == destination
+                {
+                    self.send_text_with_trigger(text, trigger, cx);
+                }
+            }
+            Err(message) => self.notice = Some(message),
+        }
+    }
+
+    pub(super) fn cancel_dictation(&mut self, cx: &mut Context<Self>) {
+        self.dictation = Idle;
+        if let Some(composer) = self.composer.clone() {
+            composer.update(cx, |input, cx| input.discard_dictation(cx));
+        }
+        cx.notify();
+    }
+
+    // ----- Voice: microphone to editable draft -----
 
     /// Mic button: start a recording, or stop it and transcribe.
     pub(super) fn toggle_recording(&mut self, cx: &mut Context<Self>) {
-        if self.transcribing || self.recording_starting {
+        if self.finalizing()
+            || self.preparing()
+            || self.confirm.is_some()
+            || self.project_folder_dialog.is_some()
+            || self.lightbox.is_some()
+        {
             return;
         }
-        if self.recording {
-            self.finish_recording(cx);
-        } else {
+        if self.recording() {
+            self.finish_recording(None, cx);
+        } else if self.derived_composer_controls(cx).visible_controls.dictate && self.visible {
             self.begin_recording(cx);
         }
     }
 
     fn begin_recording(&mut self, cx: &mut Context<Self>) {
+        if let Some(previous) = cx
+            .try_global::<DictationOwner>()
+            .and_then(|owner| owner.0.upgrade())
+            && previous.entity_id() != cx.entity_id()
+        {
+            previous.update(cx, |chat, cx| chat.cancel_dictation(cx));
+        }
+        let owner = DictationOwner(cx.entity().downgrade());
+        cx.set_global(owner);
         self.stop_speech(cx);
         self.notice = None;
-        self.recording_starting = true;
+
         self.composer_view.dictation_op_seq = self.composer_view.dictation_op_seq.wrapping_add(1);
         let session = super::action_intents::DictationSession {
             op_id: self.composer_view.dictation_op_seq,
-            origin_session: self.selected_session.clone(),
+            origin_session: self.sidebar_selection(),
             origin_queue_edit: self.queue_edit.as_ref().map(|edit| edit.queue_id.clone()),
         };
-        self.composer_view.dictation_session = Some(session.clone());
-        let audio = Arc::clone(&self.audio);
+
+        let language = self.dictation_language;
+        use crate::audio::local::{self, Error, Outcome, Progress};
+        let (stop, receiver) = std::sync::mpsc::channel();
+        let (preview, mut updates) = tokio::sync::watch::channel(Progress::Preparing);
+        let stop = Stop::new(stop);
+        let flags = stop.cutoff();
+        self.dictation = Preparing(session.clone(), stop, false);
+        if let Some(input) = self.composer.clone() {
+            input.update(cx, |input, cx| input.begin_dictation(cx));
+        }
+        cx.notify();
+        let backend = self.backend.clone();
         let bridge = cx.spawn(async move |this, cx| {
-            let result = audio.start_recording().await;
+            let worker = backend.spawn(local::dictate(flags, language, receiver, preview));
+            while updates.changed().await.is_ok() {
+                let update = updates.borrow_and_update().clone();
+                this.update(cx, |this, cx| {
+                    if this.dictation_op_id() != Some(session.op_id) || this.finalizing() {
+                        return;
+                    }
+                    if this.current_dictation() != Some(session.op_id) {
+                        this.cancel_dictation(cx);
+                        return;
+                    }
+                    let Progress::Listening(text) = update else {
+                        if let Preparing(_, _, downloading) = &mut this.dictation {
+                            *downloading = matches!(update, Progress::Downloading);
+                        }
+                        cx.notify();
+                        return;
+                    };
+                    if this.preparing()
+                        && let Preparing(origin, stop, _) = std::mem::take(&mut this.dictation)
+                    {
+                        this.dictation = Listening(origin, stop, crate::ui::motion::now());
+                    }
+                    this.preview_dictation(session.op_id, &text, cx);
+                    cx.notify();
+                })
+                .ok();
+            }
+            let result = worker.await.unwrap_or(Err(Error::Model));
             this.update(cx, |this, cx| {
-                this.recording_starting = false;
-                let still_current = this
-                    .composer_view
-                    .dictation_session
-                    .as_ref()
-                    .is_some_and(|active| active.op_id == session.op_id);
-                if !still_current {
-                    return;
+                if matches!(
+                    result,
+                    Err(Error::Microphone(_) | Error::RecognitionStalled)
+                ) && this.current_dictation() == Some(session.op_id)
+                    && let Some(input) = this.composer.clone()
+                {
+                    input.update(cx, |input, cx| input.keep_preview(cx));
                 }
-                match result {
-                    Ok(()) => {
-                        this.recording = true;
-                        this.composer_view.recording_since = Some(crate::ui::motion::now());
-                    }
-                    Err(message) => {
-                        this.composer_view.dictation_session = None;
-                        this.composer_view.recording_since = None;
-                        this.notice = Some(message.into());
-                    }
+                if result.is_ok() && this.current_dictation() == Some(session.op_id) {
+                    cx.emit(super::DictationReady);
                 }
+                let outcome = match result {
+                    Ok(Outcome::Installed) => Err(UiText::key("chat-dictation-ready")),
+                    Ok(Outcome::Transcript(text)) => Ok(text),
+                    Err(Error::RecognitionStalled) => Err(UiText::key("chat-dictation-stalled")),
+                    Err(Error::Model) => Err(UiText::key("chat-dictation-failed")),
+                    Err(Error::Microphone(message)) => Err(message.into()),
+                    Err(Error::Cancelled) => Err(UiText::key("chat-transcription-cancelled")),
+                };
+                this.complete_dictation(session.op_id, outcome, cx);
                 cx.notify();
             })
             .ok();
@@ -72,53 +322,12 @@ impl ChatScreen {
         crate::ui::task::retain(&self.bridged_tasks, bridge);
     }
 
-    fn finish_recording(&mut self, cx: &mut Context<Self>) {
-        self.recording = false;
-        self.composer_view.recording_since = None;
-        self.transcribing = true;
-        let session = self.composer_view.dictation_session.clone();
+    fn finish_recording(&mut self, send: Option<DictationSend>, cx: &mut Context<Self>) {
+        if let Listening(origin, stop, _) = std::mem::take(&mut self.dictation) {
+            stop.finish();
+            self.dictation = Finalizing(origin, stop, send.map(Box::new));
+        }
         cx.notify();
-        let audio = Arc::clone(&self.audio);
-        let backend = self.backend.clone();
-        let user_id = self.user_id.clone();
-        let bridge = cx.spawn(async move |this, cx| {
-            let result = match audio.stop_recording().await {
-                Ok(wav) => {
-                    let task_backend = backend.clone();
-                    crate::ui::task::completion(
-                        backend
-                            .spawn(
-                                async move { task_backend.transcribe_audio(&user_id, wav).await },
-                            )
-                            .await,
-                        "chat-transcription-cancelled",
-                    )
-                }
-                Err(message) => Err(crate::ui::task::Failure::Backend(message)),
-            };
-            this.update(cx, |this, cx| {
-                this.transcribing = false;
-                if this
-                    .composer_view
-                    .dictation_session
-                    .as_ref()
-                    .map(|active| active.op_id)
-                    == session.as_ref().map(|active| active.op_id)
-                {
-                    this.composer_view.dictation_session = None;
-                }
-                match result {
-                    Ok(text) if text.is_empty() => {
-                        this.notice = Some(UiText::key("chat-no-speech"));
-                    }
-                    Ok(text) => this.insert_transcript_for_session(session.as_ref(), &text, cx),
-                    Err(message) => this.notice = Some(message.into()),
-                }
-                cx.notify();
-            })
-            .ok();
-        });
-        crate::ui::task::retain(&self.bridged_tasks, bridge);
     }
 
     /// Schedule one 1-second repaint while recording so the listening elapsed
@@ -133,75 +342,13 @@ impl ChatScreen {
                 .await;
             this.update(cx, |this, cx| {
                 this.composer_view.recording_tick_pending.set(false);
-                if this.recording {
+                if this.recording() {
                     cx.notify();
                 }
             })
             .ok();
         });
         crate::ui::task::retain(&self.bridged_tasks, task);
-    }
-
-    /// Append a transcript to the originating task/draft where dictation began
-    /// so switching tasks mid-recording never pollutes another task's composer.
-    pub(super) fn insert_transcript_for_session(
-        &mut self,
-        session: Option<&super::action_intents::DictationSession>,
-        transcript: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let same_target = match session {
-            Some(origin) => {
-                origin.origin_session == self.selected_session
-                    && origin.origin_queue_edit
-                        == self.queue_edit.as_ref().map(|edit| edit.queue_id.clone())
-            }
-            None => true,
-        };
-        if same_target {
-            let Some(composer) = self.composer.clone() else {
-                return;
-            };
-            composer.update(cx, |input, cx| {
-                let current = input.text_ref().trim_end().to_string();
-                let text = if current.is_empty() {
-                    transcript.to_string()
-                } else {
-                    format!("{current} {transcript}")
-                };
-                input.set_text(&text, cx);
-            });
-            return;
-        }
-        // If dictation began inside a queue edit that was since cancelled or
-        // submitted, do not overwrite an unrelated task draft.
-        if session
-            .and_then(|origin| origin.origin_queue_edit.as_ref())
-            .is_some()
-        {
-            return;
-        }
-        // User switched tasks while dictating: append directly to the
-        // originating task's stored draft instead of clobbering the currently
-        // visible composer.
-        let origin_target = match session.and_then(|origin| origin.origin_session.as_ref()) {
-            Some(session_id) => crate::settings::ComposerDraftTarget::Session {
-                id: session_id.clone(),
-            },
-            None => crate::settings::ComposerDraftTarget::NewTask,
-        };
-        let existing = self
-            .composer_drafts
-            .get(&origin_target)
-            .map(String::as_str)
-            .unwrap_or("");
-        let trimmed = existing.trim_end();
-        let updated = if trimmed.is_empty() {
-            transcript.to_string()
-        } else {
-            format!("{trimmed} {transcript}")
-        };
-        self.set_composer_draft(origin_target, &updated, false);
     }
 
     // ----- Voice: text-to-speech -----

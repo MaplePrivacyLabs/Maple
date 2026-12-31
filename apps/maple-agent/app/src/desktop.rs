@@ -206,6 +206,8 @@ struct MapleApp {
     /// The chat screen is parked while settings is open so Back returns to
     /// it with its state intact.
     parked_chat: Option<Entity<ChatScreen>>,
+    // Keep a language download alive when returning to chat.
+    dictation_setup: Option<ui::settings::DictationSetup>,
     local_chat: Option<Entity<ChatScreen>>,
     selected_host: Option<String>,
     remote_computers: std::collections::BTreeMap<String, RemoteComputer>,
@@ -823,6 +825,8 @@ impl MapleApp {
     /// Clears the open store's UI and settings. `look` replaces the theme on
     /// screen; `None` keeps it.
     fn clear_store_ui(&mut self, look: Option<ui::theme::Preference>, cx: &mut Context<Self>) {
+        self.dictation_setup = None;
+        crate::audio::local::clear_models();
         self.store_load_epoch = self.store_load_epoch.wrapping_add(1);
         self.prefetched_bootstrap = None;
         self.password_settings_refresh_pending = false;
@@ -1416,6 +1420,8 @@ impl MapleApp {
     /// is reported twice (Settings button, then the backend) keeps the
     /// form the user may already be typing in.
     fn show_login(&mut self, cx: &mut Context<Self>) {
+        self.dictation_setup = None;
+        crate::audio::local::clear_models();
         if let Some(user_id) = self.user_id.take() {
             crate::settings::retire_sidebar_account(&user_id);
         }
@@ -2362,6 +2368,9 @@ impl MapleApp {
             },
         )
         .detach();
+        screen.update(cx, |settings, cx| {
+            settings.attach_dictation_setup(self.dictation_setup.take(), cx);
+        });
         self.parked_chat = Some(chat.clone());
         self.screen = Screen::Settings(screen);
         cx.notify();
@@ -2369,6 +2378,16 @@ impl MapleApp {
 
     /// Wire per-chat events: sign-out and the settings gear.
     fn subscribe_chat(&mut self, chat: &Entity<ChatScreen>, cx: &mut Context<Self>) {
+        cx.subscribe(chat, |app, _, _: &ui::chat::DictationReady, cx| {
+            if app
+                .dictation_setup
+                .as_ref()
+                .is_some_and(|s| *s.status.read(cx) == "chat-dictation-failed")
+            {
+                app.dictation_setup = None;
+            }
+        })
+        .detach();
         cx.subscribe(
             chat,
             |app, source, response: &ui::chat::HolidayResponse, cx| {
@@ -2524,6 +2543,34 @@ impl MapleApp {
             chat.update(cx, |chat, cx| chat.apply_defaults(&self.settings, cx));
         }
         if let Some(chat) = self.parked_chat.take() {
+            if let Screen::Settings(screen) = &self.screen {
+                self.dictation_setup =
+                    screen.update(cx, |settings, _| settings.dictation_setup.take());
+                if let Some(setup) = &self.dictation_setup
+                    && *setup.status.read(cx) == "chat-dictation-loading"
+                {
+                    cx.observe(&setup.status, |app, status, cx| {
+                        if let Some(active) = &app.dictation_setup
+                            && active.status == status
+                            && *status.read(cx) == "settings-dictation-ready"
+                        {
+                            let code = active.code.clone();
+                            app.settings.dictation_language = code.clone();
+                            crate::settings::update_settings_in_background(move |s| {
+                                s.dictation_language = code
+                            });
+                            for chat in app.local_chat.iter().chain(
+                                app.remote_computers
+                                    .values()
+                                    .filter_map(|c| c.chat.as_ref()),
+                            ) {
+                                chat.update(cx, |chat, cx| chat.apply_defaults(&app.settings, cx));
+                            }
+                        }
+                    })
+                    .detach();
+                }
+            }
             chat.update(cx, |chat, cx| chat.set_visible(true, cx));
             self.screen = Screen::Chat(chat);
         }
@@ -5023,6 +5070,7 @@ pub fn run() {
                             prefetched_bootstrap,
                             user_id: None,
                             parked_chat: None,
+                            dictation_setup: None,
                             local_chat: None,
                             selected_host: None,
                             remote_computers: Default::default(),
@@ -6892,6 +6940,7 @@ mod tests {
                 prefetched_bootstrap: None,
                 user_id: Some("user".into()),
                 parked_chat: None,
+                dictation_setup: None,
                 local_chat: Some(local),
                 selected_host: None,
                 remote_computers: [

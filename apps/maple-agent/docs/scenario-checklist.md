@@ -32,7 +32,17 @@ approved development stack. Check [effective destinations](../README.md#configur
 | C2 | Steering | Ctrl/Cmd+Enter during a run | The message lands inside the current turn |
 | C3 | Stop and resume | Stop a long shell command, then send a follow-up | The stopped notice shows, no orphaned declined pair, and the follow-up runs |
 | C4 | Attachments | Attach an image by picker and by paste, then send | The model sees the image (vision model) or a `read_image` reference (text model) |
-| C5 | Voice input | Dictate a message | The transcript of the dictation lands in the composer |
+| C5 | Voice input | Click the mic with an empty model cache, then click again when ready. Dictate in the system language over a draft and stop | Setup alone leaves the mic closed. Live words follow the typed text in the same input. Expand and collapse while talking. The final transcript appears once and remains editable. Repeat offline with cached models |
+| C5b | Stop and send | Dictate past three lines, then click the arrow. Repeat with the square and with an empty recording | Compact mode follows the latest three lines. The arrow submits the completed transcript with the draft and the square leaves it editable. Silence never sends |
+| C5a | Dictation choice | Change the interface language, choose a different dictation language, close Settings, restart and dictate. Switch back to System | The override persists independently. Setup keeps the mic closed and finishes after closing Settings. System follows the OS locale with an English fallback |
+| C5c | First download | Cancel during preparation. Retry, send a typed draft during setup and switch tasks | Sending stays available, cancellation leaves the mic closed and retry works |
+| C5d | Keyboard dictation | Try Enter and the steer shortcut during an active run | Both wait for final words. The shortcut steers even when the default is to queue |
+| C5e | Live corrections | Type before the insertion point with Vim or an IME, then click a live word to correct it | Earlier edits survive revisions. Clicking live speech stops capture and preserves the edit |
+| C5f | Local models | Switch between Spanish and Italian, then try an uncached pack offline | The shared pack works offline. Missing models report a setup error. No audio leaves this computer, even on a remote task |
+| C5g | Dictation shortcut | Press Cmd+D or Ctrl+D with the composer focused. Press again. Remap, disable and reset from both Voice and Keyboard Shortcuts | One shared binding toggles recording without sending. Settings, the shortcut recorder, dialogs and background windows never start dictation |
+| C5h | Recording ownership | Switch tasks or computers, enter Settings, sign out, delete the task or start a queue edit while preparing, listening or finalizing | The mic closes. No late result changes or sends another draft. A pending first send blocks recording |
+| C5i | Side thread | Stop and send a side question, then close the panel before finalization | No instruction goes to the main agent |
+| C5j | Editor isolation | Try Vim Insert, Japanese or Korean preedit, erase preedit, undo and redo, repeated words with dd and dw, slash completion and history recall | No panic, speculative text in history or late replacement of user text |
 | C6 | Per-task pickers | Switch the model and an integration on the draft, then send | The created task carries both choices |
 | C7 | Switch models mid-task | In a task with history, pick another model and send; reopen the task after a restart | The reply comes from the new model with the earlier context, the transcript shows "Switched to …", and the task reopens on the new model (**automated**: `a_run_wakes_a_settled_task_and_a_started_task_switches_models`) |
 | C8 | Narrow window | In a compacting task with integrations on and Full access, narrow the window with the sidebar open, then widen it | The strip drops the integrations' word, then the mode's name, never overlapping the Compacting status, and they come back as it widens (**automated**: `the_strip_fits_a_narrow_window`) |
@@ -129,3 +139,25 @@ before launching.
 | D6 | Appearance, fonts, motion, Vim | Change each setting | Each applies live |
 | D8 | Compaction after a switch to a smaller window | A long task on a large-window model, then a model whose window it exceeds | The task compacts before the next reply, summarized by the previous model (log line "summarized by"), and the reply comes from the new one (**automated**: `a_switch_to_a_smaller_window_compacts_with_the_previous_model`) |
 | D7 | Tasks from a Goose build | Open the app on an account with tasks a Goose build saved | The app starts and runs new tasks; the old ones are not listed, since the Pi runtime reads no Goose-era data |
+
+
+### Validate the TinyASR catalog
+
+Point `MAPLE_TINYASR_PACKS` at the compressed recognition packs and voice
+detector from the pinned upstream models directory. From `apps/maple-agent`,
+run `cargo test --locked -p maple-agent-app --bin maple-agent audio::local::validate_dictation_packs -- --ignored --exact`.
+This checks sizes and digests, loads each pack, and starts and finishes a
+session for each decoder using silence. Check recognition quality separately
+with speech samples.
+
+### Dictation release checks on physical hardware
+
+Record the build, OS, input device and driver, result and any audio dropouts.
+Use a test account and non-sensitive prompts.
+
+- On Apple Silicon, try built-in, Bluetooth with a profile change, and 24-bit USB. Deny microphone permission and retry after granting it.
+- On Windows x64 and ARM64, change the WASAPI default and unplug a USB headset mid-sentence. Try a first download with Defender active.
+- On Linux, exercise PipeWire, PulseAudio and ALSA, and inspect scripts in the language menu for missing glyphs.
+- Dictate technical prompts for three to five minutes. Measure CPU, memory, real-time factor and last-word latency. Listen for missed sibilants and check punctuation.
+- Try a minute of background audio and wrong-language input. Check peak memory and cancellation. Switch packs rapidly, then verify idle eviction after five to six minutes.
+- Say an extra phrase immediately after Stop and Send. Verify no post-click speech is submitted. Unplug mid-sentence and verify a stream failure keeps the draft editable and suppresses sending.

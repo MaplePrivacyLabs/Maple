@@ -12,6 +12,7 @@ fn key(value: &str) -> Option<&'static str> {
         "Quit Maple" => "settings-shortcut-quit-maple",
         "Close the active chat surface" => "settings-shortcut-close-the-active-chat-surface",
         "New task" => "settings-shortcut-new-task",
+        "Dictation shortcut" => "settings-dictation-shortcut",
         "Focus task search" => "settings-shortcut-focus-task-search",
         "Toggle sidebar" => "settings-shortcut-toggle-sidebar",
         "Toggle archived tasks" => "settings-shortcut-toggle-archived-tasks",

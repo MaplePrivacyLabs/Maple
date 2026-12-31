@@ -38,6 +38,7 @@ pub(super) enum GeneralTarget {
     PasswordNotificationDetails,
     ComposerVim,
     ApplicationVim,
+    DictationLanguage,
     Voice,
     SpeechSpeed,
     CommandLine,
@@ -212,11 +213,21 @@ impl SettingsScreen {
                 GeneralTarget::PasswordNotificationDetails,
                 GeneralTarget::ComposerVim,
                 GeneralTarget::ApplicationVim,
+                GeneralTarget::DictationLanguage,
                 GeneralTarget::Voice,
                 GeneralTarget::SpeechSpeed,
             ]
             .into_iter()
-            .map(SettingsTarget::General)
+            .flat_map(|target| {
+                let shortcut = (target == GeneralTarget::DictationLanguage
+                    && self
+                        .shortcut_snapshot
+                        .rows
+                        .iter()
+                        .any(|r| r.slot_id == "chat.dictation"))
+                .then(|| SettingsTarget::Shortcut("chat.dictation".into()));
+                std::iter::once(SettingsTarget::General(target)).chain(shortcut)
+            })
             .chain([
                 SettingsTarget::PromptEditor,
                 SettingsTarget::PromptClear,
@@ -597,6 +608,9 @@ impl SettingsScreen {
             GeneralTarget::ApplicationVim => {
                 let enabled = !self.settings.application_vim_enabled;
                 self.set_application_vim_enabled(enabled, cx);
+            }
+            GeneralTarget::DictationLanguage => {
+                self.toggle_setting_menu(SettingMenu::DictationLanguage, cx)
             }
             GeneralTarget::Voice => self.toggle_setting_menu(SettingMenu::Voice, cx),
             GeneralTarget::SpeechSpeed => self.toggle_setting_menu(SettingMenu::SpeechSpeed, cx),
@@ -1867,6 +1881,92 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    fn dictation_failed_switch_keeps_working_language(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        let screen = dropdown_screen(cx, false);
+        screen.update(cx, |screen, cx| {
+            screen.settings.dictation_language = Some("es".into());
+            screen.start_dictation_setup(Some("de".into()), async { false }, cx);
+        });
+        cx.run_until_parked();
+        screen.update(cx, |screen, cx| {
+            assert_eq!(screen.dictation_description(cx), "chat-dictation-failed");
+            assert_eq!(screen.settings.dictation_language.as_deref(), Some("es"));
+        });
+    }
+
+    #[gpui::test]
+    fn dictation_setup_survives_reopening_settings(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        for success in [true, false] {
+            let (finish, result) = tokio::sync::oneshot::channel();
+            let old = dropdown_screen(cx, false);
+            let setup = old.update(cx, |screen, cx| {
+                screen.start_dictation_setup(None, async move { result.await.unwrap() }, cx);
+                screen.dictation_setup.take()
+            });
+            drop(old);
+            cx.run_until_parked();
+            let reopened = dropdown_screen(cx, false);
+            reopened.update(cx, |screen, cx| {
+                screen.attach_dictation_setup(setup, cx);
+                assert_eq!(screen.dictation_description(cx), "chat-dictation-loading");
+            });
+            finish.send(success).unwrap();
+            cx.run_until_parked();
+            let expected = if success {
+                "settings-dictation-ready"
+            } else {
+                "chat-dictation-failed"
+            };
+            let setup = reopened.update(cx, |screen, cx| {
+                assert_eq!(screen.dictation_description(cx), expected);
+                screen.dictation_setup.take()
+            });
+            drop(reopened);
+            dropdown_screen(cx, false).update(cx, |screen, cx| {
+                screen.attach_dictation_setup(setup, cx);
+                assert_eq!(screen.dictation_description(cx), expected);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn dictation_menu_is_independent_of_interface_language(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        let (settings, cx) = dropdown_window(cx, false);
+        settings.update(cx, |this, cx| {
+            let menu = SettingMenu::DictationLanguage;
+            this.settings.locale = Some("de".into());
+            this.settings.dictation_language = None;
+            let options = this.menu_options(menu);
+            assert_eq!(
+                options.len(),
+                crate::audio::local::catalog::LANGUAGES.len() + 1
+            );
+            assert!(options[0].current);
+            assert_eq!(this.menu_value(menu), options[0].label);
+            this.settings.dictation_language = Some("es".into());
+            assert_eq!(this.menu_value(menu), "Español");
+            assert_eq!(this.menu_value(SettingMenu::Language), "Deutsch");
+            this.toggle_setting_menu(menu, cx);
+        });
+        cx.run_until_parked();
+        settings.update(cx, |this, _| {
+            let menu = SettingMenu::DictationLanguage;
+            let index = this
+                .menu_options(menu)
+                .iter()
+                .position(|item| item.current)
+                .unwrap();
+            assert_eq!(
+                this.popup.highlighted().cloned(),
+                Some(option_id(menu, index).into())
+            );
+        });
     }
 
     #[gpui::test]

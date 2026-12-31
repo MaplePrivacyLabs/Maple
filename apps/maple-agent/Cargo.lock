@@ -5820,9 +5820,11 @@ dependencies = [
  "chrono",
  "clap",
  "cpal",
+ "crossbeam-queue",
  "dirs 6.0.0",
  "embed-resource",
  "env_logger",
+ "flate2",
  "fluent-bundle",
  "fluent-syntax",
  "futures-lite",
@@ -5863,6 +5865,7 @@ dependencies = [
  "syn 2.0.119",
  "sys-locale",
  "tempfile",
+ "tinyasr",
  "tokio",
  "tokio-util",
  "tower-http",
@@ -10962,6 +10965,12 @@ dependencies = [
  "bytemuck",
  "strict-num",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "535bb570b41437c9e33f180bcd2a36182c0c6a312b115cfb6cdaa7f48ab85a22"
 
 [[package]]
 name = "tinystr"

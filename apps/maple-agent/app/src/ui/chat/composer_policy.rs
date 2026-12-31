@@ -12,6 +12,7 @@ pub(super) struct VisibleControls {
     pub add: bool,
     pub model: bool,
     pub dictate: bool,
+    pub stop_send: bool,
     pub integrations: bool,
     pub mode: bool,
 }
@@ -236,6 +237,7 @@ pub(super) struct ComposerInputs {
     pub recording: bool,
     pub recording_op_id: Option<u64>,
     pub recording_starting: bool,
+    pub downloading: bool,
     pub transcribing: bool,
     pub loading_session: bool,
     pub host_unavailable: bool,
@@ -256,6 +258,7 @@ pub(super) struct ComposerControls {
     pub primary: PrimaryAction,
     pub primary_target: PrimaryTargetKey,
     pub mic_aside_shown: bool,
+    pub cancel_setup: bool,
     pub listening_row_shown: bool,
     pub placeholder_key: &'static str,
     pub status_label_key: &'static str,
@@ -413,14 +416,18 @@ pub(super) fn derive_controls(inputs: &ComposerInputs) -> ComposerControls {
         PrimaryAction::Busy | PrimaryAction::Idle => PrimaryTargetKey::None,
     };
 
-    let mic_aside_shown = inputs.audio_transcription_available
+    let can_record = inputs.audio_transcription_available
+        && !inputs.send_pending
+        && !pending_create
         && !inputs.host_unavailable
+        && !inputs.booting
+        && !inputs.loading_session;
+    let mic_aside_shown = can_record
         && (drafting || primary == PrimaryAction::Stop)
         && !listening_row_shown
         && !inputs.recording_starting;
 
-    let dictation_control_visible = inputs.audio_transcription_available
-        && !inputs.host_unavailable
+    let dictation_control_visible = can_record
         && (mic_aside_shown
             || matches!(primary, PrimaryAction::Dictate | PrimaryAction::Recording));
 
@@ -428,6 +435,10 @@ pub(super) fn derive_controls(inputs: &ComposerInputs) -> ComposerControls {
         add: !listening_row_shown,
         model: !listening_row_shown,
         dictate: dictation_control_visible,
+        stop_send: inputs.recording
+            && disabled_reason.is_none()
+            && !inputs.has_pending_question
+            && !inputs.mode_change_pending,
         integrations: true,
         mode: true,
     };
@@ -436,6 +447,7 @@ pub(super) fn derive_controls(inputs: &ComposerInputs) -> ComposerControls {
         primary,
         primary_target,
         mic_aside_shown,
+        cancel_setup: inputs.recording_starting || inputs.downloading,
         listening_row_shown,
         placeholder_key,
         status_label_key,
@@ -616,6 +628,7 @@ mod tests {
             recording: false,
             recording_op_id: None,
             recording_starting: false,
+            downloading: false,
             transcribing: false,
             loading_session: false,
             host_unavailable: false,
@@ -627,6 +640,26 @@ mod tests {
             mode_change_pending: false,
             remote_task_settings_unsupported: false,
             has_pending_question: false,
+        }
+    }
+
+    #[test]
+    fn dictation_controls_respect_submission_gates() {
+        let mut input = base_inputs();
+        input.send_pending = true;
+        input.has_text = true;
+        let controls = derive_controls(&input);
+        assert!(!controls.mic_aside_shown && !controls.visible_controls.dictate);
+        input.send_pending = false;
+        input.recording = true;
+        assert!(derive_controls(&input).visible_controls.stop_send);
+        for i in 0..5 {
+            input.host_unavailable = i == 0;
+            input.mode_change_pending = i == 1;
+            input.has_pending_question = i == 2;
+            input.is_compacting = i == 3;
+            input.send_pending = i == 4;
+            assert!(!derive_controls(&input).visible_controls.stop_send);
         }
     }
 
