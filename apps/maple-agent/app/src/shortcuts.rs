@@ -1013,6 +1013,39 @@ mod tests {
         assert_eq!(cx.update(|_window, app| input.read(app).text()), "ab");
     }
 
+    #[gpui::test]
+    fn reload_leaves_ctrl_r_to_vim_redo_in_normal_mode(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let reloads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let input = cx.new(|cx| {
+            let _runtime = ShortcutRuntime::bootstrap(&ShortcutOverrides::new(), cx);
+            let reloads = reloads.clone();
+            App::on_action(cx, move |_: &crate::desktop::Reload, _| {
+                reloads.set(reloads.get() + 1)
+            });
+            let mut input = text_input::TextInput::new("", cx).composer_vim(true);
+            input.set_text("abc", cx);
+            input
+        });
+        let (_host, cx) = cx.add_window_view(|_window, _cx| InputHost {
+            input: input.clone(),
+        });
+        let focus = cx.update(|_window, app| input.read(app).focus_handle(app));
+        cx.update(|window, app| window.focus(&focus, app));
+
+        // Reload is Ctrl-R on Linux and Windows, which is also Vim's redo.
+        cx.simulate_keystrokes("x u ctrl-r");
+        assert_eq!(cx.update(|_window, app| input.read(app).text()), "ab");
+        assert_eq!(reloads.get(), 0);
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-r"
+        } else {
+            "f5"
+        });
+        assert_eq!(reloads.get(), 1);
+        assert_eq!(cx.update(|_window, app| input.read(app).text()), "ab");
+    }
+
     fn sequences_for_action(app: &App, action: &dyn Action, context: Option<&str>) -> Vec<String> {
         let expected = context.map(|context| KeyBindingContextPredicate::parse(context).unwrap());
         let keymap = app.key_bindings();

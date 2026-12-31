@@ -59,6 +59,8 @@ fn app_menus(macos: bool) -> Vec<Menu> {
             items: vec![
                 MenuItem::action(tr("native-toggle-sidebar"), chat::ToggleSidebar),
                 MenuItem::action(tr("native-show-archived"), chat::ToggleArchived),
+                MenuItem::separator(),
+                MenuItem::action(tr("native-reload"), crate::desktop::Reload),
             ],
             disabled: false,
         },

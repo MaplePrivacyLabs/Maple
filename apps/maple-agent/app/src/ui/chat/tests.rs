@@ -2608,6 +2608,380 @@ mod state_tests {
     }
 
     #[gpui::test]
+    fn reload_reads_the_host_again_and_keeps_the_draft_and_selection(cx: &mut TestAppContext) {
+        let (screen, cx) = chat_window(cx, |this, _| {
+            this.booting = false;
+        });
+        screen.update(cx, |this, cx| {
+            // The fixture selects its task without opening it.
+            this.switch_composer_draft(this.active_draft_target(), cx);
+            this.fill_empty_composer("an unsent draft", cx);
+            // A reload takes down the notice a failed runtime start left; the
+            // snapshot then finds no runtime and starts one again.
+            this.runtime_error = Some(UiText::context(
+                "chat-runtime-start-failed",
+                "message",
+                UiText::Raw("Maple API authentication is not initialized".into()),
+            ));
+            assert!(this.reload(cx));
+            assert!(this.runtime_error.is_none());
+            // The host never went away, so the status says its tasks ran on.
+            assert!(
+                this.host_reconnect_status()
+                    .unwrap()
+                    .contains("Tasks keep running")
+            );
+            // A held key repeats the request; one snapshot answers them all.
+            let epoch = this.host_recovery.epoch;
+            assert!(!this.reload(cx));
+            assert_eq!(this.host_recovery.epoch, epoch);
+
+            let selected = summary("s1", "Reloaded title");
+            this.apply_recovery_snapshot(
+                crate::backend::RecoverySnapshot {
+                    bootstrap: crate::backend::LocalBootstrap {
+                        project_root: None,
+                        recent_roots: Vec::new(),
+                        latest: None,
+                        sessions: vec![selected.clone()],
+                        questions: Vec::new(),
+                    },
+                    status: maple_agent::agent::AgentRuntimeStatus {
+                        running: true,
+                        project_root: None,
+                        model: None,
+                        active_runs: HashMap::new(),
+                        compacting_sessions: Vec::new(),
+                    },
+                    selected: Some(maple_agent::agent::AgentSessionDetail {
+                        timeline_revision: 1,
+                        session: selected,
+                        timeline: vec![item("reply", "message", Some("read again"))],
+                        mcp_errors: Vec::new(),
+                        queue: maple_agent::agent::AgentDesktopQueueSnapshot {
+                            revision: 1,
+                            items: Vec::new(),
+                        },
+                    }),
+                },
+                this.selection_generation,
+                cx,
+            );
+            assert_eq!(this.composer_text(cx).as_deref(), Some("an unsent draft"));
+            assert_eq!(this.selected_session.as_deref(), Some("s1"));
+            assert_eq!(this.sessions[0].title, "Reloaded title");
+            assert_eq!(this.timeline[0].text.as_deref(), Some("read again"));
+        });
+    }
+
+    #[gpui::test]
+    fn reload_holds_off_rather_than_discard_work_in_progress(cx: &mut TestAppContext) {
+        let (screen, cx) = chat_window(cx, |this, _| {
+            this.booting = false;
+        });
+        screen.update(cx, |this, cx| {
+            // Superseding the create would hand the message back as abandoned.
+            this.pending_first_send = Some(FirstSend::Message {
+                text: "still being sent".into(),
+                steer: false,
+            });
+            assert!(!this.reload(cx));
+            this.pending_first_send = None;
+
+            // Superseding an open would leave its "Opening task…" up for good.
+            this.loading_session = Some("s2".into());
+            this.loading_generation = this.selection_generation;
+            assert!(!this.reload(cx));
+            this.loading_session = None;
+
+            // An answer begun on a question card is kept, so it holds nothing off.
+            begin_second_answer(this, "req-batch", cx);
+            assert!(this.reload(cx));
+        });
+    }
+
+    /// A request for task `s1` that asks each of `ids` in turn.
+    fn question_batch(request_id: &str, ids: &[&str]) -> AgentServiceEvent {
+        AgentServiceEvent::Question {
+            session_id: "s1".into(),
+            request_id: request_id.into(),
+            questions: ids
+                .iter()
+                .map(|id| maple_agent::agent::AgentQuestion {
+                    multi_select: false,
+                    id: (*id).into(),
+                    header: "Question".into(),
+                    question: format!("The {id} question"),
+                    options: ["Yes", "No"]
+                        .map(|label| maple_agent::agent::AgentQuestionOption {
+                            label: label.into(),
+                            description: String::new(),
+                        })
+                        .to_vec(),
+                    permission: None,
+                })
+                .collect(),
+        }
+    }
+
+    /// What the host answers a reload, a retry or a reconnect with: task
+    /// `s1` open, and `questions` still waiting for an answer.
+    fn s1_snapshot(questions: Vec<AgentServiceEvent>) -> crate::backend::RecoverySnapshot {
+        let selected = summary("s1", "A");
+        crate::backend::RecoverySnapshot {
+            bootstrap: crate::backend::LocalBootstrap {
+                project_root: None,
+                recent_roots: Vec::new(),
+                latest: None,
+                sessions: vec![selected.clone()],
+                questions,
+            },
+            status: maple_agent::agent::AgentRuntimeStatus {
+                running: true,
+                project_root: None,
+                model: None,
+                active_runs: HashMap::new(),
+                compacting_sessions: Vec::new(),
+            },
+            selected: Some(maple_agent::agent::AgentSessionDetail {
+                timeline_revision: 1,
+                session: selected,
+                timeline: Vec::new(),
+                mcp_errors: Vec::new(),
+                queue: maple_agent::agent::AgentDesktopQueueSnapshot {
+                    revision: 1,
+                    items: Vec::new(),
+                },
+            }),
+        }
+    }
+
+    /// Receive a two-question request, answer its first question, and leave
+    /// the second with an option picked, a note half typed and the card folded.
+    fn begin_second_answer(
+        this: &mut ChatScreen,
+        request_id: &str,
+        cx: &mut Context<ChatScreen>,
+    ) -> Entity<TextInput> {
+        this.handle_service_event(question_batch(request_id, &["first", "second"]), cx);
+        let answer = this.pending_question_input.clone().expect("answer field");
+        answer.update(cx, |input, cx| input.set_text("first response", cx));
+        this.submit_question(cx);
+        this.select_question_option(1, 1, cx);
+        answer.update(cx, |input, cx| input.set_text("a note half typed", cx));
+        this.toggle_question_collapsed(cx);
+        answer
+    }
+
+    fn assert_second_answer_kept(
+        this: &ChatScreen,
+        request_id: &str,
+        answer: &Entity<TextInput>,
+        cx: &gpui::App,
+    ) {
+        let shown = this.current_question().expect("the question still shows");
+        assert_eq!(shown.request_id, request_id);
+        assert_eq!(this.question_step, 1);
+        assert_eq!(this.question_step_answers[&0], ["first response"]);
+        assert_eq!(this.question_selected[&1].picked, BTreeSet::from([1]));
+        assert!(this.question_collapsed);
+        // The same field, so the cursor and the selection in it are kept too.
+        assert_eq!(this.pending_question_input.as_ref(), Some(answer));
+        assert_eq!(answer.read(cx).text(), "a note half typed");
+    }
+
+    fn assert_card_starts_over(this: &ChatScreen, request_id: &str, cx: &gpui::App) {
+        let shown = this.current_question().expect("a question shows");
+        assert_eq!(shown.request_id, request_id);
+        assert_eq!(this.question_step, 0);
+        assert!(this.question_step_answers.is_empty());
+        assert!(this.question_selected.is_empty());
+        assert!(!this.question_collapsed);
+        let input = this.pending_question_input.as_ref().expect("answer field");
+        assert_eq!(input.read(cx).text(), "");
+    }
+
+    #[gpui::test]
+    fn a_snapshot_keeps_the_answer_begun_on_a_question_it_still_lists(cx: &mut TestAppContext) {
+        let (screen, cx) = chat_window(cx, |this, _| {
+            this.booting = false;
+        });
+        let answer = screen.update(cx, |this, cx| begin_second_answer(this, "req-batch", cx));
+        cx.run_until_parked();
+        // The user went back to the composer with the answer half written.
+        let composer = cx.update(|_, app| screen.read(app).composer.clone().unwrap());
+        let composer_focus = cx.update(|_, app| composer.read(app).focus_handle(app));
+        cx.update(|window, cx| window.focus(&composer_focus, cx));
+        cx.run_until_parked();
+        screen.update(cx, |this, cx| {
+            this.apply_recovery_snapshot(
+                s1_snapshot(vec![question_batch("req-batch", &["first", "second"])]),
+                this.selection_generation,
+                cx,
+            );
+            assert_second_answer_kept(this, "req-batch", &answer, cx);
+        });
+        cx.run_until_parked();
+        // Reading the host again is not a new question: focus stays put.
+        assert!(cx.update(|window, _| composer_focus.is_focused(window)));
+    }
+
+    #[gpui::test]
+    fn a_snapshot_leaves_the_cursor_in_the_answer_being_typed(cx: &mut TestAppContext) {
+        let (screen, cx) = chat_window(cx, |this, _| {
+            this.booting = false;
+        });
+        let answer = screen.update(cx, |this, cx| {
+            this.handle_service_event(one_question("color", "Favorite color?"), cx);
+            let answer = this.pending_question_input.clone().expect("answer field");
+            answer.update(cx, |input, cx| input.set_text("tea", cx));
+            answer
+        });
+        cx.run_until_parked();
+        let answer_focus = cx.update(|_, app| answer.read(app).focus_handle(app));
+        cx.update(|window, cx| window.focus(&answer_focus, cx));
+        cx.run_until_parked();
+        screen.update(cx, |this, cx| {
+            this.apply_recovery_snapshot(
+                s1_snapshot(vec![one_question("color", "Favorite color?")]),
+                this.selection_generation,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        // Typing carries on where it was: same field, still focused.
+        assert!(cx.update(|window, _| answer_focus.is_focused(window)));
+        assert_eq!(cx.update(|_, app| answer.read(app).text()), "tea");
+    }
+
+    #[gpui::test]
+    fn a_snapshot_starts_the_card_over_when_its_question_is_gone_or_replaced(
+        cx: &mut TestAppContext,
+    ) {
+        let (screen, cx) = chat_window(cx, |this, _| {
+            this.booting = false;
+        });
+        screen.update(cx, |this, cx| {
+            // Answered from another computer meanwhile: nothing is waiting.
+            begin_second_answer(this, "req-answered", cx);
+            this.apply_recovery_snapshot(s1_snapshot(Vec::new()), this.selection_generation, cx);
+            assert!(this.current_question().is_none());
+            assert!(this.pending_question_input.is_none());
+            assert_eq!(this.question_step, 0);
+            assert!(this.question_step_answers.is_empty());
+            assert!(this.question_selected.is_empty());
+
+            // Another request took its place: the old answer is not its answer.
+            begin_second_answer(this, "req-replaced", cx);
+            this.apply_recovery_snapshot(
+                s1_snapshot(vec![one_question("new", "A new question")]),
+                this.selection_generation,
+                cx,
+            );
+            assert_card_starts_over(this, "req-new", cx);
+
+            // The host was read just before the request was answered elsewhere;
+            // the push that follows the snapshot still ends that card.
+            let stale = this.pending_question_input.clone().expect("answer field");
+            stale.update(cx, |input, cx| input.set_text("answered elsewhere", cx));
+            this.apply_recovery_snapshot(
+                s1_snapshot(vec![one_question("new", "A new question")]),
+                this.selection_generation,
+                cx,
+            );
+            assert_eq!(stale.read(cx).text(), "answered elsewhere");
+            this.replay_after_reconnect(
+                vec![
+                    AgentServiceEvent::QuestionResolved {
+                        request_id: "req-new".into(),
+                    },
+                    one_question("next", "The next question"),
+                ],
+                cx,
+            );
+            assert_card_starts_over(this, "req-next", cx);
+        });
+    }
+
+    #[gpui::test]
+    fn an_automatic_retry_keeps_an_answer_begun_while_it_waited(cx: &mut TestAppContext) {
+        let (screen, cx) = chat_window(cx, |this, _| {
+            this.booting = false;
+        });
+        screen.update(cx, |this, cx| {
+            // A read of the host failed; nobody asked for the retry that follows.
+            let failed = this.recovery.begin_recovery_snapshot();
+            let now = std::time::Instant::now();
+            this.recovery.on_recovery_failed(failed, now);
+            let answer = begin_second_answer(this, "req-batch", cx);
+            let retry = this.recovery.on_tick(
+                now + std::time::Duration::from_secs(60),
+                false,
+                true,
+                false,
+                false,
+            );
+            assert_eq!(retry, [recovery::RecoveryAction::StartRecoverySnapshot]);
+            this.execute_recovery_actions(retry, cx);
+            // A second question raised during the read waits behind the first.
+            this.handle_service_event(one_question("later", "A later question"), cx);
+            assert_eq!(this.pending_questions.len(), 1);
+            // As the read's own completion does: snapshot first, then the pushes.
+            let buffered = this.host_recovery.events.take().expect("buffered pushes");
+            this.apply_recovery_snapshot(
+                s1_snapshot(vec![question_batch("req-batch", &["first", "second"])]),
+                this.selection_generation,
+                cx,
+            );
+            this.replay_after_reconnect(buffered, cx);
+            assert_eq!(this.pending_questions.len(), 2);
+            assert_second_answer_kept(this, "req-batch", &answer, cx);
+        });
+    }
+
+    #[gpui::test]
+    fn a_snapshot_keeps_the_question_being_answered_in_front_in_any_order(cx: &mut TestAppContext) {
+        let (screen, cx) = chat_window(cx, |this, _| {
+            this.booting = false;
+        });
+        screen.update(cx, |this, cx| {
+            let answer = begin_second_answer(this, "req-a", cx);
+            this.handle_service_event(one_question("b", "Another question"), cx);
+            let mut elsewhere = one_question("y", "Another task's question");
+            if let AgentServiceEvent::Question { session_id, .. } = &mut elsewhere {
+                *session_id = "s2".into();
+            }
+            this.handle_service_event(elsewhere.clone(), cx);
+            // The host lists what is pending in no particular order.
+            this.apply_recovery_snapshot(
+                s1_snapshot(vec![
+                    one_question("b", "Another question"),
+                    elsewhere,
+                    question_batch("req-a", &["first", "second"]),
+                ]),
+                this.selection_generation,
+                cx,
+            );
+            assert_eq!(this.pending_questions.len(), 3);
+            assert_second_answer_kept(this, "req-a", &answer, cx);
+            // Another task's question between them still waits for that task.
+            assert!(
+                this.pending_questions
+                    .iter()
+                    .any(|question| question.session_id == "s2" && question.request_id == "req-y")
+            );
+
+            // Answered elsewhere: the card moves on to the one still waiting.
+            this.apply_recovery_snapshot(
+                s1_snapshot(vec![one_question("b", "Another question")]),
+                this.selection_generation,
+                cx,
+            );
+            assert_card_starts_over(this, "req-b", cx);
+        });
+    }
+
+    #[gpui::test]
     fn test_question_event_sets_pending_card(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let screen = screen(cx);

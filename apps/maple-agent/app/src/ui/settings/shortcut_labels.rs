@@ -21,6 +21,8 @@ fn key(value: &str) -> Option<&'static str> {
         "Next task" => "settings-shortcut-next-task",
         "Hide Maple" => "settings-shortcut-hide-maple",
         "Hide Others" => "settings-shortcut-hide-others",
+        "Reload" => "settings-shortcut-reload",
+        "Reload with F5" => "settings-shortcut-reload-with-f5",
         "Copy transcript selection" => "settings-shortcut-copy-transcript-selection",
         "Select all transcript text" => "settings-shortcut-select-all-transcript-text",
         "Previous menu item" => "settings-shortcut-previous-menu-item",

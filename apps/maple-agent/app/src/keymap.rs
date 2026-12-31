@@ -8,7 +8,7 @@ use std::rc::Rc;
 use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate};
 
 use crate::{
-    desktop::{Hide, HideOthers, QuitApp},
+    desktop::{Hide, HideOthers, QuitApp, Reload},
     ui::{
         application_vim::{self, SpatialDirection},
         chat, popup,
@@ -53,6 +53,7 @@ enum SlotAction {
     QuitApp,
     Hide,
     HideOthers,
+    Reload,
     ChatEscape,
     NewTask,
     FocusSearch,
@@ -158,6 +159,7 @@ impl SlotAction {
             Self::QuitApp => Box::new(QuitApp),
             Self::Hide => Box::new(Hide),
             Self::HideOthers => Box::new(HideOthers),
+            Self::Reload => Box::new(Reload),
             Self::ChatEscape => Box::new(chat::ChatEscape),
             Self::NewTask => Box::new(chat::NewTask),
             Self::FocusSearch => Box::new(chat::FocusSearch),
@@ -377,6 +379,14 @@ fn catalog_for(os: HostOs) -> Vec<ShortcutSlot> {
             SlotAction::QuitApp,
         ),
         slot(
+            "app.reload",
+            "Reload",
+            ShortcutCategory::Application,
+            None,
+            "secondary-r",
+            SlotAction::Reload,
+        ),
+        slot(
             "chat.escape",
             "Close the active chat surface",
             ShortcutCategory::Chat,
@@ -470,6 +480,20 @@ fn catalog_for(os: HostOs) -> Vec<ShortcutSlot> {
                     SlotAction::HideOthers,
                 ),
             ],
+        );
+    } else {
+        // Linux and Windows reload on F5 as well. Composer Vim keeps Ctrl-R
+        // for redo in Normal mode, where F5 is the way to reload.
+        slots.insert(
+            2,
+            slot(
+                "app.reload.f5",
+                "Reload with F5",
+                ShortcutCategory::Application,
+                None,
+                "f5",
+                SlotAction::Reload,
+            ),
         );
     }
     for (id, label, sequence, index) in [
@@ -2020,8 +2044,14 @@ mod tests {
         let mac = catalog_for(HostOs::Macos);
         let linux = catalog_for(HostOs::Linux);
         let windows = catalog_for(HostOs::Windows);
-        assert_eq!(mac.len(), linux.len() + 16);
+        assert_eq!(mac.len(), linux.len() + 15);
         assert_eq!(linux.len(), windows.len());
+        for catalog in [&mac, &linux, &windows] {
+            assert_eq!(sequence(catalog, "app.reload"), "secondary-r");
+        }
+        assert!(mac.iter().all(|slot| slot.id != "app.reload.f5"));
+        assert_eq!(sequence(&linux, "app.reload.f5"), "f5");
+        assert_eq!(sequence(&windows, "app.reload.f5"), "f5");
         assert_eq!(sequence(&mac, "app.hide"), "cmd-h");
         assert_eq!(sequence(&mac, "app.hide_others"), "alt-cmd-h");
         for id in ["app.hide", "app.hide_others"] {
