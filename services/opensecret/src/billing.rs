@@ -156,7 +156,7 @@ impl ChatBillingAccess {
             return Err(BillingError::UsageLimitExceeded);
         }
 
-        if self.is_free && input_tokens > 20_000 {
+        if self.is_free && input_tokens > 40_000 {
             return Err(BillingError::FreeTokenLimitExceeded);
         }
 
@@ -566,9 +566,9 @@ mod tests {
         assert!(!free.is_paid());
         assert!(paid.is_paid());
         assert_eq!(exhausted.plan_key(), Some(BillingPlanKey::Max));
-        assert!(free.check_with_tokens(20_000).is_ok());
+        assert!(free.check_with_tokens(40_000).is_ok());
         assert!(matches!(
-            free.check_with_tokens(20_001),
+            free.check_with_tokens(40_001),
             Err(BillingError::FreeTokenLimitExceeded)
         ));
         assert!(paid.check_with_tokens(i32::MAX).is_ok());
