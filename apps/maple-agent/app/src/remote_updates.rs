@@ -5,7 +5,7 @@
 use crate::remote::update::{
     BlockedReason, InstallAccepted, InstallRequest, OperationState, ReleaseIdentity,
     RemoteInstallAuthority, RemoteUpdateOperation, RemoteUpdateStatus, RunningApplication,
-    UpdateState,
+    UpdateState, running_application,
 };
 use maple_agent::store::{Store, StoreState, lifecycle::StoreMode};
 use serde::{Deserialize, Serialize};
@@ -159,7 +159,7 @@ impl Broker {
             store,
             directory,
             state: Arc::new(Mutex::new(State::default())),
-            running: RunningApplication::current(),
+            running: running_application(),
         }
     }
 

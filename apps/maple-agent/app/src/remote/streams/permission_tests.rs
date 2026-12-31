@@ -3,7 +3,7 @@
 use super::tests::endpoints;
 use super::*;
 use crate::remote::update::{
-    PERMISSION_MODES_CAPABILITY, PeerInfo, ProtocolInfo, RemoteUpdateStatus, RunningApplication,
+    PERMISSION_MODES_CAPABILITY, PeerInfo, ProtocolInfo, RemoteUpdateStatus, running_application,
 };
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,7 +18,7 @@ fn information(modes: bool) -> PeerInfo {
     }
     PeerInfo {
         protocol,
-        running: RunningApplication::current(),
+        running: running_application(),
         update: RemoteUpdateStatus::default(),
     }
 }

@@ -2,7 +2,7 @@
 //! These are compatibility fixtures, not signed installation or auth smoke.
 use super::tests::{command, endpoints};
 use super::*;
-use crate::remote::update::{PeerInfo, ProtocolInfo, RemoteUpdateStatus, RunningApplication};
+use crate::remote::update::{PeerInfo, ProtocolInfo, RemoteUpdateStatus, running_application};
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -16,7 +16,7 @@ fn information(folders: bool) -> PeerInfo {
     }
     PeerInfo {
         protocol,
-        running: RunningApplication::current(),
+        running: running_application(),
         update: RemoteUpdateStatus::default(),
     }
 }

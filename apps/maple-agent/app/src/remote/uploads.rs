@@ -16,34 +16,15 @@ use maple_agent::store::{
     AttachmentUploadMetadata, AttachmentUploadStart, AttachmentUploadWriter,
     PreparedAttachmentUpload, StoredAttachment,
 };
-use serde::{Deserialize, Serialize};
 use std::{
     sync::{Arc, RwLock},
     time::Duration,
 };
 use tokio::io::AsyncReadExt;
 
-const CHUNK: usize = 64 * 1024;
-const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-// The idle bound permits useful slow links; the total bound prevents a peer
-// retaining a bulk slot forever by supplying one byte before each idle timeout.
-const TOTAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Upload {
-    pub user: String,
-    pub session_id: String,
-    pub operation_id: String,
-    pub metadata: AttachmentUploadMetadata,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "state", content = "attachment", rename_all = "camelCase")]
-pub(super) enum Admission {
-    Ready,
-    Complete(StoredAttachment),
-}
+use maple_work_remote::uploads::{self, CHUNK, IDLE_TIMEOUT, Outcome, TOTAL_TIMEOUT};
+pub(super) type Upload = uploads::Upload<AttachmentUploadMetadata>;
+pub(super) type Admission = uploads::Admission<StoredAttachment>;
 
 pub(super) async fn call(
     connection: &Connection,
@@ -58,88 +39,29 @@ pub(super) async fn call(
         operation_id: request.operation_id,
         metadata: prepared.metadata,
     };
-    // Query the stable upload operation after a lost acknowledgement; never
-    // treat a transport error as permission to replay a prompt.
-    tokio::time::timeout(TOTAL_TIMEOUT, async {
-        let (mut tx, mut rx) = tokio::time::timeout(streams::IO_TIMEOUT, connection.open_bi())
-            .await
-            .map_err(|_| "Attachment stream capacity timed out")?
-            .map_err(|_| "Remote connection closed")?;
-        tx.set_priority(-5)
-            .map_err(|_| "Attachment stream closed")?;
-        let header = streams::Header {
+    let size = upload.metadata.size;
+    let source = tokio::fs::File::from_std(prepared.file);
+    match uploads::transfer::<_, StoredAttachment, Message>(
+        connection,
+        id,
+        upload,
+        size,
+        source,
+        |_| {},
+    )
+    .await?
+    {
+        Outcome::Complete(attachment) => Ok(Message::Response {
+            failure: None,
             id,
-            method: wire::Method::UploadAttachment,
-            send_id: None,
-        };
-        tokio::time::timeout(streams::IO_TIMEOUT, async {
-            wire::write(&mut tx, &header, wire::MAX_PREFACE).await?;
-            wire::write(&mut tx, &upload, wire::MAX_PREFACE).await
-        })
-        .await
-        .map_err(|_| "Attachment metadata timed out")?
-        .map_err(|e| e.to_string())?;
-        let admission = wire::read_progress::<Result<Admission, String>>(
-            &mut rx,
-            wire::MAX_MANAGEMENT_REPLY,
-            IDLE_TIMEOUT,
-            false,
-        )
-        .await
-        .map_err(|e| e.to_string())??;
-        match admission {
-            Admission::Complete(attachment) => {
-                tx.finish().map_err(|_| "Attachment stream closed")?;
-                streams::finish_reply(&mut rx, streams::IO_TIMEOUT).await?;
-                return Ok(Message::Response {
-                    failure: None,
-                    id,
-                    result: serde_json::to_value(attachment)
-                        .map_err(|_| "Could not encode attachment".into()),
-                });
-            }
-            Admission::Ready => {}
+            result: serde_json::to_value(attachment)
+                .map_err(|_| "Could not encode attachment".into()),
+        }),
+        Outcome::Response(response) if matches!(&response, Message::Response { id: received, .. } if *received == id) => {
+            Ok(response)
         }
-        let mut source = tokio::fs::File::from_std(prepared.file);
-        let mut buffer = vec![0u8; CHUNK];
-        let mut remaining = upload.metadata.size;
-        while remaining > 0 {
-            let count = usize::try_from(remaining.min(CHUNK as u64)).unwrap();
-            let count = source
-                .read(&mut buffer[..count])
-                .await
-                .map_err(|_| "Could not read staged attachment")?;
-            if count == 0 {
-                return Err("Staged attachment changed during upload".to_string());
-            }
-            tokio::time::timeout(IDLE_TIMEOUT, tx.write_all(&buffer[..count]))
-                .await
-                .map_err(|_| "Attachment upload stalled")?
-                .map_err(|_| "Attachment upload disconnected")?;
-            remaining -= count as u64;
-        }
-        // A growing staged file is not silently accepted either.
-        if source
-            .read(&mut buffer[..1])
-            .await
-            .map_err(|_| "Could not read staged attachment")?
-            != 0
-        {
-            return Err("Staged attachment changed during upload".into());
-        }
-        tx.finish().map_err(|_| "Attachment upload closed")?;
-        let response: Message =
-            wire::read_progress(&mut rx, wire::MAX_MANAGEMENT_REPLY, IDLE_TIMEOUT, false)
-                .await
-                .map_err(|e| e.to_string())?;
-        if !matches!(&response, Message::Response { id: received, .. } if *received == id) {
-            return Err("Invalid attachment acknowledgement".into());
-        }
-        streams::finish_reply(&mut rx, streams::IO_TIMEOUT).await?;
-        Ok(response)
-    })
-    .await
-    .map_err(|_| "Attachment upload timed out")?
+        _ => Err("Invalid attachment acknowledgement".into()),
+    }
 }
 
 async fn read_metadata(

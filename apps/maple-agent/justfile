@@ -16,6 +16,54 @@ headless := "--no-default-features --features acp,proxy"
 default:
     @just --list --unsorted
 
+# Sign in to a Local account in a separate simulator app.
+ios-local $udid:
+    ./scripts/ios-simulator.sh "$udid" --local
+
+# Build the Work Local APK. Supply arm64-v8a or x86_64 for a single emulator.
+android-local abi="":
+    ./scripts/android-library.sh local {{ if abi == "" { "" } else { quote(abi) } }}
+    cd android && ./gradlew :app:assembleLocalDebug :app:assembleLocalDebugAndroidTest
+
+# Build a non-debuggable Dev sideload for 64-bit Android phones and emulators.
+android-dev:
+    ./scripts/android-library.sh dev
+    cd android && ./gradlew :app:assembleDevInternal
+    python3 scripts/android_dev.py
+
+# Exercise hosted Dev via the relay with an isolated unpackaged host.
+android-relay abi="":
+    ./scripts/android-library.sh relay {{ if abi == "" { "" } else { quote(abi) } }}
+    cd android && ./gradlew :app:assembleRelayDebug
+
+# Rehearse the packaged Dev app with a packaged Maple Work Dev computer.
+ios-dev $udid:
+    ./scripts/ios-simulator.sh "$udid" --dev
+
+# Prepare an unsigned iPhone archive from a clean commit in the ios shell.
+ios-dev-archive $build:
+    python3 scripts/ios_dev.py archive "$build"
+
+# Check the local internal-only export against the archive. Requires APPLE_TEAM_ID.
+ios-dev-verify $build $ipa:
+    python3 scripts/ios_dev.py verify "$build" "$ipa"
+
+# Explicit hosted Dev qualification. Never falls back to direct IP or Prod.
+ios-dev-relay $udid:
+    ./scripts/ios-simulator.sh "$udid" --dev-relay
+
+# Check Local form validation and failed login with synthetic data.
+ios-local-test $udid:
+    ./scripts/ios-simulator.sh "$udid" --local-test
+
+# Read-only test on a paired Local simulator with a saved conversation and draft.
+ios-local-resume-test $udid:
+    ./scripts/ios-simulator.sh "$udid" --local-resume-test
+
+# Time Rust publication and native rendering with synthetic data. No sign-in.
+ios-bench $udid:
+    ./scripts/ios-simulator.sh "$udid" --benchmark
+
 # Full synthetic final-schema measurements (2k tasks / 1M entries), both modes.
 # Arguments such as `seed --tasks ...` select the explicit stopped-profile tool.
 store-bench *ARGS:
@@ -76,6 +124,8 @@ python-prepare:
 python-test: python-prepare
     python3 scripts/test_prepare_python.py
     python3 scripts/test-python-worker.py
+    python3 scripts/test_ios_dev.py
+    python3 scripts/test_android_dev.py
 
 # Exercise the prepared worker using the same package resolver as the app.
 code-mode-smoke: python-prepare

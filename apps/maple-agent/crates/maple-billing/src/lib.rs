@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod rollup;
 mod usage;
 pub use usage::*;
 
@@ -60,6 +61,29 @@ pub struct BillingStatus {
     pub plan_rank: Option<f64>,
     #[serde(default)]
     pub plan_display_name: Option<String>,
+}
+
+impl BillingStatus {
+    /// Prefer billing's display name. Older servers only sent the product name.
+    pub fn display_name(&self) -> Option<String> {
+        [&self.plan_display_name, &self.product_name]
+            .into_iter()
+            .flatten()
+            .map(|name| name.trim())
+            .find(|name| !name.is_empty())
+            .map(str::to_string)
+    }
+
+    /// 100% means exhausted even if the fraction would round up earlier.
+    pub fn percent_used(&self) -> Option<u8> {
+        let total = self.total_tokens.filter(|total| *total > 0)?;
+        let used = self.used_tokens?.max(0);
+        Some(if used >= total {
+            100
+        } else {
+            ((used as f64 / total as f64 * 100.0).round() as u8).min(99)
+        })
+    }
 }
 
 /// One purchasable plan from `GET /v1/maple/products` (public).

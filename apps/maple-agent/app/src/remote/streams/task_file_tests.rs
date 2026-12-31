@@ -3,7 +3,7 @@
 use super::tests::endpoints;
 use super::*;
 use crate::remote::update::{
-    PeerInfo, ProtocolInfo, RemoteUpdateStatus, RunningApplication, TASK_FILES_CAPABILITY,
+    PeerInfo, ProtocolInfo, RemoteUpdateStatus, TASK_FILES_CAPABILITY, running_application,
 };
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,7 +18,7 @@ fn information(task_files: bool) -> PeerInfo {
     }
     PeerInfo {
         protocol,
-        running: RunningApplication::current(),
+        running: running_application(),
         update: RemoteUpdateStatus::default(),
     }
 }
