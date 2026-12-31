@@ -9,7 +9,14 @@ const ignoreEnvFiles = process.env.MAPLE_IGNORE_VITE_ENV_FILES === "1";
 // https://vitejs.dev/config/
 export default defineConfig({
   envDir: ignoreEnvFiles ? path.resolve(__dirname, "src-tauri") : undefined,
-  plugins: [TanStackRouterVite({ autoCodeSplitting: true }), react(), derPlugin()],
+  plugins: [
+    TanStackRouterVite({
+      autoCodeSplitting: true,
+      routeFileIgnorePattern: "\\.(test|spec)\\.(ts|tsx|js|jsx)$"
+    }),
+    react(),
+    derPlugin()
+  ],
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src")

@@ -50,6 +50,7 @@ use crate::models::responses::{
     ResponsesError, ToolCall, ToolOutput, UserInstruction, UserMessage,
 };
 use crate::models::schema::users;
+use crate::models::signup_checks::{NewSignupCheck, SignupCheck, SignupCheckError};
 use crate::models::token_usage::{NewTokenUsage, TokenUsage, TokenUsageError};
 use crate::models::user_api_keys::{NewUserApiKey, UserApiKey, UserApiKeyError};
 use crate::models::user_seed_wrappings::{
@@ -101,6 +102,8 @@ pub enum DBError {
     OAuthError(#[from] OAuthError),
     #[error("Token usage error: {0}")]
     TokenUsageError(#[from] TokenUsageError),
+    #[error("Signup check error: {0}")]
+    SignupCheckError(#[from] SignupCheckError),
     #[error("User API key error: {0}")]
     UserApiKeyError(#[from] UserApiKeyError),
     #[error("Org error: {0}")]
@@ -482,6 +485,7 @@ pub trait DBConnection {
         -> Result<(), DBError>;
 
     fn create_token_usage(&self, new_usage: NewTokenUsage) -> Result<TokenUsage, DBError>;
+    fn create_signup_check(&self, new_check: NewSignupCheck) -> Result<SignupCheck, DBError>;
 
     fn update_user(&self, user: &User) -> Result<(), DBError>;
     // New org-related methods
@@ -1934,6 +1938,11 @@ impl DBConnection for PostgresConnection {
     fn create_token_usage(&self, new_usage: NewTokenUsage) -> Result<TokenUsage, DBError> {
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
         new_usage.insert(conn).map_err(DBError::from)
+    }
+
+    fn create_signup_check(&self, new_check: NewSignupCheck) -> Result<SignupCheck, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        new_check.insert(conn).map_err(DBError::from)
     }
 
     fn update_user(&self, user: &User) -> Result<(), DBError> {

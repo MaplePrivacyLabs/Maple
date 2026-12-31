@@ -1,7 +1,7 @@
 import { webOAuthCallbackUrl } from "@/utils/webOAuth";
 import { createFileRoute, Link, useLocation, useNavigate, useRouter } from "@tanstack/react-router";
 import { useOpenSecret, type LoginResponse } from "@mapleai/sdk";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -28,6 +28,11 @@ import { shouldRedirectAuthenticatedSignup } from "@/utils/signupRedirect";
 import { startNativeOAuth } from "@/services/nativeOAuthAttempt";
 import { useOAuthProviderPending } from "@/services/useOAuthProviderPending";
 import { clearDesktopOAuthTransport } from "@/services/desktopOAuthTransport";
+import {
+  createTurnstileLoader,
+  runTurnstileVerification,
+  type TurnstileHandle
+} from "@/services/turnstile";
 
 type SignupSearchParams = {
   next?: string;
@@ -46,6 +51,21 @@ export const Route = createFileRoute("/signup")({
 
 type SignUpMethod = "email" | "github" | "google" | "apple" | "guest" | null;
 const signupCanonicalUrl = appUrl("/signup");
+
+/** The same destination the in-page navigation uses, as a full-load URL. */
+function signupSuccessPath(
+  selectedPlan: string | undefined,
+  next: string | undefined,
+  code: string | undefined
+): string {
+  if (selectedPlan) {
+    return `/pricing?selected_plan=${encodeURIComponent(selectedPlan)}`;
+  }
+  if (next === "/redeem" && code) {
+    return `/redeem?code=${encodeURIComponent(code)}`;
+  }
+  return next ?? "/";
+}
 
 function SignupPage() {
   useRouteMeta({
@@ -66,6 +86,31 @@ function SignupPage() {
   const [showGuestWarning, setShowGuestWarning] = useState(false);
   const [showGuestCredentials, setShowGuestCredentials] = useState(false);
   const [guestUuid, setGuestUuid] = useState<string | null>(null);
+  const isSubmittingRef = useRef(false);
+  // Set right before a full-page handoff so the authenticated-redirect
+  // effect doesn't navigate in-page after the browser is already leaving.
+  const leavingPageRef = useRef(false);
+  const turnstileContainerRef = useRef<HTMLDivElement | null>(null);
+  const turnstileRef = useRef<TurnstileHandle | null>(null);
+
+  // One widget per visible form. StrictMode mounts, unmounts and remounts
+  // this effect; a fresh loader on the same container still leaves one script
+  // tag on the page and one working widget.
+  useEffect(() => {
+    if (signUpMethod !== "email" && signUpMethod !== "guest") {
+      return;
+    }
+    const container = turnstileContainerRef.current;
+    if (!container) {
+      return;
+    }
+    const loader = createTurnstileLoader(container, { action: "register", execution: "execute" });
+    turnstileRef.current = loader;
+    return () => {
+      turnstileRef.current = null;
+      loader.dispose();
+    };
+  }, [signUpMethod]);
 
   // Use platform detection functions
   const isIOSPlatform = isIOS();
@@ -74,6 +119,7 @@ function SignupPage() {
   // Redirect if already logged in (but not if we're showing guest credentials)
   useEffect(() => {
     if (
+      !leavingPageRef.current &&
       shouldRedirectAuthenticatedSignup({
         isAuthenticated: !!os.auth.user,
         isGuestSignup: signUpMethod === "guest",
@@ -111,14 +157,21 @@ function SignupPage() {
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (isSubmittingRef.current || leavingPageRef.current) return;
+    isSubmittingRef.current = true;
     setIsLoading(true);
     setError(null);
     const formData = new FormData(e.currentTarget);
     const email = formData.get("email") as string;
     const password = formData.get("password") as string;
+    const turnstile = turnstileRef.current;
 
     try {
-      await os.signUp(email, password, "", "ANON");
+      const verification = await runTurnstileVerification(turnstile);
+      // The loader was disposed or replaced while the widget ran, meaning
+      // the visitor left the form; don't sign them up.
+      if (turnstileRef.current !== turnstile) return;
+      await os.signUp(email, password, "", "ANON", verification);
       // Clear any existing billing token to prevent session mixing
       try {
         getBillingService().clearToken();
@@ -130,24 +183,31 @@ function SignupPage() {
       } catch (referralsError) {
         console.warn("Failed to clear referrals token:", referralsError);
       }
-      setTimeout(() => {
-        if (selected_plan) {
-          navigate({
-            to: "/pricing",
-            search: { selected_plan }
-          });
-        } else if (next === "/redeem" && code) {
-          navigate({
-            to: "/redeem",
-            search: { code }
-          });
-        } else {
-          if (!navigateToSafeInternalRedirect(router.history, next)) {
-            navigate({ to: "/" });
+      if (turnstile?.addedScript) {
+        // Cloudflare's script must not stay loaded in the signed-in tab, so
+        // leave the page completely instead of navigating within it.
+        leavingPageRef.current = true;
+        window.location.assign(signupSuccessPath(selected_plan, next, code));
+      } else {
+        setTimeout(() => {
+          if (selected_plan) {
+            navigate({
+              to: "/pricing",
+              search: { selected_plan }
+            });
+          } else if (next === "/redeem" && code) {
+            navigate({
+              to: "/redeem",
+              search: { code }
+            });
+          } else {
+            if (!navigateToSafeInternalRedirect(router.history, next)) {
+              navigate({ to: "/" });
+            }
           }
-        }
-        window.scrollTo(0, 0);
-      }, 100);
+          window.scrollTo(0, 0);
+        }, 100);
+      }
     } catch (error) {
       console.error(error);
       if (error instanceof Error) {
@@ -155,7 +215,10 @@ function SignupPage() {
       } else {
         setError("Something went wrong. Please try again.");
       }
+      // The token was spent on the failed attempt; re-arm the widget.
+      turnstile?.reset();
     } finally {
+      isSubmittingRef.current = false;
       setIsLoading(false);
     }
   };
@@ -245,6 +308,8 @@ function SignupPage() {
 
   const handleGuestSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (isSubmittingRef.current || leavingPageRef.current) return;
+    isSubmittingRef.current = true;
 
     // Blur the active element (password input) to prevent conflicts with password managers
     // (like Bitwarden) that might try to show a popup/overlay when Enter is pressed,
@@ -257,9 +322,14 @@ function SignupPage() {
     setError(null);
     const formData = new FormData(e.currentTarget);
     const password = formData.get("password") as string;
+    const turnstile = turnstileRef.current;
 
     try {
-      const response: LoginResponse = await os.signUpGuest(password, "");
+      const verification = await runTurnstileVerification(turnstile);
+      // The loader was disposed or replaced while the widget ran, meaning
+      // the visitor left the form; don't sign them up.
+      if (turnstileRef.current !== turnstile) return;
+      const response: LoginResponse = await os.signUpGuest(password, "", verification);
       setGuestUuid(response.id);
       // Clear any existing billing token to prevent session mixing
       try {
@@ -281,13 +351,22 @@ function SignupPage() {
       } else {
         setError("Something went wrong. Please try again.");
       }
+      // The token was spent on the failed attempt; re-arm the widget.
+      turnstile?.reset();
     } finally {
+      isSubmittingRef.current = false;
       setIsLoading(false);
     }
   };
 
   const handleGuestCredentialsContinue = () => {
     setShowGuestCredentials(false);
+    if (turnstileRef.current?.addedScript) {
+      // Same reason as email signup: don't keep Cloudflare's script in the tab.
+      leavingPageRef.current = true;
+      window.location.assign("/pricing");
+      return;
+    }
     // Navigate to pricing page (guests need to pay immediately)
     navigate({ to: "/pricing" });
   };
@@ -455,6 +534,9 @@ function SignupPage() {
           </Button>
         ) : (
           <AppleAuthProvider
+            onSuccess={() => {
+              leavingPageRef.current = true;
+            }}
             onError={(error) => setError(error.message)}
             redirectAfterLogin={(plan) => {
               if (plan) {
@@ -520,6 +602,8 @@ function SignupPage() {
                 You'll need this password along with your Account ID to sign in. Your Account ID
                 will be shown in the next step.
               </p>
+              {/* Cloudflare draws its checkbox here when it wants one. */}
+              <div ref={turnstileContainerRef} className="[&:not(:empty)]:mt-3" />
             </div>
             <Button type="submit" variant="primary" className="w-full" disabled={isLoading}>
               {isLoading ? (
@@ -534,6 +618,7 @@ function SignupPage() {
             <Button
               type="button"
               variant="outline"
+              disabled={isLoading}
               onClick={() => setSignUpMethod(null)}
               className="w-full"
             >
@@ -579,6 +664,8 @@ function SignupPage() {
             autoComplete="new-password"
           />
         </div>
+        {/* Cloudflare draws its checkbox here when it wants one. */}
+        <div ref={turnstileContainerRef} className="[&:not(:empty)]:mt-3" />
         <Button type="submit" variant="primary" className="w-full" disabled={isLoading}>
           {isLoading ? (
             <>
@@ -592,6 +679,7 @@ function SignupPage() {
         <Button
           type="button"
           variant="outline"
+          disabled={isLoading}
           onClick={() => setSignUpMethod(null)}
           className="w-full"
         >

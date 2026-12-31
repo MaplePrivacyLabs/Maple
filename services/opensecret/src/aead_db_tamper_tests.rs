@@ -23,6 +23,7 @@ use crate::{
     },
     private_key::generate_twelve_word_seed,
     seed_wrapping::{password_reset_code_mac, CredentialKind},
+    turnstile::TurnstileCheck,
     web::responses::{
         handlers::{ResponseTerminal, StorageMessage},
         storage::StorageTaskOutcome,
@@ -42,6 +43,8 @@ mod api_key_creation;
 mod hosted_auth;
 mod hosted_platform;
 mod remote_access;
+mod signup_checks;
+mod turnstile_register;
 
 fn test_credential(label: &str) -> &'static str {
     Box::leak(format!("aead-test-credential-{label}").into_boxed_str())
@@ -186,6 +189,8 @@ async fn db_password_registration_creates_initial_seed_wrap_and_login_works() {
             email: Some(email.clone()),
             password: password.to_string(),
             client_id: project.client_id,
+            turnstile_token: None,
+            turnstile_client_status: None,
         })
         .await
         .expect("registration should create user and initial seed wrap");
@@ -2134,6 +2139,25 @@ async fn build_local_test_app_state(database_url: String) -> AppState {
         .openai_api_base("http://localhost:9".to_string())
         .tinfoil_api_base("http://localhost:9".to_string())
         .jwt_secret([24u8; 32].to_vec())
+        .build()
+        .await
+        .expect("local test app state should build")
+}
+
+async fn build_turnstile_test_app_state(
+    database_url: String,
+    turnstile: TurnstileCheck,
+) -> AppState {
+    let db = setup_test_db(database_url);
+    AppStateBuilder::default()
+        .app_mode(AppMode::Local)
+        .db(db)
+        .enclave_key(vec![42u8; 32])
+        .aws_credential_manager(Arc::new(RwLock::new(None)))
+        .openai_api_base("http://localhost:9".to_string())
+        .tinfoil_api_base("http://localhost:9".to_string())
+        .jwt_secret(vec![24u8; 32])
+        .turnstile(turnstile)
         .build()
         .await
         .expect("local test app state should build")

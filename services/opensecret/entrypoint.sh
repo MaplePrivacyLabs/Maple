@@ -562,6 +562,10 @@ log "Added Kagi Search domain to /etc/hosts"
 echo "127.0.0.46 api.exa.ai" >> /etc/hosts
 log "Added Exa Search domain to /etc/hosts"
 
+# Add Cloudflare Turnstile siteverify hostname to /etc/hosts
+echo "127.0.0.47 challenges.cloudflare.com" >> /etc/hosts
+log "Added Cloudflare Turnstile domain to /etc/hosts"
+
 # Append the validated database hostname last so it cannot shadow any
 # hardcoded enclave service domain above.
 if ! DB_HOSTNAME=$(extract_and_validate_db_hostname "$decoded_db_url" /etc/hosts); then
@@ -727,6 +731,10 @@ run_forever tf_kagi_search python3 /app/traffic_forwarder.py 127.0.0.23 443 3 80
 # Start the traffic forwarder for Exa Search in the background
 log "Starting Exa Search traffic forwarder"
 run_forever tf_exa_search python3 /app/traffic_forwarder.py 127.0.0.46 443 3 8054 &
+
+# Start the traffic forwarder for Cloudflare Turnstile in the background
+log "Starting Cloudflare Turnstile traffic forwarder"
+run_forever tf_turnstile python3 /app/traffic_forwarder.py 127.0.0.47 443 3 8055 &
 
 # Wait for the forwarders to start
 log "Waiting for forwarders to start"
@@ -1004,6 +1012,14 @@ if timeout 5 bash -c '</dev/tcp/127.0.0.46/443'; then
     log "Exa Search connection successful"
 else
     log "Exa Search connection failed"
+fi
+
+# Test the connection to Cloudflare Turnstile
+log "Testing connection to Cloudflare Turnstile:"
+if timeout 5 bash -c '</dev/tcp/127.0.0.47/443'; then
+    log "Cloudflare Turnstile connection successful"
+else
+    log "Cloudflare Turnstile connection failed"
 fi
 
 # Start the continuum-proxy if we're in AWS Nitro mode

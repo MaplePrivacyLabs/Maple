@@ -79,6 +79,7 @@ export type OpenSecretContextType = {
    * @param password - User's chosen password
    * @param inviteCode - Invitation code for registration
    * @param name - Optional user's full name
+   * @param options - Optional Turnstile verification token and client status
    * @returns A promise that resolves when account creation is complete
    * @throws {Error} If signup fails
    *
@@ -88,7 +89,13 @@ export type OpenSecretContextType = {
    * - Updates the auth state with new user information
    * - Throws an error if account creation fails
    */
-  signUp: (email: string, password: string, inviteCode: string, name?: string) => Promise<void>;
+  signUp: (
+    email: string,
+    password: string,
+    inviteCode: string,
+    name?: string,
+    options?: api.SignupVerificationOptions
+  ) => Promise<void>;
 
   /**
    * Authenticates a guest user with user id and password
@@ -109,6 +116,7 @@ export type OpenSecretContextType = {
    * Creates a new long-lived guest account with no email recovery.
    * @param password - User's chosen password. It can be changed while authenticated, but it cannot be recovered via email unless an email address is later added to the account.
    * @param inviteCode - Invitation code for registration
+   * @param options - Optional Turnstile verification token and client status
    * @returns A promise that resolves to the login response containing the guest ID
    * @throws {Error} If signup fails
    *
@@ -118,7 +126,11 @@ export type OpenSecretContextType = {
    * - Updates the auth state with new user information
    * - Throws an error if account creation fails
    */
-  signUpGuest: (password: string, inviteCode: string) => Promise<LoginResponse>;
+  signUpGuest: (
+    password: string,
+    inviteCode: string,
+    options?: api.SignupVerificationOptions
+  ) => Promise<LoginResponse>;
 
   /**
    * Logs out the current user
@@ -232,11 +244,26 @@ export type OpenSecretContextType = {
    */
   confirmAccountDeletion: (confirmationCode: string, plaintextSecret: string) => Promise<void>;
   initiateGitHubAuth: (inviteCode: string, redirectUrl?: string) => Promise<api.GithubAuthResponse>;
-  handleGitHubCallback: (code: string, state: string, inviteCode: string) => Promise<void>;
+  handleGitHubCallback: (
+    code: string,
+    state: string,
+    inviteCode: string,
+    options?: api.SignupVerificationOptions
+  ) => Promise<void>;
   initiateGoogleAuth: (inviteCode: string, redirectUrl?: string) => Promise<api.GoogleAuthResponse>;
-  handleGoogleCallback: (code: string, state: string, inviteCode: string) => Promise<void>;
+  handleGoogleCallback: (
+    code: string,
+    state: string,
+    inviteCode: string,
+    options?: api.SignupVerificationOptions
+  ) => Promise<void>;
   initiateAppleAuth: (inviteCode: string, redirectUrl?: string) => Promise<api.AppleAuthResponse>;
-  handleAppleCallback: (code: string, state: string, inviteCode: string) => Promise<void>;
+  handleAppleCallback: (
+    code: string,
+    state: string,
+    inviteCode: string,
+    options?: api.SignupVerificationOptions
+  ) => Promise<void>;
   handleAppleNativeSignIn: (appleUser: api.AppleUser, inviteCode?: string) => Promise<void>;
   mintNativeHandoffGrant: typeof api.mintNativeHandoffGrant;
   /** Lists durable user and managed-host sessions for the signed-in user. */
@@ -1107,9 +1134,15 @@ export function OpenSecretProvider({
     await fetchUser();
   }
 
-  async function signUp(email: string, password: string, inviteCode: string, name?: string) {
+  async function signUp(
+    email: string,
+    password: string,
+    inviteCode: string,
+    name?: string,
+    options?: api.SignupVerificationOptions
+  ) {
     try {
-      await api.fetchSignUp(email, password, inviteCode, clientId, name || null);
+      await api.fetchSignUp(email, password, inviteCode, clientId, name || null, options);
       // Clear API key on new sign-up to ensure user-scoped keys
       setApiKey(undefined);
       await fetchUser();
@@ -1132,12 +1165,17 @@ export function OpenSecretProvider({
     }
   }
 
-  async function signUpGuest(password: string, inviteCode: string) {
+  async function signUpGuest(
+    password: string,
+    inviteCode: string,
+    options?: api.SignupVerificationOptions
+  ) {
     try {
       const { access_token, refresh_token, id } = await api.fetchGuestSignUp(
         password,
         inviteCode,
-        clientId
+        clientId,
+        options
       );
       // Clear API key on guest sign-up to ensure user-scoped keys
       setApiKey(undefined);
@@ -1171,9 +1209,14 @@ export function OpenSecretProvider({
     }
   };
 
-  const handleGitHubCallback = async (code: string, state: string, inviteCode: string) => {
+  const handleGitHubCallback = async (
+    code: string,
+    state: string,
+    inviteCode: string,
+    options?: api.SignupVerificationOptions
+  ) => {
     try {
-      await api.handleGitHubCallback(code, state, inviteCode);
+      await api.handleGitHubCallback(code, state, inviteCode, options);
       // Clear API key on OAuth sign-in to ensure user-scoped keys
       setApiKey(undefined);
       await fetchUser();
@@ -1192,9 +1235,14 @@ export function OpenSecretProvider({
     }
   };
 
-  const handleGoogleCallback = async (code: string, state: string, inviteCode: string) => {
+  const handleGoogleCallback = async (
+    code: string,
+    state: string,
+    inviteCode: string,
+    options?: api.SignupVerificationOptions
+  ) => {
     try {
-      await api.handleGoogleCallback(code, state, inviteCode);
+      await api.handleGoogleCallback(code, state, inviteCode, options);
       // Clear API key on OAuth sign-in to ensure user-scoped keys
       setApiKey(undefined);
       await fetchUser();
@@ -1213,9 +1261,14 @@ export function OpenSecretProvider({
     }
   };
 
-  const handleAppleCallback = async (code: string, state: string, inviteCode: string) => {
+  const handleAppleCallback = async (
+    code: string,
+    state: string,
+    inviteCode: string,
+    options?: api.SignupVerificationOptions
+  ) => {
     try {
-      await api.handleAppleCallback(code, state, inviteCode);
+      await api.handleAppleCallback(code, state, inviteCode, options);
       // Clear API key on OAuth sign-in to ensure user-scoped keys
       setApiKey(undefined);
       await fetchUser();

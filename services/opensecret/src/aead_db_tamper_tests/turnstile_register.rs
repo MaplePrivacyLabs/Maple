@@ -1,0 +1,222 @@
+//! Disposable-database tests for `/register` signup verification and
+//! duplicate-email conflict mapping.
+use super::{build_local_test_app_state, build_turnstile_test_app_state, first_active_project};
+use crate::{
+    db::DBError,
+    encrypt::encrypt_with_key,
+    models::users::NewUser,
+    transport_v2::crypto::SessionId,
+    turnstile::test_support::{local_check, SiteverifyStub},
+    web::{encryption_middleware::TransportSession, login_routes::router as login_router},
+    Error, ERROR_CODE_HEADER,
+};
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+};
+use password_auth::generate_hash;
+use secp256k1::SecretKey;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+fn register_request(body: Value) -> Request<Body> {
+    let (mut parts, body) = Request::builder()
+        .method("POST")
+        .uri("/register")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("register request should build")
+        .into_parts();
+    parts
+        .extensions
+        .insert(TransportSession::new(SessionId::from_bytes([0xBB; 16])));
+    Request::from_parts(parts, body)
+}
+
+async fn register_siteverify_stub() -> SiteverifyStub {
+    SiteverifyStub::answering(json!({
+        "success": true,
+        "hostname": "localhost",
+        "action": "register",
+        "error-codes": []
+    }))
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_create_user_with_password_seed_wrap_maps_duplicate_email_to_user_already_exists() {
+    let database_url = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL")
+        .expect("this test requires disposable migrated Postgres");
+    let app_state = build_local_test_app_state(database_url).await;
+    let project = first_active_project(&app_state);
+    let email = format!("dup-email-race-{}@example.invalid", Uuid::new_v4());
+    let password_hash = generate_hash("dup-email-test-password");
+    let secret_key = SecretKey::from_slice(&app_state.enclave_key).unwrap();
+    let encrypted_pw = encrypt_with_key(&secret_key, password_hash.as_bytes()).await;
+    let seed = b"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    let first = app_state
+        .create_user_with_password_seed_wrap(
+            NewUser::new(Some(email.clone()), Some(encrypted_pw.clone()), project.id),
+            &password_hash,
+            seed,
+        )
+        .expect("first account insert should succeed");
+
+    // Simulate a concurrent signup that passed the pre-insert lookup before
+    // the first request committed its user row.
+    let duplicate = app_state.create_user_with_password_seed_wrap(
+        NewUser::new(Some(email), Some(encrypted_pw), project.id),
+        &password_hash,
+        seed,
+    );
+    assert!(
+        matches!(duplicate, Err(Error::UserAlreadyExists)),
+        "expected Error::UserAlreadyExists on duplicate email insert, got {duplicate:?}"
+    );
+
+    app_state
+        .db
+        .delete_user(&first)
+        .expect("test user should clean up");
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_turnstile_register_block_refuses_email_and_guest_without_token_or_user() {
+    let database_url = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL")
+        .expect("this test requires disposable migrated Postgres");
+    let stub = register_siteverify_stub().await;
+    let turnstile = local_check("block", stub.url.clone());
+    let app_state = Arc::new(build_turnstile_test_app_state(database_url, turnstile).await);
+    let project = first_active_project(&app_state);
+    let app = login_router(app_state.clone());
+
+    let (_, user_count_before) = app_state
+        .db
+        .get_users_for_project(project.id, Some(0), Some(1))
+        .expect("project user count should load");
+
+    let email = format!("turnstile-block-{}@example.invalid", Uuid::new_v4());
+    let email_response = app
+        .clone()
+        .oneshot(register_request(json!({
+            "email": email,
+            "password": "valid-password-123",
+            "client_id": project.client_id,
+        })))
+        .await
+        .expect("register router should respond");
+    assert_eq!(email_response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        email_response.headers()[ERROR_CODE_HEADER],
+        "signup_verification_failed"
+    );
+    assert!(matches!(
+        app_state.db.get_user_by_email(email, project.id),
+        Err(DBError::UserNotFound)
+    ));
+
+    let guest_response = app
+        .oneshot(register_request(json!({
+            "password": "valid-password-123",
+            "client_id": project.client_id,
+        })))
+        .await
+        .expect("register router should respond");
+    assert_eq!(guest_response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        guest_response.headers()[ERROR_CODE_HEADER],
+        "signup_verification_failed"
+    );
+
+    let (_, user_count_after) = app_state
+        .db
+        .get_users_for_project(project.id, Some(0), Some(1))
+        .expect("project user count should load");
+    assert_eq!(
+        user_count_after, user_count_before,
+        "refused email and guest signups must not create user rows"
+    );
+    assert_eq!(
+        stub.received_tokens().len(),
+        0,
+        "missing tokens must not call the siteverify stub"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_turnstile_register_watch_creates_account_without_token() {
+    let database_url = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL")
+        .expect("this test requires disposable migrated Postgres");
+    let stub = register_siteverify_stub().await;
+    let turnstile = local_check("watch", stub.url.clone());
+    let app_state = Arc::new(build_turnstile_test_app_state(database_url, turnstile).await);
+    let project = first_active_project(&app_state);
+    let app = login_router(app_state.clone());
+
+    let email = format!("turnstile-watch-{}@example.invalid", Uuid::new_v4());
+    let response = app
+        .oneshot(register_request(json!({
+            "email": email,
+            "password": "valid-password-123",
+            "client_id": project.client_id,
+        })))
+        .await
+        .expect("register router should respond");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let user = app_state
+        .db
+        .get_user_by_email(email, project.id)
+        .expect("watch mode must create the account even without a token");
+    assert_eq!(stub.received_tokens().len(), 0);
+
+    app_state
+        .db
+        .delete_user(&user)
+        .expect("test user should clean up");
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_turnstile_register_off_skips_stub_even_when_token_is_sent() {
+    let database_url = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL")
+        .expect("this test requires disposable migrated Postgres");
+    let stub = register_siteverify_stub().await;
+    let turnstile = local_check("off", stub.url.clone());
+    let app_state = Arc::new(build_turnstile_test_app_state(database_url, turnstile).await);
+    let project = first_active_project(&app_state);
+    let app = login_router(app_state.clone());
+
+    let email = format!("turnstile-off-{}@example.invalid", Uuid::new_v4());
+    let response = app
+        .oneshot(register_request(json!({
+            "email": email,
+            "password": "valid-password-123",
+            "client_id": project.client_id,
+            "turnstile_token": "some-client-token",
+        })))
+        .await
+        .expect("register router should respond");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let user = app_state
+        .db
+        .get_user_by_email(email, project.id)
+        .expect("off mode must create the account");
+    assert_eq!(
+        stub.received_tokens().len(),
+        0,
+        "off mode must not call the siteverify stub even when a token is sent"
+    );
+
+    app_state
+        .db
+        .delete_user(&user)
+        .expect("test user should clean up");
+}

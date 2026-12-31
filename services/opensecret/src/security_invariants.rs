@@ -35,6 +35,7 @@ const SENSITIVE_LOG_IDENTIFIERS: &[&str] = &[
     "plaintext_secret",
     "client_secret",
     "csrf_token",
+    "turnstile_token",
     "private_key",
     "secret_key",
     "decrypted_data",
@@ -64,6 +65,7 @@ const REDACTED_DEBUG_TYPES: &[&str] = &[
     "ManagedHostRefreshRequest",
     "ManagedHostRefreshResponse",
     "NewToken",
+    "OAuthCallbackRequest",
     "OAuthState",
     "PasswordResetConfirmPayload",
     "PasswordResetV2OptionsRequest",
@@ -75,9 +77,11 @@ const REDACTED_DEBUG_TYPES: &[&str] = &[
     "RecoveryCode",
     "RecoveryCodeResponse",
     "RefreshRequest",
+    "RegisterCredentials",
     "RotateRecoveryRequest",
     "SharedSecret",
     "ThirdPartyTokenResponse",
+    "TurnstileVerifier",
     "X25519MlKem768ClientState",
 ];
 
@@ -976,6 +980,7 @@ fn oauth_login_uses_verified_project_scoped_subject_and_pre_token_unwrap() {
         fs::read_to_string(&oauth_source).expect("OAuth route source should be readable");
     let shared_oauth_body =
         extract_function_body(&contents, "async fn find_or_create_user_from_oauth");
+    let lookup_body = extract_function_body(&contents, "async fn lookup_oauth_account");
     let authenticated_body = extract_function_body(&contents, "fn authenticated_oauth_user");
     let apple_native_body =
         extract_function_body(&contents, "pub async fn handle_apple_native_signin");
@@ -983,16 +988,28 @@ fn oauth_login_uses_verified_project_scoped_subject_and_pre_token_unwrap() {
     for required_pattern in [
         "get_project_user_oauth_connection_by_provider_subject(",
         "provider.id",
-        "&provider_user_id",
+        "provider_user_id",
         "project_id",
-        "update_provider_connection(app_state, &existing_connection, &access_token)",
-        "authenticated_oauth_user(app_state, user, provider_name, &provider_user_id)",
+        "update_provider_connection(app_state, &existing_connection, access_token)",
+        "authenticated_oauth_user(app_state, user, provider_name, provider_user_id)",
     ] {
         assert!(
-            shared_oauth_body.contains(required_pattern),
-            "shared OAuth flow must contain `{required_pattern}`"
+            lookup_body.contains(required_pattern),
+            "shared OAuth lookup must contain `{required_pattern}`"
         );
     }
+    // The lookup runs before the signup check and before anything is
+    // generated or written for a new account.
+    assert_patterns_in_order(
+        shared_oauth_body,
+        &[
+            "lookup_oauth_account(",
+            "verify_and_enforce(",
+            "generate_twelve_word_seed(",
+            "create_user_with_oauth_seed_wrap(",
+            "authenticated_oauth_user(app_state, user, provider_name, &provider_user_id)",
+        ],
+    );
 
     for required_pattern in [
         "oauth_auth_context_for_user(&user, provider_name, provider_user_id)",
@@ -2728,7 +2745,8 @@ fn auth_email_and_stepup_hardening_invariants() {
         );
     }
 
-    // Registration normalizes emails and enforces per-session and per-email limits.
+    // Registration normalizes emails, enforces per-session and per-email
+    // limits, and runs the Turnstile check before creating the account.
     let register_body = extract_function_body(&login_source, "pub async fn register(");
     assert_patterns_in_order(
         register_body,
@@ -2737,6 +2755,7 @@ fn auth_email_and_stepup_hardening_invariants() {
             "normalize_signup_email(",
             "register_session",
             "register_email",
+            "verify_and_enforce(",
             "data.register_user(creds.clone()).await",
         ],
     );

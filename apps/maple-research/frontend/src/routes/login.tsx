@@ -1,7 +1,7 @@
 import { webOAuthCallbackUrl } from "@/utils/webOAuth";
 import { createFileRoute, Link, useNavigate, useRouter } from "@tanstack/react-router";
 import { useOpenSecret } from "@mapleai/sdk";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -54,6 +54,9 @@ function LoginPage() {
   const router = useRouter();
   const os = useOpenSecret();
   const { next, selected_plan, code } = Route.useSearch();
+  // Set right before a full-page handoff so the authenticated-redirect
+  // effect doesn't navigate in-page after the browser is already leaving.
+  const leavingPageRef = useRef(false);
   const [loginMethod, setLoginMethod] = useState<LoginMethod>(null);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -65,7 +68,7 @@ function LoginPage() {
 
   // Redirect if already logged in
   useEffect(() => {
-    if (os.auth.user) {
+    if (os.auth.user && !leavingPageRef.current) {
       if (selected_plan) {
         navigate({
           to: "/pricing",
@@ -418,6 +421,9 @@ function LoginPage() {
           </Button>
         ) : (
           <AppleAuthProvider
+            onSuccess={() => {
+              leavingPageRef.current = true;
+            }}
             onError={(error) => setError(error.message)}
             redirectAfterLogin={(plan) => {
               if (plan) {
