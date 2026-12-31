@@ -1,10 +1,13 @@
 use crate::error::{Error, Result};
 use crate::managed_host::ManagedHostPoPSigner;
 use crate::types::TokenPair;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use serde::{de::DeserializeOwned, Deserialize};
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::ThreadId;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 /// Callback invoked whenever a new [`TokenPair`] is committed to
@@ -49,6 +52,7 @@ pub(crate) struct CredentialSnapshot {
     pub(crate) managed_host_signer: Option<Arc<dyn ManagedHostPoPSigner>>,
     pub(crate) generation: u64,
     pub(crate) token_generation: u64,
+    pub(crate) authority_epoch: u64,
     pub(crate) api_key_generation: u64,
 }
 
@@ -78,6 +82,8 @@ impl fmt::Debug for CredentialSnapshot {
 /// copy. The comparison is made while holding the credential read lock, and
 /// the admission closure runs under that same lock.
 pub(crate) enum CredentialFence<'a> {
+    Version(CredentialVersion),
+    Registration(CredentialVersion),
     Generation {
         generation: u64,
     },
@@ -100,6 +106,111 @@ pub(crate) enum CredentialFence<'a> {
     },
 }
 
+// These claims identify local token ownership. Only the server authenticates
+// the JWT and decides whether a request is authorized.
+pub(crate) fn access_token_claims<T: DeserializeOwned>(token: &str) -> Option<T> {
+    let mut segments = token.split('.');
+    let [Some(_), Some(payload), Some(_), None] = [
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ] else {
+        return None;
+    };
+    let decoded = Zeroizing::new(URL_SAFE_NO_PAD.decode(payload).ok()?);
+    serde_json::from_slice(&decoded).ok()
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+struct SessionIdentity {
+    #[serde(rename = "sub")]
+    principal_id: Uuid,
+    #[serde(rename = "sid")]
+    session_id: Option<Uuid>,
+}
+
+fn token_identity(pair: &TokenPair) -> Option<SessionIdentity> {
+    access_token_claims(&pair.access_token)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CredentialOwner {
+    SignedOut,
+    Session(SessionIdentity),
+    Unidentified,
+}
+
+impl CredentialOwner {
+    fn from_tokens(tokens: Option<&TokenPair>) -> Self {
+        match tokens {
+            None => Self::SignedOut,
+            Some(pair) => token_identity(pair).map_or(Self::Unidentified, Self::Session),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CredentialVersion {
+    pub(crate) token_generation: u64,
+    pub(crate) authority_epoch: u64,
+    owner: CredentialOwner,
+}
+
+impl CredentialSnapshot {
+    pub(crate) fn version(&self) -> CredentialVersion {
+        CredentialVersion {
+            token_generation: self.token_generation,
+            authority_epoch: self.authority_epoch,
+            owner: CredentialOwner::from_tokens(self.tokens.as_ref()),
+        }
+    }
+}
+
+impl CredentialVersion {
+    fn is_current(self, credentials: &CredentialState) -> bool {
+        self.token_generation == credentials.token_generation
+            && self.authority_epoch == credentials.authority_epoch
+    }
+
+    pub(crate) fn same_authority(self, other: Self) -> bool {
+        self.authority_epoch == other.authority_epoch && self.owner == other.owner
+    }
+
+    fn can_replace(self, current: &CredentialState, target: Uuid) -> bool {
+        if current.authority_epoch != self.authority_epoch {
+            return false;
+        }
+        let expected = match self.owner {
+            CredentialOwner::SignedOut => {
+                return current.tokens.is_none() && current.last_auto_cleared_session_id.is_none()
+            }
+            CredentialOwner::Session(identity) => identity,
+            CredentialOwner::Unidentified => return false,
+        };
+        if expected.principal_id != target {
+            return false;
+        }
+        if let Some(pair) = &current.tokens {
+            // An older token without a durable session ID cannot prove
+            // continuity across a refresh.
+            return token_identity(pair) == Some(expected)
+                && (expected.session_id.is_some()
+                    || self.token_generation == current.token_generation);
+        }
+        expected.session_id.is_some() && current.last_auto_cleared_session_id == expected.session_id
+    }
+}
+
+pub(crate) enum UserTokenCondition {
+    Generation(u64),
+    Login(CredentialVersion),
+    Replacement {
+        expected: CredentialVersion,
+        user_id: Option<Uuid>,
+    },
+}
+
 #[derive(Default)]
 struct CredentialState {
     tokens: Option<TokenPair>,
@@ -108,7 +219,25 @@ struct CredentialState {
     on_tokens_updated: Option<TokensUpdatedCallback>,
     generation: u64,
     token_generation: u64,
+    authority_epoch: u64,
+    last_auto_cleared_session_id: Option<Uuid>,
     api_key_generation: u64,
+}
+
+impl CredentialState {
+    // An account change or explicit sign-out permanently retires outstanding
+    // replacements, even if the same account signs back in.
+    fn advance_authority(&mut self) {
+        self.authority_epoch = self.authority_epoch.wrapping_add(1);
+        self.last_auto_cleared_session_id = None;
+    }
+
+    fn remove_session(&mut self) {
+        self.tokens = None;
+        self.managed_host_signer = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.token_generation = self.token_generation.wrapping_add(1);
+    }
 }
 
 impl fmt::Debug for CredentialState {
@@ -283,6 +412,7 @@ impl SessionManager {
                 refresh_token,
             };
             let enqueued = self.enqueue_token_notification_locked(&credentials, &tokens);
+            credentials.advance_authority();
             credentials.tokens = Some(tokens);
             credentials.managed_host_signer = None;
             credentials.generation = credentials.generation.wrapping_add(1);
@@ -312,6 +442,7 @@ impl SessionManager {
                 refresh_token,
             };
             let enqueued = self.enqueue_token_notification_locked(&credentials, &tokens);
+            credentials.advance_authority();
             credentials.tokens = Some(tokens);
             credentials.managed_host_signer = Some(signer);
             credentials.generation = credentials.generation.wrapping_add(1);
@@ -400,31 +531,100 @@ impl SessionManager {
         access_token: String,
         refresh_token: Option<String>,
     ) -> Result<bool> {
-        let (installed, enqueued) = {
-            let mut credentials = self.credentials.write().map_err(|e| {
-                Error::Authentication(format!("Failed to acquire credentials write lock: {}", e))
-            })?;
-
-            if credentials.token_generation != expected_token_generation {
-                return Ok(false);
-            }
-
-            let tokens = TokenPair {
-                access_token,
-                refresh_token,
-            };
-            let enqueued = self.enqueue_token_notification_locked(&credentials, &tokens);
-            credentials.tokens = Some(tokens);
-            credentials.managed_host_signer = None;
-            credentials.generation = credentials.generation.wrapping_add(1);
-            credentials.token_generation = credentials.token_generation.wrapping_add(1);
-            (true, enqueued)
-        };
-
-        if enqueued {
+        let installed = self.set_user_tokens_if_current_deferred(
+            UserTokenCondition::Generation(expected_token_generation),
+            access_token,
+            refresh_token,
+        )?;
+        if installed {
             self.drain_token_notifications();
         }
         Ok(installed)
+    }
+
+    pub(crate) fn begin_login(&self) -> Result<CredentialVersion> {
+        let mut credentials = self.credentials.write().map_err(|e| {
+            Error::Authentication(format!("Failed to acquire credentials write lock: {}", e))
+        })?;
+        credentials.advance_authority();
+        Ok(CredentialVersion {
+            token_generation: credentials.token_generation,
+            authority_epoch: credentials.authority_epoch,
+            owner: CredentialOwner::from_tokens(credentials.tokens.as_ref()),
+        })
+    }
+
+    /// Commit the pair and enqueue its notification under one write guard.
+    /// Callers drain notifications after releasing any outer transport lock.
+    pub(crate) fn set_user_tokens_if_current_deferred(
+        &self,
+        condition: UserTokenCondition,
+        access_token: String,
+        refresh_token: Option<String>,
+    ) -> Result<bool> {
+        let mut credentials = self.credentials.write().map_err(|e| {
+            Error::Authentication(format!("Failed to acquire credentials write lock: {}", e))
+        })?;
+        let current = match condition {
+            UserTokenCondition::Generation(generation) => {
+                credentials.token_generation == generation
+            }
+            UserTokenCondition::Login(version) => version.is_current(&credentials),
+            UserTokenCondition::Replacement { expected, user_id } => {
+                let target =
+                    access_token_claims::<SessionIdentity>(&access_token).ok_or_else(|| {
+                        Error::InvalidResponse("Missing replacement token identity".into())
+                    })?;
+                if target.principal_id.is_nil()
+                    || user_id.is_some_and(|id| id != target.principal_id)
+                {
+                    return Err(Error::InvalidResponse(
+                        "Replacement account mismatch".into(),
+                    ));
+                }
+                expected.can_replace(&credentials, target.principal_id)
+            }
+        };
+        if !current {
+            return Ok(false);
+        }
+
+        let tokens = TokenPair {
+            access_token,
+            refresh_token,
+        };
+        self.enqueue_token_notification_locked(&credentials, &tokens);
+        if matches!(condition, UserTokenCondition::Replacement { .. }) {
+            credentials.last_auto_cleared_session_id = None;
+        } else {
+            credentials.advance_authority();
+        }
+        credentials.tokens = Some(tokens);
+        credentials.managed_host_signer = None;
+        credentials.generation = credentials.generation.wrapping_add(1);
+        credentials.token_generation = credentials.token_generation.wrapping_add(1);
+        Ok(true)
+    }
+
+    pub(crate) fn clear_rejected_refresh_if_generation(
+        &self,
+        expected_token_generation: u64,
+    ) -> Result<bool> {
+        let mut credentials = self.credentials.write().map_err(|e| {
+            Error::Authentication(format!("Failed to acquire credentials write lock: {}", e))
+        })?;
+        if credentials.token_generation != expected_token_generation {
+            return Ok(false);
+        }
+
+        // A replacement for this exact session may still be in flight.
+        credentials.last_auto_cleared_session_id = credentials
+            .tokens
+            .as_ref()
+            .and_then(token_identity)
+            .and_then(|identity| identity.session_id);
+        credentials.remove_session();
+        Ok(true)
     }
 
     pub(crate) fn clear_tokens_if_generation(
@@ -439,10 +639,8 @@ impl SessionManager {
             return Ok(false);
         }
 
-        credentials.tokens = None;
-        credentials.managed_host_signer = None;
-        credentials.generation = credentials.generation.wrapping_add(1);
-        credentials.token_generation = credentials.token_generation.wrapping_add(1);
+        credentials.advance_authority();
+        credentials.remove_session();
         Ok(true)
     }
 
@@ -457,6 +655,7 @@ impl SessionManager {
             managed_host_signer: credentials.managed_host_signer.clone(),
             generation: credentials.generation,
             token_generation: credentials.token_generation,
+            authority_epoch: credentials.authority_epoch,
             api_key_generation: credentials.api_key_generation,
         })
     }
@@ -504,6 +703,11 @@ impl SessionManager {
             Error::Authentication(format!("Failed to acquire credentials read lock: {}", e))
         })?;
         let is_current = match fence {
+            CredentialFence::Version(version) => version.is_current(&credentials),
+            CredentialFence::Registration(started) => {
+                started.authority_epoch == credentials.authority_epoch
+                    && started.owner == CredentialOwner::from_tokens(credentials.tokens.as_ref())
+            }
             CredentialFence::Generation { generation } => credentials.generation == generation,
             CredentialFence::AccessToken { generation, value } => {
                 credentials.token_generation == generation
@@ -626,6 +830,7 @@ impl SessionManager {
             refresh_token: Some(std::mem::take(&mut *refresh_token)),
         };
         self.enqueue_token_notification_locked(&credentials, &tokens);
+        credentials.advance_authority();
         credentials.tokens = Some(tokens);
         credentials.managed_host_signer = None;
         credentials.generation = credentials.generation.wrapping_add(1);
@@ -677,6 +882,7 @@ impl SessionManager {
             refresh_token: Some(std::mem::take(&mut *refresh_token)),
         };
         self.enqueue_token_notification_locked(&credentials, &tokens);
+        credentials.advance_authority();
         credentials.tokens = Some(tokens);
         credentials.managed_host_signer = Some(signer);
         credentials.generation = credentials.generation.wrapping_add(1);
@@ -744,10 +950,8 @@ impl SessionManager {
             Error::Authentication(format!("Failed to acquire credentials write lock: {}", e))
         })?;
 
-        credentials.tokens = None;
-        credentials.managed_host_signer = None;
-        credentials.generation = credentials.generation.wrapping_add(1);
-        credentials.token_generation = credentials.token_generation.wrapping_add(1);
+        credentials.advance_authority();
+        credentials.remove_session();
         Ok(())
     }
 
@@ -755,11 +959,9 @@ impl SessionManager {
         let mut credentials = self.credentials.write().map_err(|e| {
             Error::Authentication(format!("Failed to acquire credentials write lock: {}", e))
         })?;
-        credentials.tokens = None;
+        credentials.advance_authority();
+        credentials.remove_session();
         credentials.api_key = None;
-        credentials.managed_host_signer = None;
-        credentials.generation = credentials.generation.wrapping_add(1);
-        credentials.token_generation = credentials.token_generation.wrapping_add(1);
         credentials.api_key_generation = credentials.api_key_generation.wrapping_add(1);
         Ok(())
     }
@@ -773,11 +975,9 @@ impl SessionManager {
             return Ok(false);
         }
 
-        credentials.tokens = None;
+        credentials.advance_authority();
+        credentials.remove_session();
         credentials.api_key = None;
-        credentials.managed_host_signer = None;
-        credentials.generation = credentials.generation.wrapping_add(1);
-        credentials.token_generation = credentials.token_generation.wrapping_add(1);
         credentials.api_key_generation = credentials.api_key_generation.wrapping_add(1);
         Ok(true)
     }

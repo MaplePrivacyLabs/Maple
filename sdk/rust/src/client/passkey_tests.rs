@@ -12,8 +12,31 @@ use wiremock::{
 };
 
 const MINUTE: Duration = Duration::from_secs(60);
-/// A non-expiring fake access token; refresh tests build expiring ones.
-const FAR_FUTURE_TOKEN: &str = "user-access-far-future";
+const ALICE: Uuid = Uuid::from_u128(1);
+const BOB: Uuid = Uuid::from_u128(2);
+const ORIGINAL_SESSION: Uuid = Uuid::from_u128(11);
+const REPLACEMENT_SESSION: Uuid = Uuid::from_u128(12);
+
+// The transport fixture returns synthetic claims. Each rotation changes the
+// token ID while keeping the calling account and durable session explicit.
+fn access_for(user: Uuid, session: Uuid, rotation: &str) -> String {
+    let claims = json!({"sub": user, "sid": session, "jti": rotation, "exp": 4_102_444_800_u64});
+    timing_token(claims)
+}
+
+fn timing_token(claims: Value) -> String {
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256K","typ":"JWT"}"#);
+    let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+    format!("{header}.{payload}.sig")
+}
+
+fn initial_access() -> String {
+    access_for(ALICE, ORIGINAL_SESSION, "initial")
+}
+
+fn replacement_access() -> String {
+    access_for(ALICE, REPLACEMENT_SESSION, "enrolled")
+}
 
 fn passkey_options() -> Value {
     json!({
@@ -73,10 +96,7 @@ fn passkey_metadata() -> Value {
 
 fn sign_in(client: &OpenSecretClient) {
     client
-        .set_tokens(
-            FAR_FUTURE_TOKEN.to_string(),
-            Some("user-refresh".to_string()),
-        )
+        .set_tokens(initial_access(), Some("user-refresh".to_string()))
         .unwrap();
 }
 
@@ -86,9 +106,7 @@ fn expiring_access_token() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256K","typ":"JWT"}"#);
-    let payload = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{}}}"#, now + 5));
-    format!("{header}.{payload}.sig")
+    timing_token(json!({"sub": ALICE, "sid": ORIGINAL_SESSION, "exp": now + 5}))
 }
 
 fn session_with_remaining(client: &OpenSecretClient, remaining: Duration) {
@@ -356,6 +374,751 @@ fn password_reset_wire_types_cover_passkey_accounts() {
             "passkey_login_required": null
         })
     );
+}
+
+async fn start_login(client: &OpenSecretClient, state: &TestV2ServerState) -> String {
+    state.queue_json_response(200, passkey_challenge_body());
+    let response = client
+        .login_v2("user@example.test".into(), "password".into(), Uuid::nil())
+        .await
+        .unwrap();
+    let LoginV2Response::PasskeyRequired { challenge_id, .. } = response else {
+        panic!("expected a challenge");
+    };
+    challenge_id
+}
+
+async fn assert_login_retired(client: &OpenSecretClient, challenge: String) {
+    let error = client
+        .finish_passkey_login(challenge, assertion_credential())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::PasskeyRestartRequired));
+}
+
+async fn start_registration(client: &OpenSecretClient, state: &TestV2ServerState) -> String {
+    state.queue_json_response(200, passkey_challenge_body());
+    client
+        .start_passkey_registration(
+            PasskeyRegistrationAuthorization::CurrentPassword("current-password".into()),
+            "MacBook Touch ID".into(),
+        )
+        .await
+        .unwrap()
+        .challenge_id
+}
+
+fn signed_in_response(user: &str) -> Value {
+    json!({
+        "status": "authenticated",
+        "id": Uuid::new_v4(),
+        "email": format!("{user}@example.test"),
+        "access_token": format!("{user}-access"),
+        "refresh_token": format!("{user}-refresh")
+    })
+}
+
+fn record_updates(client: &OpenSecretClient) -> Arc<StdMutex<Vec<TokenPair>>> {
+    let updates = Arc::new(StdMutex::new(Vec::new()));
+    let history = Arc::clone(&updates);
+    client
+        .set_on_tokens_updated(Arc::new(move |pair| {
+            history.lock().unwrap().push(pair);
+        }))
+        .unwrap();
+    updates
+}
+
+fn assert_only_update(client: &OpenSecretClient, updates: &StdMutex<Vec<TokenPair>>, user: &str) {
+    let current = client.get_tokens().unwrap().unwrap();
+    let history = updates.lock().unwrap();
+    assert_eq!(history.len(), 1);
+    for pair in [&current, &history[0]] {
+        assert_eq!(pair.access_token, format!("{user}-access"));
+        assert_eq!(pair.refresh_token, Some(format!("{user}-refresh")));
+    }
+}
+
+fn assert_replacement(client: &OpenSecretClient, updates: &StdMutex<Vec<TokenPair>>, count: usize) {
+    let current = client.get_tokens().unwrap().unwrap();
+    let history = updates.lock().unwrap();
+    assert_eq!(history.len(), count);
+    for pair in [&current, history.last().unwrap()] {
+        assert_eq!(pair.access_token, replacement_access());
+        assert_eq!(pair.refresh_token.as_deref(), Some("enrolled-refresh"));
+    }
+    assert!(!client.is_managed_host_session().unwrap());
+}
+
+// Stop polling the caller once the server has decrypted its request. The
+// response can arrive, but the SDK cannot process it until the test resumes it.
+async fn pause_after_send<F: std::future::Future>(
+    state: &TestV2ServerState,
+    mut pending: Pin<&mut F>,
+    target: &str,
+) {
+    let index = state.captured_requests().len();
+    std::future::poll_fn(|cx| {
+        if let Some(request) = state.captured_requests().get(index) {
+            assert_eq!(request["target"], target);
+            return std::task::Poll::Ready(());
+        }
+        assert!(
+            pending.as_mut().poll(cx).is_pending(),
+            "request completed before pause"
+        );
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+#[tokio::test]
+async fn later_login_wins_even_when_the_first_password_response_arrives_last() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    let updates = record_updates(&client);
+    state.queue_json_response(200, signed_in_response("alice"));
+    let mut first = std::pin::pin!(client.login_v2(
+        "alice@example.test".into(),
+        "password".into(),
+        Uuid::nil()
+    ));
+    pause_after_send(&state, first.as_mut(), "/login/v2").await;
+    state.queue_json_response(200, signed_in_response("bob"));
+    client
+        .login_v2("bob@example.test".into(), "password".into(), Uuid::nil())
+        .await
+        .unwrap();
+    assert!(matches!(first.await, Err(Error::Authentication(_))));
+    assert_eq!(request_body(&state, 0)["email"], "alice@example.test");
+    assert_eq!(request_body(&state, 1)["email"], "bob@example.test");
+    assert_only_update(&client, &updates, "bob");
+    assert!(!client.is_managed_host_session().unwrap());
+}
+
+#[tokio::test]
+async fn a_later_password_step_retires_the_previous_login_before_tokens_change() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    let challenge = start_login(&client, &state).await;
+    state.queue_json_response(401, json!({"error": "invalid_credentials"}));
+    assert!(client
+        .login_v2("bob@example.test".into(), "password".into(), Uuid::nil())
+        .await
+        .is_err());
+    assert_login_retired(&client, challenge.clone()).await;
+    assert!(client.ceremonies().unwrap().get(&challenge).is_none());
+    assert!(finish_targets(&state.captured_requests()).is_empty());
+    assert!(client.get_tokens().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_superseded_login_waiting_for_a_handshake_never_sends_the_password() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    let gate = client.session_gate.lock().await;
+    let mut alice = std::pin::pin!(client.login_v2(
+        "alice@example.test".into(),
+        "password".into(),
+        Uuid::nil()
+    ));
+    let mut bob =
+        std::pin::pin!(client.login_v2("bob@example.test".into(), "password".into(), Uuid::nil()));
+    assert!(futures_util::poll!(alice.as_mut()).is_pending());
+    assert!(futures_util::poll!(bob.as_mut()).is_pending());
+    drop(gate);
+    state.queue_json_response(200, signed_in_response("bob"));
+    assert!(matches!(alice.await, Err(Error::Authentication(_))));
+    bob.await.unwrap();
+    assert_eq!(state.captured_requests().len(), 1);
+    assert_eq!(request_body(&state, 0)["email"], "bob@example.test");
+}
+
+#[tokio::test]
+async fn sign_out_retires_a_sent_registration_without_repopulating_storage() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    let challenge = start_registration(&client, &state).await;
+    let updates = record_updates(&client);
+    state.queue_json_response(
+        200,
+        json!({
+            "passkey": passkey_metadata(),
+            "user_verified": true,
+            "access_token": replacement_access(),
+            "refresh_token": "first-passkey-refresh"
+        }),
+    );
+    let mut finish =
+        std::pin::pin!(client.finish_passkey_registration(challenge, attestation_credential()));
+    pause_after_send(
+        &state,
+        finish.as_mut(),
+        "/protected/passkeys/register/finish",
+    )
+    .await;
+    client.clear_tokens().await.unwrap();
+    assert!(matches!(finish.await, Err(Error::Authentication(_))));
+    assert!(client.get_tokens().unwrap().is_none());
+    assert!(!client.is_managed_host_session().unwrap());
+    assert!(updates.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_late_passkey_finish_preserves_a_new_managed_host_and_its_signer() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    let updates = record_updates(&client);
+    let challenge = start_login(&client, &state).await;
+    state.queue_json_response(200, signed_in_response("alice"));
+    let mut finish =
+        std::pin::pin!(client.finish_passkey_login(challenge.clone(), assertion_credential()));
+    pause_after_send(&state, finish.as_mut(), "/login/v2/passkey/finish").await;
+    let signer = Arc::new(crate::managed_host::Ed25519ManagedHostKey::generate().unwrap());
+    let public_key = signer.host_public_key_hex();
+    client
+        .set_managed_host_tokens("host-access".into(), Some("host-refresh".into()), signer)
+        .unwrap();
+    assert!(matches!(finish.await, Err(Error::Authentication(_))));
+    assert_login_retired(&client, challenge).await;
+    let requests = state.captured_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].get("credential").is_none_or(Value::is_null));
+    assert_eq!(client.managed_host_public_key().unwrap(), Some(public_key));
+    assert_only_update(&client, &updates, "host");
+}
+
+#[tokio::test]
+async fn sign_out_discards_an_in_flight_login_even_when_already_signed_out() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    let updates = record_updates(&client);
+    state.queue_json_response(200, signed_in_response("alice"));
+    let mut login = std::pin::pin!(client.login_v2(
+        "alice@example.test".into(),
+        "password".into(),
+        Uuid::nil()
+    ));
+    pause_after_send(&state, login.as_mut(), "/login/v2").await;
+    client.clear_tokens().await.unwrap();
+    assert!(login.await.is_err());
+    assert!(client.get_tokens().unwrap().is_none());
+    assert!(updates.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn registration_cannot_send_an_attestation_under_a_different_account() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    let challenge = start_registration(&client, &state).await;
+    client
+        .set_tokens("bob-access".into(), Some("bob-refresh".into()))
+        .unwrap();
+    let error = client
+        .finish_passkey_registration(challenge, attestation_credential())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::PasskeyRestartRequired));
+    assert_eq!(state.captured_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_late_registration_start_cannot_bind_a_challenge_to_a_new_account() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    state.queue_json_response(200, passkey_challenge_body());
+    let mut start = std::pin::pin!(client.start_passkey_registration(
+        PasskeyRegistrationAuthorization::CurrentPassword("current-password".into()),
+        "Touch ID".into()
+    ));
+    pause_after_send(&state, start.as_mut(), "/protected/passkeys/register/start").await;
+    client.clear_tokens().await.unwrap();
+    assert!(start.await.is_err());
+    assert!(client.ceremonies().unwrap().get("challenge-1").is_none());
+    assert!(client.get_tokens().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn replaced_transport_rejects_an_already_sent_login_response() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    let updates = record_updates(&client);
+    state.queue_json_response(200, signed_in_response("alice"));
+    let mut login = std::pin::pin!(client.login_v2(
+        "alice@example.test".into(),
+        "password".into(),
+        Uuid::nil()
+    ));
+    pause_after_send(&state, login.as_mut(), "/login/v2").await;
+    clear_transport_session(&client);
+    assert!(matches!(login.await, Err(Error::PasskeyRestartRequired)));
+    assert!(client.get_tokens().unwrap().is_none());
+    assert!(updates.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn preflight_refresh_cannot_rebind_a_password_change_to_another_user() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    client
+        .set_tokens(expiring_access_token(), Some("alice-refresh".into()))
+        .unwrap();
+    let updates = record_updates(&client);
+    state.queue_json_response(
+        200,
+        json!({"access_token": "fresh-access", "refresh_token": "fresh-refresh"}),
+    );
+    let mut change = std::pin::pin!(client.change_password("current".into(), "new".into()));
+    pause_after_send(&state, change.as_mut(), "/refresh").await;
+    client
+        .set_tokens("bob-access".into(), Some("bob-refresh".into()))
+        .unwrap();
+    assert!(matches!(change.await, Err(Error::Authentication(_))));
+    let requests = state.captured_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["credential"]["value"], "alice-refresh");
+    assert_only_update(&client, &updates, "bob");
+}
+
+#[tokio::test]
+async fn a_late_refresh_preserves_the_first_registration_and_its_single_notification() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    let updates = record_updates(&client);
+    let challenge = start_registration(&client, &state).await;
+    state.queue_json_response(
+        200,
+        json!({"access_token": "old-access", "refresh_token": "old-refresh"}),
+    );
+    let mut refresh = std::pin::pin!(client.refresh_token());
+    pause_after_send(&state, refresh.as_mut(), "/refresh").await;
+    state.queue_json_response(
+        200,
+        json!({
+            "passkey": passkey_metadata(),
+            "user_verified": true,
+            "access_token": replacement_access(),
+            "refresh_token": "enrolled-refresh"
+        }),
+    );
+    client
+        .finish_passkey_registration(challenge, attestation_credential())
+        .await
+        .unwrap();
+    refresh.await.unwrap();
+    let requests = state.captured_requests();
+    assert_eq!(requests[1]["credential"]["value"], "user-refresh");
+    assert_eq!(requests[2]["credential"]["value"], initial_access());
+    assert_replacement(&client, &updates, 1);
+}
+
+#[tokio::test]
+async fn a_late_registration_cannot_replace_a_new_sign_in() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    let updates = record_updates(&client);
+    let challenge = start_registration(&client, &state).await;
+    state.queue_json_response(
+        200,
+        json!({
+            "passkey": passkey_metadata(), "user_verified": true,
+            "access_token": replacement_access(), "refresh_token": "alice-refresh"
+        }),
+    );
+    let mut finish =
+        std::pin::pin!(client.finish_passkey_registration(challenge, attestation_credential()));
+    pause_after_send(
+        &state,
+        finish.as_mut(),
+        "/protected/passkeys/register/finish",
+    )
+    .await;
+    state.queue_json_response(200, signed_in_response("bob"));
+    client
+        .login_v2("bob@example.test".into(), "password".into(), Uuid::nil())
+        .await
+        .unwrap();
+    assert!(matches!(finish.await, Err(Error::Authentication(_))));
+    let requests = state.captured_requests();
+    assert_eq!(requests[1]["credential"]["value"], initial_access());
+    assert!(requests[2].get("credential").is_none_or(Value::is_null));
+    assert_only_update(&client, &updates, "bob");
+}
+
+#[tokio::test]
+async fn same_session_refresh_keeps_the_password_replacement_and_retires_the_login_challenge() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    let updates = record_updates(&client);
+    let challenge = start_login(&client, &state).await;
+    state.queue_json_response(
+        200,
+        json!({"access_token": replacement_access(), "refresh_token": "enrolled-refresh"}),
+    );
+    let mut change = std::pin::pin!(client.change_password("current".into(), "new".into()));
+    pause_after_send(&state, change.as_mut(), "/protected/change_password").await;
+    state.queue_json_response(
+        200,
+        json!({"access_token": access_for(ALICE, ORIGINAL_SESSION, "rotated"), "refresh_token": "fresh-refresh"}),
+    );
+    client.refresh_token().await.unwrap();
+    change.await.unwrap();
+    assert_login_retired(&client, challenge).await;
+    let requests = state.captured_requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1]["credential"]["value"], initial_access());
+    assert_eq!(requests[2]["credential"]["value"], "user-refresh");
+    assert_replacement(&client, &updates, 2);
+}
+
+#[derive(Clone, Copy)]
+enum Replacement {
+    Password,
+    FirstRegistration,
+    LastKeyDeletion,
+}
+
+#[derive(Clone, Copy)]
+enum FirstReply {
+    Rejection,
+    Replacement,
+}
+
+async fn race_rejected_refresh(operation: Replacement, first: FirstReply, status: u16) {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    let updates = record_updates(&client);
+    let mut response = json!({
+        "access_token": replacement_access(),
+        "refresh_token": "enrolled-refresh",
+        "user_id": ALICE,
+    });
+    let key = Uuid::from_u128(0xaa);
+    let target = match operation {
+        Replacement::Password => "/protected/change_password".to_owned(),
+        Replacement::FirstRegistration => {
+            start_registration(&client, &state).await;
+            response["passkey"] = passkey_metadata();
+            response["user_verified"] = json!(true);
+            "/protected/passkeys/register/finish".to_owned()
+        }
+        Replacement::LastKeyDeletion => {
+            response["deleted_id"] = json!(key);
+            response["remaining_passkeys"] = json!(0);
+            response["revoked_sessions"] = json!(1);
+            format!("/protected/passkeys/{key}")
+        }
+    };
+    let before = client.session_manager.get_credential_snapshot().unwrap();
+    state.queue_json_response(status, json!({"error": "unauthorized"}));
+    let mut refresh = std::pin::pin!(client.refresh_token());
+    pause_after_send(&state, refresh.as_mut(), "/refresh").await;
+    state.queue_json_response(200, response);
+    let mut update = std::pin::pin!(async {
+        match operation {
+            Replacement::Password => client.change_password("current".into(), "new".into()).await,
+            Replacement::FirstRegistration => client
+                .finish_passkey_registration("challenge-1".into(), attestation_credential())
+                .await
+                .map(|_| ()),
+            Replacement::LastKeyDeletion => {
+                client.delete_passkey(key, "grant".into()).await.map(|_| ())
+            }
+        }
+    });
+    pause_after_send(&state, update.as_mut(), &target).await;
+    let requests = state.captured_requests();
+    let sent = &requests[requests.len() - 2..];
+    assert_eq!(sent[0]["credential"]["value"], "user-refresh");
+    assert_eq!(sent[1]["credential"]["value"], initial_access());
+
+    match first {
+        FirstReply::Rejection => {
+            assert_eq!(refresh.await.unwrap_err().api_status(), Some(status));
+            assert!(client.get_tokens().unwrap().is_none());
+            assert!(updates.lock().unwrap().is_empty());
+            update.await.unwrap();
+        }
+        FirstReply::Replacement => {
+            update.await.unwrap();
+            assert_eq!(refresh.await.unwrap_err().api_status(), Some(status));
+        }
+    }
+    assert_replacement(&client, &updates, 1);
+    let after = client.session_manager.get_credential_snapshot().unwrap();
+    assert_eq!(after.authority_epoch, before.authority_epoch);
+    let commits = match first {
+        FirstReply::Rejection => 2,
+        FirstReply::Replacement => 1,
+    };
+    assert_eq!(after.token_generation, before.token_generation + commits);
+}
+
+#[tokio::test]
+async fn password_replacement_survives_an_earlier_401() {
+    race_rejected_refresh(Replacement::Password, FirstReply::Rejection, 401).await;
+}
+
+#[tokio::test]
+async fn a_late_403_cannot_clear_a_password_replacement() {
+    race_rejected_refresh(Replacement::Password, FirstReply::Replacement, 403).await;
+}
+
+#[tokio::test]
+async fn first_registration_survives_an_earlier_403() {
+    race_rejected_refresh(Replacement::FirstRegistration, FirstReply::Rejection, 403).await;
+}
+
+#[tokio::test]
+async fn a_late_401_cannot_clear_the_first_registration() {
+    race_rejected_refresh(Replacement::FirstRegistration, FirstReply::Replacement, 401).await;
+}
+
+#[tokio::test]
+async fn last_key_deletion_survives_an_earlier_401() {
+    race_rejected_refresh(Replacement::LastKeyDeletion, FirstReply::Rejection, 401).await;
+}
+
+#[tokio::test]
+async fn a_late_403_cannot_clear_the_password_only_session() {
+    race_rejected_refresh(Replacement::LastKeyDeletion, FirstReply::Replacement, 403).await;
+}
+
+#[tokio::test]
+async fn same_session_rotation_between_registration_steps_uses_the_rotated_bearer() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    let challenge = start_registration(&client, &state).await;
+    let rotated = access_for(ALICE, ORIGINAL_SESSION, "rotated");
+    state.queue_json_response(
+        200,
+        json!({"access_token": rotated, "refresh_token": "rotated-refresh"}),
+    );
+    client.refresh_token().await.unwrap();
+    let updates = record_updates(&client);
+    state.queue_json_response(
+        200,
+        json!({
+            "passkey": passkey_metadata(),
+            "user_verified": true,
+            "access_token": replacement_access(),
+            "refresh_token": "enrolled-refresh"
+        }),
+    );
+    client
+        .finish_passkey_registration(challenge, attestation_credential())
+        .await
+        .unwrap();
+    let requests = state.captured_requests();
+    assert_eq!(requests[0]["credential"]["value"], initial_access());
+    assert_eq!(requests[2]["credential"]["value"], rotated);
+    assert_replacement(&client, &updates, 1);
+}
+
+#[tokio::test]
+async fn an_auto_clear_for_bob_cannot_admit_alices_replacement() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    client
+        .set_tokens(
+            access_for(BOB, ORIGINAL_SESSION, "bob"),
+            Some("bob-refresh".into()),
+        )
+        .unwrap();
+    let updates = record_updates(&client);
+    state.queue_json_response(200, json!({
+        "access_token": replacement_access(), "refresh_token": "enrolled-refresh", "user_id": ALICE
+    }));
+    let mut change = std::pin::pin!(client.change_password("current".into(), "new".into()));
+    pause_after_send(&state, change.as_mut(), "/protected/change_password").await;
+    state.queue_json_response(401, json!({"error": "unauthorized"}));
+    assert_eq!(
+        client.refresh_token().await.unwrap_err().api_status(),
+        Some(401)
+    );
+    assert!(matches!(change.await, Err(Error::Authentication(_))));
+    assert!(client.get_tokens().unwrap().is_none());
+    assert!(updates.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn clearing_a_different_session_for_the_same_user_never_revives_the_old_response() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    let updates = record_updates(&client);
+    state.queue_json_response(
+        200,
+        json!({
+            "access_token": access_for(ALICE, Uuid::from_u128(13), "late"),
+            "refresh_token": "late-refresh"
+        }),
+    );
+    let mut change = std::pin::pin!(client.change_password("current".into(), "new".into()));
+    pause_after_send(&state, change.as_mut(), "/protected/change_password").await;
+
+    state.queue_json_response(
+        200,
+        json!({
+            "deleted_id": Uuid::from_u128(0xaa),
+            "remaining_passkeys": 0,
+            "revoked_sessions": 1,
+            "access_token": replacement_access(),
+            "refresh_token": "enrolled-refresh"
+        }),
+    );
+    client
+        .delete_passkey(Uuid::from_u128(0xaa), "grant".into())
+        .await
+        .unwrap();
+    state.queue_json_response(401, json!({"error": "unauthorized"}));
+    assert_eq!(
+        client.refresh_token().await.unwrap_err().api_status(),
+        Some(401)
+    );
+    assert!(matches!(change.await, Err(Error::Authentication(_))));
+    assert!(client.get_tokens().unwrap().is_none());
+    let history = updates.lock().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].access_token, replacement_access());
+}
+
+#[tokio::test]
+async fn password_change_reports_a_session_error_if_the_transport_is_lost() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    let updates = record_updates(&client);
+    state.queue_json_response(
+        200,
+        json!({
+            "access_token": replacement_access(), "refresh_token": "enrolled-refresh"
+        }),
+    );
+    let mut change = std::pin::pin!(client.change_password("current".into(), "new".into()));
+    pause_after_send(&state, change.as_mut(), "/protected/change_password").await;
+    clear_transport_session(&client);
+    assert!(matches!(change.await, Err(Error::Session(_))));
+    assert_eq!(client.get_access_token().unwrap(), Some(initial_access()));
+    assert!(updates.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn account_metadata_must_agree_with_the_replacement_access_token() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    let updates = record_updates(&client);
+    for response in [
+        json!({"user_id": BOB, "access_token": replacement_access(), "refresh_token": "new-refresh"}),
+        json!({"user_id": ALICE, "access_token": "missing-claims", "refresh_token": "new-refresh"}),
+    ] {
+        state.queue_json_response(200, response);
+        let result = client.change_password("current".into(), "new".into()).await;
+        assert!(matches!(result, Err(Error::InvalidResponse(_))));
+        assert_eq!(client.get_access_token().unwrap(), Some(initial_access()));
+        assert!(updates.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn sign_out_after_refresh_rejection_retires_the_pending_replacement() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    let updates = record_updates(&client);
+    state.queue_json_response(
+        200,
+        json!({
+            "access_token": replacement_access(), "refresh_token": "enrolled-refresh"
+        }),
+    );
+    let mut change = std::pin::pin!(client.change_password("current".into(), "new".into()));
+    pause_after_send(&state, change.as_mut(), "/protected/change_password").await;
+    state.queue_json_response(403, json!({"error": "forbidden"}));
+    assert_eq!(
+        client.refresh_token().await.unwrap_err().api_status(),
+        Some(403)
+    );
+    let before = client.session_manager.get_credential_snapshot().unwrap();
+    client.clear_tokens().await.unwrap();
+    assert!(matches!(change.await, Err(Error::Authentication(_))));
+    let after = client.session_manager.get_credential_snapshot().unwrap();
+    assert_ne!(after.authority_epoch, before.authority_epoch);
+    assert!(after.tokens.is_none());
+    assert!(updates.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn signing_in_again_with_the_same_account_retires_the_previous_replacement() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    let updates = record_updates(&client);
+    state.queue_json_response(
+        200,
+        json!({
+            "access_token": replacement_access(), "refresh_token": "enrolled-refresh"
+        }),
+    );
+    let mut change = std::pin::pin!(client.change_password("current".into(), "new".into()));
+    pause_after_send(&state, change.as_mut(), "/protected/change_password").await;
+    sign_in(&client);
+    assert!(matches!(change.await, Err(Error::Authentication(_))));
+    assert_eq!(client.get_access_token().unwrap(), Some(initial_access()));
+    assert_eq!(updates.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn either_missing_half_of_a_credential_update_preserves_both_tokens_and_signer() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    let signer = Arc::new(crate::managed_host::Ed25519ManagedHostKey::generate().unwrap());
+    let public_key = signer.host_public_key_hex();
+    client
+        .set_managed_host_tokens("host-access".into(), Some("host-refresh".into()), signer)
+        .unwrap();
+    let updates = record_updates(&client);
+    let before = client
+        .session_manager
+        .get_credential_snapshot()
+        .unwrap()
+        .token_generation;
+    for partial in [
+        json!({"access_token": "partial"}),
+        json!({"refresh_token": "partial"}),
+    ] {
+        state.queue_json_response(200, partial);
+        let error = client
+            .change_password_with_step_up("grant".into(), "new".into())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidResponse(_)));
+        let tokens = client.get_tokens().unwrap().unwrap();
+        assert_eq!(tokens.access_token, "host-access");
+        assert_eq!(tokens.refresh_token.as_deref(), Some("host-refresh"));
+        assert_eq!(
+            client.managed_host_public_key().unwrap().as_deref(),
+            Some(public_key.as_str())
+        );
+        assert_eq!(
+            client
+                .session_manager
+                .get_credential_snapshot()
+                .unwrap()
+                .token_generation,
+            before
+        );
+        assert!(updates.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -656,7 +1419,7 @@ async fn passkey_registration_covers_the_password_and_step_up_forms() {
         json!({
             "passkey": passkey_metadata(),
             "user_verified": true,
-            "access_token": "first-passkey-access",
+            "access_token": replacement_access(),
             "refresh_token": "first-passkey-refresh"
         }),
     );
@@ -667,7 +1430,7 @@ async fn passkey_registration_covers_the_password_and_step_up_forms() {
     assert!(enrolled.user_verified);
     assert_eq!(
         client.get_access_token().unwrap().as_deref(),
-        Some("first-passkey-access")
+        Some(replacement_access().as_str())
     );
 
     state.queue_json_response(200, passkey_challenge_body());
@@ -698,7 +1461,7 @@ async fn passkey_registration_covers_the_password_and_step_up_forms() {
     assert_eq!(additional.access_token, None);
     assert_eq!(
         client.get_access_token().unwrap().as_deref(),
-        Some("first-passkey-access")
+        Some(replacement_access().as_str())
     );
 }
 
@@ -714,7 +1477,7 @@ async fn deleting_the_last_passkey_installs_the_fresh_password_only_session() {
             "deleted_id": "00000000-0000-4000-8000-0000000000aa",
             "remaining_passkeys": 0,
             "revoked_sessions": 3,
-            "access_token": "password-only-access",
+            "access_token": replacement_access(),
             "refresh_token": "password-only-refresh"
         }),
     );
@@ -728,7 +1491,7 @@ async fn deleting_the_last_passkey_installs_the_fresh_password_only_session() {
     assert_eq!(deleted.remaining_passkeys, 0);
     assert_eq!(
         client.get_access_token().unwrap().as_deref(),
-        Some("password-only-access")
+        Some(replacement_access().as_str())
     );
 }
 
@@ -788,13 +1551,7 @@ async fn tokenless_passkey_reset_clears_the_local_sign_in() {
     let client = OpenSecretClient::new(server.uri()).unwrap();
     sign_in(&client);
 
-    state.queue_json_response(
-        200,
-        json!({
-            "message": "Password reset complete. Sign in with your new password.",
-            "passkey_login_required": true
-        }),
-    );
+    state.queue_json_response(200, json!({"message": "Password reset successful."}));
     let response = client
         .complete_password_reset(
             "user@example.test".to_string(),
@@ -808,7 +1565,7 @@ async fn tokenless_passkey_reset_clears_the_local_sign_in() {
         )
         .await
         .unwrap();
-    assert_eq!(response.passkey_login_required, Some(true));
+    assert_eq!(response.passkey_login_required, None);
     assert!(client.get_tokens().unwrap().is_none());
 
     assert_eq!(
@@ -1037,100 +1794,53 @@ async fn finish_after_a_recovery_hint_reports_a_restart_and_forgets_the_ceremony
 }
 
 #[tokio::test]
-async fn a_successful_finish_settles_the_ceremony_but_a_401_keeps_it() {
+async fn a_login_401_consumes_the_challenge_and_requires_a_new_start() {
     let (server, state) = mount_passkey_server(1).await;
     let client = OpenSecretClient::new(server.uri()).unwrap();
-
-    state.queue_json_response(200, passkey_challenge_body());
-    client
-        .login_v2(
-            "user@example.test".to_string(),
-            "password".to_string(),
-            Uuid::nil(),
-        )
-        .await
-        .unwrap();
-
-    // A 401 questions the session, not the challenge; the ceremony stays.
+    let challenge = start_login(&client, &state).await;
     state.queue_json_response(401, json!({"status": 401, "error": "unauthorized"}));
     let error = client
-        .finish_passkey_login("challenge-1".to_string(), assertion_credential())
+        .finish_passkey_login(challenge.clone(), assertion_credential())
         .await
         .unwrap_err();
     assert_eq!(error.api_status(), Some(401));
+    assert_login_retired(&client, challenge).await;
+    assert_eq!(finish_targets(&state.captured_requests()).len(), 1);
+    assert!(client.get_tokens().unwrap().is_none());
 
-    state.queue_json_response(
-        200,
-        json!({
-            "id": "00000000-0000-4000-8000-000000000001",
-            "email": "user@example.test",
-            "access_token": "passkey-access",
-            "refresh_token": "passkey-refresh"
-        }),
-    );
+    let fresh = start_login(&client, &state).await;
+    state.queue_json_response(200, signed_in_response("alice"));
     client
-        .finish_passkey_login("challenge-1".to_string(), assertion_credential())
+        .finish_passkey_login(fresh, assertion_credential())
         .await
         .unwrap();
-
-    // Settled: the challenge cannot be finished twice.
-    let error = client
-        .finish_passkey_login("challenge-1".to_string(), assertion_credential())
-        .await
-        .unwrap_err();
-    assert!(matches!(error, Error::PasskeyRestartRequired));
-    assert_eq!(finish_targets(&state.captured_requests()).len(), 2);
+    assert_eq!(
+        client.get_access_token().unwrap().as_deref(),
+        Some("alice-access")
+    );
 }
 
 #[tokio::test]
-async fn a_finish_retried_after_the_transport_was_replaced_requires_a_restart() {
-    let (server, state) = mount_passkey_server(2).await;
+async fn a_protected_finish_can_retry_a_401_on_its_original_session() {
+    let (server, state) = mount_passkey_server(1).await;
     let client = OpenSecretClient::new(server.uri()).unwrap();
-
-    state.queue_json_response(200, passkey_challenge_body());
-    client
-        .login_v2(
-            "user@example.test".to_string(),
-            "password".to_string(),
-            Uuid::nil(),
-        )
-        .await
-        .unwrap();
-
-    // A 401 questions the session; the ceremony survives it.
-    state.queue_json_response(401, json!({"status": 401, "error": "unauthorized"}));
-    assert_eq!(
-        client
-            .finish_passkey_login("challenge-1".to_string(), assertion_credential())
-            .await
-            .unwrap_err()
-            .api_status(),
-        Some(401)
-    );
-
-    // The transport is then repaired onto a replacement session.
-    clear_transport_session(&client);
     sign_in(&client);
-    state.queue_json_response(200, json!({"passkeys": []}));
-    client.list_passkeys().await.unwrap();
-    assert_eq!(handshakes(&server).await, 2);
-
-    state.queue_json_response(
-        200,
-        json!({
-            "id": "00000000-0000-4000-8000-000000000001",
-            "email": "user@example.test",
-            "access_token": "passkey-access",
-            "refresh_token": "passkey-refresh"
-        }),
-    );
+    let challenge = start_registration(&client, &state).await;
+    state.queue_json_response(401, json!({"status": 401, "error": "unauthorized"}));
     let error = client
-        .finish_passkey_login("challenge-1".to_string(), assertion_credential())
+        .finish_passkey_registration(challenge.clone(), attestation_credential())
         .await
         .unwrap_err();
-    // The retry never sends: the challenge died with its transport session.
-    assert!(matches!(error, Error::PasskeyRestartRequired));
-    assert_eq!(finish_targets(&state.captured_requests()).len(), 1);
+    assert_eq!(error.api_status(), Some(401));
+    state.queue_json_response(
+        200,
+        json!({"passkey": passkey_metadata(), "user_verified": true}),
+    );
+    client
+        .finish_passkey_registration(challenge, attestation_credential())
+        .await
+        .unwrap();
+    assert_eq!(finish_targets(&state.captured_requests()).len(), 2);
 }
 
 #[tokio::test]
@@ -1146,7 +1856,7 @@ async fn an_expiring_token_refresh_that_stays_on_the_bound_session_lets_finish_p
     state.queue_json_response(
         200,
         json!({
-            "access_token": "refreshed-access",
+            "access_token": access_for(ALICE, ORIGINAL_SESSION, "refreshed"),
             "refresh_token": "refreshed-refresh"
         }),
     );
@@ -1164,7 +1874,7 @@ async fn an_expiring_token_refresh_that_stays_on_the_bound_session_lets_finish_p
         json!({
             "passkey": passkey_metadata(),
             "user_verified": true,
-            "access_token": "first-passkey-access",
+            "access_token": replacement_access(),
             "refresh_token": "first-passkey-refresh"
         }),
     );
@@ -1179,21 +1889,29 @@ async fn an_expiring_token_refresh_that_stays_on_the_bound_session_lets_finish_p
 
 #[tokio::test]
 async fn a_refresh_that_replaces_the_bound_session_makes_the_finish_restart() {
-    let (server, state) = mount_recovery_hint_server(2, 1).await;
-    // Call 0 starts the ceremony; call 1 is the pre-finish token refresh,
-    // which the reset enclave refuses so it recovers onto a new session; call
-    // 2 is that refresh retried there. The finish never sends.
+    let (server, state) = mount_recovery_hint_server(2, 2).await;
+    // The start refreshes once and receives another near-expiry token.
+    // Recovery during the finish preflight must never move the attestation.
+    state.queue_json_response(
+        200,
+        json!({
+            "access_token": expiring_access_token(),
+            "refresh_token": "user-refresh"
+        }),
+    );
     state.queue_json_response(200, passkey_challenge_body());
     state.queue_json_response(200, json!({"unused": true}));
     state.queue_json_response(
         200,
         json!({
-            "access_token": "refreshed-access",
+            "access_token": access_for(ALICE, ORIGINAL_SESSION, "refreshed"),
             "refresh_token": "refreshed-refresh"
         }),
     );
     let client = OpenSecretClient::new(server.uri()).unwrap();
-    sign_in(&client);
+    client
+        .set_tokens(expiring_access_token(), Some("initial-refresh".into()))
+        .unwrap();
 
     client
         .start_passkey_registration(
@@ -1203,11 +1921,6 @@ async fn a_refresh_that_replaces_the_bound_session_makes_the_finish_restart() {
         .await
         .unwrap();
 
-    // The access token starts expiring mid-ceremony, so the finish's preflight
-    // refresh repairs the transport first.
-    client
-        .set_tokens(expiring_access_token(), Some("user-refresh".to_string()))
-        .unwrap();
     let error = client
         .finish_passkey_registration("challenge-1".to_string(), attestation_credential())
         .await

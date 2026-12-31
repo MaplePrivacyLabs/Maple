@@ -12,7 +12,10 @@ use crate::{
     },
     pcr::{Pcr0Environment, Pcr0TrustPolicy},
     release_verification::RELEASE_VERIFICATION_HEADER,
-    session::{CredentialFence, CredentialSnapshot, SessionManager, TokensUpdatedCallback},
+    session::{
+        access_token_claims, CredentialFence, CredentialSnapshot, CredentialVersion,
+        SessionManager, TokensUpdatedCallback, UserTokenCondition,
+    },
     system_one::{SystemOneRequest, SystemOneResponse},
     transport_v2::{
         client::{ResponseEventStream, TransportV2Client, TransportV2Session},
@@ -335,10 +338,21 @@ struct ResolvedAuth {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CredentialSource {
     Anonymous,
+    Login(CredentialVersion),
+    CredentialUpdate(CredentialVersion),
     StoredAccessToken { generation: u64 },
     StoredApiKey { generation: u64 },
     StoredRefreshToken { generation: u64 },
     ExplicitApiKey,
+}
+
+impl CredentialSource {
+    fn version(self) -> Option<CredentialVersion> {
+        match self {
+            Self::Login(version) | Self::CredentialUpdate(version) => Some(version),
+            _ => None,
+        }
+    }
 }
 
 impl Drop for ResolvedAuth {
@@ -352,8 +366,10 @@ impl Drop for ResolvedAuth {
 impl ResolvedAuth {
     fn credential_kind(&self) -> Option<CredentialKind> {
         match self.source {
-            CredentialSource::Anonymous => None,
-            CredentialSource::StoredAccessToken { .. } => Some(CredentialKind::Bearer),
+            CredentialSource::Anonymous | CredentialSource::Login(_) => None,
+            CredentialSource::StoredAccessToken { .. } | CredentialSource::CredentialUpdate(_) => {
+                Some(CredentialKind::Bearer)
+            }
             CredentialSource::StoredApiKey { .. } | CredentialSource::ExplicitApiKey => {
                 Some(CredentialKind::ApiKey)
             }
@@ -362,17 +378,26 @@ impl ResolvedAuth {
     }
 
     fn fence(&self) -> Option<CredentialFence<'_>> {
-        let value = self.token.as_deref()?;
         match self.source {
+            CredentialSource::Login(version) | CredentialSource::CredentialUpdate(version) => {
+                Some(CredentialFence::Version(version))
+            }
             CredentialSource::Anonymous | CredentialSource::ExplicitApiKey => None,
             CredentialSource::StoredAccessToken { generation } => {
-                Some(CredentialFence::AccessToken { generation, value })
+                Some(CredentialFence::AccessToken {
+                    generation,
+                    value: self.token.as_deref()?,
+                })
             }
-            CredentialSource::StoredApiKey { generation } => {
-                Some(CredentialFence::ApiKey { generation, value })
-            }
+            CredentialSource::StoredApiKey { generation } => Some(CredentialFence::ApiKey {
+                generation,
+                value: self.token.as_deref()?,
+            }),
             CredentialSource::StoredRefreshToken { generation } => {
-                Some(CredentialFence::RefreshToken { generation, value })
+                Some(CredentialFence::RefreshToken {
+                    generation,
+                    value: self.token.as_deref()?,
+                })
             }
         }
     }
@@ -641,20 +666,26 @@ const PASSKEY_STEP_UP_REGISTER_MIN_SESSION_REMAINING: Duration = Duration::from_
 /// Bound on remembered ceremonies so abandoned challenges cannot accumulate.
 const MAX_TRACKED_PASSKEY_CEREMONIES: usize = 64;
 
+#[derive(Clone, Copy)]
+struct PasskeyCeremony {
+    session_id: Uuid,
+    owner: CredentialSource,
+}
+
 /// In-progress passkey ceremonies. Each challenge is bound to the Transport V2
 /// session that issued it, mirroring the enclave's own `SessionId` binding:
 /// a finish request is only ever sent on the session that started it.
 #[derive(Default)]
 struct PasskeyCeremonyRegistry {
     challenge_order: VecDeque<String>,
-    sessions: HashMap<String, Uuid>,
+    sessions: HashMap<String, PasskeyCeremony>,
 }
 
 impl PasskeyCeremonyRegistry {
-    fn remember(&mut self, challenge_id: String, session_id: Uuid) {
+    fn remember(&mut self, challenge_id: String, ceremony: PasskeyCeremony) {
         if self
             .sessions
-            .insert(challenge_id.clone(), session_id)
+            .insert(challenge_id.clone(), ceremony)
             .is_none()
         {
             self.challenge_order.push_back(challenge_id.clone());
@@ -683,7 +714,7 @@ impl PasskeyCeremonyRegistry {
         }
     }
 
-    fn session_id_for(&self, challenge_id: &str) -> Option<Uuid> {
+    fn get(&self, challenge_id: &str) -> Option<PasskeyCeremony> {
         self.sessions.get(challenge_id).copied()
     }
 }
@@ -762,6 +793,14 @@ struct PasskeyStepUpTokenRequest<'a> {
 struct StepUpChangePasswordRequest<'a> {
     step_up_token: &'a str,
     new_password: &'a str,
+}
+
+/// Read the optional account ID without changing the SDK's public response types.
+#[derive(Deserialize)]
+struct CredentialUpdate<T> {
+    user_id: Option<Uuid>,
+    #[serde(flatten)]
+    response: T,
 }
 
 /// Wire form of the delete response, including the fresh password-only token
@@ -1095,19 +1134,7 @@ struct JwtTimingClaims {
 }
 
 fn access_token_needs_refresh(token: &str, now: u64) -> bool {
-    let mut segments = token.split('.');
-    let (Some(_header), Some(payload), Some(_signature), None) = (
-        segments.next(),
-        segments.next(),
-        segments.next(),
-        segments.next(),
-    ) else {
-        return false;
-    };
-    URL_SAFE_NO_PAD
-        .decode(payload)
-        .ok()
-        .and_then(|payload| serde_json::from_slice::<JwtTimingClaims>(&payload).ok())
+    access_token_claims::<JwtTimingClaims>(token)
         .is_some_and(|claims| claims.exp <= now.saturating_add(30))
 }
 
@@ -1773,30 +1800,14 @@ impl OpenSecretClient {
         Ok(session)
     }
 
-    /// Binds a started passkey challenge to the transport session that issued
-    /// it, mirroring the enclave's own challenge store.
-    fn remember_passkey_ceremony(
-        &self,
-        challenge_id: &str,
-        session: &TransportV2Session,
-    ) -> Result<()> {
-        let mut ceremonies = self
-            .passkey_ceremonies
+    fn ceremonies(&self) -> Result<std::sync::MutexGuard<'_, PasskeyCeremonyRegistry>> {
+        self.passkey_ceremonies
             .lock()
-            .map_err(|_| Error::Session("Passkey ceremony state is unavailable".to_string()))?;
-        ceremonies.remember(
-            challenge_id.to_owned(),
-            Uuid::from_bytes(session.id_bytes()),
-        );
-        Ok(())
+            .map_err(|_| Error::Session("Passkey ceremony state is unavailable".to_string()))
     }
 
     fn forget_passkey_ceremony(&self, challenge_id: &str) -> Result<()> {
-        let mut ceremonies = self
-            .passkey_ceremonies
-            .lock()
-            .map_err(|_| Error::Session("Passkey ceremony state is unavailable".to_string()))?;
-        ceremonies.forget(challenge_id);
+        self.ceremonies()?.forget(challenge_id);
         Ok(())
     }
 
@@ -1816,12 +1827,10 @@ impl OpenSecretClient {
             self.forget_passkey_ceremony(challenge_id)?;
             return Err(restart_required);
         };
-        let bound = self
-            .passkey_ceremonies
-            .lock()
-            .map_err(|_| Error::Session("Passkey ceremony state is unavailable".to_string()))?
-            .session_id_for(challenge_id);
-        if bound == Some(Uuid::from_bytes(session.id_bytes())) && !session.is_expired() {
+        let bound = self.ceremonies()?.get(challenge_id);
+        if bound.is_some_and(|ceremony| ceremony.session_id == Uuid::from_bytes(session.id_bytes()))
+            && !session.is_expired()
+        {
             return Ok(session);
         }
         self.forget_passkey_ceremony(challenge_id)?;
@@ -1838,22 +1847,54 @@ impl OpenSecretClient {
             .map(|_| ())
     }
 
-    /// Installs a fresh token pair a protected endpoint issued for the
-    /// calling session, such as first-passkey enrollment or removing the
-    /// last passkey. Endpoints that keep the current session send none.
+    fn with_current_transport<T>(
+        &self,
+        session: &Arc<TransportV2Session>,
+        apply: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let current = self
+            .transport_session
+            .read()
+            .map_err(|_| Error::Session("Transport V2 session state is unavailable".to_string()))?;
+        if session.is_expired()
+            || current
+                .as_ref()
+                .is_none_or(|active| !Arc::ptr_eq(active, session))
+        {
+            return Err(Error::PasskeyRestartRequired);
+        }
+        apply()
+    }
+
     fn install_credential_update(
         &self,
+        condition: UserTokenCondition,
+        session: &Arc<TransportV2Session>,
         access_token: Option<String>,
         refresh_token: Option<String>,
     ) -> Result<()> {
-        if let Some(access_token) = access_token {
-            let refresh_token = match refresh_token {
-                Some(refresh_token) => Some(refresh_token),
-                None => self.session_manager.get_refresh_token()?,
-            };
-            self.session_manager
-                .set_tokens(access_token, refresh_token)?;
+        let (access, refresh) = match (access_token, refresh_token) {
+            (Some(access), Some(refresh)) => (access, refresh),
+            (None, None) => return Ok(()),
+            _ => {
+                return Err(Error::InvalidResponse(
+                    "Incomplete credential update".to_string(),
+                ))
+            }
+        };
+        let installed = self.with_current_transport(session, || {
+            self.session_manager.set_user_tokens_if_current_deferred(
+                condition,
+                access,
+                Some(refresh),
+            )
+        })?;
+        if !installed {
+            return Err(Error::Authentication(
+                "Credentials changed during request".to_string(),
+            ));
         }
+        self.session_manager.drain_token_notifications();
         Ok(())
     }
 
@@ -1943,6 +1984,19 @@ impl OpenSecretClient {
         data: Option<T>,
         auth: ResolvedAuth,
     ) -> Result<U> {
+        self.json_request_with_session(endpoint, method, data, auth)
+            .await
+            .map(|(response, _)| response)
+    }
+
+    async fn json_request_with_session<T: Serialize, U: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        method: &str,
+        data: Option<T>,
+        auth: ResolvedAuth,
+    ) -> Result<(U, Arc<TransportV2Session>)> {
+        let owner = auth.source;
         let method = http::Method::from_bytes(method.as_bytes()).map_err(|error| {
             Error::Configuration(format!("Invalid logical HTTP method: {error}"))
         })?;
@@ -1979,13 +2033,27 @@ impl OpenSecretClient {
                 message: String::from_utf8_lossy(&body).into_owned(),
             });
         }
-        // A passkey Step 1 response binds its challenge to the transport
-        // session that produced it, so the finish step can refuse to run on
-        // any other session.
         if let Some(challenge_id) = passkey_started_challenge_id(endpoint, &body) {
-            self.remember_passkey_ceremony(&challenge_id, &session)?;
+            let ceremony = PasskeyCeremony {
+                session_id: Uuid::from_bytes(session.id_bytes()),
+                owner,
+            };
+            let fence = match owner {
+                CredentialSource::Login(version) => Some(CredentialFence::Version(version)),
+                CredentialSource::CredentialUpdate(version) => {
+                    Some(CredentialFence::Registration(version))
+                }
+                _ => None,
+            };
+            self.with_current_transport(&session, || {
+                self.session_manager
+                    .admit_if_credential_is_current(fence, || {
+                        self.ceremonies()?.remember(challenge_id, ceremony);
+                        Ok(())
+                    })
+            })?;
         }
-        Ok(serde_json::from_slice(&body)?)
+        Ok((serde_json::from_slice(&body)?, session))
     }
 
     async fn send_logical_request(
@@ -2051,6 +2119,7 @@ impl OpenSecretClient {
         }
         let permits_recovery = permits_session_recovery(&target);
         let passkey_finish = is_passkey_finish_target(&target);
+        let login_finish = passkey_finish && matches!(auth.source, CredentialSource::Login(_));
         let finish_challenge_id = passkey_finish_challenge_id(&target, body.as_deref());
         let session_floor = passkey_session_floor(&target, body.as_deref());
         let anonymous_generation = matches!(auth.source, CredentialSource::Anonymous)
@@ -2096,11 +2165,35 @@ impl OpenSecretClient {
                         .map(|generation| CredentialFence::Generation { generation })
                 }),
                 || {
+                    // Login verification consumes the challenge even on a 401
+                    // or lost response. Only one caller can admit this finish.
+                    if login_finish {
+                        let id = finish_challenge_id
+                            .as_deref()
+                            .ok_or(Error::PasskeyRestartRequired)?;
+                        let mut ceremonies = self.ceremonies()?;
+                        if ceremonies
+                            .get(id)
+                            .is_none_or(|bound| bound.owner != auth.source)
+                        {
+                            return Err(Error::PasskeyRestartRequired);
+                        }
+                        ceremonies.forget(id);
+                    }
                     self.transport_v2
                         .seal_request(&session, &request)
                         .map_err(transport_error)
                 },
-            )?;
+            );
+            let sealed = match sealed {
+                Err(Error::Authentication(_)) if login_finish => {
+                    if let Some(id) = finish_challenge_id.as_deref() {
+                        self.forget_passkey_ceremony(id)?;
+                    }
+                    return Err(Error::PasskeyRestartRequired);
+                }
+                result => result?,
+            };
             // Reserve only an actual inference HTTP send. Session recovery
             // must share this ceiling with the caller's outer retry layer.
             if let Some(send_budget) = options.inference_send_budget {
@@ -2121,11 +2214,8 @@ impl OpenSecretClient {
                         Some((Arc::clone(&self.transport_session), Arc::clone(&session))),
                     )
                     .await?;
-                    // Any outcome but a 401 settles the ceremony: the
-                    // challenge was consumed or was never valid. A 401 means
-                    // the session itself was questioned, so a repaired
-                    // session may still retry the finish.
-                    if passkey_finish && response.status().as_u16() != 401 {
+                    // Only protected finishes can retry after an authentication 401.
+                    if passkey_finish && !login_finish && response.status().as_u16() != 401 {
                         if let Some(challenge_id) = finish_challenge_id.as_deref() {
                             self.forget_passkey_ceremony(challenge_id)?;
                         }
@@ -2187,6 +2277,60 @@ impl OpenSecretClient {
         .await
     }
 
+    // A credential mutation may use its own proactive refresh, but must
+    // never pick up a different sign-in while waiting for the refresh lock.
+    async fn credential_update_auth(
+        &self,
+        challenge_id: Option<&str>,
+    ) -> Result<(ResolvedAuth, CredentialVersion)> {
+        let snapshot = self.session_manager.get_credential_snapshot()?;
+        let mut version = snapshot.version();
+        let owner = CredentialSource::CredentialUpdate(version);
+        if let Some(id) = challenge_id {
+            self.assert_passkey_finish_session(id)?;
+            if self
+                .ceremonies()?
+                .get(id)
+                .and_then(|bound| bound.owner.version())
+                .is_none_or(|started| !version.same_authority(started))
+            {
+                return Err(Error::PasskeyRestartRequired);
+            }
+        }
+        let auth = ResolvedAuth {
+            token: snapshot.tokens.map(|pair| pair.access_token),
+            source: owner,
+        };
+        if auth.token.is_none() {
+            return Err(Error::Authentication("Missing access token".to_string()));
+        }
+        if !self.auth_needs_preflight_refresh(&auth)? {
+            return Ok((auth, version));
+        }
+
+        let changed = || Error::Authentication("Credentials changed during refresh".to_string());
+        {
+            let _guard = self.refresh_lock.lock().await;
+            let credentials = self.session_manager.get_credential_snapshot()?;
+            if credentials.version() != version || !self.refresh_token_inner(credentials).await? {
+                return Err(changed());
+            }
+        }
+        self.session_manager.drain_token_notifications();
+        let refreshed = self.session_manager.get_credential_snapshot()?;
+        version.token_generation = version.token_generation.wrapping_add(1);
+        if refreshed.version() != version {
+            return Err(changed());
+        }
+        Ok((
+            ResolvedAuth {
+                token: refreshed.tokens.map(|pair| pair.access_token),
+                source: CredentialSource::CredentialUpdate(version),
+            },
+            version,
+        ))
+    }
+
     async fn resolve_auth_after_preflight(
         &self,
         auth_mode: AuthHeaderMode,
@@ -2205,7 +2349,8 @@ impl OpenSecretClient {
             let current = self.resolve_auth(auth_mode)?;
             let mut refreshed = false;
             if current == initial && self.auth_needs_preflight_refresh(&current)? {
-                self.refresh_token_inner().await?;
+                self.refresh_token_inner(self.session_manager.get_credential_snapshot()?)
+                    .await?;
                 refreshed = true;
             }
             (refreshed, self.resolve_auth(auth_mode))
@@ -2544,13 +2689,20 @@ impl OpenSecretClient {
             client_id,
         };
 
-        let response: LoginV2Response = self
-            .encrypted_api_call("/login/v2", "POST", Some(credentials))
+        let attempt = self.session_manager.begin_login()?;
+        let auth = ResolvedAuth {
+            token: None,
+            source: CredentialSource::Login(attempt),
+        };
+        let (response, session): (LoginV2Response, _) = self
+            .json_request_with_session("/login/v2", "POST", Some(credentials), auth)
             .await?;
 
         if let LoginV2Response::Authenticated(login) = &response {
-            self.session_manager.set_tokens(
-                login.access_token.clone(),
+            self.install_credential_update(
+                UserTokenCondition::Login(attempt),
+                &session,
+                Some(login.access_token.clone()),
                 Some(login.refresh_token.clone()),
             )?;
         }
@@ -2576,12 +2728,26 @@ impl OpenSecretClient {
             challenge_id: &challenge_id,
             credential: &credential,
         };
-        let response: LoginResponse = self
-            .encrypted_api_call("/login/v2/passkey/finish", "POST", Some(request))
+        let owner = self
+            .ceremonies()?
+            .get(&challenge_id)
+            .ok_or(Error::PasskeyRestartRequired)?
+            .owner;
+        let CredentialSource::Login(attempt) = owner else {
+            return Err(Error::PasskeyRestartRequired);
+        };
+        let auth = ResolvedAuth {
+            token: None,
+            source: CredentialSource::Login(attempt),
+        };
+        let (response, session): (LoginResponse, _) = self
+            .json_request_with_session("/login/v2/passkey/finish", "POST", Some(request), auth)
             .await?;
 
-        self.session_manager.set_tokens(
-            response.access_token.clone(),
+        self.install_credential_update(
+            UserTokenCondition::Login(attempt),
+            &session,
+            Some(response.access_token.clone()),
             Some(response.refresh_token.clone()),
         )?;
 
@@ -2736,11 +2902,10 @@ impl OpenSecretClient {
         Ok(response)
     }
 
-    async fn refresh_token_inner(&self) -> Result<()> {
-        let credentials = self.session_manager.get_credential_snapshot()?;
+    async fn refresh_token_inner(&self, credentials: CredentialSnapshot) -> Result<bool> {
         if credentials.managed_host_signer.is_some() {
-            self.refresh_managed_host_token_inner().await?;
-            return Ok(());
+            self.refresh_managed_host_token_inner(credentials).await?;
+            return Ok(true);
         }
         let refresh_token = credentials
             .tokens
@@ -2769,7 +2934,8 @@ impl OpenSecretClient {
     pub async fn refresh_managed_host_token(&self) -> Result<ManagedHostRefreshResponse> {
         let result = {
             let _refresh_guard = self.refresh_lock.lock().await;
-            self.refresh_managed_host_token_inner().await
+            self.refresh_managed_host_token_inner(self.session_manager.get_credential_snapshot()?)
+                .await
         };
         if result.is_ok() {
             self.session_manager.drain_token_notifications();
@@ -2777,8 +2943,10 @@ impl OpenSecretClient {
         result
     }
 
-    async fn refresh_managed_host_token_inner(&self) -> Result<ManagedHostRefreshResponse> {
-        let credentials = self.session_manager.get_credential_snapshot()?;
+    async fn refresh_managed_host_token_inner(
+        &self,
+        credentials: CredentialSnapshot,
+    ) -> Result<ManagedHostRefreshResponse> {
         let signer = credentials.managed_host_signer.ok_or_else(|| {
             Error::Authentication("No managed-host signer configured".to_string())
         })?;
@@ -2881,7 +3049,7 @@ impl OpenSecretClient {
         if !status.is_success() {
             if matches!(status.as_u16(), 401 | 403) {
                 self.session_manager
-                    .clear_tokens_if_generation(token_generation)?;
+                    .clear_rejected_refresh_if_generation(token_generation)?;
             }
             return Err(Error::Api {
                 status: status.as_u16(),
@@ -2908,11 +3076,11 @@ impl OpenSecretClient {
         expected_token_generation: u64,
         status: http::StatusCode,
         body: &[u8],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !status.is_success() {
             if matches!(status.as_u16(), 401 | 403) {
                 self.session_manager
-                    .clear_tokens_if_generation(expected_token_generation)?;
+                    .clear_rejected_refresh_if_generation(expected_token_generation)?;
             }
             return Err(Error::Api {
                 status: status.as_u16(),
@@ -2928,15 +3096,15 @@ impl OpenSecretClient {
             expected_token_generation,
             response.access_token,
             Some(response.refresh_token),
-        )?;
-
-        Ok(())
+        )
     }
 
     pub async fn refresh_token(&self) -> Result<()> {
         let result = {
             let _refresh_guard = self.refresh_lock.lock().await;
-            self.refresh_token_inner().await
+            self.refresh_token_inner(self.session_manager.get_credential_snapshot()?)
+                .await
+                .map(|_| ())
         };
         if result.is_ok() {
             self.session_manager.drain_token_notifications();
@@ -3359,10 +3527,7 @@ impl OpenSecretClient {
             current_password,
             new_password,
         };
-        let response: CredentialUpdateResponse = self
-            .authenticated_api_call("/protected/change_password", "POST", Some(request))
-            .await?;
-        self.install_credential_update(response.access_token, response.refresh_token)
+        self.update_password(request).await
     }
 
     /// Changes the password using a single-use step-up token from
@@ -3379,10 +3544,30 @@ impl OpenSecretClient {
             step_up_token: &step_up_token,
             new_password: &new_password,
         };
-        let response: CredentialUpdateResponse = self
-            .authenticated_api_call("/protected/change_password", "POST", Some(request))
+        self.update_password(request).await
+    }
+
+    async fn update_password(&self, request: impl Serialize) -> Result<()> {
+        let (auth, expected) = self.credential_update_auth(None).await?;
+        let (update, session): (CredentialUpdate<CredentialUpdateResponse>, _) = self
+            .json_request_with_session("/protected/change_password", "POST", Some(request), auth)
             .await?;
-        self.install_credential_update(response.access_token, response.refresh_token)
+        let response = update.response;
+        self.install_credential_update(
+            UserTokenCondition::Replacement {
+                expected,
+                user_id: update.user_id,
+            },
+            &session,
+            response.access_token,
+            response.refresh_token,
+        )
+        .map_err(|error| match error {
+            Error::PasskeyRestartRequired => {
+                Error::Session("Transport changed during password change".into())
+            }
+            other => other,
+        })
     }
 
     /// Requests a password reset for the given email
@@ -3692,8 +3877,14 @@ impl OpenSecretClient {
             step_up_token: step_up_token.as_deref(),
             label: &label,
         };
-        self.authenticated_api_call("/protected/passkeys/register/start", "POST", Some(request))
-            .await
+        let (auth, _) = self.credential_update_auth(None).await?;
+        self.json_request(
+            "/protected/passkeys/register/start",
+            "POST",
+            Some(request),
+            auth,
+        )
+        .await
     }
 
     /// Finishes enrollment with the WebAuthn attestation the authenticator
@@ -3710,15 +3901,26 @@ impl OpenSecretClient {
         challenge_id: String,
         credential: serde_json::Value,
     ) -> Result<PasskeyRegistrationResult> {
-        self.assert_passkey_finish_session(&challenge_id)?;
         let request = PasskeyCeremonyFinishRequest {
             challenge_id: &challenge_id,
             credential: &credential,
         };
-        let response: PasskeyRegistrationResult = self
-            .authenticated_api_call("/protected/passkeys/register/finish", "POST", Some(request))
+        let (auth, expected) = self.credential_update_auth(Some(&challenge_id)).await?;
+        let (update, session): (CredentialUpdate<PasskeyRegistrationResult>, _) = self
+            .json_request_with_session(
+                "/protected/passkeys/register/finish",
+                "POST",
+                Some(request),
+                auth,
+            )
             .await?;
+        let response = update.response;
         self.install_credential_update(
+            UserTokenCondition::Replacement {
+                expected,
+                user_id: update.user_id,
+            },
+            &session,
             response.access_token.clone(),
             response.refresh_token.clone(),
         )?;
@@ -3757,14 +3959,25 @@ impl OpenSecretClient {
         let request = PasskeyStepUpTokenRequest {
             step_up_token: &step_up_token,
         };
-        let response: PasskeyDeleteResponse = self
-            .authenticated_api_call(
+        let (auth, expected) = self.credential_update_auth(None).await?;
+        let (update, session): (CredentialUpdate<PasskeyDeleteResponse>, _) = self
+            .json_request_with_session(
                 &format!("/protected/passkeys/{passkey_id}"),
                 "DELETE",
                 Some(request),
+                auth,
             )
             .await?;
-        self.install_credential_update(response.access_token, response.refresh_token)?;
+        let response = update.response;
+        self.install_credential_update(
+            UserTokenCondition::Replacement {
+                expected,
+                user_id: update.user_id,
+            },
+            &session,
+            response.access_token,
+            response.refresh_token,
+        )?;
         Ok(PasskeyDeleteResult {
             deleted_id: response.deleted_id,
             remaining_passkeys: response.remaining_passkeys,
