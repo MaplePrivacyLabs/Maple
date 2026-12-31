@@ -581,6 +581,25 @@ impl AgentBackend {
             .map_err(|failure| failure.message)
     }
 
+    fn routes_to_controller(method: &str) -> bool {
+        matches!(
+            method,
+            "audio_capabilities"
+                | "model_catalog"
+                | "usage_prices"
+                | "synthesize_speech"
+                | "transcribe_audio"
+                | "plan_usage"
+                | "account"
+                | "get_remote_sidebars"
+                | "set_remote_sidebar"
+                | "get_sidebar_order"
+                | "set_sidebar_order"
+                | "get_composer_drafts"
+                | "set_composer_drafts"
+        )
+    }
+
     pub async fn call_presented<R: DeserializeOwned>(
         &self,
         method: &str,
@@ -588,25 +607,12 @@ impl AgentBackend {
     ) -> Result<R, HostFailure> {
         self.ensure_active()
             .map_err(|message| HostFailure::new("host-updated", message))?;
-        // Catalog presentation, speech, account UI and remote-sidebar preferences
-        // belong to the controller.
+        // Catalog presentation, billing pricing, speech, account UI and
+        // remote-sidebar preferences belong to the controller.
         // All task operations use the selected host's separate connection.
         let client = if let Some(controller) = &self.controller
-            && matches!(
-                method,
-                "audio_capabilities"
-                    | "model_catalog"
-                    | "synthesize_speech"
-                    | "transcribe_audio"
-                    | "plan_usage"
-                    | "account"
-                    | "get_remote_sidebars"
-                    | "set_remote_sidebar"
-                    | "get_sidebar_order"
-                    | "set_sidebar_order"
-                    | "get_composer_drafts"
-                    | "set_composer_drafts"
-            ) {
+            && Self::routes_to_controller(method)
+        {
             &controller.client
         } else {
             &self.client
@@ -1842,6 +1848,14 @@ mod tests {
             .await
             .unwrap();
         assert!(other.entries.is_empty());
+    }
+
+    #[test]
+    fn usage_prices_routes_to_controller_for_paired_hosts() {
+        assert!(AgentBackend::routes_to_controller("usage_prices"));
+        assert!(AgentBackend::routes_to_controller("model_catalog"));
+        assert!(AgentBackend::routes_to_controller("plan_usage"));
+        assert!(!AgentBackend::routes_to_controller("available_model_ids"));
     }
 
     #[tokio::test]

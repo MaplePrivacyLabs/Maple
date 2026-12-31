@@ -504,6 +504,7 @@ impl AgentRuntimeHandle {
                 catalog
                     .as_ref()
                     .and_then(|catalog| catalog_fast_base_id(catalog, saved))
+                    .or_else(|| saved.strip_suffix("-fast"))
                     .filter(|base| models.iter().any(|candidate| candidate == base))
                     .or(Some(saved))
             }

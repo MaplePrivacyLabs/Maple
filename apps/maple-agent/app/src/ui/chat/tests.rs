@@ -18518,6 +18518,45 @@ mod state_tests {
                     .as_deref(),
                 Some("deepseek-v4-1-flash-1214")
             );
+
+            // Unlisted legacy non-fast model IDs remain intact and never silently
+            // inherit a Fast account default.
+            chat.update(cx, |this, _| {
+                this.default_model = Some("deepseek-v4-1-flash-1214-fast".into());
+            });
+            let mut legacy = summary("t-legacy", "Legacy Task");
+            legacy.model = Some("deepseek-r1-legacy".into());
+            chat.update(cx, |this, cx| {
+                this.apply_session_model(&legacy, cx);
+            });
+            assert_eq!(
+                chat.update(cx, |this, _| this.selected_model.clone())
+                    .as_deref(),
+                Some("deepseek-r1-legacy")
+            );
+
+            // Max -> Team downgrade: OpenSecret omits `fast_variant` completely,
+            // yet an old Fast task still recovers its offered base model cleanly.
+            let team_catalog: maple_sdk::ModelCatalogResponse =
+                serde_json::from_value(serde_json::json!({
+                    "object": "list",
+                    "data": [
+                        { "id": "deepseek-v4-1-flash-1214" },
+                        { "id": "glm-5-3" }
+                    ]
+                }))
+                .expect("team catalog");
+            let team_sections = ModelSections::from_catalog(&team_catalog);
+            chat.update(cx, |this, cx| {
+                this.thinking_catalog = Some(team_catalog);
+                this.model_sections = team_sections;
+                this.apply_session_model(&session, cx);
+            });
+            assert_eq!(
+                chat.update(cx, |this, _| this.selected_model.clone())
+                    .as_deref(),
+                Some("deepseek-v4-1-flash-1214")
+            );
         }
 
         /// The chip opens the models with the selected one's slider under

@@ -95,6 +95,8 @@ export function ModelSelector() {
   const os = useOpenSecret();
   const isFetching = useRef(false);
   const hasFetched = useRef(false);
+  const lastBillingScopeRef = useRef<string | null>(null);
+  const lastUserIdRef = useRef<string | null | undefined>(undefined);
   const currentModelRef = useRef(model);
   const [upgradeDialogOpen, setUpgradeDialogOpen] = useState(false);
   const [selectedModelName, setSelectedModelName] = useState<string>("");
@@ -113,9 +115,20 @@ export function ModelSelector() {
   }, [modelAliases]);
 
   const reconcileSelectedConcreteModel = useCallback(
-    (models: OpenSecretModel[]) => {
+    (models: OpenSecretModel[], aliases: OpenSecretModelAlias[] = []) => {
       const currentModel = currentModelRef.current;
-      if (!currentModel || isAutoModelAlias(currentModel)) return;
+      if (!currentModel) return;
+
+      if (isAutoModelAlias(currentModel)) {
+        const aliasTargetId = aliases.find((alias) => alias.id === currentModel)?.target_model;
+        const targetModel = aliasTargetId
+          ? models.find((availableModel) => availableModel.id === aliasTargetId)
+          : undefined;
+        if (targetModel && !targetModel.fast_variant?.available) {
+          setFastMode(false);
+        }
+        return;
+      }
 
       const selectedModel = models.find((availableModel) => availableModel.id === currentModel);
       if (selectedModel) {
@@ -130,12 +143,21 @@ export function ModelSelector() {
             return;
           }
         }
+        if (!selectedModel.fast_variant?.available) {
+          setFastMode(false);
+        }
         setModel(currentModel, selectedModel);
       } else {
-        // If a downgraded user had a persisted fast model ID, land on its base model.
-        const baseForRemovedFast = models.find(
-          (availableModel) => availableModel.fast_variant?.model_id === currentModel
-        );
+        // If a downgraded user (including Max -> Team where fast_variant is omitted)
+        // had a persisted fast model ID, land cleanly on its base model.
+        const strippedBase = currentModel.endsWith("-fast")
+          ? currentModel.slice(0, -"-fast".length)
+          : null;
+        const baseForRemovedFast =
+          models.find((availableModel) => availableModel.fast_variant?.model_id === currentModel) ??
+          (strippedBase
+            ? models.find((availableModel) => availableModel.id === strippedBase)
+            : undefined);
         if (baseForRemovedFast) {
           setModel(baseForRemovedFast.id, baseForRemovedFast);
           setFastMode(false);
@@ -167,7 +189,7 @@ export function ModelSelector() {
           setAvailableModels(selectableModels);
           setModelAliases(catalog.aliases);
           setHasWhisperModel(catalog.audio?.transcription?.available ?? hasCatalogWhisperModel);
-          reconcileSelectedConcreteModel(selectableModels);
+          reconcileSelectedConcreteModel(selectableModels, catalog.aliases);
 
           return;
         } catch (error) {
@@ -189,9 +211,10 @@ export function ModelSelector() {
         setHasWhisperModel(
           models.some((availableModel) => availableModel.id === "whisper-large-v3")
         );
+        const fallbackAliases = buildFallbackModelAliases(availableGenerateModels);
         setAvailableModels(availableGenerateModels);
-        setModelAliases(buildFallbackModelAliases(availableGenerateModels));
-        reconcileSelectedConcreteModel(availableGenerateModels);
+        setModelAliases(fallbackAliases);
+        reconcileSelectedConcreteModel(availableGenerateModels, fallbackAliases);
       }
     } catch (error) {
       if (import.meta.env.DEV) {
@@ -202,9 +225,29 @@ export function ModelSelector() {
     }
   }, [os, reconcileSelectedConcreteModel, setAvailableModels, setHasWhisperModel, setModelAliases]);
 
+  const currentUserId = os.auth.user?.user.id ?? null;
+  const billingPlanScope = billingStatus
+    ? `${billingStatus.product_name ?? ""}|${billingStatus.subscription_status ?? ""}`
+    : null;
+
   useEffect(() => {
+    const userChanged =
+      lastUserIdRef.current !== undefined && lastUserIdRef.current !== currentUserId;
+    const planChanged =
+      billingPlanScope !== null &&
+      lastBillingScopeRef.current !== null &&
+      lastBillingScopeRef.current !== billingPlanScope;
+
+    lastUserIdRef.current = currentUserId;
+    if (billingPlanScope !== null) {
+      lastBillingScopeRef.current = billingPlanScope;
+    }
+
+    if (userChanged || planChanged) {
+      hasFetched.current = false;
+    }
     void fetchCatalog();
-  }, [fetchCatalog]);
+  }, [billingPlanScope, currentUserId, fetchCatalog]);
 
   const getAlias = useCallback(
     (modelId: string): OpenSecretModelAlias | undefined => {

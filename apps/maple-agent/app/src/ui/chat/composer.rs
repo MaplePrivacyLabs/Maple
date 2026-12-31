@@ -543,11 +543,10 @@ impl ChatScreen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let display_model = self.selected_model.as_deref().map(|model| {
-            self.thinking_catalog.as_ref().map_or(model, |catalog| {
-                maple_agent::agent::catalog_fast_base_id(catalog, model).unwrap_or(model)
-            })
-        });
+        let display_model = self
+            .selected_model
+            .as_deref()
+            .map(|model| self.model_sections.display_model_id(model));
         let label = display_model
             .map(|model| self.model_label(model))
             .map(str::to_string)
@@ -1204,11 +1203,10 @@ impl ChatScreen {
     /// effort slider docked under them. A pick applies from the task's next
     /// message and closes the panel; Left and Right step the effort.
     fn model_menu(&self, cx: &mut Context<Self>) -> Menu<Self> {
-        let selected = self.selected_model.as_deref().map(|model| {
-            self.thinking_catalog.as_ref().map_or(model, |catalog| {
-                maple_agent::agent::catalog_fast_base_id(catalog, model).unwrap_or(model)
-            })
-        });
+        let selected = self
+            .selected_model
+            .as_deref()
+            .map(|model| self.model_sections.display_model_id(model));
         let mut menu = Menu::new("model-menu", px(320.))
             .label(tr("chat-model"))
             .max_height(px(480.))
@@ -2808,6 +2806,35 @@ impl ModelSections {
 
     pub(super) fn display_model_id<'a>(&'a self, model: &'a str) -> &'a str {
         self.fast_base_of(model).unwrap_or(model)
+    }
+
+    /// Carry forward previously observed `fast -> base` relationships across
+    /// catalog refreshes so a mid-session Max -> Team transition (where the
+    /// server omits `fast_variant` entirely) can still recover the base model.
+    pub(super) fn retain_fast_bases_from(&mut self, previous: &Self) {
+        for (fast, base) in &previous.fast_base_by_id {
+            self.fast_base_by_id
+                .entry(fast.clone())
+                .or_insert_with(|| base.clone());
+        }
+    }
+
+    /// When `model` is no longer offered in `offered` AND represents a fast
+    /// variant whose base model IS offered (via catalog metadata, retained
+    /// mapping, or `-fast` suffix), returns that base model ID. Returns `None`
+    /// for offered models or unrelated legacy models so existing tasks never
+    /// silently jump to an unrelated default.
+    pub(super) fn resolve_unavailable_fast_base<'a>(
+        &'a self,
+        model: &'a str,
+        offered: &[String],
+    ) -> Option<&'a str> {
+        if offered.is_empty() || offered.iter().any(|candidate| candidate == model) {
+            return None;
+        }
+        self.fast_base_of(model)
+            .or_else(|| model.strip_suffix("-fast"))
+            .filter(|base| offered.iter().any(|candidate| candidate == base))
     }
 
     pub(super) fn is_experimental(&self, model: &str) -> bool {

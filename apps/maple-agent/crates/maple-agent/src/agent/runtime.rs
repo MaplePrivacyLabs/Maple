@@ -859,11 +859,22 @@ impl AgentRuntime {
         }
     }
 
-    /// The level picked for `task`'s next model, when that is `model_id`.
-    pub(super) fn next_level(&self, task: &str, model_id: &str) -> Option<ThinkingLevel> {
+    /// The level picked for `task`'s next model, when that is `model_id` (or
+    /// its base/fast catalog pair).
+    pub(super) fn next_level(
+        &self,
+        task: &str,
+        model_id: &str,
+        catalog: Option<&maple_sdk::ModelCatalogResponse>,
+    ) -> Option<ThinkingLevel> {
         lock(&self.next_thinking)
             .get(task)
-            .filter(|(model, _)| model == model_id)
+            .filter(|(model, _)| {
+                model == model_id
+                    || catalog.is_some_and(|catalog| {
+                        super::catalog_is_fast_pair(catalog, model, model_id)
+                    })
+            })
             .map(|(_, level)| *level)
     }
 
@@ -1458,7 +1469,8 @@ impl AgentRuntime {
             .as_deref()
             .is_none_or(|previous| previous != model.id);
         let model_id = model.id.clone();
-        let catalog = if changed {
+        let has_pending_thinking = lock(&self.next_thinking).contains_key(&row.id);
+        let catalog = if changed || has_pending_thinking {
             self.thinking_catalog().await
         } else {
             None
@@ -1469,24 +1481,29 @@ impl AgentRuntime {
                     .as_ref()
                     .is_some_and(|catalog| super::catalog_is_fast_pair(catalog, prev, &model_id))
             });
+        let picked = lock(&self.next_thinking)
+            .remove(&row.id)
+            .filter(|(picked, _)| {
+                picked == &model_id
+                    || catalog.as_ref().is_some_and(|catalog| {
+                        super::catalog_is_fast_pair(catalog, picked, &model_id)
+                    })
+            })
+            .map(|(_, level)| model.clamp_thinking_level(level));
         let level = if changed {
-            let picked = lock(&self.next_thinking)
-                .remove(&row.id)
-                .filter(|(picked, _)| *picked == model_id)
-                .map(|(_, level)| level);
             Some(match picked {
                 Some(level) => level,
                 None if is_fast_pair => model.clamp_thinking_level(previous_level),
                 None => self.recommended_level(&model).await,
             })
         } else {
-            None
+            picked
         };
         self.models.register_models([model.clone()]);
         session.set_model(model).await;
         let level = level?;
         session.set_thinking_level(level).await;
-        if row.message_count == 0 {
+        if !changed || row.message_count == 0 {
             return None;
         }
         let (text, label) = if is_fast_pair {

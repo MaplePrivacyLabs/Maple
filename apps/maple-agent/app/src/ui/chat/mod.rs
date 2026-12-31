@@ -2626,7 +2626,9 @@ impl ChatScreen {
                 if let Ok((mut models, saved, catalog)) = result {
                     if let Some(catalog) = &catalog {
                         this.model_labels = maple_agent::agent::catalog_model_labels(catalog);
-                        this.model_sections = composer::ModelSections::from_catalog(catalog);
+                        let mut sections = composer::ModelSections::from_catalog(catalog);
+                        sections.retain_fast_bases_from(&this.model_sections);
+                        this.model_sections = sections;
                         // An older execution computer lists every API model,
                         // or every catalog model; offer only what the catalog
                         // describes and does not keep out of Maple Work.
@@ -2644,8 +2646,9 @@ impl ChatScreen {
                         if offered(&model) {
                             return Some(model);
                         }
-                        let base = this.model_sections.fast_base_of(&model)?.to_string();
-                        offered(&base).then_some(base)
+                        this.model_sections
+                            .resolve_unavailable_fast_base(&model, &models)
+                            .map(str::to_string)
                     };
                     if this
                         .default_model
@@ -2667,9 +2670,8 @@ impl ChatScreen {
                     {
                         if let Some(base) = this
                             .model_sections
-                            .fast_base_of(&current)
+                            .resolve_unavailable_fast_base(&current, &models)
                             .map(str::to_string)
-                            .filter(&offered)
                         {
                             this.selected_model = Some(base);
                         } else if this.selected_session.is_none()
@@ -7459,21 +7461,18 @@ impl ChatScreen {
     }
 
     /// A started task opens on the model it last used. If a persisted fast
-    /// model is no longer offered (e.g. after downgrading off Max), fall back
-    /// to its base model when offered, else the account default.
+    /// model is no longer offered (e.g. after downgrading off Max or moving to
+    /// Team), fall back to its offered base model; unrelated legacy model IDs
+    /// remain intact so existing tasks never silently jump to a Fast default.
     fn apply_session_model(&mut self, session: &AgentSessionSummary, cx: &mut Context<Self>) {
         match session.model.clone().filter(|_| session.message_count > 0) {
             Some(model) => {
-                let effective = if self.models.is_empty() || self.models.contains(&model) {
-                    Some(model)
-                } else {
-                    self.model_sections
-                        .fast_base_of(&model)
-                        .map(str::to_string)
-                        .filter(|base| self.models.contains(base))
-                        .or_else(|| self.default_model.clone())
-                };
-                self.set_composer_model(effective, cx);
+                let effective = self
+                    .model_sections
+                    .resolve_unavailable_fast_base(&model, &self.models)
+                    .map(str::to_string)
+                    .unwrap_or(model);
+                self.set_composer_model(Some(effective), cx);
                 self.refresh_thinking(cx);
             }
             None => self.restore_default_model(cx),
