@@ -242,10 +242,11 @@ system and serif faces are not bundled. gpui/font-kit does not apply
 variable `wght` axes, so Geist and Geist Mono ship as static instances.
 
 Chat family and size are user settings (`chat_font_family`,
-`chat_font_size`, 13–18 px, default 14). Retired `"sf-pro"` values map to
+`chat_font_size`, 13–24 px, default 14). Retired `"sf-pro"` values map to
 System; `.SystemUIFont` already is SF Pro on macOS. Markdown emphasis and
 headings use SemiBold (600), not Bold (700). Heading sizes are ems of the
-live chat size, at 1.25 line-height. The hero heading is 36 / 48 px in
+live chat size, at 1.25 line-height. Fenced code is 13/14 of it
+(13 px at the default). The hero heading is 36 / 48 px in
 Array Regular; settings section titles are 26 / 32 px in Array Regular.
 
 ### Shape

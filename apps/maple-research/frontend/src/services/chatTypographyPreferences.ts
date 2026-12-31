@@ -42,7 +42,7 @@ export const CHAT_FONT_OPTIONS: readonly ChatFontOption[] = [
 export const DEFAULT_CHAT_FONT_FAMILY: ChatFontFamily = "manrope";
 export const DEFAULT_CHAT_FONT_SIZE = 15;
 export const CHAT_FONT_SIZE_MIN = 13;
-export const CHAT_FONT_SIZE_MAX = 18;
+export const CHAT_FONT_SIZE_MAX = 24;
 export const CHAT_FONT_SIZE_STEP = 1;
 
 export const CHAT_FONT_FAMILY_STORAGE_KEY = "chatFontFamily";

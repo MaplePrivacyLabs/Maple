@@ -23,7 +23,7 @@ pub enum ChatFontFamily {
 }
 
 pub const CHAT_FONT_SIZE_MIN: u8 = 13;
-pub const CHAT_FONT_SIZE_MAX: u8 = 18;
+pub const CHAT_FONT_SIZE_MAX: u8 = 24;
 pub const DEFAULT_CHAT_FONT_SIZE: u8 = 14;
 /// Matching the Research web app's chat line-height.
 const CHAT_LINE_HEIGHT: f32 = 1.65;
@@ -104,6 +104,13 @@ pub fn chat_font_family() -> ChatFontFamily {
 
 pub fn chat_font_size() -> u8 {
     clamp_chat_font_size(SIZE.load(Ordering::Relaxed))
+}
+
+/// Fenced code block size: 13 px beside the default 14 px body, scaled
+/// with the live chat size so code keeps pace with larger prose.
+pub fn code_block_font_size() -> gpui::Pixels {
+    let body = f32::from(chat_font_size());
+    px((body * 13. / 14.).round())
 }
 
 /// Markdown heading size relative to the live chat body size, matching
@@ -211,7 +218,9 @@ mod tests {
     fn size_clamps_to_the_web_range() {
         assert_eq!(clamp_chat_font_size(12), 13);
         assert_eq!(clamp_chat_font_size(15), 15);
-        assert_eq!(clamp_chat_font_size(19), 18);
+        assert_eq!(clamp_chat_font_size(19), 19);
+        assert_eq!(clamp_chat_font_size(24), 24);
+        assert_eq!(clamp_chat_font_size(25), 24);
     }
 
     #[test]
@@ -231,5 +240,15 @@ mod tests {
         assert_eq!(heading_size(pulldown_cmark::HeadingLevel::H1), px(30.));
         assert_eq!(heading_size(pulldown_cmark::HeadingLevel::H2), px(23.));
         assert_eq!(heading_size(pulldown_cmark::HeadingLevel::H3), px(19.));
+    }
+
+    #[test]
+    fn code_block_scale_follows_body_size() {
+        let _guard = APPLY_LOCK.lock();
+        let _restore = Restore;
+        for (body, code) in [(13, 12.), (14, 13.), (18, 17.), (24, 22.)] {
+            apply(ChatFontFamily::System, body);
+            assert_eq!(code_block_font_size(), px(code), "body {body}");
+        }
     }
 }

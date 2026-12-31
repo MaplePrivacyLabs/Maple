@@ -78,9 +78,9 @@ describe("ChatTypographyProvider", () => {
     expect(style.values.get("--chat-font-family")).toContain("system-ui");
 
     act(() => currentContext().setFontSize(100));
-    expect(currentContext().fontSize).toBe(18);
-    expect(storage.getItem(CHAT_FONT_SIZE_STORAGE_KEY)).toBe("18");
-    expect(style.values.get("--chat-font-size")).toBe("18px");
+    expect(currentContext().fontSize).toBe(24);
+    expect(storage.getItem(CHAT_FONT_SIZE_STORAGE_KEY)).toBe("24");
+    expect(style.values.get("--chat-font-size")).toBe("24px");
 
     act(() => currentContext().resetTypography());
     expect(currentContext().fontFamily).toBe("manrope");
