@@ -264,7 +264,7 @@ mod tests {
     /// writes the top-level field only and leaves client kwargs alone.
     #[test]
     fn inkling_effort_is_sent_top_level_only() {
-        for model in ["inkling-2-small", "inkling-2-small-uncensored"] {
+        for model in ["inkling-2-small"] {
             for effort in ["minimal", "low", "medium", "high", "xhigh"] {
                 let resolved = resolve(model, json!(effort), ModelSelection::Explicit);
                 let Ok(EffectiveReasoningEffort::Set(set)) = resolved else {

@@ -531,7 +531,6 @@ pub const GLM_5_3_MODEL_ID: &str = "glm-5-3";
 pub const GLM_5_3_FLASH_MODEL_ID: &str = "glm-5-3-flash";
 pub const POWERFUL_MODEL_ID: &str = GLM_5_3_MODEL_ID;
 pub const INKLING_2_SMALL_MODEL_ID: &str = "inkling-2-small";
-pub const INKLING_2_SMALL_UNCENSORED_MODEL_ID: &str = "inkling-2-small-uncensored";
 pub const KIMI_K3_1_PRO_MODEL_ID: &str = "kimi-k3-1-pro";
 pub const DEEPSEEK_V4_1_FLASH_1214_MODEL_ID: &str = "deepseek-v4-1-flash-1214";
 pub const DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID: &str = "deepseek-v4-1-flash-1214-fast";
@@ -1525,33 +1524,6 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
         Some("552B"),
         Some("16B"),
     )),
-    // Ben v4 abliterated Inkling 2 Small on dedicated hardened Gen-2 i01 (TP4, 1M lossless BF16).
-    // https://huggingface.co/benthecarman/Inkling-2-Small-uncensored/tree/71d34fecf8627cb6bb747574141aebb3141933fb
-    ModelConfigEntry::new(
-        INKLING_2_SMALL_UNCENSORED_MODEL_ID,
-        "Inkling 2 Small Uncensored",
-        "Inkling Uncensored",
-        "Uncensored, 1M-context multimodal reasoning and tool-use model.",
-        ModelAccessTier::Pro,
-        ModelCapabilities::chat(true, true),
-        &["New"],
-        true,
-        true,
-        false,
-        67,
-        1_048_576,
-        INKLING_2_SMALL_RESPONSES_MODEL_CONFIG,
-    )
-    .with_reasoning(INKLING_2_SMALL_REASONING)
-    .in_group(ModelGroup::Uncensored)
-    .with_developer_role_as_system()
-    .with_catalog_provider("maple", INKLING_2_SMALL_UNCENSORED_MODEL_ID)
-    .with_catalog_metadata(ModelCatalogMetadata::new(
-        &["text", "image"],
-        &["text"],
-        Some("594B"),
-        Some("17B"),
-    )),
     ModelConfigEntry::new(
         "llama3-3-70b",
         "Llama 3.3 70B",
@@ -1924,10 +1896,6 @@ mod tests {
         assert_eq!(model_context_window("glm-5-3-flash"), 1_048_576);
         assert_eq!(model_context_window("kimi-k3-1-pro"), 1_048_576);
         assert_eq!(model_context_window(INKLING_2_SMALL_MODEL_ID), 524_288);
-        assert_eq!(
-            model_context_window(INKLING_2_SMALL_UNCENSORED_MODEL_ID),
-            1_048_576
-        );
         assert_eq!(model_context_window("deepseek-v4-1-flash"), 1_048_576);
         assert_eq!(
             model_context_window(DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID),
@@ -1947,7 +1915,6 @@ mod tests {
             ("glm-5-3-flash", 1.0, 0.95, None, None),
             ("kimi-k3-1-pro", 1.0, 0.95, None, None),
             (INKLING_2_SMALL_MODEL_ID, 1.0, 1.0, None, None),
-            (INKLING_2_SMALL_UNCENSORED_MODEL_ID, 1.0, 1.0, None, None),
             ("deepseek-v4-1-flash", 1.0, 1.0, None, None),
             (DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, 1.0, 1.0, None, None),
             (DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID, 1.0, 1.0, None, None),
@@ -2278,7 +2245,6 @@ mod tests {
             (GLM_5_3_MODEL_ID, "capable"),
             (KIMI_K3_1_PRO_MODEL_ID, "capable"),
             (DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID, "uncensored"),
-            (INKLING_2_SMALL_UNCENSORED_MODEL_ID, "uncensored"),
             (DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, "fast"),
         ] {
             assert_eq!(catalog_model(&catalog, id)["group"], group, "{id}");
@@ -2654,21 +2620,23 @@ mod tests {
         assert!(!ModelPlan::Free.allows_model(INKLING_2_SMALL_MODEL_ID));
         assert!(ModelPlan::Paid.allows_model(INKLING_2_SMALL_MODEL_ID));
 
-        let inkling_unc = catalog_model(&catalog, INKLING_2_SMALL_UNCENSORED_MODEL_ID);
-        assert_eq!(inkling_unc["group"], "uncensored");
-        assert_eq!(inkling_unc["badges"], json!(["New"]));
-        assert_eq!(inkling_unc["context_window"], 1_048_576);
-        assert_eq!(inkling_unc["provider"], "maple");
+        // Retired Inkling 2 Small Uncensored is omitted from catalogs, unaliased,
+        // and absent from MODEL_CONFIGS while stock Inkling 2 Small stays intact.
+        assert!(!has_model(&catalog, "inkling-2-small-uncensored"));
+        assert!(!has_model(
+            &model_catalog_response(ModelPlan::Free),
+            "inkling-2-small-uncensored"
+        ));
+        assert!(!has_model(
+            &openai_models_response(),
+            "inkling-2-small-uncensored"
+        ));
+        assert!(model_entry("inkling-2-small-uncensored").is_none());
+        assert_eq!(resolve_public_model_id("inkling-2-small-uncensored"), None);
         assert_eq!(
-            inkling_unc["provider_id"],
-            INKLING_2_SMALL_UNCENSORED_MODEL_ID
+            deprecated_model_alias_target("inkling-2-small-uncensored"),
+            None
         );
-        assert_eq!(inkling_unc["input_modalities"], json!(["text", "image"]));
-        assert_eq!(inkling_unc["capabilities"]["vision"], true);
-        assert_eq!(inkling_unc["capabilities"]["tool_use"], true);
-        assert_eq!(inkling_unc["available_in_agent"], true);
-        assert!(!ModelPlan::Free.allows_model(INKLING_2_SMALL_UNCENSORED_MODEL_ID));
-        assert!(ModelPlan::Paid.allows_model(INKLING_2_SMALL_UNCENSORED_MODEL_ID));
     }
 
     #[test]
@@ -2677,7 +2645,6 @@ mod tests {
             DEEPSEEK_V4_1_FLASH_1214_MODEL_ID.to_string(),
             DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID.to_string(),
             INKLING_2_SMALL_MODEL_ID.to_string(),
-            INKLING_2_SMALL_UNCENSORED_MODEL_ID.to_string(),
         ];
 
         assert_eq!(
@@ -2914,7 +2881,7 @@ mod tests {
             Option<&'static [&'static str]>,
             Option<&'static str>,
         );
-        let expected: [Expected; 13] = [
+        let expected: [Expected; 12] = [
             (
                 "gpt-oss-120b",
                 true,
@@ -2932,13 +2899,6 @@ mod tests {
             ("gemma4-31b", false, false, None, None),
             (
                 INKLING_2_SMALL_MODEL_ID,
-                true,
-                true,
-                Some(&["xhigh", "high", "medium", "low", "minimal"]),
-                Some("high"),
-            ),
-            (
-                INKLING_2_SMALL_UNCENSORED_MODEL_ID,
                 true,
                 true,
                 Some(&["xhigh", "high", "medium", "low", "minimal"]),
@@ -3215,7 +3175,6 @@ mod tests {
                     DEEPSEEK_V4_1_FLASH_1214_MODEL_ID.to_string(),
                     DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID.to_string(),
                     INKLING_2_SMALL_MODEL_ID.to_string(),
-                    INKLING_2_SMALL_UNCENSORED_MODEL_ID.to_string(),
                 ]
             );
             assert!(model_ids_with_badge(&catalog, "Experimental").is_empty());
@@ -3232,9 +3191,14 @@ mod tests {
             resolve_public_model_id(DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID),
             Some(DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID)
         );
-        for retired in ["deepseek-v4-1-flash-1017", "deepseek-v4-1-flash-1017-extra"] {
+        for retired in [
+            "deepseek-v4-1-flash-1017",
+            "deepseek-v4-1-flash-1017-extra",
+            "inkling-2-small-uncensored",
+        ] {
             assert_eq!(resolve_public_model_id(retired), None);
             assert!(!enabled_api_completion_model_ids().any(|model| model == retired));
+            assert!(!enabled_routable_completion_model_ids().any(|model| model == retired));
         }
         assert!(enabled_api_completion_model_ids()
             .any(|model| model == DEEPSEEK_V4_1_FLASH_1214_MODEL_ID));

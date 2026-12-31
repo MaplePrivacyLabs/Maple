@@ -2707,13 +2707,6 @@ mod tests {
                     ProviderId::Maple(MapleInstanceId::I04),
                     1,
                 ),
-                (
-                    crate::model_config::INKLING_2_SMALL_UNCENSORED_MODEL_ID,
-                    crate::model_config::INKLING_2_SMALL_UNCENSORED_MODEL_ID,
-                    MapleInstanceId::I02,
-                    ProviderId::Maple(MapleInstanceId::I01),
-                    1,
-                ),
             ] {
                 let mut request = intent(selector, model);
                 request.account_uuid = uuid_for_bucket(75);
@@ -2824,15 +2817,22 @@ mod tests {
     }
 
     #[test]
-    fn retired_ergo_is_unsupported_all_four_pinned_guests_are_ready_and_kimi_uses_shared_tinfoil() {
+    fn retired_ergo_and_inkling_uncensored_are_unsupported_i01_is_unpinned_and_kimi_uses_shared_tinfoil(
+    ) {
         let shared_only = ConfiguredProviders::none().with_provider(ProviderId::Tinfoil);
-        // Compiled production endpoints: i01..i04 all carry approved release pins.
+        // Compiled production endpoints: i01 is unpinned (Inkling Uncensored retired);
+        // i02..i04 carry approved release pins.
         let compiled = proxy_router_with_maple().with_maple_readiness(
             crate::provider_client::MapleReadiness::for_test_endpoints(
                 crate::maple_inference::endpoints(),
             ),
         );
-        for instance in MapleInstanceId::ALL {
+        assert!(compiled.get_maple_proxy(MapleInstanceId::I01).is_none());
+        for instance in [
+            MapleInstanceId::I02,
+            MapleInstanceId::I03,
+            MapleInstanceId::I04,
+        ] {
             assert!(compiled.get_maple_proxy(instance).is_some(), "{instance:?}");
         }
         let all_forced_ready = proxy_router_with_maple();
@@ -2845,6 +2845,18 @@ mod tests {
             let mut ergo_request = intent("ergo", "ergo");
             ergo_request.account_uuid = uuid_for_bucket(75);
             ergo_request.surface = surface;
+
+            let mut inkling_uncensored_request =
+                intent("inkling-2-small-uncensored", "inkling-2-small-uncensored");
+            inkling_uncensored_request.account_uuid = uuid_for_bucket(75);
+            inkling_uncensored_request.surface = surface;
+
+            let mut stock_inkling_request = intent(
+                crate::model_config::INKLING_2_SMALL_MODEL_ID,
+                crate::model_config::INKLING_2_SMALL_MODEL_ID,
+            );
+            stock_inkling_request.account_uuid = uuid_for_bucket(75);
+            stock_inkling_request.surface = surface;
 
             let mut kimi_request = intent(KIMI_K3_1_PRO_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID);
             kimi_request.account_uuid = uuid_for_bucket(75);
@@ -2866,6 +2878,27 @@ mod tests {
                 assert_eq!(
                     router.model_availability(proxies, &["ergo"])["ergo"],
                     ModelAvailability::NotConfigured
+                );
+
+                assert_eq!(
+                    router
+                        .select_active_completion_route(proxies, &inkling_uncensored_request)
+                        .unwrap_err(),
+                    ProviderRoutingError::UnsupportedModel("inkling-2-small-uncensored".to_owned())
+                );
+                assert_eq!(
+                    router.model_availability(proxies, &["inkling-2-small-uncensored"])
+                        ["inkling-2-small-uncensored"],
+                    ModelAvailability::NotConfigured
+                );
+
+                let stock_inkling = router
+                    .select_active_completion_route(proxies, &stock_inkling_request)
+                    .unwrap();
+                assert_eq!(stock_inkling.provider, ProviderId::Tinfoil);
+                assert_eq!(
+                    stock_inkling.selection_source,
+                    RouteSelectionSource::StaticSplit
                 );
 
                 let kimi = router

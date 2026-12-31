@@ -9,11 +9,11 @@ use crate::model_config::{
     DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
     DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID,
     GLM_5_3_FLASH_MODEL_ID, GLM_5_3_MODEL_ID, GPT_OSS_120B_MODEL_ID, INKLING_2_SMALL_MODEL_ID,
-    INKLING_2_SMALL_UNCENSORED_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID,
+    KIMI_K3_1_PRO_MODEL_ID,
 };
 
 pub(crate) const SHADOW_ROUTING_POLICY_VERSION: &str = "routing-v2-weighted-v8";
-pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v25";
+pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v26";
 
 /// A backend-owned dedicated inference deployment. Its identity is internal to
 /// routing; customer pricing and accounting continue to use the Maple family.
@@ -428,27 +428,11 @@ const INKLING_2_SMALL_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
     enabled: true,
 }];
 
-// Dedicated hardened Gen-2 single-use TP4 guest i01 serves Ben v4 Inkling 2
-// Small Uncensored and nothing else, draining legacy 0.14.17 i02 ahead of
-// Stage B cross-host rotation. Stock Inkling 2 Small on shared Tinfoil is
-// never a fallback for the uncensored model.
-const INKLING_2_SMALL_UNCENSORED_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
-    provider: ProviderId::Maple(MapleInstanceId::I01),
-    provider_model_id: INKLING_2_SMALL_UNCENSORED_MODEL_ID,
-    response_model_id: INKLING_2_SMALL_UNCENSORED_MODEL_ID,
-    weight: 100,
-    enabled: true,
-}];
-
 const COMPLETION_MODELS: &[CompletionModelSpec] = &[
     completion_model(GPT_OSS_120B_MODEL_ID, GPT_OSS_120B_ROUTES),
     completion_model("gemma4-31b", GEMMA4_31B_ROUTES),
     completion_model(KIMI_K3_1_PRO_MODEL_ID, KIMI_K3_1_PRO_ROUTES),
     completion_model(INKLING_2_SMALL_MODEL_ID, INKLING_2_SMALL_ROUTES),
-    completion_model(
-        INKLING_2_SMALL_UNCENSORED_MODEL_ID,
-        INKLING_2_SMALL_UNCENSORED_ROUTES,
-    ),
     completion_model(GLM_5_3_MODEL_ID, GLM_5_3_ROUTES),
     completion_model(GLM_5_3_FLASH_MODEL_ID, GLM_5_3_FLASH_ROUTES),
     completion_model(
@@ -516,26 +500,27 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn retired_1017_uncensored_has_no_route_and_each_maple_guest_serves_one_distinct_model() {
+    fn retired_models_have_no_route_and_each_active_maple_guest_serves_one_distinct_model() {
         assert!(PROVIDER_REGISTRY
             .completion_model(DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID)
+            .is_none());
+        assert!(PROVIDER_REGISTRY
+            .completion_model("inkling-2-small-uncensored")
             .is_none());
         let i01 = ProviderId::Maple(MapleInstanceId::I01);
         let i02 = ProviderId::Maple(MapleInstanceId::I02);
         let i03 = ProviderId::Maple(MapleInstanceId::I03);
         let i04 = ProviderId::Maple(MapleInstanceId::I04);
         for model in PROVIDER_REGISTRY.completion_models() {
+            assert!(
+                model.routes.iter().all(|route| route.provider != i01),
+                "unpinned i01 must serve no completion model, not {}",
+                model.public_model_id
+            );
             if model.public_model_id != DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID {
                 assert!(
                     model.routes.iter().all(|route| route.provider != i02),
                     "i02 must serve only deepseek-v4-1-flash-1214-fast, not {}",
-                    model.public_model_id
-                );
-            }
-            if model.public_model_id != INKLING_2_SMALL_UNCENSORED_MODEL_ID {
-                assert!(
-                    model.routes.iter().all(|route| route.provider != i01),
-                    "i01 must serve only inkling-2-small-uncensored, not {}",
                     model.public_model_id
                 );
             }
@@ -578,16 +563,17 @@ mod tests {
                 true,
             )]
         );
-        let inkling = PROVIDER_REGISTRY
-            .completion_model(INKLING_2_SMALL_UNCENSORED_MODEL_ID)
+        // Stock Inkling 2 Small stays exclusively on shared Tinfoil.
+        let stock_inkling = PROVIDER_REGISTRY
+            .completion_model(INKLING_2_SMALL_MODEL_ID)
             .unwrap();
         assert_eq!(
-            inkling
+            stock_inkling
                 .routes
                 .iter()
                 .map(|route| (route.provider, route.weight, route.enabled))
                 .collect::<Vec<_>>(),
-            vec![(i01, 100, true)]
+            vec![(ProviderId::Tinfoil, 100, true)]
         );
         for route in PROVIDER_REGISTRY
             .completion_model(DEEPSEEK_V4_1_FLASH_MODEL_ID)
@@ -785,7 +771,6 @@ mod tests {
                 "gemma4-31b",
                 KIMI_K3_1_PRO_MODEL_ID,
                 INKLING_2_SMALL_MODEL_ID,
-                INKLING_2_SMALL_UNCENSORED_MODEL_ID,
                 GLM_5_3_MODEL_ID,
                 GLM_5_3_FLASH_MODEL_ID,
                 DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
@@ -853,12 +838,6 @@ mod tests {
                     ProviderId::Tinfoil,
                     INKLING_2_SMALL_MODEL_ID,
                     INKLING_2_SMALL_MODEL_ID
-                ),
-                (
-                    INKLING_2_SMALL_UNCENSORED_MODEL_ID,
-                    ProviderId::Maple(MapleInstanceId::I01),
-                    INKLING_2_SMALL_UNCENSORED_MODEL_ID,
-                    INKLING_2_SMALL_UNCENSORED_MODEL_ID
                 ),
                 (
                     GLM_5_3_MODEL_ID,

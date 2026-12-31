@@ -290,7 +290,7 @@ mod tests {
         drop(listener);
 
         let policy =
-            crate::maple_inference::endpoint(crate::provider_registry::MapleInstanceId::I01)
+            crate::maple_inference::endpoint(crate::provider_registry::MapleInstanceId::I02)
                 .direct_policy()
                 .unwrap()
                 .unwrap();

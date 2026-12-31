@@ -219,9 +219,9 @@ fn maple_instance_routes_keep_shared_cache_namespace_and_billing_identity() {
     assert_eq!(route_keys.len(), 2);
 }
 
-/// Dedicated models on i01/i02/i03/i04 (including retired 1017 selectors aliased
-/// onto i02/i04 cross-host HA and i03) and stock Kimi on shared Tinfoil, end to end
-/// through the request rewrite a send applies and the usage event billing prices.
+/// Dedicated models on i02/i03/i04 (including retired 1017 selectors aliased
+/// onto i04 and i03) and stock Kimi on shared Tinfoil, end to end through the
+/// request rewrite a send applies and the usage event billing prices.
 #[test]
 fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_family() {
     let deepseek_1017 = crate::model_config::DEEPSEEK_V4_1_FLASH_MODEL_ID;
@@ -230,10 +230,8 @@ fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_fam
     let deepseek_1214_fast = crate::model_config::DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID;
     let deepseek_1214_uncensored =
         crate::model_config::DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID;
-    let inkling_uncensored = crate::model_config::INKLING_2_SMALL_UNCENSORED_MODEL_ID;
     let kimi = crate::model_config::KIMI_K3_1_PRO_MODEL_ID;
     assert_eq!(kimi, "kimi-k3-1-pro");
-    let i01 = ProviderId::Maple(MapleInstanceId::I01);
     let i02 = ProviderId::Maple(MapleInstanceId::I02);
     let i03 = ProviderId::Maple(MapleInstanceId::I03);
     let i04 = ProviderId::Maple(MapleInstanceId::I04);
@@ -278,14 +276,6 @@ fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_fam
             deepseek_1214,
             Uuid::from_u128(17),
             i04,
-            1.0,
-        ),
-        (
-            inkling_uncensored,
-            inkling_uncensored,
-            inkling_uncensored,
-            Uuid::from_u128(17),
-            i01,
             1.0,
         ),
         (
