@@ -12,6 +12,7 @@ function service(enrolled = true, destructive = true) {
   return {
     getPasswordResetOptions: mock(async () => ({
       recovery_enrolled: enrolled,
+      passkeys_enrolled: false,
       destructive_reset_available: destructive
     })),
     completePasswordReset: mock<
@@ -298,6 +299,7 @@ describe("PasswordResetFlow", () => {
   test("ignores a late options response after a different reset request replaces the form", async () => {
     let resolve!: (options: {
       recovery_enrolled: boolean;
+      passkeys_enrolled: boolean;
       destructive_reset_available: boolean;
     }) => void;
     const api = service();
@@ -317,7 +319,11 @@ describe("PasswordResetFlow", () => {
       view.update(<PasswordResetFlow {...props} secret="different-proof" api={api} />);
     });
     await act(async () => {
-      resolve({ recovery_enrolled: true, destructive_reset_available: true });
+      resolve({
+        recovery_enrolled: true,
+        passkeys_enrolled: false,
+        destructive_reset_available: true
+      });
       await pending;
     });
     expect(view.root.findAllByProps({ id: "reset-recovery-code" })).toHaveLength(0);
@@ -341,6 +347,7 @@ for (const pathname of ["/password-reset", "/password-reset/confirm"]) {
               api={{
                 getPasswordResetOptions: async () => ({
                   recovery_enrolled: true,
+                  passkeys_enrolled: false,
                   destructive_reset_available: true
                 }),
                 completePasswordReset: async () => {

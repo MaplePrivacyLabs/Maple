@@ -1269,6 +1269,14 @@ fn authenticated_oauth_user(
     provider_name: &str,
     provider_user_id: &str,
 ) -> Result<AuthenticatedOAuthUser, ApiError> {
+    if app_state
+        .user_has_any_passkey_state(user.uuid)
+        .map_err(|_| ApiError::InternalServerError)?
+    {
+        error!("Rejected OAuth login for account with passkey 2FA state");
+        return Err(ApiError::Forbidden);
+    }
+
     let auth_context = app_state
         .oauth_auth_context_for_user(&user, provider_name, provider_user_id)
         .map_err(|_| {
@@ -1353,6 +1361,13 @@ async fn find_or_create_user_from_oauth(
         if user.project_id != project_id {
             error!("OAuth connection user belongs to a different project");
             return Err(ApiError::Unauthorized);
+        }
+        if app_state
+            .user_has_any_passkey_state(user.uuid)
+            .map_err(|_| ApiError::InternalServerError)?
+        {
+            error!("Rejected OAuth login for account with passkey 2FA state");
+            return Err(ApiError::Forbidden);
         }
 
         update_provider_connection(app_state, &existing_connection, &access_token).await?;
@@ -1521,6 +1536,13 @@ pub async fn handle_apple_native_signin(
         if user.project_id != project.id {
             error!("Apple OAuth connection user belongs to a different project");
             return Err(ApiError::Unauthorized);
+        }
+        if app_state
+            .user_has_any_passkey_state(user.uuid)
+            .map_err(|_| ApiError::InternalServerError)?
+        {
+            error!("Rejected Apple native sign-in for account with passkey 2FA state");
+            return Err(ApiError::Forbidden);
         }
 
         update_provider_connection(&app_state, &connection, &access_token).await?;
@@ -2080,6 +2102,114 @@ mod tests {
             .expect("new OAuth auth context should unwrap the committed seed wrap");
 
         let _ = app_state.db.delete_user(&authenticated_user.user);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+    async fn db_oauth_login_fails_closed_when_passkey_state_exists() {
+        use crate::models::user_passkeys::NewUserPasskey;
+        use crate::models::user_seed_wrappings::NewUserSeedWrapping;
+        use crate::seed_wrapping::SEED_WRAP_VERSION_V1;
+
+        let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+            eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+            return;
+        };
+
+        let app_state = build_local_test_app_state(database_url).await;
+        let project = first_active_project(&app_state);
+        let marker = Uuid::new_v4();
+        let email = format!("oauth-passkey-block-{marker}@example.com");
+        let provider_subject = format!("google-passkey-block-{marker}");
+
+        let user = create_oauth_wrapped_user(
+            &app_state,
+            project.id,
+            email.clone(),
+            "google",
+            provider_subject.clone(),
+        )
+        .await;
+
+        // Baseline: OAuth login succeeds before any passkey state exists.
+        find_or_create_user_from_oauth(
+            &app_state,
+            Some(email.clone()),
+            provider_subject.clone(),
+            "google",
+            "oauth-token-1".to_string(),
+            None,
+            project.id,
+        )
+        .await
+        .expect("OAuth login should succeed without passkey state");
+
+        // Case 1: a user_passkeys row alone blocks OAuth login.
+        let passkey_id = Uuid::new_v4();
+        {
+            let conn = &mut app_state.db.get_pool().get().unwrap();
+            NewUserPasskey {
+                id: passkey_id,
+                project_id: project.id,
+                user_id: user.uuid,
+                rp_id: "localhost".to_owned(),
+                credential_id: format!("oauth-block-cred-{marker}").into_bytes(),
+                cose_alg: "es256".to_owned(),
+                public_key_data: vec![0x11; 64],
+                sign_count: 0,
+                transports: vec![Some("internal".to_owned())],
+                backup_eligible: false,
+                backup_state: false,
+                label: "Injected passkey".to_owned(),
+            }
+            .insert_capped(conn)
+            .expect("test passkey row should insert");
+        }
+        let err = find_or_create_user_from_oauth(
+            &app_state,
+            Some(email.clone()),
+            provider_subject.clone(),
+            "google",
+            "oauth-token-2".to_string(),
+            None,
+            project.id,
+        )
+        .await
+        .err()
+        .expect("OAuth login must fail when user_passkeys row exists");
+        assert!(matches!(err, ApiError::Forbidden));
+
+        // Case 2: even without user_passkeys, a password_passkey wrap blocks OAuth login.
+        app_state
+            .db
+            .delete_user_passkey_by_id(user.uuid, passkey_id)
+            .expect("test passkey row should delete");
+        app_state
+            .db
+            .create_user_seed_wrapping(NewUserSeedWrapping::new(
+                user.uuid,
+                CredentialKind::PasswordPasskey.as_str(),
+                vec![0x55; 32],
+                SEED_WRAP_VERSION_V1,
+                vec![0x66; 64],
+            ))
+            .expect("test password_passkey wrap should insert");
+
+        let err = find_or_create_user_from_oauth(
+            &app_state,
+            Some(email),
+            provider_subject,
+            "google",
+            "oauth-token-3".to_string(),
+            None,
+            project.id,
+        )
+        .await
+        .err()
+        .expect("OAuth login must fail when password_passkey wrap exists");
+        assert!(matches!(err, ApiError::Forbidden));
+
+        let _ = app_state.db.delete_user(&user);
     }
 
     async fn build_local_test_app_state(database_url: String) -> AppState {

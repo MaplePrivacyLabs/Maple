@@ -244,6 +244,8 @@ fn map_sdk_error(action: &'static str, error: &maple_sdk::Error) -> String {
         maple_sdk::Error::Authentication(_) => "authentication",
         maple_sdk::Error::InvalidResponse(_) => "invalid_response",
         maple_sdk::Error::Api { .. } => "api",
+        maple_sdk::Error::Passkey2faRequired => "authentication",
+        maple_sdk::Error::PasskeyRestartRequired => "session",
         maple_sdk::Error::Configuration(_) => "configuration",
         maple_sdk::Error::Io(_) => "io",
         maple_sdk::Error::Utf8(_) => "utf8",

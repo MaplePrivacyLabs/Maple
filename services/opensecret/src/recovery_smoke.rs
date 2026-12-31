@@ -487,7 +487,7 @@ async fn encrypted_account_flow() {
             client
                 .call("POST", options, Some(json!({"proof":proof})), None, 200)
                 .await
-                == json!({"recovery_enrolled":true,"destructive_reset_available":true})
+                == json!({"recovery_enrolled":true,"passkeys_enrolled":false,"destructive_reset_available":true})
         );
     }
     for key in [

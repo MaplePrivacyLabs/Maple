@@ -17,6 +17,7 @@ const PASSWORD_RESET: &str = include_str!("maple_templates/password-reset.html")
 const PASSWORD_RESET_CONFIRMATION: &str =
     include_str!("maple_templates/password-reset-confirmation.html");
 const RECOVERY_CODE_CHANGE: &str = include_str!("maple_templates/recovery-code-change.html");
+const PASSKEY_CHANGE: &str = include_str!("maple_templates/passkey-change.html");
 const ACCOUNT_DELETION: &str = include_str!("maple_templates/account-deletion.html");
 const ACCOUNT_DELETION_CONFIRMATION: &str =
     include_str!("maple_templates/account-deletion-confirmation.html");
@@ -70,6 +71,13 @@ const _: () = {
             &[BODY_FIELDS, &["RECOVERY_TITLE", "RECOVERY_DETAILS"]]
         ),
         "recovery-code-change.html has an unknown or unclosed placeholder"
+    );
+    assert!(
+        placeholders_are_known(
+            PASSKEY_CHANGE,
+            &[BODY_FIELDS, &["PASSKEY_TITLE", "PASSKEY_DETAILS"]]
+        ),
+        "passkey-change.html has an unknown or unclosed placeholder"
     );
     assert!(
         placeholders_are_known(ACCOUNT_DELETION, &[BODY_FIELDS, &["DELETION_CODE"]]),
@@ -214,6 +222,13 @@ pub(super) fn render(
             RECOVERY_CODE_CHANGE,
             "recovery-code-changed",
         ),
+        AccountEmail::PasskeyChange { event } => (
+            format!("{} for your {project} account", event.title()),
+            event.title().to_string(),
+            "A passkey setting changed on your account. If this wasn't you, contact us right away.",
+            PASSKEY_CHANGE,
+            "passkey-changed",
+        ),
         AccountEmail::AccountDeletion { .. } => (
             format!("Confirm your {project} account deletion"),
             "Confirm account deletion".to_string(),
@@ -246,6 +261,10 @@ pub(super) fn render(
         AccountEmail::RecoveryCodeChange { event } => vec![
             ("RECOVERY_TITLE", escape_html(event.title())),
             ("RECOVERY_DETAILS", escape_html(event.details())),
+        ],
+        AccountEmail::PasskeyChange { event } => vec![
+            ("PASSKEY_TITLE", escape_html(event.title())),
+            ("PASSKEY_DETAILS", escape_html(event.details())),
         ],
         AccountEmail::Welcome | AccountEmail::AccountDeletionConfirmation => Vec::new(),
     };

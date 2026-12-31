@@ -228,6 +228,7 @@ pub struct CustomClaims {
 pub enum AuthMethod {
     Password,
     OAuth,
+    PasswordPasskey,
 }
 
 impl AuthMethod {
@@ -235,6 +236,7 @@ impl AuthMethod {
         match self {
             AuthMethod::Password => "password",
             AuthMethod::OAuth => "oauth",
+            AuthMethod::PasswordPasskey => "password_passkey",
         }
     }
 
@@ -242,6 +244,7 @@ impl AuthMethod {
         match value {
             "password" => Ok(AuthMethod::Password),
             "oauth" => Ok(AuthMethod::OAuth),
+            "password_passkey" => Ok(AuthMethod::PasswordPasskey),
             _ => Err(ApiError::InvalidJwt),
         }
     }
@@ -783,13 +786,21 @@ fn validate_native_handoff_grant_with_keys(
     Ok((user_id, auth_context, issuing_user_sid, issued_at))
 }
 
-pub(crate) fn issue_durable_user_tokens(
+pub(crate) struct PreparedDurableUserSession {
+    pub(crate) session_id: Uuid,
+    pub(crate) access_jti: Uuid,
+    pub(crate) refresh_jti: Uuid,
+    pub(crate) row: NewAuthSessionRow,
+    pub(crate) approved_at: i64,
+}
+
+pub(crate) fn prepare_durable_user_session(
     user: &User,
     auth_context: &AuthContext,
     app_state: &AppState,
     client_app: Option<String>,
-    guard: UserSessionIssuanceGuard,
-) -> Result<(Uuid, NewToken, NewToken), ApiError> {
+    passkey_id: Option<Uuid>,
+) -> Result<PreparedDurableUserSession, ApiError> {
     if user.project_id != auth_context.project_id || !app_state.allows_project(user.project_id) {
         return Err(ApiError::BadRequest);
     }
@@ -801,7 +812,7 @@ pub(crate) fn issue_durable_user_tokens(
         .config
         .refresh_token_maxage
         .saturating_mul(24 * 60 * 60);
-    let record = new_user_session_record(
+    let mut record = new_user_session_record(
         session_id,
         user.uuid,
         user.project_id,
@@ -810,6 +821,7 @@ pub(crate) fn issue_durable_user_tokens(
         refresh_ttl_secs,
         client_app,
     );
+    record.passkey_id = passkey_id;
     let binding = SessionBinding {
         session_id,
         user_id: user.uuid,
@@ -822,14 +834,69 @@ pub(crate) fn issue_durable_user_tokens(
         .map_err(|_| ApiError::InternalServerError)?;
     let row = NewAuthSessionRow::from_sealed(&record, ciphertext)
         .map_err(|_| ApiError::InternalServerError)?;
+    Ok(PreparedDurableUserSession {
+        session_id,
+        access_jti,
+        refresh_jti,
+        row,
+        approved_at: record.approved_at,
+    })
+}
+
+pub(crate) fn sign_durable_user_tokens(
+    user: &User,
+    auth_context: &AuthContext,
+    app_state: &AppState,
+    prepared: &PreparedDurableUserSession,
+) -> Result<(Uuid, NewToken, NewToken), ApiError> {
+    let access_token = NewToken::new_with_auth_context_and_session(
+        user,
+        TokenType::TransportV2Access,
+        app_state,
+        auth_context,
+        Some(prepared.session_id),
+        Some(prepared.access_jti),
+    )?;
+    let refresh_token = NewToken::new_with_auth_context_and_session(
+        user,
+        TokenType::TransportV2Refresh,
+        app_state,
+        auth_context,
+        Some(prepared.session_id),
+        Some(prepared.refresh_jti),
+    )?;
+    Ok((prepared.session_id, access_token, refresh_token))
+}
+
+pub(crate) fn issue_durable_user_tokens(
+    user: &User,
+    auth_context: &AuthContext,
+    app_state: &AppState,
+    client_app: Option<String>,
+    guard: UserSessionIssuanceGuard,
+) -> Result<(Uuid, NewToken, NewToken), ApiError> {
+    issue_durable_user_tokens_with_passkey(user, auth_context, app_state, client_app, guard, None)
+}
+
+pub(crate) fn issue_durable_user_tokens_with_passkey(
+    user: &User,
+    auth_context: &AuthContext,
+    app_state: &AppState,
+    client_app: Option<String>,
+    guard: UserSessionIssuanceGuard,
+    passkey_id: Option<Uuid>,
+) -> Result<(Uuid, NewToken, NewToken), ApiError> {
+    let prepared =
+        prepare_durable_user_session(user, auth_context, app_state, client_app, passkey_id)?;
+    let deployment = app_state.app_mode.to_string();
     app_state
         .db
         .insert_user_auth_session(
             &deployment,
             &app_state.enclave_key,
-            &row,
+            &prepared.row,
             guard,
-            record.approved_at,
+            prepared.approved_at,
         )
         .map_err(|err| match err {
             crate::DBError::AuthSessionCapacity => ApiError::TooManyRequests,
@@ -839,23 +906,7 @@ pub(crate) fn issue_durable_user_tokens(
             _ => ApiError::InternalServerError,
         })?;
 
-    let access_token = NewToken::new_with_auth_context_and_session(
-        user,
-        TokenType::TransportV2Access,
-        app_state,
-        auth_context,
-        Some(session_id),
-        Some(access_jti),
-    )?;
-    let refresh_token = NewToken::new_with_auth_context_and_session(
-        user,
-        TokenType::TransportV2Refresh,
-        app_state,
-        auth_context,
-        Some(session_id),
-        Some(refresh_jti),
-    )?;
-    Ok((session_id, access_token, refresh_token))
+    sign_durable_user_tokens(user, auth_context, app_state, &prepared)
 }
 
 pub(crate) fn issue_managed_host_tokens(
@@ -1192,6 +1243,43 @@ pub(crate) fn verify_durable_user_session(
         return Err(ApiError::InvalidJwt);
     }
     Ok(Some(DurableUserSession { session_id }))
+}
+
+/// The passkey that authenticated durable session `session_id`, if any. The
+/// native-handoff redemption path uses this so a handoff child session carries
+/// the same passkey binding as the issuing session; the issuance guard
+/// re-validates the issuing session under lock before the child is persisted.
+/// Returns `None` for password-only sessions.
+pub(crate) fn durable_session_passkey_id(
+    data: &AppState,
+    user: &User,
+    session_id: Uuid,
+) -> Result<Option<Uuid>, ApiError> {
+    let Some(row) = data
+        .db
+        .get_auth_session(session_id)
+        .map_err(|_| ApiError::ServiceUnavailable)?
+    else {
+        return Err(ApiError::InvalidJwt);
+    };
+    if row.user_id != user.uuid
+        || row.project_id != user.project_id
+        || row.category != SessionCategory::User.as_str()
+    {
+        return Err(ApiError::InvalidJwt);
+    }
+    let deployment = data.app_mode.to_string();
+    let binding = SessionBinding {
+        session_id,
+        user_id: user.uuid,
+        project_id: user.project_id,
+        deployment: &deployment,
+        category: SessionCategory::User,
+    };
+    let record = binding
+        .open(&data.enclave_key, &row.ciphertext)
+        .map_err(|_| ApiError::InvalidJwt)?;
+    Ok(record.passkey_id)
 }
 
 pub(crate) async fn authenticate_user_access_token(
@@ -2045,6 +2133,33 @@ mod tests {
             claims.auth_binding.as_deref(),
             Some(expected_binding.as_str())
         );
+    }
+
+    #[test]
+    fn password_passkey_auth_method_round_trips_through_custom_claims() {
+        let auth_context = AuthContext::new(AuthMethod::PasswordPasskey, 7, [9u8; 32]);
+        let mut claims = CustomClaims {
+            sub: Uuid::nil().to_string(),
+            aud: Some(TRANSPORT_V2_USER_ACCESS.to_string()),
+            azp: None,
+            role: None,
+            token_format: None,
+            auth_method: None,
+            project_id: None,
+            auth_binding: None,
+            session_id: None,
+            token_id: None,
+            category: None,
+            host_public_key: None,
+            proof_algorithm: None,
+        };
+
+        auth_context.apply_to_claims(&mut claims);
+        assert_eq!(claims.auth_method.as_deref(), Some("password_passkey"));
+
+        let parsed = AuthContext::from_claims(&claims).unwrap();
+        assert_eq!(parsed.method, AuthMethod::PasswordPasskey);
+        assert_eq!(parsed, auth_context);
     }
 
     #[test]

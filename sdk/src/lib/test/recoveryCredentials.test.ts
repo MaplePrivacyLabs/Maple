@@ -91,15 +91,41 @@ afterEach(() => {
 
 describe("V2 password reset", () => {
   test("options sends the reset proof anonymously", async () => {
-    respond = () => jsonResponse({ recovery_enrolled: true, destructive_reset_available: true });
+    respond = () =>
+      jsonResponse({
+        recovery_enrolled: true,
+        passkeys_enrolled: true,
+        destructive_reset_available: true
+      });
 
     const options = await fetchPasswordResetOptions(EMAIL, RESET_CODE, RESET_SECRET, CLIENT_ID);
 
-    expect(options).toEqual({ recovery_enrolled: true, destructive_reset_available: true });
+    expect(options).toEqual({
+      recovery_enrolled: true,
+      passkeys_enrolled: true,
+      destructive_reset_available: true
+    });
     expect(seen).toHaveLength(1);
     expect(seen[0].request).toMatchObject({ method: "POST", target: "/password-reset/v2/options" });
     expect(seen[0].request.credential).toBeUndefined();
     expect(seen[0].body).toEqual({ proof: PROOF });
+  });
+
+  test("options normalizes a missing passkeys_enrolled field to false", async () => {
+    respond = () =>
+      jsonResponse({
+        recovery_enrolled: true,
+        destructive_reset_available: true
+      });
+
+    const options = await fetchPasswordResetOptions(EMAIL, RESET_CODE, RESET_SECRET, CLIENT_ID);
+
+    expect(options).toEqual({
+      recovery_enrolled: true,
+      passkeys_enrolled: false,
+      destructive_reset_available: true
+    });
+    expect(options.passkeys_enrolled).toBe(false);
   });
 
   test("preserving completion sends the recovery code and installs the new tokens", async () => {
@@ -205,6 +231,123 @@ describe("V2 password reset", () => {
 
     expect(error).toMatchObject({ status: 400 });
     expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
+  });
+
+  test("recover_passkeys mode sends the removal mode and installs no credentials", async () => {
+    installTransportV2Credentials(
+      API_URL,
+      "user",
+      userToken("access", "user-1"),
+      userToken("refresh", "user-1")
+    );
+    respond = () => jsonResponse({ message: "Password reset successful." });
+
+    const response = await completePasswordReset(
+      EMAIL,
+      RESET_CODE,
+      RESET_SECRET,
+      "new-password",
+      CLIENT_ID,
+      { mode: "recover_passkeys", recoveryCode: RECOVERY_CODE }
+    );
+
+    expect(seen[0].request).toMatchObject({
+      method: "POST",
+      target: "/password-reset/v2/complete"
+    });
+    expect(seen[0].body).toEqual({
+      proof: PROOF,
+      new_password: "new-password",
+      mode: { recover_passkeys: { recovery_code: RECOVERY_CODE } }
+    });
+    expect(response.access_token).toBeUndefined();
+    expect(response.passkey_login_required).toBeUndefined();
+    expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
+  });
+
+  test("preserve on a passkey-protected account clears revoked local credentials and reports passkey_login_required", async () => {
+    installTransportV2Credentials(
+      API_URL,
+      "user",
+      userToken("access", "user-1"),
+      userToken("refresh", "user-1")
+    );
+    respond = () =>
+      jsonResponse({ message: "Password reset successful.", passkey_login_required: true });
+
+    const response = await completePasswordReset(
+      EMAIL,
+      RESET_CODE,
+      RESET_SECRET,
+      "new-password",
+      CLIENT_ID,
+      { mode: "preserve", recoveryCode: RECOVERY_CODE }
+    );
+
+    expect(response.passkey_login_required).toBe(true);
+    expect(response.access_token).toBeUndefined();
+    expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
+  });
+
+  test("tokenless reset does not clear credentials installed by a concurrent sign-in for another user", async () => {
+    installTransportV2Credentials(
+      API_URL,
+      "user",
+      userToken("access", "user-1"),
+      userToken("refresh", "user-1")
+    );
+    const otherAccess = userToken("access", "user-2");
+    const otherRefresh = userToken("refresh", "user-2");
+    respond = () => {
+      installTransportV2Credentials(API_URL, "user", otherAccess, otherRefresh);
+      return jsonResponse({ message: "Password reset successful.", passkey_login_required: true });
+    };
+
+    await completePasswordReset(EMAIL, RESET_CODE, RESET_SECRET, "new-password", CLIENT_ID, {
+      mode: "preserve",
+      recoveryCode: RECOVERY_CODE
+    });
+
+    expect(readTransportV2Credentials(API_URL, "user")).toMatchObject({
+      principalId: "user-2",
+      accessToken: otherAccess,
+      refreshToken: otherRefresh
+    });
+  });
+
+  test("tokenless reset still clears local credentials after a same-account refresh while in flight", async () => {
+    installTransportV2Credentials(
+      API_URL,
+      "user",
+      userToken("access", "user-1"),
+      userToken("refresh", "user-1")
+    );
+    respond = () => {
+      installTransportV2Credentials(
+        API_URL,
+        "user",
+        userToken("access", "user-1"),
+        userToken("refresh", "user-1")
+      );
+      return jsonResponse({ message: "Password reset successful." });
+    };
+
+    await completePasswordReset(EMAIL, RESET_CODE, RESET_SECRET, "new-password", CLIENT_ID, {
+      mode: "recover_passkeys",
+      recoveryCode: RECOVERY_CODE
+    });
+
+    expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
+  });
+
+  test("rejects malformed recovery codes for recover_passkeys before sending", async () => {
+    await expect(
+      completePasswordReset(EMAIL, RESET_CODE, RESET_SECRET, "new-password", CLIENT_ID, {
+        mode: "recover_passkeys",
+        recoveryCode: "not a code"
+      })
+    ).rejects.toBeInstanceOf(RecoveryCodeFormatError);
+    expect(seen).toHaveLength(0);
   });
 
   test("the legacy confirm payload carries no recovery field", async () => {

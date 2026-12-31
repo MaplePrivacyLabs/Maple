@@ -15,14 +15,20 @@ use crate::{
         schema::{
             assistant_messages, conversation_projects, conversation_summaries, conversations,
             org_projects, password_reset_requests, reasoning_items, responses, tool_calls,
-            tool_outputs, user_messages, user_oauth_connections, user_seed_wrappings,
+            tool_outputs, user_messages, user_oauth_connections, user_passkeys,
+            user_seed_wrappings,
         },
         user_api_keys::NewUserApiKey,
-        user_seed_wrappings::NewUserSeedWrapping,
+        user_passkeys::{NewUserPasskey, UserPasskey, UserPasskeyError, MAX_PASSKEYS_PER_USER},
+        user_seed_wrappings::{NewUserSeedWrapping, UserSeedWrappingError},
         users::{NewUser, User},
     },
     private_key::generate_twelve_word_seed,
-    seed_wrapping::{password_reset_code_mac, CredentialKind},
+    seed_wrapping::{
+        new_password_passkey_seed_wrapping, normalize_email_login_identifier,
+        password_reset_code_mac, CredentialKind, PasswordLoginIdentifierKind, PasswordPasskeyFacts,
+        SEED_WRAP_VERSION_V1,
+    },
     web::responses::{
         handlers::{ResponseTerminal, StorageMessage},
         storage::StorageTaskOutcome,
@@ -41,6 +47,7 @@ use uuid::Uuid;
 mod api_key_creation;
 mod hosted_auth;
 mod hosted_platform;
+mod passkeys;
 mod remote_access;
 
 fn test_credential(label: &str) -> &'static str {
@@ -209,6 +216,288 @@ async fn db_password_registration_creates_initial_seed_wrap_and_login_works() {
         .get_user_key(&login.user, &login.auth_context, None, None)
         .await
         .expect("registered user's auth context should derive a user key");
+
+    let _ = app_state.db.delete_user(&user);
+}
+
+fn new_test_passkey(user_id: Uuid, project_id: i32, credential_suffix: &str) -> NewUserPasskey {
+    NewUserPasskey {
+        id: Uuid::new_v4(),
+        project_id,
+        user_id,
+        rp_id: "localhost".to_string(),
+        credential_id: format!("credential-{credential_suffix}").into_bytes(),
+        cose_alg: "es256".to_string(),
+        public_key_data: vec![0x11; 64],
+        sign_count: 0,
+        transports: vec![Some("internal".to_string())],
+        backup_eligible: false,
+        backup_state: false,
+        label: "Test passkey".to_string(),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_user_passkeys_enforce_credential_uniqueness_scoping_and_per_account_cap() {
+    let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+
+    let app_state = build_local_test_app_state(database_url).await;
+    let project = first_active_project(&app_state);
+    let marker = Uuid::new_v4();
+
+    let user = app_state
+        .db
+        .create_user(NewUser::new(
+            Some(format!("passkey-owner-{marker}@example.com")),
+            None,
+            project.id,
+        ))
+        .expect("passkey owner should insert");
+    let other_user = app_state
+        .db
+        .create_user(NewUser::new(
+            Some(format!("passkey-bystander-{marker}@example.com")),
+            None,
+            project.id,
+        ))
+        .expect("bystander user should insert");
+
+    let insert_passkey = |passkey: NewUserPasskey| -> Result<UserPasskey, DBError> {
+        let conn = &mut app_state
+            .db
+            .get_pool()
+            .get()
+            .expect("test database connection should be available");
+        passkey.insert_capped(conn).map_err(DBError::from)
+    };
+
+    let first = new_test_passkey(user.uuid, project.id, "alpha");
+    let enrolled = insert_passkey(first.clone()).expect("first passkey should enroll");
+    assert_eq!(enrolled.transports, vec![Some("internal".to_string())]);
+    assert_eq!(enrolled.label, "Test passkey");
+
+    // The same (project, rp, credential) tuple is unique across accounts: a
+    // copied row or a second enrollment of the same credential is rejected.
+    let same_credential_for_other_user = NewUserPasskey {
+        id: Uuid::new_v4(),
+        user_id: other_user.uuid,
+        ..first.clone()
+    };
+    assert!(matches!(
+        insert_passkey(same_credential_for_other_user),
+        Err(DBError::UserPasskeyError(
+            UserPasskeyError::CredentialAlreadyEnrolled
+        ))
+    ));
+
+    let duplicate_for_same_user = NewUserPasskey {
+        id: Uuid::new_v4(),
+        ..first.clone()
+    };
+    assert!(matches!(
+        insert_passkey(duplicate_for_same_user),
+        Err(DBError::UserPasskeyError(
+            UserPasskeyError::CredentialAlreadyEnrolled
+        ))
+    ));
+
+    // A different rp_id or credential_id is a distinct passkey.
+    let other_rp = NewUserPasskey {
+        id: Uuid::new_v4(),
+        rp_id: "maple.ai".to_string(),
+        ..first.clone()
+    };
+    insert_passkey(other_rp).expect("same credential under another rp_id should enroll");
+
+    // Per-account cap: the account is at 2 of 16 already.
+    for index in 2..MAX_PASSKEYS_PER_USER {
+        insert_passkey(new_test_passkey(
+            user.uuid,
+            project.id,
+            &format!("filler-{index}"),
+        ))
+        .expect("passkeys under the cap should enroll");
+    }
+    assert_eq!(
+        app_state
+            .db
+            .count_user_passkeys_for_user(user.uuid)
+            .unwrap(),
+        MAX_PASSKEYS_PER_USER
+    );
+    assert!(matches!(
+        insert_passkey(new_test_passkey(user.uuid, project.id, "one-too-many")),
+        Err(DBError::UserPasskeyError(UserPasskeyError::LimitExceeded))
+    ));
+
+    // Queries and mutations are scoped to the owning account.
+    let listed = app_state.db.get_user_passkeys_for_user(user.uuid).unwrap();
+    assert_eq!(listed.len() as i64, MAX_PASSKEYS_PER_USER);
+    assert!(app_state
+        .db
+        .get_user_passkey_by_id(other_user.uuid, enrolled.id)
+        .unwrap()
+        .is_none());
+    assert!(matches!(
+        app_state
+            .db
+            .update_user_passkey_label(other_user.uuid, enrolled.id, "Stolen relabel"),
+        Err(DBError::UserPasskeyError(UserPasskeyError::NotFound))
+    ));
+    assert!(matches!(
+        app_state
+            .db
+            .delete_user_passkey_by_id(other_user.uuid, enrolled.id),
+        Err(DBError::UserPasskeyError(UserPasskeyError::NotFound))
+    ));
+
+    let relabeled = app_state
+        .db
+        .update_user_passkey_label(user.uuid, enrolled.id, "  MacBook Touch ID  ")
+        .expect("owner should relabel their passkey");
+    assert_eq!(relabeled.label, "MacBook Touch ID");
+    assert!(matches!(
+        app_state
+            .db
+            .update_user_passkey_label(user.uuid, enrolled.id, ""),
+        Err(DBError::UserPasskeyError(UserPasskeyError::InvalidLabel))
+    ));
+
+    app_state
+        .db
+        .record_user_passkey_authentication(user.uuid, enrolled.id, 7, false, true)
+        .expect("verified assertion state should record");
+    let after_login = app_state
+        .db
+        .get_user_passkey_by_id(user.uuid, enrolled.id)
+        .unwrap()
+        .expect("passkey should still exist");
+    assert_eq!(after_login.sign_count, 7);
+    assert!(after_login.backup_state);
+    assert!(!after_login.backup_eligible);
+    assert!(after_login.last_used_at.is_some());
+
+    // Deleting the account cascades every enrolled passkey.
+    let _ = app_state.db.delete_user(&user);
+    let conn = &mut app_state
+        .db
+        .get_pool()
+        .get()
+        .expect("test database connection should be available");
+    let remaining: i64 = user_passkeys::table
+        .filter(user_passkeys::user_id.eq(user.uuid))
+        .count()
+        .get_result(conn)
+        .expect("post-delete passkey count should load");
+    assert_eq!(remaining, 0, "user deletion must cascade user_passkeys");
+    let _ = app_state.db.delete_user(&other_user);
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_user_seed_wrappings_accept_composite_password_passkey_kind_only() {
+    let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+
+    let app_state = build_local_test_app_state(database_url).await;
+    let project = first_active_project(&app_state);
+    let marker = Uuid::new_v4();
+
+    let user = app_state
+        .db
+        .create_user(NewUser::new(
+            Some(format!("passkey-wrap-{marker}@example.com")),
+            None,
+            project.id,
+        ))
+        .expect("passkey wrap owner should insert");
+    let seed = b"passkey wrap db test seed";
+
+    let identifier =
+        normalize_email_login_identifier(&format!("passkey-wrap-{marker}@example.com"));
+    let verifier = generate_hash(test_credential("passkey-wrap-password"));
+    let facts = PasswordPasskeyFacts {
+        login_identifier_kind: PasswordLoginIdentifierKind::Email,
+        normalized_login_identifier: &identifier,
+        decrypted_password_verifier: &verifier,
+        rp_id: "localhost",
+        credential_id: b"credential-alpha",
+        canonical_public_key: &[0x22; 64],
+    };
+    let first_wrap =
+        new_password_passkey_seed_wrapping(&app_state.enclave_key, &user, &facts, seed)
+            .expect("composite wrap should seal against the real producer output");
+    app_state
+        .db
+        .create_user_seed_wrapping(first_wrap.clone())
+        .expect("password_passkey credential kind should be accepted by the schema");
+
+    // One wrap per credential: a second passkey adds a second row.
+    let second_facts = PasswordPasskeyFacts {
+        credential_id: b"credential-beta",
+        ..facts
+    };
+    let second_wrap =
+        new_password_passkey_seed_wrapping(&app_state.enclave_key, &user, &second_facts, seed)
+            .expect("second composite wrap should seal");
+    app_state
+        .db
+        .create_user_seed_wrapping(second_wrap)
+        .expect("second password_passkey wrap should be accepted");
+
+    let passkey_wraps = app_state
+        .db
+        .get_user_seed_wrappings_for_user_and_kind(
+            user.uuid,
+            CredentialKind::PasswordPasskey.as_str(),
+        )
+        .expect("composite wraps should load");
+    assert_eq!(passkey_wraps.len(), 2);
+    assert!(passkey_wraps
+        .iter()
+        .all(|wrap| wrap.credential_kind == "password_passkey"));
+
+    // The check constraint still rejects unknown credential kinds.
+    let bogus_kind = NewUserSeedWrapping::new(
+        user.uuid,
+        "definitely-not-a-credential-kind",
+        vec![0x33; 32],
+        SEED_WRAP_VERSION_V1,
+        vec![0x44; 64],
+    );
+    assert!(matches!(
+        app_state.db.create_user_seed_wrapping(bogus_kind),
+        Err(DBError::UserSeedWrappingError(
+            UserSeedWrappingError::DatabaseError(diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::CheckViolation,
+                _,
+            ))
+        ))
+    ));
+
+    // Deleting by kind removes exactly the composite wraps.
+    let removed = app_state
+        .db
+        .delete_user_seed_wrappings_for_user_and_kind(
+            user.uuid,
+            CredentialKind::PasswordPasskey.as_str(),
+        )
+        .expect("composite wraps should delete");
+    assert_eq!(removed, 2);
+    let remaining = app_state
+        .db
+        .get_user_seed_wrappings_for_user_and_kind(
+            user.uuid,
+            CredentialKind::PasswordPasskey.as_str(),
+        )
+        .unwrap();
+    assert!(remaining.is_empty());
 
     let _ = app_state.db.delete_user(&user);
 }
@@ -4104,6 +4393,10 @@ mod account_deletion_cascade_tests {
             (
                 "EXPLAIN SELECT 1 FROM ONLY notification_deliveries WHERE push_device_id = -1",
                 "idx_notification_deliveries_push_device_id",
+            ),
+            (
+                "EXPLAIN SELECT 1 FROM ONLY user_passkeys WHERE user_id = '00000000-0000-0000-0000-000000000000'::uuid",
+                "idx_user_passkeys_user_id",
             ),
         ];
 
