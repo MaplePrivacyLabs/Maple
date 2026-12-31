@@ -698,6 +698,11 @@ async fn sessions_offer_the_model_selector_and_no_modes() {
     assert_eq!(initialize["agentInfo"]["name"], "maple");
     assert_eq!(initialize["protocolVersion"], 1);
     assert_eq!(initialize["agentCapabilities"]["loadSession"], true);
+    // The account is signed in, so there is nothing left to do.
+    let signed_in = client
+        .call("authenticate", json!({"methodId": "github"}))
+        .await;
+    assert_eq!(signed_in, json!({}));
 
     let result = client
         .call(

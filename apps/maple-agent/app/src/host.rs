@@ -1019,6 +1019,9 @@ impl Drop for AcpClient<'_> {
 
 const LOCKED_MESSAGE: &str =
     "Maple is locked. Open Maple or run `maple-agent unlock`, then try again.";
+/// `AcpClientHost` matches this refusal to offer the ACP client a sign-in.
+const SIGN_IN_MESSAGE: &str =
+    "Maple ACP requires sign-in. Sign in through Maple Desktop or `maple-agent login` first.";
 const SETUP_MESSAGE: &str = "Maple needs local store setup. Open Maple to continue.";
 
 fn gate(state: &StoreState, method: &str) -> Result<(), String> {
@@ -2557,9 +2560,7 @@ async fn accept_hello(
             _ => "Maple local data is not ready. Open Maple and try again.",
         })
     } else if hello.mode == ConnectionMode::Acp && user_id.is_none() {
-        Some(
-            "Maple ACP requires sign-in. Sign in through Maple Desktop or `maple-agent login` first.",
-        )
+        Some(SIGN_IN_MESSAGE)
     } else {
         None
     };
@@ -3351,17 +3352,62 @@ mod update_install_tests {
 }
 
 #[cfg(feature = "acp")]
+struct AcpClientHost {
+    api_url: String,
+    endpoint: ipc::Endpoint,
+}
+
+#[cfg(feature = "acp")]
+impl maple_agent::acp::AcpHost for AcpClientHost {
+    type Stream = ipc::Connection;
+
+    fn browser_sign_in(&self) -> bool {
+        crate::profile::AUTH_ORIGIN.is_some()
+    }
+
+    async fn attach(&self) -> Result<Option<Self::Stream>, String> {
+        match connect(&self.endpoint, ConnectionMode::Acp, true).await {
+            Ok((stream, _)) => Ok(Some(stream)),
+            Err(error) if error == SIGN_IN_MESSAGE => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The desktop's browser sign-in, asked for by an ACP client: the host
+    /// opens the browser, keeps the callback listener and saves the session.
+    /// It drops the attempt when this connection closes.
+    async fn sign_in(&self, method: maple_agent::acp::BrowserSignIn) -> Result<(), String> {
+        use backend::OAuthProvider;
+        use maple_agent::acp::BrowserSignIn;
+        let provider = match method {
+            BrowserSignIn::Github => OAuthProvider::Github,
+            BrowserSignIn::Google => OAuthProvider::Google,
+            BrowserSignIn::Apple => OAuthProvider::Apple,
+        };
+        let client = RemoteClient::connect(&self.api_url).await?;
+        // Signed in meanwhile, in the desktop app or a terminal.
+        if client.user_id().is_some() {
+            return Ok(());
+        }
+        client
+            .call::<String>("oauth_start_localized", (provider, "en"))
+            .await?;
+        client
+            .call::<backend::AuthSession>("oauth_wait_for_handoff", (provider,))
+            .await
+            .map(|_| ())
+    }
+}
+
+#[cfg(feature = "acp")]
 pub fn acp(api_url: &str) -> Result<(), String> {
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let result = runtime.block_on(async {
-        let endpoint = ipc::Endpoint::new(api_url)?;
-        let (stream, _) = connect(&endpoint, ConnectionMode::Acp, true).await?;
-        let (mut read, mut write) = tokio::io::split(stream);
-        let mut input = tokio::io::stdin(); let mut output = tokio::io::stdout();
-        tokio::select! {
-            result = tokio::io::copy(&mut input, &mut write) => result.map(|_| ()).map_err(|e| e.to_string()),
-            result = tokio::io::copy(&mut read, &mut output) => result.map(|_| ()).map_err(|e| e.to_string()),
-        }
+        let host = AcpClientHost {
+            api_url: api_url.to_string(),
+            endpoint: ipc::Endpoint::new(api_url)?,
+        };
+        maple_agent::acp::serve_client(&host, tokio::io::stdin(), tokio::io::stdout()).await
     });
     // Tokio's stdin uses an uncancellable blocking read. If the host closes
     // first (for example on sign-out), runtime Drop would wait for the editor

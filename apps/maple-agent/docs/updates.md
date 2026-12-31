@@ -178,6 +178,24 @@ must keep producing exactly this. The client source of truth is
   bundle keeps the executable shim at `usr/lib/ld-linux-x86-64.so.2` that
   pre-host-glibc releases check before updating.
 
+## ACP Registry
+
+The [ACP Registry](https://github.com/agentclientprotocol/registry) entry
+`maple-work` (submission pending) lets editors install Maple Work on macOS and
+Linux. The registry's hourly updater, `maple_work.py`, reads
+`/agent/stable/latest.json` and the platform manifests and pins the `artifacts`
+archives and hashes, so a normal Work release is enough.
+
+Clients run `Maple Agent.app/Contents/MacOS/maple-agent acp` or
+`maple-agent.app/AppRun acp` from the unpacked archive. Moving either needs a
+registry pull request with the release. Windows is not listed because a packaged
+`maple-agent.exe` starts only from its registered installation.
+
+The registry's CI requires a signed-out `initialize` to list a
+[sign-in method](local-host.md#signing-in-from-an-acp-client). A registry copy
+shares the profile's host with an installed desktop app, and [a host accepts only
+its own version](local-host.md#lifetime-and-isolation), so the two must match.
+
 ## Installation
 
 macOS stages the new app beside the installed one and swaps the bundles.

@@ -148,8 +148,26 @@ limits](local-store.md#history-display-and-replay-limits).
 
 ## ACP compatibility
 
-ACP requires an existing sign-in. With no saved account, the command prints a
-sign-in instruction to stderr and exits unsuccessfully; stdout remains protocol-only.
+### Signing in from an ACP client
+
+The host accepts ACP only for a signed-in account. While nobody is signed in, the
+`maple-agent acp` process answers the client itself (`acp/front.rs`):
+
+- `initialize` lists `authMethods`. Packaged builds offer GitHub, Google and
+  Apple through the desktop's hosted browser sign-in. Clients that set
+  `clientCapabilities.auth.terminal` are also offered email and password: they
+  run their own command with `--login` appended and read the exit status.
+- Other requests get `auth_required` (-32000) until someone signs in, there or
+  anywhere else. The next request then joins the host on the same connection.
+- `$/cancel_request`, a second `authenticate` or closing the connection cancels a
+  waiting browser sign-in. The host keeps one attempt at a time, so a newer one
+  replaces it.
+
+`initialize` lists the same methods when signed in, and `authenticate` then
+succeeds at once. If the host cannot be joined for another reason (locked,
+another version, or a saved sign-in that cannot be checked offline), `initialize`
+returns that error and the process exits unsuccessfully. Signing out closes open
+ACP connections.
 
 The adapter uses stable ACP protocol version 1. It supports initialization,
 new/load/list/delete, prompts, cancellation, model and `thought_level` config

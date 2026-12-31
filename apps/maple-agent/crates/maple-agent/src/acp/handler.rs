@@ -2,16 +2,18 @@
 //! each incoming method into a call on the connection context.
 
 use super::convert::client_supports_form_elicitation;
+use super::front::BrowserSignIn;
 use super::session::AcpConnectionContext;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::util::MatchDispatchFrom;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, CloseSessionRequest, CloseSessionResponse,
-    DeleteSessionRequest, DeleteSessionResponse, Implementation, InitializeRequest,
-    InitializeResponse, ListSessionsRequest, ListSessionsResponse, McpCapabilities,
-    PromptCapabilities, PromptRequest, PromptResponse, SessionCapabilities,
-    SessionDeleteCapabilities, SessionListCapabilities, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse,
+    AgentCapabilities, AuthenticateRequest, AuthenticateResponse, CancelNotification,
+    CloseSessionRequest, CloseSessionResponse, DeleteSessionRequest, DeleteSessionResponse,
+    Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
+    ListSessionsResponse, McpCapabilities, PromptCapabilities, PromptRequest, PromptResponse,
+    SessionCapabilities, SessionDeleteCapabilities, SessionListCapabilities,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
+    SetSessionModeResponse,
 };
 use agent_client_protocol::{
     Client, ConnectionTo, Dispatch, HandleDispatchFrom, Handled, JsonRpcResponse, Responder,
@@ -43,6 +45,31 @@ where
         let _ = responder.respond_with_result(work.await);
     });
     Ok(())
+}
+
+/// Maple's answer to `initialize`. `front` adds the ways to sign in.
+pub(super) fn initialize_response() -> InitializeResponse {
+    let capabilities = AgentCapabilities::new()
+        .load_session(true)
+        .prompt_capabilities(
+            PromptCapabilities::new()
+                .image(true)
+                .audio(false)
+                .embedded_context(false),
+        )
+        .mcp_capabilities(McpCapabilities::new().http(true).acp(true))
+        .session_capabilities(
+            SessionCapabilities::new()
+                .list(SessionListCapabilities::new())
+                .delete(SessionDeleteCapabilities::new()),
+        );
+    let meta: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_value(serde_json::json!({"steering": {"supported": true}}))
+            .expect("literal metadata");
+    InitializeResponse::new(ProtocolVersion::LATEST)
+        .meta(meta)
+        .agent_info(Implementation::new("maple", env!("CARGO_PKG_VERSION")))
+        .agent_capabilities(capabilities)
 }
 
 #[derive(Clone)]
@@ -91,30 +118,18 @@ impl HandleDispatchFrom<Client> for MapleAcpHandler {
                             Ordering::SeqCst,
                         );
                         context.start_observing(observer_connection).await;
-                        let capabilities = AgentCapabilities::new()
-                            .load_session(true)
-                            .prompt_capabilities(
-                                PromptCapabilities::new()
-                                    .image(true)
-                                    .audio(false)
-                                    .embedded_context(false),
-                            )
-                            .mcp_capabilities(
-                                McpCapabilities::new().http(true).acp(true),
-                            )
-                            .session_capabilities(
-                                SessionCapabilities::new()
-                                    .list(SessionListCapabilities::new())
-                                    .delete(SessionDeleteCapabilities::new()),
-                            );
-                        responder.respond(
-                            InitializeResponse::new(ProtocolVersion::LATEST)
-                                .meta(serde_json::from_value::<serde_json::Map<String, serde_json::Value>>(serde_json::json!({"steering": {"supported": true}})).expect("literal metadata"))
-                                .agent_info(Implementation::new(
-                                    "maple",
-                                    env!("CARGO_PKG_VERSION"),
-                                ))
-                                .agent_capabilities(capabilities),
+                        responder.respond(initialize_response())
+                    }
+                })
+                .await
+                // The host serves only a signed-in account.
+                .if_request(|request: AuthenticateRequest, responder: Responder<AuthenticateResponse>| async move {
+                    if BrowserSignIn::from_request(&request).is_some() {
+                        responder.respond(AuthenticateResponse::new())
+                    } else {
+                        responder.respond_with_error(
+                            agent_client_protocol::Error::invalid_params()
+                                .data("Unknown Maple sign-in method"),
                         )
                     }
                 })
