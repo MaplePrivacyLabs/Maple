@@ -329,6 +329,8 @@
                 echo "Maple Agent Cargo build cache: $CARGO_BUILD_BUILD_DIR"
               fi
             '' + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+              # Desktop ALSA configs can select PipeWire as the default audio device.
+              export ALSA_PLUGIN_DIR="''${ALSA_PLUGIN_DIR-${pkgs.pipewire.out}/lib/alsa-lib}"
               export LD_LIBRARY_PATH="${pkgs.addDriverRunpath.driverLink}/lib:${pkgs.lib.makeLibraryPath linuxRuntimeInputs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
               export VK_ADD_DRIVER_FILES="${pkgs.addDriverRunpath.driverLink}/share/vulkan/icd.d:${pkgs.mesa}/share/vulkan/icd.d''${VK_ADD_DRIVER_FILES:+:$VK_ADD_DRIVER_FILES}"
               # run-linux-payload.sh runs release binaries on this runtime.
