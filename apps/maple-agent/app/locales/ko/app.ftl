@@ -125,6 +125,7 @@ settings-theme-label-enamel = 에나멜
 settings-theme-label-gilded = Gilded
 settings-theme-label-christmas = 크리스마스
 settings-theme-label-christmas-light = { settings-theme-label-christmas }
+chat-bitcoin-renewal = 요금제가 { $date }에 만료됩니다. 만료 후 비트코인으로 결제하면 1년 더 이용할 수 있습니다.
 christmas-invite = 연말 분위기를 더해 볼까요?
 christmas-try = 크리스마스 테마 사용
 christmas-pause = 눈 내림 일시 중지

@@ -78,7 +78,7 @@ pub(crate) fn integration_description(id: &str, fallback: &str) -> SharedString 
     }
 }
 
-pub(super) fn date(date: chrono::NaiveDate, messages: &MessageCache) -> SharedString {
+pub(crate) fn date(date: chrono::NaiveDate, messages: &MessageCache) -> SharedString {
     use chrono::Datelike;
     let month = tr(match date.month() {
         1 => "settings-month-january",

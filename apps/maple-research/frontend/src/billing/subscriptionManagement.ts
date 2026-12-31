@@ -122,3 +122,21 @@ export function subscriptionPeriodLabel(subscription: BillingSubscription): stri
   }
   return "Current period ends";
 }
+
+export const RENEWAL_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+export function bitcoinTermEnd(status: BillingStatus | null | undefined): number | null {
+  if (
+    !status?.is_subscribed ||
+    status.payment_provider !== "zaprite" ||
+    status.subscription_status !== "active"
+  ) {
+    return null;
+  }
+  const seconds = billingPeriodSeconds(status.current_period_end);
+  return seconds === null ? null : seconds * 1000;
+}
+
+export function bitcoinRenewalDue(end: number | null, now: number): end is number {
+  return end !== null && end > now && end - now <= RENEWAL_WINDOW_MS;
+}

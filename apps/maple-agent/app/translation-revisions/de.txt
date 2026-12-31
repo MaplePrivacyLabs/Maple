@@ -27,6 +27,7 @@ chat-attachment-stopped 082be386176cdb15
 chat-attachment-text bb831d4cb5bc45f9
 chat-background 43e43374ca2ff01f
 chat-billing-open 2742dff6ccc09b78
+chat-bitcoin-renewal 485f57d8f8fefc63
 chat-btw-no-attachments 4c8bf806c3ee3100
 chat-btw-question 429cfbcba974d75b
 chat-bulk-delete-complete 555e17079f8bb6bc
