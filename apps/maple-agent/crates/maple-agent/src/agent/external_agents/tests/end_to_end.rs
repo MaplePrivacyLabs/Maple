@@ -218,6 +218,7 @@ async fn new_desktop_tasks_snapshot_settings_without_rewriting_existing_tasks() 
                 mcp_server_names: None,
             },
             vec![],
+            crate::agent::AgentSurfaceCapabilities::default(),
         )
         .await
         .unwrap();

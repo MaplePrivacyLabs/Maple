@@ -1406,7 +1406,10 @@ impl AgentRuntime {
         {
             return Err("A calling surface's message is never queued".to_string());
         }
-        if !self.surface_holds(access) || self.store.get(&session_id)?.is_none() {
+        let Some(capabilities) = self.surface_capabilities(access) else {
+            return Err(AGENT_SURFACE_INACTIVE_ERROR.to_string());
+        };
+        if self.store.get(&session_id)?.is_none() {
             return Err(AGENT_SURFACE_INACTIVE_ERROR.to_string());
         }
         let message = self.outgoing(&request).await?;
@@ -1428,7 +1431,7 @@ impl AgentRuntime {
         };
         // Once admitted, work belongs to the host. Transport cancellation or
         // EOF affects only the projection; explicit Stop uses cancel_session.
-        let handle = self.start_run(&request, run).await?;
+        let handle = self.start_run(&request, run, capabilities).await?;
         self.settle_provisional(&session_id);
         Ok(handle)
     }
@@ -1572,7 +1575,9 @@ impl AgentRuntime {
                     }
                 }
                 Plan::Start(run) => {
-                    let handle = self.start_run(&request, run).await?;
+                    let handle = self
+                        .start_run(&request, run, super::AgentSurfaceCapabilities::DESKTOP)
+                        .await?;
                     return Ok(AgentSendOutcome::Admitted {
                         handle: Box::new(handle),
                         disposition: SendDisposition::Started,
@@ -1884,9 +1889,10 @@ impl AgentRuntime {
         self: &Arc<Self>,
         request: &AgentSendMessageRequest,
         run: NewRun,
+        capabilities: super::AgentSurfaceCapabilities,
     ) -> Result<AgentRunHandle, String> {
         match self
-            .prepare_run_session(request, &run.prompts, &run.events)
+            .prepare_run_session(request, &run.prompts, &run.events, capabilities)
             .await
         {
             Ok(session) => self.launch_run(&request.session_id, run, session),
@@ -2126,6 +2132,7 @@ impl AgentRuntime {
         request: &AgentSendMessageRequest,
         prompts: &[Outgoing],
         events: &RunEvents,
+        capabilities: super::AgentSurfaceCapabilities,
     ) -> Result<AgentSession, String> {
         let session_id = request.session_id.as_str();
         let row = self
@@ -2141,7 +2148,9 @@ impl AgentRuntime {
                 Some(request.vision_capable),
             )
             .await;
-        let (session, switched) = self.switch_task_session(&row, model).await?;
+        let (session, switched) = self
+            .switch_task_session(&row, model, Some(capabilities))
+            .await?;
         if let Some((entry_id, notice)) = switched {
             // Surfaces show the task's new model from the start of the run.
             if let Some(row) = self.store.get(session_id)? {
@@ -2950,7 +2959,14 @@ mod tests {
             } else {
                 harness.faux.push_text("Done.");
             }
-            let mut handle = runtime.start_run(&request, run).await.unwrap();
+            let mut handle = runtime
+                .start_run(
+                    &request,
+                    run,
+                    crate::agent::AgentSurfaceCapabilities::DESKTOP,
+                )
+                .await
+                .unwrap();
             let terminal = finished(&mut handle).await;
             if stop {
                 assert_eq!(terminal, AgentRunTerminal::Cancelled);
@@ -3025,7 +3041,14 @@ mod tests {
             if failed_index > 0 {
                 harness.faux.push_text("First accepted.");
             }
-            let mut handle = runtime.start_run(&request, run).await.unwrap();
+            let mut handle = runtime
+                .start_run(
+                    &request,
+                    run,
+                    crate::agent::AgentSurfaceCapabilities::DESKTOP,
+                )
+                .await
+                .unwrap();
             assert_eq!(finished(&mut handle).await, AgentRunTerminal::Failed);
             let queue = runtime.runs.queue_snapshot(&task);
             let queued: Vec<_> = queue.items.iter().map(|item| item.text.as_str()).collect();
@@ -3098,7 +3121,12 @@ mod tests {
             Vec::new(),
         );
         let session = runtime
-            .prepare_run_session(&request, &run.prompts, &run.events)
+            .prepare_run_session(
+                &request,
+                &run.prompts,
+                &run.events,
+                crate::agent::AgentSurfaceCapabilities::DESKTOP,
+            )
             .await
             .unwrap();
         let cancelled_at_boundary = Arc::new(AtomicBool::new(false));
@@ -3549,7 +3577,14 @@ mod tests {
             .unwrap();
 
         harness.faux.push_text("Turn 1 complete.");
-        let mut handle = runtime.start_run(&first_request, run).await.unwrap();
+        let mut handle = runtime
+            .start_run(
+                &first_request,
+                run,
+                crate::agent::AgentSurfaceCapabilities::DESKTOP,
+            )
+            .await
+            .unwrap();
         assert_eq!(finished(&mut handle).await, AgentRunTerminal::Completed);
 
         // Only Turn 1 ran; the queued chip stayed in the queue and warned.

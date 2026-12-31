@@ -2672,8 +2672,16 @@ async fn eof_detaches_from_an_active_shared_run_and_another_client_can_cancel_it
 #[tokio::test]
 async fn steering_uses_the_shared_adapter_extension_and_preserves_idle_fallback() {
     let harness = Harness::new().await;
-    let (mut client, serving) = connect(&harness.handle, no_answers());
-    let initialize = client.initialize(json!({})).await;
+    let (mut client, serving) = connect(
+        &harness.handle,
+        Box::new(|method, _| {
+            assert_eq!(method, "elicitation/create");
+            json!({"action": "cancel"})
+        }),
+    );
+    let initialize = client
+        .initialize(json!({"elicitation": {"form": {}}}))
+        .await;
     assert_eq!(initialize["_meta"]["steering"]["supported"], true);
     let task = client.new_session(harness.project.path()).await;
     let idle = client.call("_session/steering", json!({"sessionId": task, "prompt": [{"type":"text", "text":"not consumed"}], "_meta":{"steering":{"idleBehavior":"promptRequired"}}})).await;
@@ -2832,8 +2840,16 @@ async fn shared_updates_during_long_prompts_preserve_shared_session_delivery() {
         json!({"question": "Continue?", "options": [{"label": "Yes"}]}),
     )]);
     harness.faux.push_text(&reply);
-    let (mut client, serving) = connect(&harness.handle, no_answers());
-    client.initialize(json!({})).await;
+    let (mut client, serving) = connect(
+        &harness.handle,
+        Box::new(|method, _| {
+            assert_eq!(method, "elicitation/create");
+            json!({"action": "cancel"})
+        }),
+    );
+    client
+        .initialize(json!({"elicitation": {"form": {}}}))
+        .await;
     let task = client.new_session(harness.project.path()).await;
     let first = client
         .request(
@@ -2988,6 +3004,72 @@ async fn shared_updates_during_long_prompts_preserve_shared_session_delivery() {
     );
     client.shutdown().await;
     finish(serving).await;
+}
+
+#[tokio::test]
+async fn acp_gates_request_user_input_on_form_elicitation_and_omits_todo_write() {
+    let harness = Harness::new().await;
+
+    // A client without form elicitation (such as Paseo's generic ACP provider)
+    // sees neither `request_user_input` nor `todo_write`, while core tools stay active.
+    let (mut plain, plain_serving) = connect(&harness.handle, no_answers());
+    plain.initialize(json!({})).await;
+    let task = plain.new_session(harness.project.path()).await;
+    harness.faux.push_text("No elicitation UI.");
+    assert_eq!(plain.prompt(&task, "Hello").await["stopReason"], "end_turn");
+    let plain_tools: Vec<String> =
+        pi_ai::transcript::current_tools(&harness.faux.requests().pop().unwrap().context.messages)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+    for expected in ["read", "edit", "write", "read_image", "web_search"] {
+        assert!(
+            plain_tools.iter().any(|name| name == expected),
+            "expected core tool {expected} in {plain_tools:?}"
+        );
+    }
+    assert!(
+        plain_tools
+            .iter()
+            .any(|name| name == "bash" || name == "powershell"),
+        "expected shell tool in {plain_tools:?}"
+    );
+    assert!(
+        !plain_tools.iter().any(|name| name == "request_user_input"),
+        "request_user_input must be omitted without elicitation.form: {plain_tools:?}"
+    );
+    assert!(
+        !plain_tools.iter().any(|name| name == "todo_write"),
+        "todo_write must be omitted in ACP: {plain_tools:?}"
+    );
+    plain.shutdown().await;
+    finish(plain_serving).await;
+
+    // A client advertising form elicitation (such as T3 Code) receives
+    // `request_user_input`, while `todo_write` remains omitted.
+    let (mut form, form_serving) = connect(&harness.handle, no_answers());
+    form.initialize(json!({"elicitation": {"form": {}}})).await;
+    let form_task = form.new_session(harness.project.path()).await;
+    harness.faux.push_text("Form elicitation supported.");
+    assert_eq!(
+        form.prompt(&form_task, "Hello with elicitation").await["stopReason"],
+        "end_turn"
+    );
+    let form_tools: Vec<String> =
+        pi_ai::transcript::current_tools(&harness.faux.requests().pop().unwrap().context.messages)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+    assert!(
+        form_tools.iter().any(|name| name == "request_user_input"),
+        "request_user_input should be active with elicitation.form: {form_tools:?}"
+    );
+    assert!(
+        !form_tools.iter().any(|name| name == "todo_write"),
+        "todo_write must stay omitted in ACP: {form_tools:?}"
+    );
+    form.shutdown().await;
+    finish(form_serving).await;
 }
 
 #[path = "observer_tests.rs"]

@@ -55,7 +55,11 @@ async fn a_surface_task_is_unlisted_until_prompted_and_discarded_untouched() {
     let harness = Harness::new().await;
     let created = harness
         .handle
-        .create_surface_session(new_task(&harness), Vec::new())
+        .create_surface_session(
+            new_task(&harness),
+            Vec::new(),
+            AgentSurfaceCapabilities::default(),
+        )
         .await
         .unwrap();
     let untouched = created.detail.session.id.clone();
@@ -69,7 +73,11 @@ async fn a_surface_task_is_unlisted_until_prompted_and_discarded_untouched() {
     // Prompted, a task stays, under its prompt's title.
     let created = harness
         .handle
-        .create_surface_session(new_task(&harness), Vec::new())
+        .create_surface_session(
+            new_task(&harness),
+            Vec::new(),
+            AgentSurfaceCapabilities::default(),
+        )
         .await
         .unwrap();
     let prompted = created.detail.session.id.clone();
@@ -92,11 +100,15 @@ async fn a_surface_task_is_unlisted_until_prompted_and_discarded_untouched() {
 }
 
 #[tokio::test]
-async fn a_surface_task_shares_host_tools_and_events() {
+async fn a_surface_task_gates_ui_tools_by_capabilities_and_shares_events() {
     let harness = Harness::new().await;
     let created = harness
         .handle
-        .create_surface_session(new_task(&harness), Vec::new())
+        .create_surface_session(
+            new_task(&harness),
+            Vec::new(),
+            AgentSurfaceCapabilities::default(),
+        )
         .await
         .unwrap();
     let task = created.detail.session.id.clone();
@@ -119,12 +131,92 @@ async fn a_surface_task_shares_host_tools_and_events() {
         .collect();
     assert!(declared.contains(&"bash".to_string()), "{declared:?}");
     for name in ["todo_write", "request_user_input"] {
-        assert!(declared.contains(&name.to_string()), "{declared:?}");
+        assert!(!declared.contains(&name.to_string()), "{declared:?}");
     }
     assert!(harness.recorder.events().iter().any(
         |event| matches!(event, AgentServiceEvent::Run { run_id, .. } if *run_id == run.run_id)
     ));
+
+    // Re-enabling those switches in Settings → Tools must not leak them back
+    // onto an active surface that does not support them.
+    for id in ["todo_write", "request_user_input"] {
+        harness
+            .handle
+            .set_tool_enabled(crate::agent::AgentSetToolEnabledRequest {
+                id: id.to_string(),
+                enabled: false,
+            })
+            .await
+            .unwrap();
+        harness
+            .handle
+            .set_tool_enabled(crate::agent::AgentSetToolEnabledRequest {
+                id: id.to_string(),
+                enabled: true,
+            })
+            .await
+            .unwrap();
+    }
+    harness.faux.push_text("Still gated.");
+    let mut run = harness
+        .handle
+        .send_surface_message(
+            &created.lease.access(),
+            prompt(&task, "Hello again"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    let declared: Vec<String> =
+        pi_ai::transcript::current_tools(&harness.faux.requests().pop().unwrap().context.messages)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+    for name in ["todo_write", "request_user_input"] {
+        assert!(!declared.contains(&name.to_string()), "{declared:?}");
+    }
     created.lease.release().await;
+
+    // A surface advertising form elicitation gets `request_user_input`, while
+    // `todo_write` stays excluded when `todo_plan` is false.
+    let eliciting = harness
+        .handle
+        .attach_surface_session(
+            &task,
+            Vec::new(),
+            AgentSurfaceCapabilities {
+                form_elicitation: true,
+                todo_plan: false,
+            },
+        )
+        .await
+        .unwrap();
+    harness.faux.push_text("Can ask.");
+    let mut run = harness
+        .handle
+        .send_surface_message(
+            &eliciting.lease.access(),
+            prompt(&task, "Ask if needed"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    let declared: Vec<String> =
+        pi_ai::transcript::current_tools(&harness.faux.requests().pop().unwrap().context.messages)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+    assert!(
+        declared.contains(&"request_user_input".to_string()),
+        "{declared:?}"
+    );
+    assert!(
+        !declared.contains(&"todo_write".to_string()),
+        "{declared:?}"
+    );
+    eliciting.lease.release().await;
 }
 
 #[tokio::test]
@@ -133,14 +225,14 @@ async fn desktop_and_two_surfaces_share_one_task() {
     let task = harness.create_task().await;
     let attached = harness
         .handle
-        .attach_surface_session(&task, Vec::new())
+        .attach_surface_session(&task, Vec::new(), AgentSurfaceCapabilities::default())
         .await
         .unwrap();
     assert_eq!(attached.detail.session.id, task);
     let access = attached.lease.access();
     let second = harness
         .handle
-        .attach_surface_session(&task, Vec::new())
+        .attach_surface_session(&task, Vec::new(), AgentSurfaceCapabilities::default())
         .await
         .unwrap();
     harness.faux.push_text("From the shared host.");
@@ -161,6 +253,19 @@ async fn desktop_and_two_surfaces_share_one_task() {
         .unwrap();
     assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
     assert!(runtime.loaded_session(&task).await.is_some());
+    let surface_declared: Vec<String> =
+        pi_ai::transcript::current_tools(&harness.faux.requests().pop().unwrap().context.messages)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+    assert!(
+        !surface_declared.contains(&"todo_write".to_string()),
+        "{surface_declared:?}"
+    );
+    assert!(
+        !surface_declared.contains(&"request_user_input".to_string()),
+        "{surface_declared:?}"
+    );
 
     // Released, the context is gone with the loaded session, and the task
     // is the desktop's again.
@@ -187,6 +292,10 @@ async fn desktop_and_two_surfaces_share_one_task() {
             .map(|tool| tool.name)
             .collect();
     assert!(declared.contains(&"todo_write".to_string()), "{declared:?}");
+    assert!(
+        declared.contains(&"request_user_input".to_string()),
+        "{declared:?}"
+    );
 }
 
 #[tokio::test]
@@ -195,7 +304,11 @@ async fn detaching_does_not_stop_a_run_but_explicit_cancel_does() {
         Harness::with_faux(FauxProvider::new().with_chunk_delay(Duration::from_millis(10))).await;
     let created = harness
         .handle
-        .create_surface_session(new_task(&harness), Vec::new())
+        .create_surface_session(
+            new_task(&harness),
+            Vec::new(),
+            AgentSurfaceCapabilities::default(),
+        )
         .await
         .unwrap();
     let task = created.detail.session.id.clone();
@@ -250,7 +363,11 @@ async fn a_surface_brings_its_own_mcp_servers() {
     };
     let created = harness
         .handle
-        .create_surface_session(new_task(&harness), vec![server])
+        .create_surface_session(
+            new_task(&harness),
+            vec![server],
+            AgentSurfaceCapabilities::default(),
+        )
         .await
         .unwrap();
     let task = created.detail.session.id.clone();

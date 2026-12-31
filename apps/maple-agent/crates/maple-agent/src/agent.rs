@@ -73,7 +73,8 @@ use runtime::AgentRuntime;
 pub use side_models::thinking_summary_input;
 use store::TaskStore;
 pub use surface::{
-    AGENT_SURFACE_INACTIVE_ERROR, AgentSurfaceAccess, AgentSurfaceLease, AgentSurfaceSession,
+    AGENT_SURFACE_INACTIVE_ERROR, AgentSurfaceAccess, AgentSurfaceCapabilities, AgentSurfaceLease,
+    AgentSurfaceSession,
 };
 pub use tasks::{ALREADY_COMPACTING_ERROR, NOTHING_TO_COMPACT_ERROR};
 
