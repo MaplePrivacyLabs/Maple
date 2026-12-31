@@ -80,6 +80,10 @@ struct Cli {
     /// Print the immutable build profile as JSON and exit without opening state.
     #[arg(long)]
     build_info: bool,
+    /// Print license notices for the on-device dictation engine and models.
+    #[cfg(feature = "desktop")]
+    #[arg(long, exclusive = true)]
+    dictation_licenses: bool,
     /// Internal read-only checker. Key material is accepted only on stdin.
     #[arg(
         long,
@@ -571,6 +575,15 @@ fn main() {
             }
             return;
         }
+    }
+    #[cfg(feature = "desktop")]
+    if cli.dictation_licenses {
+        println!(
+            "TinyASR and recognition models (https://github.com/dkaraush/tinyasr)\n{}\nSilero VAD (https://github.com/snakers4/silero-vad)\n{}",
+            include_str!("../../dependencies/tinyasr/LICENSE"),
+            include_str!("../../dependencies/silero-LICENSE")
+        );
+        return;
     }
     if cli.build_info {
         println!(

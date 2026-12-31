@@ -145,7 +145,8 @@ agent runtime; its desktop Agent page points users to Maple Work.
   Press **Cmd+D** on macOS or **Ctrl+D** on Windows and Linux to start or
   stop dictation in Chat. Change, disable or reset this binding in Voice
   or Keyboard Shortcuts. Both edit the same shortcut. It only works while
-  Maple Work has focus.
+  Maple Work has focus. Hover over the microphone to see the current shortcut.
+  See [dictation dependencies](dependencies/dictation.md) for license details.
   Selecting a language or using the microphone for the first time fetches any
   missing models from GitHub (about 30–40 MiB including the voice detector).
   GitHub can see which pack is requested. Microphone audio stays on the device.
@@ -883,7 +884,7 @@ filesystem boundaries and release qualification, see [local storage](docs/local-
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all -- --check
+cargo fmt --check
 ```
 
 On a Linux desktop with a live Settings portal, run the opt-in helper lifecycle

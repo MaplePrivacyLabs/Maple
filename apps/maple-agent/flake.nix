@@ -122,6 +122,8 @@
                 ./crates
                 ./scripts
                 ./dependencies/sqlcipher
+                ./dependencies/tinyasr
+                ./dependencies/silero-LICENSE
                 ../../sdk/rust/Cargo.toml
                 ../../sdk/rust/src
                 ../../sdk/rust/assets

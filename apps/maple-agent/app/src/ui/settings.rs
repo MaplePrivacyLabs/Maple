@@ -2850,7 +2850,7 @@ impl SettingsScreen {
         let sequence = if recorder.strokes.is_empty() {
             tr("settings-settings-waiting-for-keys").to_string()
         } else {
-            recorder.strokes.join(" ")
+            widgets::shortcut_label(&recorder.strokes.join(" "))
         };
         let mut card = div()
             .flex()
@@ -2966,7 +2966,8 @@ impl SettingsScreen {
         let reset_id = slot_id.clone();
         let current = row
             .current_sequence
-            .clone()
+            .as_deref()
+            .map(widgets::shortcut_label)
             .unwrap_or_else(|| tr("settings-settings-unbound").to_string());
         let card = widgets::card_row()
             .flex()
@@ -3047,7 +3048,10 @@ impl SettingsScreen {
                                 self.messages
                                     .get(
                                         "settings-shortcut-default",
-                                        [("shortcut", (row.default_sequence).to_string().into())],
+                                        [(
+                                            "shortcut",
+                                            widgets::shortcut_label(&row.default_sequence).into(),
+                                        )],
                                     )
                                     .to_string(),
                             ),
@@ -4384,11 +4388,16 @@ fn shortcut_row_matches(row: &crate::shortcuts::ShortcutRow, query: &str) -> boo
         || shortcut_context_label(row.context.as_deref())
             .to_lowercase()
             .contains(query)
+        || widgets::shortcut_label(&row.default_sequence)
+            .to_lowercase()
+            .contains(query)
         || row.default_sequence.to_lowercase().contains(query)
-        || row
-            .current_sequence
-            .as_deref()
-            .is_some_and(|sequence| sequence.to_lowercase().contains(query))
+        || row.current_sequence.as_deref().is_some_and(|sequence| {
+            sequence.to_lowercase().contains(query)
+                || widgets::shortcut_label(sequence)
+                    .to_lowercase()
+                    .contains(query)
+        })
 }
 
 fn shortcut_conflict_label(conflict: &ShortcutConflict) -> String {
@@ -4845,6 +4854,20 @@ mod tests {
             false,
         );
         assert!(integration_setup_notice(&helper).is_none());
+    }
+
+    #[test]
+    fn dictation_shortcut_displays_the_platform_modifier() {
+        let label = widgets::shortcut_label("secondary-d");
+        assert_eq!(
+            label,
+            if cfg!(target_os = "macos") {
+                "⌘D"
+            } else {
+                "Ctrl+D"
+            }
+        );
+        assert!(!widgets::shortcut_label("secondary-k secondary-d").contains("secondary"));
     }
 
     #[test]

@@ -81,13 +81,13 @@ python-test: python-prepare
 code-mode-smoke: python-prepare
     cargo run -p maple-code-mode --bin code-mode-smoke --locked
 
-# Format all code.
+# Format workspace members. --all also rewrites vendored path dependencies.
 fmt:
-    cargo fmt --all
+    cargo fmt
 
 # Check that all code is formatted.
 fmt-check:
-    cargo fmt --all -- --check
+    cargo fmt --check
 
 # Run clippy for the workspace and for each feature set that CI checks.
 clippy:

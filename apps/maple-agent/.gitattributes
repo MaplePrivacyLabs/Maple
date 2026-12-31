@@ -4,3 +4,5 @@
 crates/maple-agent/src/sign_in_page.html text eol=lf
 # Keep pinned upstream license notices byte-for-byte, including blank EOF lines.
 scripts/python-licenses/* whitespace=-blank-at-eof
+dependencies/tinyasr/** linguist-vendored text eol=lf
+dependencies/tinyasr/src/lid/gemm.rs whitespace=-blank-at-eof

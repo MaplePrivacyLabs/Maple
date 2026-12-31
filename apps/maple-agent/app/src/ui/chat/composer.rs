@@ -841,8 +841,6 @@ impl ChatScreen {
             PrimaryAction::Send | PrimaryAction::Steer | PrimaryAction::Queue
         )
         .then_some("↵");
-        // Enter sends from the field and Escape stops; dictation has no key
-        // of its own, so the button is a tab stop while it dictates.
         let dictation = matches!(action, PrimaryAction::Dictate | PrimaryAction::Recording);
         let expected_target = controls.primary_target.clone();
         let target_hash = target_key_hash(&expected_target);
@@ -864,7 +862,11 @@ impl ChatScreen {
             .when(pressable, |el| {
                 el.hover(|style| style.cursor_pointer())
                     .when_some(label, |el, label| {
-                        el.tooltip(widgets::tooltip(label, shortcut))
+                        if dictation {
+                            el.tooltip(widgets::tooltip_for_action(label, &super::ToggleDictation))
+                        } else {
+                            el.tooltip(widgets::tooltip(label, shortcut))
+                        }
                     })
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         // Re-verify live target identity at click release so
@@ -970,7 +972,10 @@ impl ChatScreen {
                 .focus_visible(widgets::focus_ring_on(gpui::rgb(theme::bg_sidebar_pill())))
                 .on_key_down(ChatScreen::sidebar_button_key_down)
                 .hover(|style| style.cursor_pointer())
-                .tooltip(widgets::tooltip(self.dictation_label(), None))
+                .tooltip(widgets::tooltip_for_action(
+                    self.dictation_label(),
+                    &super::ToggleDictation,
+                ))
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.toggle_recording(cx);
                 }))

@@ -300,7 +300,7 @@ async fn prepare(
     Ok((models, installed))
 }
 
-// Session::new silently falls back to another decoder for unknown codes.
+// Require an exact code before accepting a pack, even when a base language matches.
 fn check_decoder(models: &Models, language: Language) -> Result<(), Error> {
     if !models.langs().contains(&language.code) {
         log::warn!("TinyASR decoder missing from pinned pack");
@@ -429,7 +429,7 @@ impl Transcript {
                     self.partial = open;
                     self.partial.extend(tail);
                 }
-                Event::Language(_) | Event::Eou { .. } => {}
+                Event::Eou { .. } => {}
             }
         }
     }
@@ -521,7 +521,7 @@ fn capture(
     preview: watch::Sender<Progress>,
     flags: (Arc<AtomicBool>, Arc<AtomicBool>),
 ) -> Result<Outcome, Error> {
-    let mut decoder = Session::new(models, &[code], Default::default());
+    let mut decoder = Session::new(models, code, Default::default()).map_err(|_| Error::Model)?;
     let mut transcript = Transcript::default();
     let mut uncommitted_samples = 0usize;
     if !matches!(stop.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
@@ -562,14 +562,15 @@ fn capture(
         let pcm = resampler.push(&mono, done);
         for chunk in pcm.chunks(1600) {
             check()?;
-            // tinyasr 0.1.0 can keep re-decoding an ever-growing open
+            // A stalled decoder can keep re-decoding an ever-growing open
             // region on noise (#127). Bound the region even on fast CPUs.
             // An unresolved partial must stay editable and never auto-send.
             if uncommitted_samples >= 30 * SAMPLE_RATE as usize {
                 if !transcript.partial.is_empty() {
                     return Err(Error::RecognitionStalled);
                 }
-                decoder = Session::new(models, &[code], Default::default());
+                decoder =
+                    Session::new(models, code, Default::default()).map_err(|_| Error::Model)?;
                 transcript.frozen = transcript.committed.len();
                 uncommitted_samples = 0;
             }
@@ -753,7 +754,7 @@ fn validate_dictation_packs() {
                 "{}",
                 language.code
             );
-            let mut session = Session::new(&models, &[language.code], Default::default());
+            let mut session = Session::new(&models, language.code, Default::default()).unwrap();
             assert_eq!(session.lang(), language.code);
             session.push(&[0.; 1600]);
             session.finish();

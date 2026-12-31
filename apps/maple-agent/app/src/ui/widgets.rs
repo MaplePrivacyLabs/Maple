@@ -839,8 +839,22 @@ pub fn format_keystrokes(keystrokes: &[gpui::KeybindingKeystroke]) -> String {
 }
 
 fn format_keystroke(keystroke: &gpui::KeybindingKeystroke) -> String {
-    let modifiers = keystroke.modifiers();
-    let key = keystroke.key();
+    format_key(keystroke.modifiers(), keystroke.key())
+}
+
+/// Render a stored portable sequence with the same labels as live tooltips.
+pub(super) fn shortcut_label(sequence: &str) -> String {
+    match crate::shortcuts::parse_sequence(sequence) {
+        Ok(keys) => keys
+            .iter()
+            .map(|k| format_key(&k.modifiers, &k.key))
+            .collect::<Vec<_>>()
+            .join(" "),
+        Err(_) => sequence.to_owned(),
+    }
+}
+
+fn format_key(modifiers: &gpui::Modifiers, key: &str) -> String {
     let mut out = String::new();
     if cfg!(target_os = "macos") {
         if modifiers.control {
