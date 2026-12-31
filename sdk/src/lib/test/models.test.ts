@@ -139,3 +139,67 @@ test("fetchModelCatalog remains authentication-required", async () => {
   await expect(fetchModelCatalog()).rejects.toThrow("No access token available");
   expect(request).toHaveBeenCalledTimes(0);
 });
+
+test("fetchModelCatalog preserves fast_variant, variant_of, and variant_kind metadata", async () => {
+  installUserCredentials();
+  const catalogResponse = {
+    object: "list" as const,
+    data: [
+      {
+        id: "deepseek-v4-1-flash-1214",
+        object: "model" as const,
+        created: 0,
+        owned_by: "opensecret",
+        display_name: "DeepSeek V4.1 Flash 1214",
+        short_name: "DeepSeek 1214",
+        context_window: 1_048_576,
+        max_context_tokens: 1_048_576,
+        access: "free" as const,
+        capabilities: { chat: true, vision: true, reasoning: true, tool_use: true },
+        enabled: true,
+        deprecated: false,
+        fast_variant: {
+          model_id: "deepseek-v4-1-flash-1214-fast",
+          available: true,
+          speed_multiplier: 3.0,
+          speed_label: "~3x",
+          required_plan: "max",
+          experimental: true,
+          badges: ["Experimental"]
+        }
+      },
+      {
+        id: "deepseek-v4-1-flash-1214-fast",
+        object: "model" as const,
+        created: 0,
+        owned_by: "opensecret",
+        display_name: "DeepSeek V4.1 Flash 1214 Fast",
+        short_name: "DeepSeek 1214 Fast",
+        context_window: 1_048_576,
+        max_context_tokens: 1_048_576,
+        access: "pro" as const,
+        capabilities: { chat: true, vision: true, reasoning: true, tool_use: true },
+        enabled: true,
+        deprecated: false,
+        variant_of: "deepseek-v4-1-flash-1214",
+        variant_kind: "fast"
+      }
+    ],
+    aliases: [],
+    defaults: { quick: "auto:quick" as const, powerful: "auto:powerful" as const }
+  };
+  transportV2Runtime.request = mock(async () => exchange(Response.json(catalogResponse)));
+
+  const catalog = await fetchModelCatalog();
+  expect(catalog.data[0].fast_variant).toEqual({
+    model_id: "deepseek-v4-1-flash-1214-fast",
+    available: true,
+    speed_multiplier: 3.0,
+    speed_label: "~3x",
+    required_plan: "max",
+    experimental: true,
+    badges: ["Experimental"]
+  });
+  expect(catalog.data[1].variant_of).toBe("deepseek-v4-1-flash-1214");
+  expect(catalog.data[1].variant_kind).toBe("fast");
+});

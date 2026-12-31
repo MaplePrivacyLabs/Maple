@@ -1184,6 +1184,19 @@ export interface Model {
 /** An entry of `/v1/models`: OpenAI's model object plus Maple's metadata. */
 export type ModelListItem = Model & ModelReasoningMetadata;
 
+export type ModelVariantKind = "fast";
+
+/** Fast-tier variant advertised on a base model in `/v1/models/catalog`. */
+export type ModelFastVariant = {
+  model_id: string;
+  available: boolean;
+  speed_multiplier?: number;
+  speed_label?: string;
+  required_plan?: string;
+  experimental?: boolean;
+  badges?: string[];
+};
+
 export type ModelCatalogItem = Model &
   ModelReasoningMetadata & {
     provider?: string;
@@ -1204,6 +1217,12 @@ export type ModelCatalogItem = Model &
     available_in_agent?: boolean;
     /** Id of the {@link ModelGroup} the model lists under; absent without one and on older servers. */
     group?: string;
+    /** Fast-tier variant metadata when offered on this plan or as an upsell; absent on older servers. */
+    fast_variant?: ModelFastVariant;
+    /** Base model id when this entry is a variant (such as a fast tier); absent on older servers. */
+    variant_of?: string;
+    /** Variant role when `variant_of` is set (for example `"fast"`); absent on older servers. */
+    variant_kind?: ModelVariantKind | string;
   };
 
 /**

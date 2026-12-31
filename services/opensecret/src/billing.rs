@@ -4,11 +4,25 @@ use std::time::Duration;
 use tracing::warn;
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BillingPlanKey {
+    Free,
+    Pro,
+    Max,
+    MaxPlus,
+    Team,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct UsageResponse {
     pub can_use: bool,
     #[serde(default = "default_is_free")]
     pub is_free: bool,
+    #[serde(default)]
+    pub plan_key: Option<BillingPlanKey>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -33,6 +47,8 @@ struct UsageResponseV2 {
     _frontend_can_use: bool,
     is_free: bool,
     #[serde(default)]
+    plan_key: Option<BillingPlanKey>,
+    #[serde(default)]
     api_denial_reason: Option<ApiDenialReason>,
 }
 
@@ -44,6 +60,7 @@ const fn default_is_free() -> bool {
 pub(crate) struct ChatBillingAccess {
     can_use: bool,
     is_free: bool,
+    plan_key: Option<BillingPlanKey>,
     api_denial_reason: Option<ApiDenialReason>,
 }
 
@@ -52,6 +69,11 @@ impl ChatBillingAccess {
         Self {
             can_use: usage.can_use,
             is_free: usage.is_free,
+            plan_key: if usage.is_free {
+                Some(BillingPlanKey::Free)
+            } else {
+                usage.plan_key
+            },
             api_denial_reason: None,
         }
     }
@@ -60,6 +82,11 @@ impl ChatBillingAccess {
         Self {
             can_use: api_usage.can_use,
             is_free: plan_usage.is_free,
+            plan_key: if plan_usage.is_free {
+                Some(BillingPlanKey::Free)
+            } else {
+                plan_usage.plan_key
+            },
             api_denial_reason: None,
         }
     }
@@ -69,6 +96,29 @@ impl ChatBillingAccess {
         Self {
             can_use,
             is_free,
+            plan_key: if is_free {
+                Some(BillingPlanKey::Free)
+            } else {
+                Some(BillingPlanKey::Pro)
+            },
+            api_denial_reason: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn for_tests_with_plan(
+        can_use: bool,
+        is_free: bool,
+        plan_key: Option<BillingPlanKey>,
+    ) -> Self {
+        Self {
+            can_use,
+            is_free,
+            plan_key: if is_free {
+                Some(BillingPlanKey::Free)
+            } else {
+                plan_key
+            },
             api_denial_reason: None,
         }
     }
@@ -79,6 +129,10 @@ impl ChatBillingAccess {
 
     pub(crate) const fn is_paid(self) -> bool {
         !self.is_free
+    }
+
+    pub(crate) const fn plan_key(self) -> Option<BillingPlanKey> {
+        self.plan_key
     }
 
     pub(crate) const fn api_key_budget_denial(self) -> Option<&'static str> {
@@ -340,11 +394,17 @@ impl BillingClient {
         }
 
         if let Some(usage) = self.check_usage_v2(user_id, api_key_id).await? {
+            // Preserve the existing API-denial behavior: quota denial must
+            // never grant paid-model access, regardless of plan metadata.
+            let is_free = usage.is_free || !usage.api_can_use;
             return Ok(ChatBillingAccess {
                 can_use: usage.api_can_use,
-                // Preserve the existing API-denial behavior: quota denial must
-                // never grant paid-model access, regardless of plan metadata.
-                is_free: usage.is_free || !usage.api_can_use,
+                is_free,
+                plan_key: if is_free {
+                    Some(BillingPlanKey::Free)
+                } else {
+                    usage.plan_key
+                },
                 api_denial_reason: if usage.api_can_use {
                     None
                 } else {
@@ -374,6 +434,7 @@ impl BillingClient {
                     return Ok(ChatBillingAccess {
                         can_use: false,
                         is_free: true,
+                        plan_key: Some(BillingPlanKey::Free),
                         api_denial_reason: None,
                     });
                 }
@@ -387,6 +448,7 @@ impl BillingClient {
             return Ok(ChatBillingAccess {
                 can_use: false,
                 is_free: true,
+                plan_key: Some(BillingPlanKey::Free),
                 api_denial_reason: None,
             });
         }
@@ -395,6 +457,7 @@ impl BillingClient {
             UsageResponse {
                 can_use: false,
                 is_free: true,
+                plan_key: Some(BillingPlanKey::Free),
             }
         });
         Ok(ChatBillingAccess::from_api_and_plan_usage(
@@ -429,14 +492,17 @@ mod tests {
         assert!(paid_feature_access(&UsageResponse {
             can_use: true,
             is_free: false,
+            plan_key: Some(BillingPlanKey::Pro),
         }));
         assert!(!paid_feature_access(&UsageResponse {
             can_use: false,
             is_free: false,
+            plan_key: Some(BillingPlanKey::Pro),
         }));
         assert!(!paid_feature_access(&UsageResponse {
             can_use: true,
             is_free: true,
+            plan_key: Some(BillingPlanKey::Free),
         }));
     }
 
@@ -448,7 +514,35 @@ mod tests {
         .expect("usage response");
 
         assert!(usage.is_free);
+        assert_eq!(usage.plan_key, None);
         assert!(!paid_feature_access(&usage));
+    }
+
+    #[test]
+    fn usage_response_parses_optional_plan_key_and_unknown_values() {
+        for (raw, expected) in [
+            ("free", BillingPlanKey::Free),
+            ("pro", BillingPlanKey::Pro),
+            ("max", BillingPlanKey::Max),
+            ("max_plus", BillingPlanKey::MaxPlus),
+            ("team", BillingPlanKey::Team),
+            ("future_tier", BillingPlanKey::Unknown),
+        ] {
+            let usage: UsageResponse = serde_json::from_value(serde_json::json!({
+                "can_use": true,
+                "is_free": raw == "free",
+                "plan_key": raw,
+            }))
+            .expect("usage response");
+            assert_eq!(usage.plan_key, Some(expected), "raw={raw}");
+        }
+        // Older billing responses without plan_key remain backwards-compatible.
+        let legacy: UsageResponse = serde_json::from_value(serde_json::json!({
+            "can_use": true,
+            "is_free": false,
+        }))
+        .expect("legacy usage response");
+        assert_eq!(legacy.plan_key, None);
     }
 
     #[test]
@@ -456,18 +550,22 @@ mod tests {
         let free = ChatBillingAccess::from_frontend_usage(UsageResponse {
             can_use: true,
             is_free: true,
+            plan_key: Some(BillingPlanKey::Free),
         });
         let paid = ChatBillingAccess::from_frontend_usage(UsageResponse {
             can_use: true,
             is_free: false,
+            plan_key: Some(BillingPlanKey::Pro),
         });
         let exhausted = ChatBillingAccess::from_frontend_usage(UsageResponse {
             can_use: false,
             is_free: false,
+            plan_key: Some(BillingPlanKey::Max),
         });
 
         assert!(!free.is_paid());
         assert!(paid.is_paid());
+        assert_eq!(exhausted.plan_key(), Some(BillingPlanKey::Max));
         assert!(free.check_with_tokens(20_000).is_ok());
         assert!(matches!(
             free.check_with_tokens(20_001),
@@ -486,15 +584,18 @@ mod tests {
             UsageResponse {
                 can_use: true,
                 is_free: false,
+                plan_key: Some(BillingPlanKey::Max),
             },
             UsageResponse {
                 can_use: true,
                 is_free: true,
+                plan_key: Some(BillingPlanKey::Free),
             },
         );
 
         assert!(access.can_use());
         assert!(!access.is_paid());
+        assert_eq!(access.plan_key(), Some(BillingPlanKey::Free));
     }
 
     #[tokio::test]

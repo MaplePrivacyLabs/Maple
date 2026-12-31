@@ -5,119 +5,88 @@ use crate::provider_registry::{
 };
 
 #[test]
-fn uncensored_completion_access_uses_the_existing_pro_plan_gate() {
-    let model = crate::model_config::DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID;
+fn uncensored_and_fast_completion_access_enforce_plan_tiers() {
+    let uncensored = crate::model_config::DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID;
     assert!(matches!(
-        ensure_completion_model_access(model, ModelPlan::Free),
+        ensure_completion_model_access(uncensored, ModelPlan::Free),
         Err(ApiError::ModelNotAvailableOnPlan)
     ));
-    assert!(ensure_completion_model_access(model, ModelPlan::Paid).is_ok());
+    for paid in [ModelPlan::Paid, ModelPlan::Team, ModelPlan::Max] {
+        assert!(ensure_completion_model_access(uncensored, paid).is_ok());
+    }
 
     let fast = crate::model_config::DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID;
-    assert!(matches!(
-        ensure_completion_model_access(fast, ModelPlan::Free),
-        Err(ApiError::ModelNotAvailableOnPlan)
-    ));
-    assert!(ensure_completion_model_access(fast, ModelPlan::Paid).is_ok());
+    for denied in [ModelPlan::Free, ModelPlan::Paid, ModelPlan::Team] {
+        assert!(matches!(
+            ensure_completion_model_access(fast, denied),
+            Err(ApiError::ModelNotAvailableOnPlan)
+        ));
+    }
+    assert!(ensure_completion_model_access(fast, ModelPlan::Max).is_ok());
 }
 
-#[tokio::test]
-async fn deepseek_1214_fast_flag_denies_or_allows_only_its_exact_model() {
-    let model = crate::model_config::DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID;
-    assert!(matches!(
-        ensure_model_feature_access_with(model, std::future::ready(false)).await,
-        Err(ApiError::ModelNotAvailable)
-    ));
-    assert!(
-        ensure_model_feature_access_with(model, std::future::ready(true))
-            .await
-            .is_ok()
-    );
-    for ordinary_model in [
-        crate::model_config::DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-        crate::model_config::DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
-        crate::model_config::GLM_5_3_MODEL_ID,
-        crate::model_config::KIMI_K3_1_PRO_MODEL_ID,
-        crate::model_config::AUTO_QUICK_MODEL_ID,
-        crate::model_config::AUTO_POWERFUL_MODEL_ID,
-    ] {
-        assert!(ensure_model_feature_access_with(ordinary_model, async {
-            panic!("unrelated completion must never poll the feature-flag request");
-        })
-        .await
-        .is_ok());
-    }
-}
+#[test]
+fn model_plan_from_billing_access_maps_all_plan_keys_and_fails_closed() {
+    use crate::billing::{BillingPlanKey, ChatBillingAccess};
 
-#[tokio::test]
-async fn deepseek_1214_fast_flag_uses_account_identity_and_fails_closed_on_errors() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let calls = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&calls);
-    let app = Router::new().route(
-        "/v1/users/:user_uuid/flags",
-        get(
-            move |axum::extract::Path(user_uuid): axum::extract::Path<Uuid>,
-                  axum::extract::Query(query): axum::extract::Query<
-                std::collections::HashMap<String, String>,
-            >| {
-                let observed = Arc::clone(&observed);
-                async move {
-                    let key = crate::os_flags::DEEPSEEK_1214_FAST_FEATURE_FLAG_KEY;
-                    assert_eq!(query.get("keys").map(String::as_str), Some(key));
-                    observed.fetch_add(1, Ordering::SeqCst);
-                    if user_uuid == Uuid::from_u128(3) {
-                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                    }
-                    let flags = match user_uuid.as_u128() {
-                        1 => json!({(key): false}),
-                        2 => json!({}),
-                        _ => json!({(key): true}),
-                    };
-                    axum::Json(json!({"user_uuid": user_uuid, "flags": flags})).into_response()
-                }
-            },
-        ),
+    assert_eq!(ModelPlan::from_billing_access(None), ModelPlan::Free);
+    assert_eq!(
+        ModelPlan::from_billing_access(Some(ChatBillingAccess::for_tests_with_plan(
+            true,
+            true,
+            Some(BillingPlanKey::Free),
+        ))),
+        ModelPlan::Free
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let flags = crate::os_flags::OsFlagsClient::new(url, None).unwrap();
-    let model = crate::model_config::DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID;
-    for account in 1..=4 {
-        let checked = async {
-            flags
-                .is_enabled(
-                    Uuid::from_u128(account),
-                    crate::os_flags::DEEPSEEK_1214_FAST_FEATURE_FLAG_KEY,
-                )
-                .await
-                .unwrap_or(false)
-        };
-        let result = ensure_model_feature_access_with(model, checked).await;
-        if account == 4 {
-            assert!(result.is_ok());
-        } else {
-            assert!(matches!(result, Err(ApiError::ModelNotAvailable)));
-        }
+    assert_eq!(
+        ModelPlan::from_billing_access(Some(ChatBillingAccess::for_tests_with_plan(
+            true,
+            false,
+            Some(BillingPlanKey::Pro),
+        ))),
+        ModelPlan::Paid
+    );
+    assert_eq!(
+        ModelPlan::from_billing_access(Some(ChatBillingAccess::for_tests_with_plan(
+            true, false, None,
+        ))),
+        ModelPlan::Paid
+    );
+    assert_eq!(
+        ModelPlan::from_billing_access(Some(ChatBillingAccess::for_tests_with_plan(
+            true,
+            false,
+            Some(BillingPlanKey::Unknown),
+        ))),
+        ModelPlan::Paid
+    );
+    assert_eq!(
+        ModelPlan::from_billing_access(Some(ChatBillingAccess::for_tests_with_plan(
+            true,
+            false,
+            Some(BillingPlanKey::Team),
+        ))),
+        ModelPlan::Team
+    );
+    for max_key in [BillingPlanKey::Max, BillingPlanKey::MaxPlus] {
+        assert_eq!(
+            ModelPlan::from_billing_access(Some(ChatBillingAccess::for_tests_with_plan(
+                true,
+                false,
+                Some(max_key),
+            ))),
+            ModelPlan::Max
+        );
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
-    assert!(ensure_model_feature_access_with(
-        crate::model_config::DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-        async {
-            flags
-                .is_enabled(
-                    Uuid::from_u128(5),
-                    crate::os_flags::DEEPSEEK_1214_FAST_FEATURE_FLAG_KEY,
-                )
-                .await
-                .unwrap_or(false)
-        },
-    )
-    .await
-    .is_ok());
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
-    server.abort();
+    // A billing denial reported as free must never promote to Max even if plan_key was Max.
+    assert_eq!(
+        ModelPlan::from_billing_access(Some(ChatBillingAccess::for_tests_with_plan(
+            false,
+            true,
+            Some(BillingPlanKey::Max),
+        ))),
+        ModelPlan::Free
+    );
 }
 
 #[test]

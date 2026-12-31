@@ -11,8 +11,8 @@ use crate::inference::{
 };
 use crate::inference_planning::{RoutePlan, RoutePlanningError};
 use crate::model_config::{
-    model_catalog_response_with_flags, openai_models_response_with_flags, ModelAliasTargets,
-    ModelPlan, ReasoningEffort,
+    model_catalog_response, openai_models_response_for_plan, ModelAliasTargets, ModelPlan,
+    ReasoningEffort,
 };
 use crate::models::token_usage::NewTokenUsage;
 use crate::models::users::User;
@@ -165,9 +165,7 @@ pub(crate) fn completion_entitlement(
         error!("API key spend cap reached");
         return Err(ApiError::ApiKeyBudgetExceeded { message });
     }
-    let model_plan = ModelPlan::from_is_paid(
-        billing_access.is_some_and(crate::billing::ChatBillingAccess::is_paid),
-    );
+    let model_plan = ModelPlan::from_billing_access(billing_access);
     if is_guest && !model_plan.is_paid() {
         error!(
             "Guest user without a paid plan attempted to use {}",
@@ -2314,7 +2312,7 @@ pub(crate) fn resolve_inference_model<'a>(
     let requirements = requirements();
     let mut candidates = auto_model_candidates(mode, request.model_plan).unwrap_or_default();
     if mode == ModelSelectionMode::AutoQuick
-        && request.model_plan == ModelPlan::Paid
+        && request.model_plan.is_paid()
         && requirements.thinking_off
     {
         for &compat_model in PAID_QUICK_THINKING_OFF_MODEL_IDS {
@@ -3016,7 +3014,6 @@ pub(crate) async fn prepare_completion_request(
     }
 
     ensure_completion_model_access(&intent.public_model_id, intent.model_plan)?;
-    ensure_model_feature_access(state, user.uuid, &intent.public_model_id).await?;
     // Helpers and re-plans retain the authenticated account and plan. Model
     // access is checked above; configured providers are selected by Router v2.
     let shadow = state
@@ -3949,37 +3946,6 @@ pub(crate) fn ensure_completion_model_access(
     Ok(())
 }
 
-/// Only the experimental Fast-tier model depends on flags. A denied or
-/// unavailable flag never permits provider work, and unrelated completions
-/// avoid that service.
-pub(crate) async fn ensure_model_feature_access(
-    state: &AppState,
-    account_uuid: Uuid,
-    model: &str,
-) -> Result<(), ApiError> {
-    ensure_model_feature_access_with(
-        model,
-        state.is_feature_enabled(
-            account_uuid,
-            crate::os_flags::DEEPSEEK_1214_FAST_FEATURE_FLAG_KEY,
-        ),
-    )
-    .await
-}
-
-async fn ensure_model_feature_access_with(
-    model: &str,
-    enabled: impl std::future::Future<Output = bool>,
-) -> Result<(), ApiError> {
-    if model != crate::model_config::DEEPSEEK_V4_1_FLASH_1214_FAST_MODEL_ID {
-        return Ok(());
-    }
-    if !enabled.await {
-        return Err(ApiError::ModelNotAvailable);
-    }
-    Ok(())
-}
-
 // ============================================================================
 // Centralized Billing Architecture - Internal Functions
 // ============================================================================
@@ -4382,20 +4348,16 @@ async fn proxy_models(
     axum::Extension(session_id): axum::Extension<TransportSession>,
     user: Option<axum::Extension<User>>,
 ) -> Result<Response, ApiError> {
-    let deepseek_1214_fast_enabled = match user {
+    let model_plan = match user {
         Some(axum::Extension(user)) => {
-            state
-                .is_feature_enabled(
-                    user.uuid,
-                    crate::os_flags::DEEPSEEK_1214_FAST_FEATURE_FLAG_KEY,
-                )
-                .await
+            let billing_access = state.chat_billing_access(user.uuid, false, None).await;
+            ModelPlan::from_billing_access(billing_access)
         }
-        None => false,
+        None => ModelPlan::Free,
     };
     let proxy_config = state.proxy_router.get_completion_proxy();
     let mut models_response = if proxy_config.provider_name == "tinfoil" {
-        openai_models_response_with_flags(deepseek_1214_fast_enabled)
+        openai_models_response_for_plan(model_plan)
     } else {
         fetch_provider_models(&state.provider_client, &proxy_config).await?
     };
@@ -4404,9 +4366,10 @@ async fn proxy_models(
         .and_then(Value::as_array_mut)
     {
         models.retain(|model| {
-            model.get("id").and_then(Value::as_str).is_none_or(|id| {
-                crate::model_config::model_feature_visible(id, deepseek_1214_fast_enabled)
-            })
+            model
+                .get("id")
+                .and_then(Value::as_str)
+                .is_none_or(|id| crate::model_config::model_visible_in_openai_list(id, model_plan))
         });
     }
     encrypt_response(&state, &session_id, &models_response).await
@@ -4469,17 +4432,8 @@ async fn proxy_model_catalog(
     axum::Extension(_body): axum::Extension<()>,
 ) -> Result<Response, ApiError> {
     let billing_access = state.chat_billing_access(user.uuid, false, None).await;
-    let model_plan = ModelPlan::from_is_paid(
-        billing_access.is_some_and(crate::billing::ChatBillingAccess::is_paid),
-    );
-    let deepseek_1214_fast_enabled = state
-        .is_feature_enabled(
-            user.uuid,
-            crate::os_flags::DEEPSEEK_1214_FAST_FEATURE_FLAG_KEY,
-        )
-        .await;
-    let catalog_response =
-        model_catalog_response_with_flags(model_plan, deepseek_1214_fast_enabled);
+    let model_plan = ModelPlan::from_billing_access(billing_access);
+    let catalog_response = model_catalog_response(model_plan);
     encrypt_response(&state, &session_id, &catalog_response).await
 }
 

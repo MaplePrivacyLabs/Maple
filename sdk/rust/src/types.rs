@@ -806,6 +806,34 @@ pub struct CatalogModel {
     /// are stable keys a client may translate.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub badges: Vec<String>,
+    /// Fast-tier variant metadata when offered on this plan or as an upsell;
+    /// absent on servers that predate fast variants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_variant: Option<CatalogFastVariant>,
+    /// Base model id when this entry is a variant (such as a fast tier).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant_of: Option<String>,
+    /// Variant role when `variant_of` is set (for example `"fast"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant_kind: Option<String>,
+}
+
+/// Fast-tier variant metadata advertised on a base model in `/v1/models/catalog`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CatalogFastVariant {
+    pub model_id: String,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_multiplier: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_plan: Option<String>,
+    #[serde(default)]
+    pub experimental: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub badges: Vec<String>,
 }
 
 /// A section of the model picker. Clients translate the heading by `id` and
@@ -1660,6 +1688,65 @@ mod tests {
         assert_eq!(serialized["data"][0]["short_name"], "Compact");
         assert!(serialized["data"][1].get("short_name").is_none());
         assert!(serialized["aliases"][1].get("label").is_none());
+    }
+
+    #[test]
+    fn catalog_preserves_optional_fast_variant_metadata() {
+        let catalog: super::ModelCatalogResponse = serde_json::from_value(serde_json::json!({
+            "object": "list",
+            "data": [
+                {
+                    "id": "deepseek-v4-1-flash-1214",
+                    "fast_variant": {
+                        "model_id": "deepseek-v4-1-flash-1214-fast",
+                        "available": true,
+                        "speed_multiplier": 3.0,
+                        "speed_label": "~3x",
+                        "required_plan": "max",
+                        "experimental": true,
+                        "badges": ["Experimental"]
+                    }
+                },
+                {
+                    "id": "deepseek-v4-1-flash-1214-fast",
+                    "variant_of": "deepseek-v4-1-flash-1214",
+                    "variant_kind": "fast"
+                },
+                {
+                    "id": "legacy-model"
+                }
+            ],
+            "aliases": []
+        }))
+        .unwrap();
+
+        let fast = catalog.data[0].fast_variant.as_ref().unwrap();
+        assert_eq!(fast.model_id, "deepseek-v4-1-flash-1214-fast");
+        assert!(fast.available);
+        assert_eq!(fast.speed_multiplier, Some(3.0));
+        assert_eq!(fast.speed_label.as_deref(), Some("~3x"));
+        assert_eq!(fast.required_plan.as_deref(), Some("max"));
+        assert!(fast.experimental);
+        assert_eq!(fast.badges, vec!["Experimental"]);
+
+        assert_eq!(
+            catalog.data[1].variant_of.as_deref(),
+            Some("deepseek-v4-1-flash-1214")
+        );
+        assert_eq!(catalog.data[1].variant_kind.as_deref(), Some("fast"));
+
+        assert!(catalog.data[2].fast_variant.is_none());
+        assert!(catalog.data[2].variant_of.is_none());
+        assert!(catalog.data[2].variant_kind.is_none());
+
+        let serialized = serde_json::to_value(&catalog).unwrap();
+        assert_eq!(
+            serialized["data"][0]["fast_variant"]["model_id"],
+            "deepseek-v4-1-flash-1214-fast"
+        );
+        assert_eq!(serialized["data"][1]["variant_kind"], "fast");
+        assert!(serialized["data"][2].get("fast_variant").is_none());
+        assert!(serialized["data"][2].get("variant_of").is_none());
     }
 
     use super::*;
