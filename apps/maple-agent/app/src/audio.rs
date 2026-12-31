@@ -7,9 +7,13 @@
 pub(crate) mod local;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use crossbeam_queue::ArrayQueue;
 use std::io::Cursor;
 use std::sync::mpsc::{RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
@@ -83,9 +87,9 @@ impl AudioEngine {
 /// Samples captured so far, interleaved as the device delivers them.
 struct Recording {
     _stream: cpal::Stream,
-    samples: Arc<Mutex<Vec<f32>>>,
+    samples: Arc<ArrayQueue<f32>>,
+    failed: Arc<AtomicBool>,
     sample_rate: u32,
-    channels: u16,
 }
 
 struct Playback {
@@ -232,7 +236,7 @@ impl AudioThread {
     }
 }
 
-fn start_recording() -> Result<Recording, String> {
+fn start_recording(stopped: Arc<AtomicBool>) -> Result<Recording, String> {
     let device = cpal::default_host()
         .default_input_device()
         .ok_or_else(|| "No microphone found. Check your audio devices.".to_string())?;
@@ -241,32 +245,41 @@ fn start_recording() -> Result<Recording, String> {
         .map_err(|error| format!("The microphone could not be opened: {error}"))?;
     let config: cpal::StreamConfig = supported.config();
     let sample_rate = config.sample_rate;
-    let channels = config.channels;
-    let samples = Arc::new(Mutex::new(Vec::new()));
-    let max_samples = MAX_RECORDING.as_secs() as usize * sample_rate as usize * channels as usize;
-    let error_callback = |error| log::warn!("microphone stream error: {error}");
+    let samples = Arc::new(ArrayQueue::new(sample_rate.max(1) as usize * 3));
+    let failed = Arc::new(AtomicBool::new(false));
     let stream = match supported.sample_format() {
         cpal::SampleFormat::F32 => {
-            build_input::<f32>(&device, &config, &samples, max_samples, error_callback)
+            build_input::<f32>(&device, &config, &samples, &failed, &stopped)
+        }
+        cpal::SampleFormat::F64 => {
+            build_input::<f64>(&device, &config, &samples, &failed, &stopped)
+        }
+        cpal::SampleFormat::I24 => {
+            build_input::<cpal::I24>(&device, &config, &samples, &failed, &stopped)
+        }
+        cpal::SampleFormat::U24 => {
+            build_input::<cpal::U24>(&device, &config, &samples, &failed, &stopped)
         }
         cpal::SampleFormat::I16 => {
-            build_input::<i16>(&device, &config, &samples, max_samples, error_callback)
+            build_input::<i16>(&device, &config, &samples, &failed, &stopped)
         }
         cpal::SampleFormat::U16 => {
-            build_input::<u16>(&device, &config, &samples, max_samples, error_callback)
+            build_input::<u16>(&device, &config, &samples, &failed, &stopped)
         }
         cpal::SampleFormat::I32 => {
-            build_input::<i32>(&device, &config, &samples, max_samples, error_callback)
+            build_input::<i32>(&device, &config, &samples, &failed, &stopped)
         }
-        cpal::SampleFormat::U8 => {
-            build_input::<u8>(&device, &config, &samples, max_samples, error_callback)
+        cpal::SampleFormat::U32 => {
+            build_input::<u32>(&device, &config, &samples, &failed, &stopped)
         }
-        cpal::SampleFormat::I8 => {
-            build_input::<i8>(&device, &config, &samples, max_samples, error_callback)
-        }
+        cpal::SampleFormat::U8 => build_input::<u8>(&device, &config, &samples, &failed, &stopped),
+        cpal::SampleFormat::I8 => build_input::<i8>(&device, &config, &samples, &failed, &stopped),
         other => return Err(format!("Unsupported microphone sample format: {other}")),
     }
     .map_err(|error| format!("The microphone could not be opened: {error}"))?;
+    if stopped.load(Ordering::Acquire) {
+        return Err("Recording cancelled".into());
+    }
     stream
         .play()
         .map_err(|error| format!("The microphone could not start: {error}"))?;
@@ -274,50 +287,63 @@ fn start_recording() -> Result<Recording, String> {
         _stream: stream,
         samples,
         sample_rate,
-        channels,
+        failed,
     })
 }
 
 fn build_input<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
-    samples: &Arc<Mutex<Vec<f32>>>,
-    max_samples: usize,
-    error_callback: impl FnMut(cpal::StreamError) + Send + 'static,
+    samples: &Arc<ArrayQueue<f32>>,
+    failed: &Arc<AtomicBool>,
+    stopped: &Arc<AtomicBool>,
 ) -> Result<cpal::Stream, cpal::BuildStreamError>
 where
     T: cpal::SizedSample,
     f32: cpal::FromSample<T>,
 {
-    let samples = Arc::clone(samples);
+    let stopped = stopped.clone();
+    let samples = samples.clone();
+    let error = failed.clone();
+    let failed = failed.clone();
+    let channels = usize::from(config.channels.max(1));
     device.build_input_stream(
         config,
-        move |data: &[T], _info| {
-            let mut samples = samples
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let room = max_samples.saturating_sub(samples.len());
-            samples.extend(
-                data.iter()
-                    .take(room)
-                    .map(|sample| <f32 as cpal::FromSample<T>>::from_sample_(*sample)),
-            );
+        move |data: &[T], _| {
+            admit(data, channels, &samples, &failed, &stopped);
         },
-        error_callback,
+        move |_| error.store(true, Ordering::Release),
         None,
     )
 }
 
-/// Average interleaved channels into one.
-fn downmix(samples: &[f32], channels: u16) -> Vec<f32> {
-    let channels = usize::from(channels.max(1));
-    if channels == 1 {
-        return samples.to_vec();
+// Keep the strongest channel on multi-input interfaces with unused inputs.
+// No allocation, logging or blocking on the device callback.
+fn admit<T: cpal::SizedSample>(
+    data: &[T],
+    channels: usize,
+    samples: &ArrayQueue<f32>,
+    failed: &AtomicBool,
+    stopped: &AtomicBool,
+) where
+    f32: cpal::FromSample<T>,
+{
+    for frame in data.chunks_exact(channels) {
+        let mut mono = 0f32;
+        for &v in frame {
+            let x = <f32 as cpal::FromSample<T>>::from_sample_(v);
+            if x.is_finite() && x.abs() > mono.abs() {
+                mono = x;
+            }
+        }
+        if stopped.load(Ordering::Acquire) || failed.load(Ordering::Acquire) {
+            return;
+        }
+        if samples.push(mono.clamp(-1., 1.)).is_err() {
+            failed.store(true, Ordering::Release);
+            return;
+        }
     }
-    samples
-        .chunks_exact(channels)
-        .map(|frame| frame.iter().sum::<f32>() / channels as f32)
-        .collect()
 }
 
 /// Whole-buffer reference for the streaming resampler.
@@ -357,9 +383,25 @@ mod tests {
     }
 
     #[test]
-    fn downmix_averages_channels() {
-        assert_eq!(downmix(&[1., 0., 0.5, 0.5], 2), vec![0.5, 0.5]);
-        assert_eq!(downmix(&[0.25, 0.75], 1), vec![0.25, 0.75]);
+    fn bounded_capture_stops_at_cutoff_and_reports_overruns() {
+        let samples = ArrayQueue::new(2);
+        let failed = AtomicBool::new(false);
+        let stopped = AtomicBool::new(false);
+        admit(
+            &[f32::NAN, 0.75, 0., f32::INFINITY],
+            2,
+            &samples,
+            &failed,
+            &stopped,
+        );
+        stopped.store(true, Ordering::Release);
+        admit(&[1f32], 1, &samples, &failed, &stopped);
+        assert!(!failed.load(Ordering::Acquire));
+        assert_eq!(samples.pop(), Some(0.75));
+        assert_eq!(samples.pop(), Some(0.));
+        stopped.store(false, Ordering::Release);
+        admit(&[1f32; 3], 1, &samples, &failed, &stopped);
+        assert!(failed.load(Ordering::Acquire));
     }
 
     #[test]

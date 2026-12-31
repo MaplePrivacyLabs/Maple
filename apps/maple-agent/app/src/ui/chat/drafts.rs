@@ -147,6 +147,9 @@ impl ChatScreen {
         if self.composer_draft_target == to {
             return;
         }
+        if self.origin().is_some() {
+            self.cancel_dictation(cx);
+        }
         let from = std::mem::replace(&mut self.composer_draft_target, to.clone());
         if self.queue_edit.is_none()
             && let Some(composer) = &self.composer

@@ -379,6 +379,9 @@ impl ChatScreen {
         let changed = self.visible != visible;
         self.visible = visible;
         if !visible {
+            if self.origin().is_some() {
+                self.cancel_dictation(cx);
+            }
             self.project_folder_dialog = None;
         }
         if changed && visible {

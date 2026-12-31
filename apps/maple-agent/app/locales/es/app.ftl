@@ -73,7 +73,7 @@ settings-group-account = Cuenta y sistema
 settings-filter-placeholder = Filtrar configuración…
 settings-filter-empty = No hay secciones que coincidan.
 # Términos ocultos de filtro por sección: nombres anteriores de las páginas y los controles que se movieron ahí. Separados por comas, se comparan como subcadenas.
-settings-keywords-general = valores predeterminados, idioma, notificaciones, vim, voz, lectura, instrucciones del agente, system prompt, línea de comandos, cli, maple-agent
+settings-keywords-general = dictado, valores predeterminados, idioma, notificaciones, vim, voz, lectura, instrucciones del agente, system prompt, línea de comandos, cli, maple-agent
 settings-keywords-appearance = tema, apariencia, auto, oscuro, claro, sistema, cloud, graphite, dracula, carbon, titanium, mecha, patina, steel, olive, esmalte, gilded, movimiento, fuente, tamaño del texto, detalles de herramientas, resúmenes, navidad
 settings-keywords-shortcuts = teclado, atajos, combinaciones
 settings-keywords-integrations = mcp, servidores, agentes de código, uso de la computadora, servidor personalizado
@@ -2711,11 +2711,14 @@ settings-billing-invite-friends = Invitar amigos
 settings-billing-invite-friends-description = Comparte tu enlace de invitación y consulta tus recompensas en la web.
 settings-billing-opened-the-invite-page-in-your-browser = Se abrió la página de invitaciones en tu navegador.
 
+settings-dictation-shortcut = Atajo de dictado
+settings-dictation-chord = Usa una tecla con un modificador para el dictado.
 settings-dictation-language = Idioma del dictado
 settings-dictation-description = El audio se queda en este dispositivo. Cada paquete de idiomas nuevo descarga unos 30–40 MiB.
 settings-dictation-ready = El dictado en el dispositivo está listo.
 chat-dictate-local = Dictar en este dispositivo ({ $language })
 chat-dictation-loading = Preparando el dictado en el dispositivo…
+chat-dictation-stalled = El dictado se detuvo porque no se pudo reconocer el habla. Revisa el borrador y vuelve a intentarlo.
 chat-dictation-ready = El dictado está listo. Vuelve a pulsar el micrófono para empezar.
 chat-dictation-failed = No se pudo cargar el paquete de dictado. Comprueba tu conexión e inténtalo de nuevo.
 chat-stop-and-send = Detener la grabación y enviar

@@ -12524,14 +12524,15 @@ mod state_tests {
         cx.executor().allow_parking();
         let screen = screen(cx);
         screen.update(cx, |this, cx| {
+            this.booting = false;
             this.toggle_recording(cx);
-            assert!(this.recording_starting);
+            assert!(this.preparing());
             // The first start has not landed: the second click must not
             // open the microphone again or stop a recording that is not
             // there yet.
             this.toggle_recording(cx);
-            assert!(this.recording_starting);
-            assert!(!this.recording);
+            assert!(this.preparing());
+            assert!(!this.recording());
         });
     }
 

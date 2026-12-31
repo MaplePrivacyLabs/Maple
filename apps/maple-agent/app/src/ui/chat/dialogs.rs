@@ -514,6 +514,12 @@ impl ChatScreen {
     /// Forget a task the backend no longer has. A deleted selection
     /// moves to the newest live task in the same root.
     pub(super) fn remove_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if self
+            .origin()
+            .is_some_and(|s| s.origin_session.as_deref() == Some(session_id))
+        {
+            self.cancel_dictation(cx);
+        }
         self.discard_session_draft(session_id, cx);
         let sends: Vec<_> = self
             .sending_previews

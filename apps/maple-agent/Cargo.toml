@@ -41,6 +41,9 @@ debug = "line-tables-only"
 
 # Keep the Argon2 scratch buffer's byte-by-byte wipe optimized even if the
 # workspace level above is lowered.
+[profile.dev.package.tinyasr]
+opt-level = 3
+
 [profile.dev.package.maple-agent-kdf]
 opt-level = 1
 

@@ -93,6 +93,7 @@ gpui::actions!(
         ChooseProject,
         CopySelection,
         FocusSearch,
+        ToggleDictation,
         NewTask,
         NextTask,
         OpenAppSettings,
@@ -986,17 +987,8 @@ pub struct ChatScreen {
     audio: Arc<crate::audio::AudioEngine>,
     /// Voice endpoints the account offers; refreshed after runtime start.
     audio_caps: maple_agent::agent::AudioCapabilities,
-    /// The microphone is open.
-    recording: bool,
-    /// The microphone is being opened; set before the async start so a
-    /// second click cannot start a second recording.
-    recording_starting: bool,
-    dictation_downloading: bool,
+    dictation: speech::DictationState,
     dictation_language: crate::audio::local::catalog::Language,
-    /// Present for the lifetime of a local capture, independent of settings changes.
-    local_stop: Option<std::sync::mpsc::Sender<()>>,
-    /// Finalizing a transcript.
-    transcribing: bool,
     /// Text-to-speech in progress.
     speech: Option<SpeechState>,
     /// Backend-call bridges retained so their final drop stays on this
@@ -1880,17 +1872,14 @@ impl ChatScreen {
             subagent_epoch: 0,
             audio: Arc::new(crate::audio::AudioEngine::new()),
             audio_caps: maple_agent::agent::AudioCapabilities::default(),
-            recording: false,
-            recording_starting: false,
-            dictation_downloading: false,
-            transcribing: false,
+            dictation: Default::default(),
             speech: None,
             bridged_tasks: std::cell::RefCell::new(Vec::new()),
             speech_generation: 0,
             dictation_language: crate::audio::local::catalog::selected(
                 settings.dictation_language.as_deref(),
             ),
-            local_stop: None,
+
             tts_voice: settings.tts_voice,
             tts_speed: settings.tts_speed,
         }
@@ -4887,17 +4876,14 @@ impl ChatScreen {
             side_thread_open: self.btw.is_some(),
             editing_queue_id: self.queue_edit.as_ref().map(|edit| edit.queue_id.clone()),
             steer_active_run_messages: self.steer_active_run_messages,
-            audio_transcription_available: !self.recording_starting && !self.transcribing,
-            recording: self.recording,
-            recording_op_id: self
-                .composer_view
-                .dictation_session
-                .as_ref()
-                .map(|session| session.op_id),
-            recording_starting: self.recording_starting
-                && !self.dictation_downloading
+            audio_transcription_available: !self.preparing() && !self.finalizing(),
+            recording: self.recording() && self.current_dictation().is_some(),
+            recording_op_id: self.current_dictation(),
+            downloading: self.downloading() && self.current_dictation().is_some(),
+            recording_starting: self.preparing()
+                && !self.downloading()
                 && self.current_dictation().is_some(),
-            transcribing: self.transcribing && self.current_dictation().is_some(),
+            transcribing: self.finalizing() && self.current_dictation().is_some(),
             loading_session: self.loading_session.is_some(),
             host_unavailable: self.is_host_unavailable(),
             booting: self.booting,
@@ -5818,15 +5804,15 @@ impl ChatScreen {
 
         // Enter follows the arrow, never submitting a speculative revision.
         if let Some(op_id) = self.current_dictation() {
-            if self.recording {
+            if self.recording() {
                 self.finish_and_submit(op_id, trigger, cx);
                 return;
             }
-            if self.transcribing {
+            if self.finalizing() {
                 return;
             }
             // Never let a pending mic open after the user sent their draft.
-            if self.recording_starting && !self.dictation_downloading {
+            if self.preparing() && !self.downloading() {
                 self.cancel_dictation(cx);
             }
         }
@@ -7210,6 +7196,7 @@ impl ChatScreen {
     }
 
     pub(crate) fn sign_out(&mut self, cx: &mut Context<Self>) {
+        self.cancel_dictation(cx);
         if self.sign_out_pending {
             return;
         }
@@ -8615,6 +8602,8 @@ impl EventEmitter<crate::update::UpdateRequested> for ChatScreen {}
 impl EventEmitter<LoggedOut> for ChatScreen {}
 impl EventEmitter<SignOutFailed> for ChatScreen {}
 
+pub(crate) struct DictationReady;
+impl EventEmitter<DictationReady> for ChatScreen {}
 impl EventEmitter<OpenSettings> for ChatScreen {}
 impl EventEmitter<OpenSettingsSection> for ChatScreen {}
 impl EventEmitter<crate::ui::store_gate::RetryStorePersistence> for ChatScreen {}
@@ -8916,6 +8905,9 @@ impl Render for ChatScreen {
             .on_action(cx.listener(Self::chat_escape))
             .on_action(cx.listener(Self::copy_selection))
             .on_action(cx.listener(Self::new_task_action))
+            .on_action(cx.listener(|this, _: &ToggleDictation, _window, cx| {
+                this.toggle_recording(cx);
+            }))
             .on_action(cx.listener(Self::focus_search))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::toggle_archived))

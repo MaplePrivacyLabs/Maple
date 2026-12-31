@@ -24,10 +24,15 @@ impl SettingsScreen {
             return;
         };
         let code = (index != 0).then(|| language.code.to_owned());
-        self.edit_setting(move |settings| settings.dictation_language = code, cx);
+        if self.dictation_setup.as_ref().is_some_and(|setup| {
+            setup.code == code && *setup.status.read(cx) != "chat-dictation-failed"
+        }) {
+            return;
+        }
         let (cancel, rx) = tokio::sync::oneshot::channel();
         let worker = self.backend.spawn(local::install(language, rx));
         self.start_dictation_setup(
+            code,
             async move {
                 let result = worker.await;
                 drop(cancel);
@@ -39,6 +44,7 @@ impl SettingsScreen {
 
     pub(super) fn start_dictation_setup(
         &mut self,
+        code: Option<String>,
         ready: impl Future<Output = bool> + 'static,
         cx: &mut Context<Self>,
     ) {
@@ -63,6 +69,7 @@ impl SettingsScreen {
         self.attach_dictation_setup(
             Some(DictationSetup {
                 status,
+                code,
                 _task: task,
             }),
             cx,
@@ -75,7 +82,18 @@ impl SettingsScreen {
         cx: &mut Context<Self>,
     ) {
         if let Some(setup) = &setup {
-            cx.observe(&setup.status, |_, _, cx| cx.notify()).detach();
+            cx.observe(&setup.status, |this, status, cx| {
+                if let Some(active) = &this.dictation_setup
+                    && active.status == status
+                    && *status.read(cx) == "settings-dictation-ready"
+                    && this.settings.dictation_language != active.code
+                {
+                    let code = active.code.clone();
+                    this.edit_setting(move |s| s.dictation_language = code, cx);
+                }
+                cx.notify();
+            })
+            .detach();
         }
         self.dictation_setup = setup;
         cx.notify();
@@ -167,7 +185,7 @@ impl SettingsScreen {
                 ),
             ),
         ];
-        let voice_rows = vec![
+        let mut voice_rows = vec![
             self.application_target(
                 || SettingsTarget::General(GeneralTarget::DictationLanguage),
                 self.setting_menu_row(
@@ -202,6 +220,25 @@ impl SettingsScreen {
                 .into_any_element(),
             ),
         ];
+        if let Some(row) = self
+            .shortcut_snapshot
+            .rows
+            .iter()
+            .find(|row| row.slot_id == "chat.dictation")
+        {
+            let mut shortcut = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(self.render_shortcut_row(row, cx));
+            if let Some(recorder) = &self.shortcut_recorder {
+                shortcut = shortcut.child(self.render_shortcut_recorder(recorder, cx));
+            }
+            if let Some((tone, notice)) = &self.shortcut_notice {
+                shortcut = shortcut.child(widgets::banner(*tone, notice.clone()));
+            }
+            voice_rows.insert(1, shortcut.into_any_element());
+        }
         div()
             .flex()
             .flex_col()

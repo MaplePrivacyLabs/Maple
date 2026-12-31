@@ -290,7 +290,8 @@ fn option_id(menu: SettingMenu, index: usize) -> gpui::SharedString {
 
 // The download and its result travel together while Settings is closed.
 pub(crate) struct DictationSetup {
-    status: Entity<&'static str>,
+    pub(crate) status: Entity<&'static str>,
+    pub(crate) code: Option<String>,
     _task: gpui::Task<()>,
 }
 
@@ -1859,7 +1860,17 @@ impl SettingsScreen {
                 let Some(recorder) = self.shortcut_recorder.as_mut() else {
                     return;
                 };
-                if recorder.strokes.len() < 4 {
+                if recorder.slot_id == "chat.dictation" {
+                    if plain {
+                        self.shortcut_notice = Some((
+                            widgets::Tone::Warning,
+                            UiText::key("settings-dictation-chord"),
+                        ));
+                    } else {
+                        self.shortcut_notice = None;
+                        recorder.strokes = vec![portable_keystroke_token(keystroke)];
+                    }
+                } else if recorder.strokes.len() < 4 {
                     recorder.strokes.push(portable_keystroke_token(keystroke));
                 } else {
                     self.shortcut_notice = Some((

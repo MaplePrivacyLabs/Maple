@@ -73,7 +73,7 @@ settings-group-account = 계정 및 시스템
 settings-filter-placeholder = 설정 필터…
 settings-filter-empty = 일치하는 섹션이 없어요.
 # Hidden filter terms per section: former page names and the controls that moved there. Comma-separated, matched as plain substrings.
-settings-keywords-general = 기본값, 언어, 알림, 음성, 읽기, 에이전트 지침, 시스템 프롬프트, 명령줄, defaults, language, notifications, vim, voice, speech, agent instructions, system prompt, command line, cli, maple-agent
+settings-keywords-general = 받아쓰기, 기본값, 언어, 알림, 음성, 읽기, 에이전트 지침, 시스템 프롬프트, 명령줄, defaults, language, notifications, vim, voice, speech, agent instructions, system prompt, command line, cli, maple-agent
 settings-keywords-appearance = 테마, 모양, 자동, 다크, 라이트, 어두운, 밝은, 시스템, 동작, 글꼴, 폰트, 텍스트 크기, 도구 세부 정보, 요약, theme, appearance, auto, dark, light, system, cloud, graphite, dracula, carbon, titanium, mecha, 메카, patina, steel, olive, enamel, 에나멜, gilded, motion, font, text size, tool details, summaries, christmas, 크리스마스
 settings-keywords-shortcuts = 키보드, 단축키, 키 바인딩, 핫키, keyboard, bindings, hotkeys
 settings-keywords-integrations = 서버, 코딩 에이전트, 컴퓨터 사용, 사용자 지정 서버, mcp, servers, coding agents, computer use, custom server
@@ -2813,11 +2813,14 @@ settings-billing-invite-friends = 친구 초대
 settings-billing-invite-friends-description = 웹에서 초대 링크를 공유하고 리워드를 확인하세요.
 settings-billing-opened-the-invite-page-in-your-browser = 브라우저에서 초대 페이지를 열었습니다.
 
+settings-dictation-shortcut = 받아쓰기 단축키
+settings-dictation-chord = 받아쓰기에는 보조 키와 다른 키 하나를 함께 사용하세요.
 settings-dictation-language = 받아쓰기 언어
-settings-dictation-description = 오디오는 이 기기에서만 처리됩니다. 새 언어 팩마다 약 30~40 MiB를 다운로드합니다.
-settings-dictation-ready = 이 기기에서 받아쓸 준비가 되었습니다.
+settings-dictation-description = 오디오는 이 기기에서만 처리돼요. 새 언어 팩마다 약 30~40 MiB를 다운로드해요.
+settings-dictation-ready = 이 기기에서 받아쓸 준비가 됐어요.
 chat-dictate-local = 이 기기에서 받아쓰기 ({ $language })
 chat-dictation-loading = 기기에서 받아쓰기 준비 중…
-chat-dictation-ready = 받아쓰기 준비가 되었습니다. 마이크를 다시 눌러 시작하세요.
-chat-dictation-failed = 받아쓰기 언어 팩을 불러올 수 없습니다. 연결을 확인하고 다시 시도하세요.
+chat-dictation-stalled = 음성을 인식할 수 없어 받아쓰기를 중지했어요. 초안을 확인하고 다시 시도하세요.
+chat-dictation-ready = 받아쓰기 준비가 됐어요. 마이크를 다시 눌러 시작하세요.
+chat-dictation-failed = 받아쓰기 언어 팩을 불러올 수 없어요. 연결을 확인하고 다시 시도하세요.
 chat-stop-and-send = 녹음 중지 및 전송

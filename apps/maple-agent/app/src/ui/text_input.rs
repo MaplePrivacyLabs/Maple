@@ -98,12 +98,19 @@ struct ImeBaseline {
     range: Range<usize>,
 }
 
+// Speech is a display-only suffix. All GPUI and IME offsets still refer to
+// the real document. Only a final result or deliberate edit commits words.
+struct ProvisionalInsert {
+    anchor: usize,
+    words: SharedString,
+    lines: usize,
+}
+
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
-    /// The one provisional range in the real editor. The snapshot shares
-    /// storage with content until the next edit.
-    dictation: Option<(Range<usize>, SharedString)>,
+    provisional: Option<ProvisionalInsert>,
+    dictation_invalidated: bool,
     placeholder: SharedString,
     placeholder_key: Option<&'static str>,
     /// When a translated placeholder last changed to another, so the new
@@ -139,7 +146,7 @@ pub struct TextInput {
     /// Last (text, wrap width, font, size, line-height) -> row count, so
     /// layout does not re-shape unchanged text every frame, and a chat
     /// face/size change does not keep a stale row count.
-    measure_cache: Option<(SharedString, Pixels, Font, Pixels, Pixels, usize)>,
+    measure_cache: Option<(SharedString, Pixels, Font, Pixels, Pixels, usize, usize)>,
     /// Drawn height of a multi-line input that sizes to its text, eased
     /// between row counts (see [`Growth`]).
     growth: Option<Growth>,
@@ -279,7 +286,8 @@ impl TextInput {
         Self {
             focus_handle: cx.focus_handle(),
             content: "".into(),
-            dictation: None,
+            provisional: None,
+            dictation_invalidated: false,
             placeholder_key: None,
             placeholder: SharedString::from(placeholder.to_string()),
             placeholder_changed: None,
@@ -452,11 +460,9 @@ impl TextInput {
     }
 
     fn visible_line_limit(&self) -> usize {
-        if self.dictation.is_some() {
-            3
-        } else {
-            self.max_lines
-        }
+        self.provisional
+            .as_ref()
+            .map_or(self.max_lines, |p| p.lines)
     }
 
     /// Fill the parent's height (used while the composer is expanded).
@@ -570,122 +576,111 @@ impl TextInput {
     /// Persist typed edits immediately but wait for the final recognition
     /// before saving speech. This also keeps task changes free of duplicates.
     pub(crate) fn draft_text(&self) -> String {
-        let mut draft = self.text();
-        if let Some((span, previous)) = &self.dictation
-            && previous == &self.content
-        {
-            draft.replace_range(span.clone(), "");
-        }
-        draft
+        self.text()
     }
 
     pub(crate) fn dictation_edit_in_progress(&self) -> bool {
-        self.marked_range.is_some() || self.dictation_edited()
+        self.marked_range.is_some() || self.vim_ime_baseline.is_some() || self.dictation_invalidated
     }
 
     pub(crate) fn dictation_edited(&self) -> bool {
-        self.dictation
-            .as_ref()
-            .is_some_and(|(_, previous)| previous != &self.content)
+        self.dictation_invalidated
     }
 
-    pub(crate) fn discard_dictation(&mut self, cx: &mut Context<Self>) {
-        if self.dictation.is_some() {
-            self.update_dictation("", true, cx);
+    fn invalidate_dictation(&mut self) {
+        if self.provisional.take().is_some() {
+            self.dictation_invalidated = true;
         }
     }
 
-    /// Replace only the words owned by the recognizer. Provisional revisions
-    /// share one undo step, the normal editor selection, wrapping and scrolling.
+    pub(crate) fn discard_dictation(&mut self, cx: &mut Context<Self>) {
+        self.dictation_invalidated = false;
+        if self.provisional.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn begin_dictation(&mut self, cx: &mut Context<Self>) {
+        self.dictation_invalidated = false;
+        let lines = self
+            .measure_cache
+            .as_ref()
+            .map_or(1, |c| c.5)
+            .max(self.content.lines().count())
+            .max(3)
+            .min(self.max_lines);
+        self.provisional = Some(ProvisionalInsert {
+            anchor: self.content.len(),
+            words: "".into(),
+            lines,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn keep_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = &self.provisional {
+            let words = p.words.clone();
+            self.update_dictation(&words, true, cx);
+            self.dictation_invalidated = true;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn update_dictation(&mut self, words: &str, finished: bool, cx: &mut Context<Self>) {
-        // Don't disturb a composition on partial revisions. A final result can
-        // still replace its own span if the marked edit was outside it.
-        if self.dictation_edited() || (!finished && self.marked_range.is_some()) {
-            if finished && self.dictation.take().is_some() {
-                self.measure_cache = None;
-                self.refresh_spelling();
+        if self.dictation_invalidated {
+            return;
+        }
+        let words = words.trim();
+        if !finished {
+            if self.provisional.is_none() {
+                self.begin_dictation(cx);
+            }
+            if let Some(p) = &mut self.provisional
+                && p.words.as_ref() != words
+            {
+                p.words = words.to_owned().into();
+                self.keep_cursor_visible = true;
                 cx.notify();
             }
             return;
         }
-        let words = words.trim();
-        self.measure_cache = None;
-        let span = if let Some((span, _)) = self.dictation.take() {
-            span
+        self.discard_dictation(cx);
+        if words.is_empty() {
+            return;
+        }
+        // Finish any active preedit before inserting, including an empty
+        // Vim preedit whose baseline still needs to be restored.
+        if self.vim_ime_baseline.is_some() {
+            let committed = self
+                .marked_range
+                .clone()
+                .and_then(|range| self.content.get(range))
+                .unwrap_or_default()
+                .to_owned();
+            self.commit_vim_ime(&committed, cx);
+        }
+        self.marked_range = None;
+        let normal = matches!(self.vim_mode(), Some(VimMode::Normal | VimMode::Visual));
+        self.prepare_for_typing(cx);
+        let end = self.content.len();
+        let suffix = self.speech_suffix(words);
+        self.last_edit = None;
+        self.replace_range_with_kind(end..end, &suffix, InsertEditKind::Text, cx);
+        self.last_edit = None;
+        if normal {
+            self.execute_vim_command(VimCommand::Cancel, cx);
+        }
+    }
+
+    fn speech_suffix(&self, words: &str) -> String {
+        if self.content.is_empty()
+            || self.content.ends_with(char::is_whitespace)
+            || words.is_empty()
+        {
+            words.to_owned()
         } else {
-            if words.is_empty() {
-                return;
-            }
-            // Vim commits the original snapshot on Escape. An intermediate
-            // snapshot here would put the newer text below it in undo history.
-            if !self.vim.as_ref().is_some_and(|vim| {
-                matches!(
-                    vim.transaction_status(),
-                    vim::TransactionStatus::Active { .. }
-                )
-            }) {
-                self.record_edit(false);
-            }
-            self.last_edit = None;
-            self.content.len()..self.content.len()
-        };
-        let mut text = self.content[..span.start].to_owned();
-        if !text.is_empty() && !words.is_empty() && !text.ends_with(char::is_whitespace) {
-            text.push(' ');
+            format!(" {words}")
         }
-        text.push_str(words);
-        let end = text.len();
-        text.push_str(&self.content[span.end..]);
-        let move_offset = |i: usize| {
-            if i >= span.end {
-                end + (i - span.end)
-            } else {
-                i.min(span.start)
-            }
-        };
-        let mut marked = self.marked_range.take();
-        let mut baseline = self.vim_ime_baseline.take();
-        let before = marked.as_ref().is_some_and(|range| range.end <= span.start);
-        let selection = if before {
-            self.selected_range.clone()
-        } else {
-            if let Some(range) = &mut marked {
-                *range = move_offset(range.start)..move_offset(range.end);
-            }
-            move_offset(self.selected_range.start)..move_offset(self.selected_range.end)
-        };
-        // Vim restores its pre-composition text on commit/cancel. Keep the
-        // final speech in that snapshot too, without touching the IME text.
-        if let (Some(base), Some(range)) = (&mut baseline, &marked) {
-            let original = &base.content[base.range.clone()];
-            let mut restored = text.clone();
-            restored.replace_range(range.clone(), original);
-            base.range = range.start..range.start + original.len();
-            base.content = restored;
-        }
-        let reversed = self.selection_reversed;
-        self.content = text.into();
-        if !finished {
-            self.dictation = Some((span.start..end, self.content.clone()));
-        }
-        self.forget_text_positions(cx);
-        self.marked_range = marked;
-        self.vim_ime_baseline = baseline;
-        self.selected_range = selection;
-        self.selection_reversed = reversed;
-        self.keep_cursor_visible = true;
-        if let Some(vim) = &mut self.vim {
-            vim.remap_dictation(&self.content, move_offset);
-        }
-        if self.marked_range.is_none() {
-            self.apply_vim_selection();
-        }
-        if finished {
-            self.refresh_spelling();
-        } else {
-            self.misspelled.clear();
-        }
-        cx.notify();
     }
 
     pub fn text(&self) -> String {
@@ -812,7 +807,7 @@ impl TextInput {
     }
 
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.discard_dictation(cx);
+        self.invalidate_dictation();
         let normalized;
         let text = if self.segmented_code {
             let Some(value) = code::normalize(text, 0) else {
@@ -843,7 +838,7 @@ impl TextInput {
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
-        self.dictation = None;
+        self.invalidate_dictation();
         self.finish_vim_lifecycle(LifecycleEvent::SendOrClear, cx);
         self.forget_edits();
         self.content = "".into();
@@ -994,23 +989,8 @@ impl TextInput {
         let signal = outcome.signal;
         self.vim = Some(vim);
         if text != before {
-            // A Normal-mode command can edit multiple characters. Track it
-            // only when the entire dictated span and one side are intact.
-            if let Some((span, rendered)) = &self.dictation
-                && *rendered == self.content
-                && text.ends_with(&before[span.start..])
-            {
-                let inserted = text.len() - (before.len() - span.start);
-                self.install_edit(text, &(0..span.start), inserted);
-            } else if let Some((span, rendered)) = &self.dictation
-                && *rendered == self.content
-                && text.starts_with(&before[..span.end])
-            {
-                let inserted = text.len() - span.end;
-                self.install_edit(text, &(span.end..before.len()), inserted);
-            } else {
-                self.content = text.into();
-            }
+            self.invalidate_dictation();
+            self.content = text.into();
         }
         self.apply_vim_outcome(outcome, cx);
         (consumed, signal)
@@ -1085,20 +1065,14 @@ impl TextInput {
     }
 
     fn install_edit(&mut self, text: String, range: &Range<usize>, inserted: usize) {
-        let previous = std::mem::replace(&mut self.content, text.into());
-        if let Some((span, rendered)) = &mut self.dictation
-            && *rendered == previous
-        {
-            if range.end <= span.start {
-                span.start = span.start - range.len() + inserted;
-                span.end = span.end - range.len() + inserted;
-                *rendered = self.content.clone();
-            } else if range.start >= span.end {
-                *rendered = self.content.clone();
+        if let Some(p) = &mut self.provisional {
+            if range.end < p.anchor {
+                p.anchor = p.anchor - range.len() + inserted;
+            } else {
+                self.invalidate_dictation();
             }
-            // Edits inside the recognized span invalidate it, so the
-            // composer keeps the correction and stops the microphone.
         }
+        self.content = text.into();
     }
 
     fn restore_vim_composition(&mut self, baseline: ImeBaseline) -> Range<usize> {
@@ -1203,6 +1177,7 @@ impl TextInput {
     }
 
     fn restore(&mut self, snapshot: EditSnapshot, cx: &mut Context<Self>) {
+        self.invalidate_dictation();
         self.content = snapshot.content;
         self.forget_text_positions(cx);
         self.selected_range = snapshot.selected_range;
@@ -2127,6 +2102,14 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) {
         self.popup.close(cx);
+        if self.provisional.is_some()
+            && let (Some(bounds), Some(layout)) = (&self.last_bounds, &self.last_layout)
+            && self.layout_is_current(layout)
+            && layout.closest_index_for_position(event.position - bounds.origin)
+                > self.content.len()
+        {
+            self.keep_preview(cx);
+        }
         let index = self.index_for_mouse_position(event.position);
         let affinity = self.affinity_for_mouse_position(index, event.position);
         if self
@@ -2427,6 +2410,10 @@ impl TextInput {
     fn display_text(&self) -> SharedString {
         if self.mask {
             "*".repeat(self.content.chars().count()).into()
+        } else if let Some(p) = &self.provisional
+            && !p.words.is_empty()
+        {
+            format!("{}{}", self.content, self.speech_suffix(&p.words)).into()
         } else {
             self.content.clone()
         }
@@ -2480,7 +2467,7 @@ impl TextInput {
         if self.mask {
             layout.text.len() == self.content.chars().count()
         } else {
-            layout.text == self.content
+            layout.text == self.display_text()
         }
     }
 
@@ -3063,7 +3050,7 @@ impl Element for TextElement {
         let line_height = window.line_height();
         let layout = window.request_measured_layout(style, move |known, available, window, cx| {
             let input = entity.read(cx);
-            let text = if input.content.is_empty() {
+            let text = if input.content.is_empty() && input.display_text().is_empty() {
                 input.placeholder()
             } else {
                 input.display_text()
@@ -3087,12 +3074,14 @@ impl Element for TextElement {
                         cached_font_size,
                         cached_line_height,
                         _,
+                        limit,
                     )| {
                         *cached_text == text
                             && *cached_width == cache_width
                             && *cached_font == font
                             && *cached_font_size == font_size
                             && *cached_line_height == line_height
+                            && *limit == input.visible_line_limit()
                     },
                 )
                 .map(|cache| cache.5);
@@ -3120,8 +3109,15 @@ impl Element for TextElement {
                         .clamp(1, input.visible_line_limit());
                     let font = font.clone();
                     entity.update(cx, |input, _| {
-                        input.measure_cache =
-                            Some((text, cache_width, font, font_size, line_height, rows));
+                        input.measure_cache = Some((
+                            text,
+                            cache_width,
+                            font,
+                            font_size,
+                            line_height,
+                            rows,
+                            input.visible_line_limit(),
+                        ));
                     });
                     rows
                 }
@@ -3170,7 +3166,7 @@ impl Element for TextElement {
         // Typed text takes the theme's primary color, not whatever the
         // surrounding element happens to set: an input inside a caption
         // row or an unstyled container still reads in both themes.
-        let (display_text, text_color) = if content.is_empty() {
+        let (display_text, text_color) = if content.is_empty() && input.display_text().is_empty() {
             let shown = input.placeholder_shown(cx.reduce_motion());
             if shown < 1. {
                 window.request_animation_frame();
@@ -3229,7 +3225,24 @@ impl Element for TextElement {
                     }),
             );
         }
-        let runs = split_runs(&run, display_text.len(), underlined);
+        let follow_speech = input
+            .provisional
+            .as_ref()
+            .is_some_and(|p| !p.words.is_empty());
+        let mut run = run;
+        if follow_speech {
+            run.len = content.len();
+        }
+        let mut runs = split_runs(&run, run.len, underlined);
+        if follow_speech && display_text.len() > content.len() {
+            let n = display_text.len() - content.len();
+            runs.retain(|r| r.len != 0);
+            runs.push(TextRun {
+                len: n,
+                color: rgb(theme::text_muted()).into(),
+                ..run.clone()
+            });
+        }
 
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
@@ -3237,6 +3250,7 @@ impl Element for TextElement {
         let last_scroll_x = input.scroll_x;
         let last_scroll_y = input.scroll_y;
         let keep_cursor_visible = input.keep_cursor_visible;
+
         // While the box eases toward a new row count, lay the text out
         // for the height it is heading to and let the box clip the rest,
         // so following the cursor never scrolls on the way.
@@ -3324,8 +3338,13 @@ impl Element for TextElement {
             let max_scroll = (layout.height() - viewport).max(px(0.));
             let mut sy = last_scroll_y.min(max_scroll).max(px(0.));
             if keep_cursor_visible {
+                let follow = if follow_speech {
+                    layout.text.len()
+                } else {
+                    display_cursor
+                };
                 let cursor_y = layout
-                    .position_for_index_with_affinity(display_cursor, cursor_affinity)
+                    .position_for_index_with_affinity(follow, cursor_affinity)
                     .map(|p| p.y)
                     .unwrap_or_default();
                 if cursor_y + line_height - sy > viewport {
@@ -3895,15 +3914,13 @@ mod tests {
             input.set_text("Café ☕\n", cx);
             input.update_dictation("buy", false, cx);
             input.update_dictation("buy tea", false, cx);
-            assert_eq!(input.text(), "Café ☕\nbuy tea");
+            assert_eq!(input.text(), "Café ☕\n");
+            assert_eq!(input.display_text().as_ref(), "Café ☕\nbuy tea");
             input.replace_range(0..0, "At ", cx);
-            let end = input.text_ref().len();
-            input.replace_range(end..end, " please", cx);
-            input.update_dictation("buy coffee", false, cx);
-            assert_eq!(input.text(), "At Café ☕\nbuy coffee please");
-            assert_eq!(input.draft_text(), "At Café ☕\n please");
             input.update_dictation("buy coffee", true, cx);
-            assert_eq!(input.draft_text(), "At Café ☕\nbuy coffee please");
+            assert_eq!(input.draft_text(), "At Café ☕\nbuy coffee");
+            input.undo_last(cx);
+            assert_eq!(input.text(), "At Café ☕\n");
             assert_eq!(input.visible_line_limit(), 8);
         });
     }
@@ -3923,7 +3940,7 @@ mod tests {
                     input.update_dictation("today", false, cx);
                     input.replace_range(0..0, "A ", cx);
                     input.update_dictation("tomorrow", false, cx);
-                    assert_eq!(input.text_ref(), "A Tea tomorrow");
+                    assert_eq!(input.text_ref(), "A Tea");
                     if vim {
                         assert_eq!(input.vim_mode(), Some(VimMode::Insert));
                     }
@@ -3932,16 +3949,30 @@ mod tests {
                     input.replace_text_in_range(None, "熱", window, cx);
                     assert_eq!(input.draft_text(), "熱 Tea");
                     input.update_dictation("now", false, cx);
-                    let end = input.text_ref().encode_utf16().count();
-                    input.replace_and_mark_text_in_range(Some(end..end), "!", None, window, cx);
-                    assert!(!input.dictation_edited());
-                    input.update_dictation("later", true, cx);
-                    assert_eq!(input.visible_line_limit(), 8);
+                    input.replace_and_mark_text_in_range(Some(0..0), "え", None, window, cx);
+                    input.replace_and_mark_text_in_range(None, "", None, window, cx);
+                    input.update_dictation("much later", false, cx);
                     input.unmark_text(window, cx);
-                    assert_eq!(input.text_ref(), "熱 Tea later!");
+                    assert_eq!(input.draft_text(), "熱 Tea");
+                    input.update_dictation("later", true, cx);
+                    assert_eq!(input.text_ref(), "熱 Tea later");
                 })
             });
         }
+    }
+
+    #[gpui::test]
+    fn dictation_repeated_words_never_claim_a_typed_line(cx: &mut TestAppContext) {
+        let input = cx.new(|cx| TextInput::new("", cx).multiline(8).composer_vim(true));
+        input.update(cx, |input, cx| {
+            input.set_text("hello\n", cx);
+            input.update_dictation("hello", false, cx);
+            assert_eq!(input.text_ref(), "hello\n");
+            assert_eq!(input.display_text().as_ref(), "hello\nhello");
+            input.set_text("history", cx);
+            input.update_dictation("later", true, cx);
+            assert_eq!(input.text_ref(), "history");
+        });
     }
 
     #[gpui::test]
@@ -3954,6 +3985,7 @@ mod tests {
             input.undo_last(cx);
             assert_eq!(input.text(), "Do this:");
             input.update_dictation("call Sarah", false, cx);
+            input.keep_preview(cx);
             let end = input.text_ref().len();
             input.replace_range(end - 5..end, "Sam", cx);
             assert!(input.dictation_edited());

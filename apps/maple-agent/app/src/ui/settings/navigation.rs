@@ -218,7 +218,16 @@ impl SettingsScreen {
                 GeneralTarget::SpeechSpeed,
             ]
             .into_iter()
-            .map(SettingsTarget::General)
+            .flat_map(|target| {
+                let shortcut = (target == GeneralTarget::DictationLanguage
+                    && self
+                        .shortcut_snapshot
+                        .rows
+                        .iter()
+                        .any(|r| r.slot_id == "chat.dictation"))
+                .then(|| SettingsTarget::Shortcut("chat.dictation".into()));
+                std::iter::once(SettingsTarget::General(target)).chain(shortcut)
+            })
             .chain([
                 SettingsTarget::PromptEditor,
                 SettingsTarget::PromptClear,
@@ -1875,13 +1884,28 @@ mod tests {
     }
 
     #[gpui::test]
+    fn dictation_failed_switch_keeps_working_language(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        let screen = dropdown_screen(cx, false);
+        screen.update(cx, |screen, cx| {
+            screen.settings.dictation_language = Some("es".into());
+            screen.start_dictation_setup(Some("de".into()), async { false }, cx);
+        });
+        cx.run_until_parked();
+        screen.update(cx, |screen, cx| {
+            assert_eq!(screen.dictation_description(cx), "chat-dictation-failed");
+            assert_eq!(screen.settings.dictation_language.as_deref(), Some("es"));
+        });
+    }
+
+    #[gpui::test]
     fn dictation_setup_survives_reopening_settings(cx: &mut TestAppContext) {
         let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
         for success in [true, false] {
             let (finish, result) = tokio::sync::oneshot::channel();
             let old = dropdown_screen(cx, false);
             let setup = old.update(cx, |screen, cx| {
-                screen.start_dictation_setup(async move { result.await.unwrap() }, cx);
+                screen.start_dictation_setup(None, async move { result.await.unwrap() }, cx);
                 screen.dictation_setup.take()
             });
             drop(old);

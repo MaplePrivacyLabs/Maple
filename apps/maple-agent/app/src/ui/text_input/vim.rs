@@ -2245,13 +2245,7 @@ impl VimState {
         }
     }
 
-    /// A recognition revision is not a mode change or a typed Vim command.
-    pub(super) fn remap_dictation(&mut self, text: &str, offset: impl Fn(usize) -> usize) {
-        self.last_insertion = insertion_boundary(text, offset(self.last_insertion));
-        self.visual_anchor = self.visual_anchor.map(|i| normal_cursor(text, offset(i)));
-        self.set_cursor(text, offset(self.cursor));
-    }
-
+    #[cfg(test)]
     pub fn set_cursor(&mut self, text: &str, cursor: usize) {
         self.cursor = if self.mode == VimMode::Insert {
             insertion_boundary(text, cursor)

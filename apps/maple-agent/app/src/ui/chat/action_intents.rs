@@ -150,9 +150,8 @@ impl<A> SkillIntent<A> {
     }
 }
 
-/// Operation-scoped voice dictation session owned by the composer so switching
-/// tasks mid-recording or mid-transcription routes transcript back to the
-/// originating task's draft instead of polluting the newly selected task.
+/// Only this task and queue edit may receive the result. Leaving either
+/// cancels capture and invalidates outstanding callbacks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DictationSession {
     pub op_id: u64,

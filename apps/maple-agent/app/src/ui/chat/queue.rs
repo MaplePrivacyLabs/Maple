@@ -222,6 +222,9 @@ impl ChatScreen {
                     Ok(Some(text))
                         if this.selection_generation == generation && this.is_selected(&target) =>
                     {
+                        if this.origin().is_some() {
+                            this.cancel_dictation(cx);
+                        }
                         let draft = this
                             .composer
                             .as_ref()
@@ -263,6 +266,9 @@ impl ChatScreen {
     /// Drop the edit without changing the queued message; the stashed
     /// draft returns to the composer.
     pub(super) fn discard_queue_edit(&mut self, cx: &mut Context<Self>) {
+        if self.origin().is_some_and(|s| s.origin_queue_edit.is_some()) {
+            self.cancel_dictation(cx);
+        }
         let Some(session_id) = self.selected_session.clone() else {
             return;
         };
@@ -275,6 +281,9 @@ impl ChatScreen {
 
     /// The edit ended (sent or discarded): restore the composer.
     pub(super) fn finish_queue_edit(&mut self, cx: &mut Context<Self>) {
+        if self.origin().is_some_and(|s| s.origin_queue_edit.is_some()) {
+            self.cancel_dictation(cx);
+        }
         let Some(edit) = self.queue_edit.take() else {
             return;
         };
@@ -357,6 +366,9 @@ impl ChatScreen {
     /// An edit cannot follow a session switch; release the hold and put the
     /// composer back.
     pub(super) fn abandon_queue_edit(&mut self, cx: &mut Context<Self>) {
+        if self.origin().is_some_and(|s| s.origin_queue_edit.is_some()) {
+            self.cancel_dictation(cx);
+        }
         if self.queue_edit.is_none() {
             return;
         }

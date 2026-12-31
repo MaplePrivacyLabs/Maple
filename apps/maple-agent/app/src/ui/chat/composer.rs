@@ -68,10 +68,7 @@ pub(super) struct ComposerViewState {
     pub(super) mic_aside: motion::Tween,
     pub(super) send_launched: Option<std::time::Instant>,
     pub(super) draft_generation: u64,
-    pub(super) dictation_send: Option<super::speech::DictationSend>,
     pub(super) dictation_op_seq: u64,
-    pub(super) dictation_session: Option<super::action_intents::DictationSession>,
-    pub(super) recording_since: Option<std::time::Instant>,
     pub(super) recording_tick_pending: std::cell::Cell<bool>,
     pub(super) attach_paste_key: std::cell::RefCell<Option<Option<SharedString>>>,
     pub(super) permissions_width: super::composer_frame::PermissionsWidth,
@@ -88,10 +85,7 @@ impl Default for ComposerViewState {
             mic_aside: motion::Tween::new(0.),
             send_launched: None,
             draft_generation: 0,
-            dictation_send: None,
             dictation_op_seq: 0,
-            dictation_session: None,
-            recording_since: None,
             recording_tick_pending: std::cell::Cell::new(false),
             attach_paste_key: std::cell::RefCell::new(None),
             permissions_width: Default::default(),
@@ -419,9 +413,7 @@ impl ChatScreen {
                 ComposerControl::Add => visible.add,
                 ComposerControl::Model => visible.model,
                 ComposerControl::Dictate => visible.dictate,
-                ComposerControl::StopAndSend => {
-                    self.recording && self.current_dictation().is_some()
-                }
+                ComposerControl::StopAndSend => visible.stop_send,
                 ComposerControl::Integrations => visible.integrations,
                 ComposerControl::Mode => visible.mode,
             })
@@ -1013,8 +1005,8 @@ impl ChatScreen {
     /// Dictation's row, in place of `+` and the model while it listens: a
     /// level wave, what it is doing, and for how long.
     fn render_listening(&self, cx: &mut Context<Self>) -> Div {
-        let recording = self.recording;
-        let since = self.composer_view.recording_since;
+        let recording = self.recording();
+        let since = self.recording_since();
         let label = if recording {
             tr("chat-listening")
         } else {
@@ -1984,7 +1976,7 @@ impl ChatScreen {
             .flex_col()
             .relative()
             .debug_selector(|| "composer-box".to_string())
-            .when(self.dictation_downloading, |container| {
+            .when(derived.cancel_setup, |container| {
                 container.child(
                     div()
                         .px_3()
@@ -2000,7 +1992,7 @@ impl ChatScreen {
                                 .text_xs()
                                 .child(gpui::text!(tr("chat-cancel")))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    if this.dictation_downloading {
+                                    if this.preparing() {
                                         this.cancel_dictation(cx);
                                     }
                                 })),
@@ -2205,7 +2197,8 @@ impl ChatScreen {
                     .child(aside)
                     .child(primary_button)
                     .when_some(
-                        self.current_dictation().filter(|_| self.recording),
+                        self.current_dictation()
+                            .filter(|_| derived.visible_controls.stop_send),
                         |row, op_id| {
                             let label = tr("chat-stop-and-send");
                             let button =
