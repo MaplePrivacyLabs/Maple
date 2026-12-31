@@ -253,7 +253,7 @@ pub struct AppSettings {
     /// Retired `"sf-pro"` values parse as `"system"`.
     #[serde(default = "default_chat_font_family")]
     pub chat_font_family: String,
-    /// Chat reading size in px, clamped to 13–18.
+    /// Chat reading size in px, clamped to 13–24.
     #[serde(default = "default_chat_font_size")]
     pub chat_font_size: u8,
     /// Text-to-speech voice id; see [`TTS_VOICES`].

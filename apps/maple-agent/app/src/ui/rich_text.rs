@@ -864,7 +864,7 @@ pub fn code_block(
                 .restrict_scroll_to_axis()
                 .whitespace_nowrap()
                 .font_family(crate::assets::FONT_MONO)
-                .text_size(gpui::px(13.))
+                .text_size(crate::ui::typography::code_block_font_size())
                 .text_color(gpui::rgb(theme::code_text()))
                 // The bare element, not a full-width paragraph div, so the
                 // scroll area measures the longest line.

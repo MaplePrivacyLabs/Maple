@@ -51,7 +51,7 @@ describe("chat typography preferences", () => {
     expect(DEFAULT_CHAT_FONT_FAMILY).toBe("manrope");
     expect(DEFAULT_CHAT_FONT_SIZE).toBe(15);
     expect(CHAT_FONT_SIZE_MIN).toBe(13);
-    expect(CHAT_FONT_SIZE_MAX).toBe(18);
+    expect(CHAT_FONT_SIZE_MAX).toBe(24);
     expect(CHAT_FONT_SIZE_STEP).toBe(1);
     expect(CHAT_FONT_FAMILY_STORAGE_KEY).toBe("chatFontFamily");
     expect(CHAT_FONT_SIZE_STORAGE_KEY).toBe("chatFontSize");
@@ -72,7 +72,9 @@ describe("chat typography preferences", () => {
     expect(getStoredChatFontSize(storage)).toBe(17);
 
     expect(clampChatFontSize(4)).toBe(13);
-    expect(clampChatFontSize(100)).toBe(18);
+    expect(clampChatFontSize(18)).toBe(18);
+    expect(clampChatFontSize(23.6)).toBe(24);
+    expect(clampChatFontSize(100)).toBe(24);
     expect(clampChatFontSize(Number.NaN)).toBe(15);
   });
 

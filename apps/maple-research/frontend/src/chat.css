@@ -1306,9 +1306,10 @@
   --chat-font-size-tool-title: calc(var(--chat-font-size, 15px) - 2px);
   --chat-font-size-tool-meta: max(10px, calc(var(--chat-font-size, 15px) - 4px));
   --chat-font-size-kbd: max(10px, calc(var(--chat-font-size, 15px) - 4px));
-  --chat-line-height-sm: calc(var(--chat-font-size, 15px) + 5px);
-  --chat-line-height-xs: calc(var(--chat-font-size, 15px) + 1px);
-  --chat-line-height-kbd: max(10px, calc(var(--chat-font-size, 15px) - 5px));
+  /* Ratios keep the 15px default (20px, 16px) and stay open at 24px. */
+  --chat-line-height-sm: calc(var(--chat-font-size, 15px) * 4 / 3);
+  --chat-line-height-xs: calc(var(--chat-font-size-xs) * 4 / 3);
+  --chat-line-height-kbd: var(--chat-font-size-kbd);
 
   font-family: var(--chat-font-family, var(--app-font-family));
   font-size: var(--chat-font-size, 15px);
