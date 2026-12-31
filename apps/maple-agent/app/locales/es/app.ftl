@@ -1824,6 +1824,8 @@ chat-page-projects-more = Cargar más proyectos
 # Usage footer; plan and reset are localized display values.
 chat-usage-unavailable-label = Uso no disponible. Abrir la configuración de uso
 chat-usage-label = Uso: { $percent } por ciento utilizado. { $plan }, se restablece { $reset }. Abrir la configuración de uso
+chat-usage-reminder = Has usado el { $percent } % de tu plan.
+chat-usage-options = Mejorar el plan o comprar créditos
 chat-usage-percent = { $percent }% utilizado
 chat-usage-reset = Se restablece { $reset }
 chat-usage-label-credits = Uso: { $percent } por ciento utilizado. { $plan }, se restablece { $reset }. Créditos adicionales: quedan { $credits }. Abrir la configuración de uso

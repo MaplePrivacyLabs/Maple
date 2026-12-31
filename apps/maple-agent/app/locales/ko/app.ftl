@@ -1878,6 +1878,8 @@ chat-usage-unavailable-label = 사용량을 확인할 수 없어요. 사용량 �
 # Screen reader label. $percent is a number from 0 to 100. $plan is the plan name. $reset is a formatted date or a phrase such as "in 3 days".
 chat-usage-label = 사용량, { $percent }퍼센트 사용. { $plan }, 초기화: { $reset }. 사용량 설정 열기
 # $percent is a number from 0 to 100.
+chat-usage-reminder = 요금제 제공량의 { $percent }%를 사용했어요.
+chat-usage-options = 요금제 업그레이드 또는 크레딧 구매
 chat-usage-percent = { $percent }% 사용
 # $reset is a formatted date or a phrase such as "in 3 days".
 chat-usage-reset = 초기화: { $reset }

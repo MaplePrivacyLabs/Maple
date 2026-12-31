@@ -496,6 +496,7 @@ fn converted_modules_do_not_reintroduce_inline_labels() {
     visitor.visit_file(&syn::parse_file(include_str!("../chat/composer.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../chat/composer_frame.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../chat/sidebar.rs")).unwrap());
+    visitor.visit_file(&syn::parse_file(include_str!("../chat/sidebar_notice.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../chat/sidebar_selection.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../chat/sidebar_computers.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../chat/sidebar_paging.rs")).unwrap());

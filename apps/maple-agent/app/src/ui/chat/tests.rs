@@ -16535,21 +16535,63 @@ mod state_tests {
     }
 
     #[gpui::test]
+    fn usage_reminder_is_dismissible_and_opens_billing(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let plan = |percent_used, reset_at: &str| crate::billing::PlanUsage {
+            product_name: None,
+            reset_at: Some(reset_at.into()),
+            plan_label: "Pro Plan".into(),
+            percent_used,
+            resets_label: "Monthly".into(),
+            credit_balance: None,
+        };
+        let (chat, cx) = chat_window(cx, |_, _| {});
+        let opened = Rc::new(Cell::new(0));
+        let observed = opened.clone();
+        let _subscription = cx.update(|_, app| {
+            app.subscribe(&chat, move |_, request: &OpenSettingsSection, _| {
+                assert!(matches!(request.0, Section::Billing));
+                observed.set(observed.get() + 1);
+            })
+        });
+        let visible = |cx: &mut gpui::VisualTestContext, percent, reset: &str| {
+            chat.update(cx, |chat, cx| {
+                chat.sidebar_plan = Some(plan(percent, reset));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.debug_bounds("usage-open-billing").is_some()
+        };
+        assert!(!visible(cx, 79, "2027-01-01"));
+        assert!(visible(cx, 80, "2027-01-01"));
+        press(cx, "dismiss-usage");
+        assert!(!visible(cx, 95, "2027-01-01"));
+        assert_eq!(opened.get(), 0);
+        assert!(visible(cx, 99, "2027-02-01"));
+        press(cx, "usage-open-billing");
+        assert!(!visible(cx, 99, "2027-02-01"));
+        assert_eq!(opened.get(), 1);
+        assert!(!visible(cx, 100, "2027-03-01"));
+    }
+
+    #[gpui::test]
     fn holiday_invitation_yields_to_updates_and_bootstrap(cx: &mut TestAppContext) {
         let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
         let (chat, cx) = chat_window(cx, |chat, _| {
             chat.invitation = holiday::Invitation::read(&crate::settings::AppSettings::default());
         });
         chat.update(cx, |chat, cx| {
-            assert!(chat.holiday_notice(today, cx).is_some());
+            assert!(chat.sidebar_notice(today, cx).is_some());
             chat.booting = true;
-            assert!(chat.holiday_notice(today, cx).is_none());
+            assert!(chat.sidebar_notice(today, cx).is_none());
             chat.booting = false;
             chat.update.state = crate::update::State::Ready;
             chat.update.show_banner = true;
-            assert!(chat.holiday_notice(today, cx).is_none());
+            assert!(chat.sidebar_notice(today, cx).is_none());
             chat.update.show_banner = false;
-            assert!(chat.holiday_notice(today, cx).is_some());
+            assert!(chat.sidebar_notice(today, cx).is_some());
         });
     }
 
