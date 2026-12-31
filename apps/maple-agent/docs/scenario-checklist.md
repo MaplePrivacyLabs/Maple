@@ -100,6 +100,7 @@ unavailable. Full access bypasses the permission gate.
 | A1 | ACP agent mode | A stdio ACP client: `session/new`, a tool prompt, `session/list`, `session/load`, cancel, `/compact` | No modes advertised, zero `session/request_permission` for tools, the trust chooser on an untrusted project, no task left by a session closed before its first prompt, and every turn on the model's catalog vision and context window, which `usage_update` reports (**automated**: `acp::tests`) |
 | A2 | Proxy, `login`, `--version` | Run each mode | Each works as the README says |
 | A4 | ACP client setup | Follow each Settings → ACP example in Zed, a JetBrains IDE, Paseo and T3 Code on a packaged build | Each lists the agent, starts a task in the open folder, and keeps working after an update (launcher paths **automated**: `acp::tests`) |
+| A5 | ACP sign-in | From a signed-out packaged build, connect a client that offers sign-in: sign in with a provider, then again (after `logout`) with email and password in its terminal; close the browser tab once and retry, and once quit the client while the browser waits, then sign in from the desktop | `initialize` lists the methods, the first session starts on the same connection, and an abandoned attempt never blocks the next one (protocol **automated**: `acp::front::tests`) |
 
 ## Shared local host
 

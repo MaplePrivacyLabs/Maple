@@ -643,8 +643,8 @@ Prompts for the account email (or takes `--email`) and the password, signs
 in, and saves the session the same way the desktop app does. An anonymous
 account signs in with `--account-id <ID>` instead of an email. Use it on a
 machine that never opens the window so `maple-agent acp` has a sign-in. The
-password is always prompted for; there is no flag for it. OAuth sign-in is
-desktop-only for now.
+password is always prompted for; there is no flag for it. OAuth sign-in works in
+the desktop app and, in packaged builds, from an [ACP client](#maple-agent-acp).
 
 A password-protected store must be unlocked first. Login uses the Maple account
 password; it does not unlock local storage.
@@ -685,9 +685,9 @@ Connects editors and ACP clients to the shared local host over stdio. It
 can start the host without opening a window; desktop later joins that host.
 Both interfaces use the same sign-in, tasks, tools, history, and one active run
 per task. Logs go to the profile log; stdout contains only ACP frames.
-Unlock through desktop or `maple-agent unlock`, then sign in through desktop or
-`maple-agent login` if needed. ACP never places an unlock prompt on its protocol
-stream.
+Unlock through desktop or `maple-agent unlock` if needed. ACP never places an
+unlock prompt on its protocol stream. A signed-out client can connect and is
+offered [ways to sign in](docs/local-host.md#signing-in-from-an-acp-client).
 
 **Settings → ACP** shows the command for the running installation and examples
 for Zed, JetBrains IDEs, Paseo and T3 Code. Nothing needs enabling first.

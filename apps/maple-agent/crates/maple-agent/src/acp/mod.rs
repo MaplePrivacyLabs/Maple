@@ -9,6 +9,7 @@
 //! Maple has no session modes: every tool call runs without asking.
 
 mod convert;
+mod front;
 mod handler;
 mod mcp_over_acp;
 mod observer;
@@ -25,6 +26,7 @@ use convert::{
     project_trust_permission_options, prompt_images, prompt_result_from_terminal, prompt_text,
     text_chunk, timeline_update,
 };
+pub use front::{AcpHost, BrowserSignIn, TERMINAL_LOGIN_ARG, serve_client};
 use handler::MapleAcpHandler;
 use mcp_over_acp::{attach_acp_mcp_channels, remove_attached_channels};
 #[cfg(test)]

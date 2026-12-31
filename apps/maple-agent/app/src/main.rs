@@ -136,7 +136,8 @@ enum Mode {
     },
     /// Serve the Agent Client Protocol on stdio.
     ///
-    /// Trailing arguments belong to the ACP client and are ignored.
+    /// Trailing arguments belong to the ACP client and are ignored, except a
+    /// final `--login`: ACP terminal sign-in appends it to the client's command.
     #[command(disable_version_flag = true, disable_help_flag = true)]
     Acp {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
@@ -646,17 +647,25 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Some(Mode::Acp { .. }) => {
+        Some(Mode::Acp { client_args }) => {
             // stdout is the ACP channel. Logs go to the log file only, so
             // the client's stderr capture stays quiet. An inherited
             // RUST_LOG belongs to the client, which may set it for its own
             // log, so it is ignored here or it would silence Maple's log.
             #[cfg(not(feature = "acp"))]
-            disabled_mode("acp", "acp");
+            {
+                let _ = client_args;
+                disabled_mode("acp", "acp");
+            }
             #[cfg(feature = "acp")]
             {
                 init_logging(LogOutput::FileOnly, role);
-                if let Err(error) = run_acp() {
+                let result = if is_acp_login(&client_args) {
+                    run_acp_login()
+                } else {
+                    run_acp()
+                };
+                if let Err(error) = result {
                     log::error!("{error}");
                     eprintln!("{error}");
                     std::process::exit(1);
@@ -817,6 +826,43 @@ fn run_acp() -> Result<(), String> {
     host::acp(&configured_api_url())
 }
 
+#[cfg(feature = "acp")]
+fn is_acp_login(client_args: &[String]) -> bool {
+    client_args
+        .last()
+        .is_some_and(|argument| argument == maple_agent::acp::TERMINAL_LOGIN_ARG)
+}
+
+/// `maple-agent acp --login`: the terminal sign-in an ACP client runs. The
+/// client reads the exit status, and may offer sign-in again at any time, so
+/// a saved sign-in that still works is a success.
+#[cfg(feature = "acp")]
+fn run_acp_login() -> Result<(), String> {
+    use backend::local::RestoreOutcome;
+    let backend = std::sync::Arc::new(AgentBackend::new(configured_api_url(), String::new())?);
+    require_open_cli(&backend)?;
+    if backend.saved_user_id().is_some() {
+        match backend
+            .runtime_handle()
+            .block_on(backend.restore_in_background())
+        {
+            Ok(RestoreOutcome::Valid(_)) => {
+                eprintln!("Maple is already signed in.");
+                return Ok(());
+            }
+            // The server refused it and the host has forgotten it.
+            Ok(RestoreOutcome::Rejected) => {}
+            Ok(RestoreOutcome::Unavailable) | Err(_) => {
+                return Err(
+                    "Could not check your saved sign-in. Check your connection and try again."
+                        .into(),
+                );
+            }
+        }
+    }
+    sign_in_from_terminal(&backend, LoginArgs::default())
+}
+
 /// `maple-agent login`: sign in from a terminal. The saved session is the
 /// same one the desktop app writes, so `maple-agent acp` can run on a
 /// machine that never opened the window.
@@ -831,6 +877,10 @@ fn run_login(args: LoginArgs) -> Result<(), String> {
                 .into(),
         );
     }
+    sign_in_from_terminal(&backend, args)
+}
+
+fn sign_in_from_terminal(backend: &AgentBackend, args: LoginArgs) -> Result<(), String> {
     let login = match (args.account_id, args.email) {
         (Some(account_id), _) => Err(account_id),
         (None, Some(email)) => Ok(email),
@@ -1362,6 +1412,22 @@ mod tests {
             parse(&["acp", "--version"]),
             Ok(Some(Mode::Acp { .. }))
         ));
+    }
+
+    #[cfg(feature = "acp")]
+    #[test]
+    fn acp_terminal_sign_in_appends_login_to_the_client_command() {
+        for (args, login) in [
+            (&["acp"][..], false),
+            (&["acp", "--login"], true),
+            (&["acp", "--client-flag", "--login"], true),
+            (&["acp", "--login", "--client-flag"], false),
+        ] {
+            let Ok(Some(Mode::Acp { client_args })) = parse(args) else {
+                panic!("{args:?} must stay an ACP command");
+            };
+            assert_eq!(super::is_acp_login(&client_args), login, "{args:?}");
+        }
     }
 
     #[test]
