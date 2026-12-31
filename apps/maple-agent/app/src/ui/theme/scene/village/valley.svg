@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1200" height="220" viewBox="0 0 1200 220">
+  <defs>
+    <linearGradient id="dusk" x2="0" y2="1">
+      <stop offset=".025" stop-color="#398799" stop-opacity="0"/>
+      <stop offset=".48" stop-color="#418796" stop-opacity=".28"/>
+      <stop offset="1" stop-color="#85bccc" stop-opacity=".68"/>
+    </linearGradient>
+    <radialGradient id="mist">
+      <stop stop-color="#c3e8ee" stop-opacity=".43"/>
+      <stop offset="1" stop-color="#82cbe0" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="alpine" x2="0" y2="1">
+      <stop stop-color="#234057"/>
+      <stop offset="1" stop-color="#457488"/>
+    </linearGradient>
+    <linearGradient id="ice" x2="0" y2="1">
+      <stop stop-color="#80a7bd"/>
+      <stop offset="1" stop-color="#457182"/>
+    </linearGradient>
+    <linearGradient id="ridge" x2="0" y2="1">
+      <stop stop-color="#16394a"/>
+      <stop offset="1" stop-color="#30596a"/>
+    </linearGradient>
+    <linearGradient id="lake" x2="0" y2="1">
+      <stop stop-color="#265066"/>
+      <stop offset=".28" stop-color="#4b798d"/>
+      <stop offset="1" stop-color="#193548"/>
+    </linearGradient>
+    <linearGradient id="powder" x2=".1" y2="1">
+      <stop stop-color="#98bdcc"/>
+      <stop offset=".54" stop-color="#548398"/>
+      <stop offset="1" stop-color="#315771"/>
+    </linearGradient>
+    <linearGradient id="blueShadow" x2=".85" y2=".12">
+      <stop stop-color="#153549"/>
+      <stop offset=".75" stop-color="#40667f"/>
+      <stop offset="1" stop-color="#6795a9"/>
+    </linearGradient>
+    <linearGradient id="bank" x2="0" y2="1">
+      <stop stop-color="#618ca1"/>
+      <stop offset="1" stop-color="#1f4057"/>
+    </linearGradient>
+    <path id="fir" d="M0 0l-3 11 1-1-4 9 2-1-4 9 3-1-6 9 4-1-6 10 11-2v6h4v-6l11 2-6-10 4 1-6-9 3 1-4-9 2 1-4-9 1 1Z"/>
+    <g id="grove">
+      <use xlink:href="#fir" transform="translate(0 12) scale(.78)"/>
+      <use xlink:href="#fir" transform="translate(9 18) scale(.62)"/>
+      <use xlink:href="#fir" transform="translate(18 5) scale(.93)"/>
+      <use xlink:href="#fir" transform="translate(32 17) scale(.67)"/>
+      <use xlink:href="#fir" transform="translate(44 -6) scale(1.15)"/>
+      <use xlink:href="#fir" transform="translate(60 12) scale(.85)"/>
+      <use xlink:href="#fir" transform="translate(72 16) scale(.7)"/>
+      <use xlink:href="#fir" transform="translate(83 10) scale(.81)"/>
+      <use xlink:href="#fir" transform="translate(95 2)"/>
+    </g>
+    <g id="copse">
+      <use xlink:href="#grove"/>
+      <use xlink:href="#grove" transform="translate(118 3) scale(-.74 .74)"/>
+      <use xlink:href="#grove" transform="translate(112 15) scale(.65)"/>
+    </g>
+  </defs>
+
+  <!-- A strip of haze blends into the night sky, whichever panel hosts it. -->
+  <path fill="url(#dusk)" d="M0 0h1200v132H0Z"/>
+  <ellipse fill="url(#mist)" cx="650" cy="98" rx="430" ry="94"/>
+  <path fill="#355a70" d="M0 66 53 50l42 24 39-17 16 4 28-8 48 21 57 18 65-39 15-1 13-11 70 41 34-17 17 4 47-26 16 5 14-11 39 23 17-2 41 22 41-8 58 13 60-30 32 5 24-10 35 11 79-32 31 13 15-2 28 12 29-5 57 23v73H0Z"/>
+  <path fill="#608497" d="m376 41 40 27-16-5-22-15 4 11-12-5-19 6Zm198-4 39 23-19-6-15-10 7 13-21-6-14 3-17 2 26-8Zm437-8 31 13-11 2-14-7 7 8-17-7 2 5-22 2-14 9-16-5Z"/>
+  <path fill="url(#alpine)" d="M0 87 64 62l22 6 53-26 24 4 23-12 26 9 15-4 26-19 8 1 14-9 25 17 11 1 24 19 17 8 12-2 54 25 24-2 46 17 43-8 59-17 27 2 52-22 7 3 61-34 10 3 17-9 23 11 14 14 26 7 16 16 18-7 25-1 65 28 41-7 40 5 42-18 21 5 38-15 28 3 56-31v127H0Z"/>
+  <path fill="url(#ice)" d="m64 62 22 6 12 7-21-3-6 3Zm75-20 24 4-11 4-17-1-12 11-12-2Zm47-8 26 9-12 4-9-5-15 6Zm89-22 25 17 11 1 24 19 17 8 12-2 37 19-30-9-11 4-24-8-26-16 5 10-22-17-6 6-3-10Zm-9 7-17 14 8-2-24 22 7-12-29 20 16-19 26-22ZM669 50l7 3-9 10-23 3Zm7 3 61-34 10 3-16 6-4 10-21 2-23 20Zm88-40 23 11 14 14 26 7 16 16-29-11-11 3-19-18 3 11-17-15 4 18-16-16Zm97 41 25-1 42 17-44-10-9 4Zm169 25 42-18 21 5-17 2-12 10-10-4Zm169-56 1 21-19 4-17 12-20-6Z"/>
+  <path fill="#1d384d" opacity=".55" d="m275 12-14 25-13 6-17 18 23-12 6 1-15 21 41-29-8-13Zm489 1-13 14-8 11-13 5-27 25 26-11 16-12-5 21 12-12 1-9 13-12Z"/>
+  <path fill="url(#mist)" d="M0 63h1200v81H0Z"/>
+  <path fill="url(#ridge)" d="M0 47q40 2 130 30t163 7q56-8 112 6t94 18q28 3 88-7t85-7q73 8 129-2t96-23q37-12 92-3t85-6q66-28 126-26v111H0Z"/>
+  <g fill="#295265">
+    <use xlink:href="#copse" transform="translate(-6 82) scale(1.15 .88)"/>
+    <use xlink:href="#copse" transform="translate(407 76) scale(-1.2 .97)"/>
+    <use xlink:href="#grove" transform="translate(400 88) scale(.8 .72)"/>
+    <use xlink:href="#copse" transform="translate(580 90) scale(.72 .68)"/>
+    <use xlink:href="#copse" transform="translate(838 74) scale(-.87 .95)"/>
+    <use xlink:href="#copse" transform="translate(848 57) scale(1.13 1.19)"/>
+    <use xlink:href="#copse" transform="translate(1210 46) scale(-1.23 1.39)"/>
+  </g>
+  <path fill="#194053" d="M0 102q183-5 345 12t371-4q120-19 240-9t244-45v95H0Z"/>
+  <g fill="#153747">
+    <use xlink:href="#copse" transform="translate(14 57) scale(1.27 1.7)"/>
+    <use xlink:href="#copse" transform="translate(243 90) scale(.95)"/>
+    <use xlink:href="#grove" transform="translate(398 112) scale(.59)"/>
+    <use xlink:href="#copse" transform="translate(765 119) scale(-.55 .46)"/>
+    <use xlink:href="#copse" transform="translate(982 94) scale(-1.17 1.05)"/>
+    <use xlink:href="#copse" transform="translate(977 80) scale(1.32)"/>
+  </g>
+  <path fill="#8ab7c8" d="M0 124q47-11 194 3t267 7q92-6 167-2t245-5q145-6 327-38v83H0Z"/>
+  <path fill="url(#lake)" d="M0 136h1200v65H0Z"/>
+  <path fill="#9ac5d2" opacity=".72" d="M357 140h342l-95 1h-91l-51 1Zm64 7 141-1-44 2Zm187-5h127l-80 1Zm-82 14h98l-64 1Zm-56-4 86-1-52 2Zm133-4h48l-27 1Zm84-4h98l-72 1Z"/>
+  <path fill="#1b4558" opacity=".73" d="M454 143h160l-89 2Zm-17 7h62l-31 1Zm135 2h118l-73 1Zm128 4h71l-45 2Z"/>
+
+  <!-- Near bank. Leave a smooth patch at 65% for the companion. -->
+  <path fill="#8cb6c9" d="M0 127q115 30 257 19t201 9q24 6 68 5t124-9q81-14 174-3t216-12q58-10 160-31v115H0Z"/>
+  <path fill="url(#powder)" d="M0 127q104 26 250 22t172 8q94 19 238-2 73-11 179-2 130 10 361-37v104H0Z"/>
+  <path fill="url(#blueShadow)" d="M0 134q103 42 236 24 79-11 187 4-127-5-103 11t163 28L0 220Zm1200-7q-115 38-254 34 91 9 110 17t-62 26l206 16Z"/>
+  <path fill="#abc9d8" opacity=".54" d="M0 173q151 34 261 10 56-12 118-5-79 3-131 18L0 214Zm420 25q144-19 226-18-98 5-176 23Zm291-31q80-15 166 0-86-8-166 0Zm193 34q83-19 164-20-115 8-159 25Z"/>
+  <path fill="#8fb4ca" d="M0 166q52 1 128 26t129 24H0Zm1200-13q-50 0-128 29t-174 34h302Z"/>
+  <path fill="url(#bank)" d="M0 168q59 4 124 26t168 24l53 2H0Zm1200-11q-51 1-125 27t-201 36h326Z"/>
+  <path fill="#dbf2f6" opacity=".77" d="M53 189h8l-6 1Zm26 3h4l-3 1Zm50 16h7l-5 1Zm195-18h6l-5 1Zm32 10h4l-3 1Zm66-24h6l-5 1Zm90 24h6l-5 1Zm19-6h6l-4 1Zm65 10h11l-9 1Zm82-16h5l-3 1Zm16 18h4l-3 1Zm169-24h7l-5 1Zm15 2h4l-3 1Zm35-9h5l-3 1Zm12 21h5l-3 1Zm167-6h6l-5 1Zm18-19h4l-3 1Z"/>
+</svg>

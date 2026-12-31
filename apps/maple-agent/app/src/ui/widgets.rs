@@ -292,8 +292,8 @@ fn icon_button_base(
 }
 
 /// On/off switch: a pill track with a knob that sits right when `on`.
-/// The caller attaches `on_click`. The track is the brand accent when on
-/// and the hairline colour when off, so state reads without a label.
+/// The caller attaches `on_click`. The track uses the theme accent when on
+/// and the resting track color when off.
 pub fn switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
     switch_track(on)
         .id(id)
@@ -387,7 +387,7 @@ const KNOB_TRAVEL: Pixels = px(34. - 2. * 3. - 14.);
 /// from wherever it is; it is still when it first appears. The enclosing
 /// element's id keys the motion.
 pub fn switch_track(on: bool) -> Div {
-    let off_track: Hsla = gpui::rgb(theme::bg_sidebar_row_selected()).into();
+    let off_track: Hsla = gpui::rgb(theme::switch_track_off()).into();
     let on_track = accent();
     let knob_off: Hsla = gpui::rgb(theme::switch_knob_off()).into();
     let knob_on: Hsla = gpui::rgb(theme::on_accent()).into();

@@ -155,6 +155,10 @@ pub(super) const EMPTY_PANE_PADDING_REMS: f32 = 1.5;
 /// as each frame is laid out so the next one can start from the screen.
 #[derive(Clone, Copy, Default)]
 pub(super) struct ComposerFrame {
+    /// Whole new-task column, including the heading, privacy note and notices,
+    /// or the editor's padded reading column in a conversation.
+    /// Decorations must stay outside these bounds, even while resizing.
+    pub(super) content: gpui::Bounds<gpui::Pixels>,
     /// The composer region: cards, composer box, palette, padding.
     pub(super) region: Option<gpui::Pixels>,
     /// The strip's outer available width; fit tier is computed in one frame
@@ -194,6 +198,7 @@ impl ChatScreen {
     pub(super) fn render_header(
         &self,
         sidebar_expansion: f32,
+        empty: bool,
         snow_control: Option<motion::HoverBackground>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -305,7 +310,16 @@ impl ChatScreen {
                     |slot| slot.child(spinner("navigation-loading", px(14.), theme::text_muted())),
                 ),
         )
-        .child(div().flex_1())
+        .child(div().flex_1().when_some(
+            theme::scene::active(cx).filter(|_| !empty),
+            |slot, scene| {
+                // The animated inset already clears the toolbar and spinner.
+                // This canvas stays inside the draggable spacer, with no hitbox.
+                slot.relative()
+                    .h_full()
+                    .child(scene.trim(self.scene_signal()))
+            },
+        ))
         .when_some(snow_control, |row, toggle| row.child(toggle.tab_index(10)))
         .when_some(self.host_reconnect_status(), |row, status| {
             row.child(
@@ -1454,6 +1468,10 @@ impl ChatScreen {
             .overflow_y_scroll()
             .text_sm()
             .text_color(gpui::rgb(theme::text_primary()));
+        let render_ctx = crate::ui::rich_text::RenderCtx {
+            scene: theme::scene::active(cx),
+            ..Default::default()
+        };
         for (index, turn) in btw.turns.iter().enumerate() {
             // Finished turns never change; only the last one is re-parsed.
             let revision = if index == last { btw.revision } else { 0 };
@@ -1465,7 +1483,7 @@ impl ChatScreen {
             // bubble, the answer is plain text on the left.
             body = body.child(
                 div().flex().flex_col().items_end().mt_1().child(
-                    super::transcript::user_bubble(div())
+                    super::transcript::user_bubble(div(), render_ctx.scene)
                         .max_w(gpui::relative(0.75))
                         .px_3()
                         .py_1p5()
@@ -1473,7 +1491,11 @@ impl ChatScreen {
                 ),
             );
             if !turn.answer.is_empty() {
-                body = body.child(div().pr_8().child(markdown::render(&document)));
+                body = body.child(
+                    div()
+                        .pr_8()
+                        .child(markdown::render_with(&document, &render_ctx)),
+                );
             } else if btw.pending && index == last {
                 body = body.child(
                     div()

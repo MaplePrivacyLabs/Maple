@@ -1,0 +1,380 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+    width="300" height="176" viewBox="0 0 300 176">
+  <!-- Top 65 units for the crown. The two 148 × 108 sprays begin at y = 68. -->
+  <defs>
+    <linearGradient id="holly" x2=".2" y2="1">
+      <stop stop-color="#96cfad"/>
+      <stop offset=".45" stop-color="#378665"/>
+      <stop offset="1" stop-color="#095144"/>
+    </linearGradient>
+    <linearGradient id="metal" x2="1" y2=".12">
+      <stop stop-color="#88502c"/>
+      <stop offset=".12" stop-color="#e1a84f"/>
+      <stop offset=".33" stop-color="#fff7c5"/>
+      <stop offset=".52" stop-color="#ecc06a"/>
+      <stop offset=".74" stop-color="#bc692e"/>
+      <stop offset=".9" stop-color="#e5aa50"/>
+      <stop offset="1" stop-color="#ffed9f"/>
+    </linearGradient>
+    <linearGradient id="ruby" x2=".13" y2="1">
+      <stop stop-color="#ff8d73"/>
+      <stop offset=".17" stop-color="#d52f39"/>
+      <stop offset=".48" stop-color="#ac1d32"/>
+      <stop offset=".76" stop-color="#801528"/>
+      <stop offset="1" stop-color="#dc3a42"/>
+    </linearGradient>
+    <radialGradient id="berry" cx=".27" cy=".19" r=".87">
+      <stop stop-color="#ffce95"/>
+      <stop offset=".32" stop-color="#f25848"/>
+      <stop offset=".76" stop-color="#b02537"/>
+      <stop offset="1" stop-color="#641729"/>
+    </radialGradient>
+    <radialGradient id="shade">
+      <stop stop-color="#000f19" stop-opacity=".94"/>
+      <stop offset="1" stop-color="#001527" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#ffffd6"/>
+      <stop offset=".14" stop-color="#fffabb" stop-opacity=".94"/>
+      <stop offset=".34" stop-color="#ffb540" stop-opacity=".51"/>
+      <stop offset="1" stop-color="#ff9139" stop-opacity="0"/>
+    </radialGradient>
+    <g id="pin">
+      <circle r="10.8" fill="url(#glow)"/>
+      <circle r="1.86" fill="#ffd36d"/>
+      <circle r="1.46" fill="#fffde4"/>
+    </g>
+    <g id="glint">
+      <circle r="10" fill="url(#glow)" opacity=".73"/>
+      <path fill="#ffe6a4" d="M0-10Q.6-.5 7 0 .6.5 0 10-.6.5-7 0-.6-.5 0-10"/>
+      <circle r="1.5" fill="#fffdea"/>
+    </g>
+    <g id="star">
+      <path fill="url(#metal)" d="M0-9 2.5-3 9-2 4 2 5.4 8 0 5-5.4 8-4 2-9-2-2.5-3Z"/>
+      <path fill="#fffad0" d="M0 0V-9L-2.5-3ZM0 0-9-2-4 2ZM0 0 5.4 8 4 2Z"/>
+      <path fill="#ab5423" d="M0 0 9-2 4 2ZM0 0-5.4 8 0 5Z"/>
+    </g>
+
+    <!-- Silver fir, with the lighter underside of each fan turned to the sky. -->
+    <g id="fir">
+      <path fill="#165041" d="M1-1-5-12-6-5-16-16-13-6-25-16-20-6-34-15-29-7-43-13-38-8-53-10-48-6-60-6-50-2-55 1-41-1-48 4-32 1-40 8-23 3-30 11-15 4-20 14-6 5-7 13Z"/>
+      <path fill="#31725a" d="M-1-1-7-14-6-5-13-11-11-4-21-15-17-4-30-14-23-4-40-12-32-5-52-10-43-4-59-6-51-3-58-2-44-2-52 2-35 0-43 5-27 1-37 9-21 3-27 12-13 4-17 12-7 3-8 11Z"/>
+      <path fill="#47896e" d="M-1 0Q-32-1-59-5L-42-5-48-9-33-4-40-12-24-4-31-16-17-3-21-11-10-3-13-13ZM-6 1-15 14-13 7-25 10-16 2ZM-23 0-41 5-33 0Z"/>
+      <path fill="none" stroke="#99b885" stroke-width=".8" d="M0 0Q-26-1-55-5"/>
+      <path fill="none" stroke="#7ab79a" stroke-linecap="round" stroke-width=".92"
+          d="M-1-1-7-13M-5-1-15-12M-13-2-19-15M-19-2-29-12M-22-3-30-14M-28-3-39-12M-37-4-48-10M-45-5-55-8M-53-5-62-5M-44-3-54 0M-36-2-49 3M-28-1-38 5M-25 0-35 9M-17 1-29 10M-12 0-23 13M-9 0-14 10M-4 1-10 13"/>
+      <path fill="none" stroke="#b4d8bd" stroke-width=".75" d="M-4-6-9-14M-17-7-25-15M-30-7-40-13M-37-5-50-9M-29 5-38 8M-15 7-21 11M-8-4-13-10"/>
+    </g>
+    <g id="tip">
+      <path fill="none" stroke="#93946d" stroke-width="1.2" d="M0 0Q-25 1-48-6"/>
+      <path fill="none" stroke="#578c75" stroke-linecap="round" stroke-width="1.2"
+          d="M-3 0Q-10 2-15 7M-9 0Q-20 2-26 6M-17-1Q-28 2-32 5M-23-1Q-37 0-41 2M-35-3Q-41-1-49-2M-38-4-51-7M-2 0Q-9-3-12-9M-8 0-17-9M-13-1-24-10M-20-1-32-11M-25-1-39-9M-34-3-45-9"/>
+      <path fill="none" stroke="#b1d9c1" stroke-width=".7" d="M-12-2-20-10M-21-2-29-10M-26-3-40-9M-32-4-47-9M-24-1-38 4M-5 0-17 6"/>
+    </g>
+    <g id="leaf">
+      <path fill="url(#holly)" d="M0 0Q-8-2-10-12-17-6-23-12-23-5-36-3-27 0-26 6-20 4-14 10-12 2 0 0Z"/>
+      <path fill="#094b3b" d="M0 0Q-14-2-36-3-27 0-26 6-20 4-14 10-12 2 0 0Z"/>
+      <path fill="none" stroke="#a0c795" stroke-width=".78" d="M-32-3Q-20-2 0 0M-11-1-16-6M-8-1-15 7M-18-2-23 3"/>
+      <path fill="#c9e4bd" d="M-20-9Q-16-8-10-12L-9-8-12-9-15-8Z"/>
+    </g>
+    <g id="fruit">
+      <circle r="3.9" fill="url(#berry)"/>
+      <ellipse cx="-1.6" cy="-1.9" rx=".93" ry=".59" fill="#ffeab2"/>
+      <path fill="#5e1627" d="M.8 2 3 1 2 2.7.6 3Z"/>
+    </g>
+    <g id="trio">
+      <use xlink:href="#fruit" x="-1" y="-4"/>
+      <use xlink:href="#fruit" x="5" y="1"/>
+      <use xlink:href="#fruit" x="-3" y="4"/>
+    </g>
+    <g id="frost">
+      <path fill="#669fa4" d="M0 0Q-5-6-12-2-16-7-24-3-35-5-44 1L-31 1-27 4-22 2-18 6-14 2-8 4Z"/>
+      <path fill="#bad5d2" d="M1 1Q-6-7-13-3-17-8-24-3-37-5-44 1L-31-1-26 2-21 0-18 3-16 0-8 2Z"/>
+      <path fill="#eff8ef" d="M-9-2Q-15-7-22-4L-16-5ZM-26-3Q-34-4-38-2L-32-3-27-1Z"/>
+    </g>
+
+    <!-- A pair of chased brass bells under a velvet bow. -->
+    <g id="bell">
+      <circle cy="1" r="2.3" fill="none" stroke="#eac780" stroke-width="1.4"/>
+      <path fill="url(#metal)" d="M-2 2Q-8 3-8 11-8 16-12 19-13 21-11 21L11 21Q13 21 12 19 8 16 8 11 8 3 2 2Z"/>
+      <path fill="#fff4b3" d="M-2 3Q-6 3-7 11L-9 17-6 16Q-4 5-2 3Z"/>
+      <path fill="#863e20" d="M2 4Q6 6 5 12L9 18 5 17Z" opacity=".52"/>
+      <path fill="none" stroke="#b86529" d="M-8 13Q0 10 8 13M-10 17Q0 14 10 17"/>
+      <path fill="none" stroke="#fff4be" stroke-width=".8" d="M-8 14Q0 11 8 14M-10 18Q0 15 10 18"/>
+      <path fill="#fff3b0" d="M0 7 2 9 0 11-2 9Z"/>
+      <ellipse cy="21" rx="12.1" ry="3.4" fill="#814124" stroke="url(#metal)" stroke-width="1.4"/>
+      <ellipse cy="20.5" rx="8.4" ry="2.3" fill="#4e281f"/>
+      <circle cy="23" r="3.23" fill="url(#metal)"/>
+      <path fill="#fff4be" d="M-12 21Q-10 18-3 18L-8 19-11 22Z"/>
+    </g>
+    <g id="knot-wing">
+      <path fill="url(#ruby)" stroke="#f7b667" stroke-width=".7"
+          d="M0 0Q-11-15-19-11-25-5-23 7-19 15 1 4Z"/>
+      <path fill="#671028" d="M-2 2Q-23-5-22 7-19 13-2 2Z"/>
+      <path fill="#ec4852" d="M-4 1Q-14-8-19-8-14-9-8-5ZM-3 1Q-8 6-18 9-6 4-8 2Z"/>
+      <path fill="none" stroke="#ffd693" stroke-width=".65" d="M-22 6Q-21-4-3 2"/>
+      <path fill="#ff9f73" d="M-21-6Q-18-13-11-8-17-10-21-6Z"/>
+    </g>
+    <g id="bow">
+      <path fill="url(#ruby)" stroke="#eda951" stroke-width=".62"
+          d="M0 0Q-15 1-30 14L-23 14-24 20Q-10 6 1 6 10 7 21 18L21 11 28 11Q18 0 0 0Z"/>
+      <use xlink:href="#knot-wing" transform="rotate(8)"/>
+      <use xlink:href="#knot-wing" transform="scale(-1 1) rotate(14)"/>
+      <rect x="-4.8" y="-5" width="10" height="12" rx="3.7" fill="url(#ruby)" stroke="#f5be75" stroke-width=".8"/>
+      <path fill="#ff8e75" d="M-3 4Q-1 0-3-3L2-3Q-2-2-3 4Z"/>
+      <use xlink:href="#star" transform="translate(.7 1.2) scale(.36)"/>
+    </g>
+
+    <radialGradient id="emerald" cx=".31" cy=".24" r=".79">
+      <stop stop-color="#79c0b1"/>
+      <stop offset=".22" stop-color="#3c948c"/>
+      <stop offset=".51" stop-color="#12645f"/>
+      <stop offset=".84" stop-color="#092f3b"/>
+      <stop offset="1" stop-color="#23706b"/>
+    </radialGradient>
+    <radialGradient id="champagne" cx=".31" cy=".2" r=".83">
+      <stop stop-color="#ffffd4"/>
+      <stop offset=".29" stop-color="#ffd77c"/>
+      <stop offset=".5" stop-color="#df9041"/>
+      <stop offset=".79" stop-color="#9e4b27"/>
+      <stop offset="1" stop-color="#efaa57"/>
+    </radialGradient>
+    <g id="cap">
+      <circle cy="-27.5" r="4.4" fill="none" stroke="#ffd68a" stroke-width="1.29"/>
+      <path fill="url(#metal)" d="M-5.8-27H5.8V-20H-5.8Z"/>
+      <path fill="none" stroke="#995132" d="M-4-26V-21M-1.4-26V-21M1.4-26V-21M4-26V-21"/>
+    </g>
+    <g id="lustre">
+      <path fill="#fffbd1" d="M-15-13Q-11-20-2-19-1-18-4-17-12-16-15-11ZM-19-7-18-10-19-5Z" opacity=".88"/>
+      <path fill="#ffe6a2" d="M-21 0Q-16 16-4 19-18 18-21 0Z" opacity=".76"/>
+      <path fill="#ffebc6" d="M17-11Q23 2 14 13 25 3 17-11Z" opacity=".57"/>
+      <path fill="#ffe4b4" d="M-9 18Q2 24 10 17 3 21-9 18Z" opacity=".61"/>
+    </g>
+    <g id="pine">
+      <path fill="#ffe49e" d="M0-20-4-11-2-12-6-6-3-7-8 0H8L3-7 6-6 2-12 4-11Z"/>
+      <path fill="#cb8544" d="M0-17 4-9 1-11 5-5 2-6 8 0H0Z"/>
+      <path fill="#fff3cd" d="M-4-11 0-20-2-13ZM-6-6-1-10-3-7ZM-8 0-1-5-3-2Z"/>
+    </g>
+    <g id="forest">
+      <use xlink:href="#cap"/>
+      <circle r="22" fill="url(#emerald)" stroke="#b29558" stroke-width=".75"/>
+      <use xlink:href="#pine" transform="translate(10 7) scale(.69)"/>
+      <use xlink:href="#pine" transform="translate(-11 6) scale(.57)"/>
+      <use xlink:href="#pine" transform="translate(-2 9) scale(1.02)"/>
+      <path fill="#fff0bb" d="M-19 3Q-8 7 0 8 13 7 18 5 4 14-10 8Z"/>
+      <path fill="none" stroke="#ecb267" stroke-width="1.25" d="M-20 1Q0 15 20 2M-13 10Q0 17 13 10"/>
+      <use xlink:href="#star" transform="translate(7 -11) scale(.42)"/>
+      <g fill="#ffedbd">
+        <circle cx="-3" cy="-14" r=".86"/><circle cx="-8" cy="-9" r=".73"/>
+        <circle cx="-14" cy="-3" r="1.06"/><circle cx="14" cy="-5" r=".87"/>
+        <circle cx="6" cy="-3" r=".61"/><circle cx="0" cy="16" r=".87"/>
+      </g>
+      <use xlink:href="#lustre"/>
+    </g>
+    <g id="gold-ball">
+      <use xlink:href="#cap"/>
+      <circle r="22" fill="url(#champagne)"/>
+      <path fill="none" stroke="#ae4528" stroke-width="2.75" d="M-21 0Q-10 6 0-1 12-8 21 0M-19 7Q-10 13 0 6 12-1 20 6"/>
+      <path fill="none" stroke="#ffe8a5" stroke-width="1.3" d="M-20 3Q-10 9 0 2 12-5 21 3"/>
+      <g fill="#fff5c5">
+        <circle cx="-14" cy="-5" r="1.4"/><circle cx="-6" cy="-5" r="1.4"/>
+        <circle cx="1" cy="-9" r="1.4"/><circle cx="10" cy="-10" r="1.4"/>
+        <circle cx="-8" cy="14" r="1.4"/><circle cx="0" cy="12" r="1.4"/>
+        <circle cx="7" cy="9" r="1.4"/><circle cx="15" cy="10" r="1.4"/>
+      </g>
+      <use xlink:href="#lustre"/>
+    </g>
+    <linearGradient id="candy" gradientUnits="userSpaceOnUse" x1="-6" y1="0" x2="6" y2="0">
+      <stop stop-color="#d1c9aa"/>
+      <stop offset=".32" stop-color="#fffde1"/>
+      <stop offset=".61" stop-color="#f9eebd"/>
+      <stop offset="1" stop-color="#b78871"/>
+    </linearGradient>
+    <g id="cane" fill="none" stroke-linecap="round">
+      <path stroke="#8b4536" stroke-width="13.1" d="M0 74V0A14 14 0 0 1 28 0V5"/>
+      <path stroke="url(#candy)" stroke-width="12" d="M0 74V0A14 14 0 0 1 28 0V5"/>
+      <path stroke="#ffe6b9" stroke-width="11" d="M0 0A14 14 0 0 1 28 0V5"/>
+      <path stroke="#c32638" stroke-width="12" stroke-dasharray="7.8 8.5" stroke-linecap="butt" d="M0-2Q4-18 18-13 28-11 28 6"/>
+      <path fill="#ce2735" d="M-6 2 6-4V4L-6 10ZM-6 18 6 12V20L-6 26ZM-6 34 6 28V36L-6 42ZM-6 50 6 44V52L-6 58ZM-6 66 6 60V68L-6 74Z"/>
+      <path stroke="#ffe4c4" stroke-width="1.6" opacity=".62" d="M-2.5 66V0Q-2-14 10-16M17-16Q26-15 30-6"/>
+    </g>
+    <clipPath id="crown"><path d="M0 0H300V65H146V8H11V65H0Z"/></clipPath>
+    <clipPath id="left"><rect y="68" width="148" height="108"/></clipPath>
+    <clipPath id="right"><rect x="152" y="68" width="148" height="108"/></clipPath>
+  </defs>
+
+  <!-- A finger-width fringe leaves the titlebar free to the left of x = 148. -->
+  <g clip-path="url(#crown)">
+    <g opacity=".85">
+      <use xlink:href="#tip" transform="translate(4 -12) rotate(-101) scale(.69 .42)"/>
+      <use xlink:href="#fir" transform="translate(-5 -2) scale(-.83 .46)"/>
+      <use xlink:href="#fir" transform="translate(27 -5) scale(-1 .69)"/>
+      <use xlink:href="#tip" transform="translate(58 -2) scale(-1 .82)"/>
+      <use xlink:href="#fir" transform="translate(84 -4) scale(-1.1 .54)"/>
+      <use xlink:href="#tip" transform="translate(109 -2) scale(-1 .69)"/>
+    </g>
+    <path fill="none" stroke="#d6af63" stroke-width=".7" d="M-8-1Q37 10 68 0 92 4 117 0 176 10 187 3"/>
+    <use xlink:href="#pin" transform="translate(14 2.9) scale(.48)"/>
+    <use xlink:href="#pin" transform="translate(46 3.7) scale(.43)"/>
+    <use xlink:href="#pin" transform="translate(78 1) scale(.56)"/>
+    <use xlink:href="#pin" transform="translate(113 1.2) scale(.68)"/>
+    <use xlink:href="#pin" transform="translate(144 3.7) scale(.43)"/>
+    <g opacity=".73">
+      <use xlink:href="#fir" transform="translate(193 -7) rotate(-12) scale(.93 .58)"/>
+      <use xlink:href="#fir" transform="translate(208 -4) rotate(-28) scale(.97 .71)"/>
+      <use xlink:href="#fir" transform="translate(227 -5) rotate(-39) scale(.9 .77)"/>
+      <use xlink:href="#fir" transform="translate(246 0) rotate(-48) scale(.83 .83)"/>
+      <use xlink:href="#fir" transform="translate(294 -1) rotate(-42) scale(.96 .8)"/>
+      <use xlink:href="#fir" transform="translate(284 3) rotate(-68) scale(.79 .84)"/>
+      <use xlink:href="#fir" transform="translate(308 7) rotate(-65) scale(.96 .78)"/>
+      <use xlink:href="#fir" transform="translate(311 22) rotate(-79) scale(.75)"/>
+    </g>
+    <use xlink:href="#tip" transform="translate(179 -1) rotate(-28) scale(.66 .45)"/>
+    <use xlink:href="#fir" transform="translate(215 -3) rotate(-17) scale(1 .72)"/>
+    <use xlink:href="#tip" transform="translate(214 2) rotate(-46) scale(.72)"/>
+    <use xlink:href="#fir" transform="translate(245 1) rotate(-19) scale(.89 .84)"/>
+    <use xlink:href="#fir" transform="translate(315 2) rotate(-37) scale(1 .84)"/>
+    <use xlink:href="#tip" transform="translate(301 13) rotate(-80) scale(.96 .75)"/>
+    <use xlink:href="#tip" transform="translate(303 17) rotate(-55) scale(.75 .65)"/>
+    <path fill="none" stroke="#efc16d" stroke-width=".85"
+        d="M152 4Q171 28 207 15 244-1 275 25 291 36 301 30M181 19V39M214 13V32"/>
+    <use xlink:href="#star" transform="translate(181 40) rotate(8) scale(.88)"/>
+    <use xlink:href="#star" transform="translate(214 33) rotate(-6) scale(.52)"/>
+    <use xlink:href="#leaf" transform="translate(204 12) rotate(19) scale(.71)"/>
+    <use xlink:href="#leaf" transform="translate(207 10) rotate(103) scale(.84)"/>
+    <use xlink:href="#leaf" transform="translate(208 11) rotate(163) scale(.88)"/>
+    <use xlink:href="#trio" transform="translate(203 12) scale(.76)"/>
+    <use xlink:href="#leaf" transform="translate(280 22) rotate(109) scale(.9)"/>
+    <use xlink:href="#leaf" transform="translate(282 21) rotate(141) scale(.73)"/>
+    <use xlink:href="#leaf" transform="translate(282 20) rotate(-74) scale(.68)"/>
+    <use xlink:href="#trio" transform="translate(283 23) scale(.78)"/>
+    <use xlink:href="#pin" x="164" y="13.9"/>
+    <use xlink:href="#pin" x="181" y="18.5"/>
+    <use xlink:href="#pin" x="196" y="18"/>
+    <use xlink:href="#pin" x="220" y="11.4"/>
+    <use xlink:href="#pin" x="274" y="6.3"/>
+    <use xlink:href="#pin" x="295" y="31.7"/>
+    <ellipse cx="249" cy="20" rx="46" ry="27" fill="url(#shade)"/>
+    <path fill="none" stroke="#f6c775" stroke-width="1.25" d="M248 14 243 24M249 14 256 26"/>
+    <use xlink:href="#bell" transform="translate(243 21) rotate(22) scale(1.1)"/>
+    <use xlink:href="#bell" transform="translate(254 23) rotate(-22) scale(1.19)"/>
+    <use xlink:href="#bow" transform="translate(249 16) rotate(-6)"/>
+    <use xlink:href="#glint" transform="translate(258 33) scale(.69)"/>
+    <use xlink:href="#glint" transform="translate(229 9) scale(.57)"/>
+    <use xlink:href="#glint" transform="translate(282 46) scale(.74)"/>
+    <use xlink:href="#glint" transform="translate(157 30) scale(.43)"/>
+    <use xlink:href="#glint" transform="translate(178 37) scale(.5)"/>
+    <g fill="#ffc66d">
+      <circle cx="166" cy="42" r=".8"/><circle cx="174" cy="56" r="1.13"/>
+      <circle cx="201" cy="35" r=".91"/><circle cx="219" cy="47" r=".9"/>
+      <circle cx="273" cy="55" r="1.07"/><circle cx="293" cy="52" r=".9"/>
+    </g>
+  </g>
+
+  <defs>
+    <!-- The two chat corners share this underpainting, then go their own ways. -->
+    <g id="spray">
+      <path fill="#0a322d" d="M0 21 15 58 25 40 27 49 49 55 71 62 110 89 106 93 132 108H0Z"/>
+      <g opacity=".73">
+        <use xlink:href="#fir" transform="translate(-11 61) rotate(-69) scale(-.89 .68)"/>
+        <use xlink:href="#fir" transform="translate(-12 63) rotate(-38) scale(-.93 .85)"/>
+        <use xlink:href="#tip" transform="translate(11 61) rotate(-51) scale(-.96 .94)"/>
+        <use xlink:href="#fir" transform="translate(28 76) rotate(-52) scale(-.82 .63)"/>
+        <use xlink:href="#fir" transform="translate(42 80) rotate(-35) scale(-.91 .85)"/>
+        <use xlink:href="#tip" transform="translate(56 76) rotate(-24) scale(-.87 .8)"/>
+        <use xlink:href="#fir" transform="translate(54 88) rotate(-14) scale(-.94 .82)"/>
+        <use xlink:href="#fir" transform="translate(68 104) rotate(-17) scale(-.9 .68)"/>
+        <use xlink:href="#tip" transform="translate(96 103) rotate(-3) scale(-.86 .79)"/>
+      </g>
+      <use xlink:href="#fir" transform="translate(7 71) rotate(-79) scale(-.83 .91)"/>
+      <use xlink:href="#tip" transform="translate(13 59) rotate(-74) scale(-1 .86)"/>
+      <use xlink:href="#fir" transform="translate(-11 69) rotate(-39) scale(-1 .89)"/>
+      <use xlink:href="#fir" transform="translate(-1 80) rotate(-34) scale(-.9 .8)"/>
+      <use xlink:href="#fir" transform="translate(48 84) rotate(-33) scale(-.81 .78)"/>
+      <use xlink:href="#fir" transform="translate(57 92) rotate(-18) scale(-.97 .76)"/>
+      <use xlink:href="#fir" transform="translate(78 106) rotate(-10) scale(-1 .85)"/>
+      <use xlink:href="#tip" transform="translate(91 108) rotate(3) scale(-1.02 .51)"/>
+      <use xlink:href="#frost" transform="translate(15 45) rotate(104) scale(.48 .52)"/>
+      <use xlink:href="#frost" transform="translate(102 73) rotate(-17) scale(.66 .73)"/>
+      <use xlink:href="#frost" transform="translate(128 95) rotate(16) scale(.61 .55)"/>
+      <path fill="none" stroke="#ce9955" stroke-width=".96" d="M-3 7Q15 23 14 48 12 68 39 70 79 66 83 80T109 92Q121 91 146 106"/>
+      <use xlink:href="#pin" transform="translate(9 23) scale(.94)"/>
+      <use xlink:href="#pin" x="14" y="49"/>
+      <use xlink:href="#pin" x="89" y="89"/>
+      <use xlink:href="#pin" x="111" y="92"/>
+      <use xlink:href="#pin" transform="translate(135 100) scale(.74)"/>
+    </g>
+    <g id="foreground">
+      <use xlink:href="#fir" transform="translate(-13 100) rotate(-38) scale(-.82 .88)"/>
+      <use xlink:href="#tip" transform="translate(-10 112) rotate(-49) scale(-.97 .91)"/>
+      <use xlink:href="#fir" transform="translate(-6 109) rotate(-12) scale(-1.06 1.1)"/>
+      <use xlink:href="#fir" transform="translate(33 112) rotate(-13) scale(-.97 .78)"/>
+      <use xlink:href="#tip" transform="translate(62 111) rotate(-4) scale(-1.06 .8)"/>
+      <use xlink:href="#frost" transform="translate(8 93) rotate(-14) scale(-.71 .67)"/>
+      <use xlink:href="#frost" transform="translate(75 98) rotate(-6) scale(.65 .89)"/>
+      <path fill="url(#metal)" d="M-5 78Q7 77 25 98 34 107 49 111H28Q14 84-5 85Z"/>
+      <path fill="url(#metal)" d="M33 105Q57 119 84 97 100 86 114 105 102 93 83 104 62 118 33 105Z"/>
+      <path fill="none" stroke="#fff2a3" stroke-width=".83" d="M-4 79Q6 77 24 98T55 109M66 107Q96 82 111 102"/>
+      <use xlink:href="#pin" transform="translate(18 91) scale(.87)"/>
+      <use xlink:href="#pin" transform="translate(53 102) scale(.95)"/>
+    </g>
+  </defs>
+
+  <g clip-path="url(#left)">
+    <g transform="translate(0 68)">
+      <use xlink:href="#spray"/>
+      <use xlink:href="#leaf" transform="translate(65 62) rotate(128) scale(.74)"/>
+      <use xlink:href="#leaf" transform="translate(67 63) rotate(169) scale(.75)"/>
+      <use xlink:href="#trio" transform="translate(72 61) scale(.94)"/>
+      <use xlink:href="#leaf" transform="translate(24 70) rotate(69) scale(.85)"/>
+      <ellipse cx="48" cy="72" rx="39" ry="33" fill="url(#shade)"/>
+      <use xlink:href="#forest" transform="translate(47 69) rotate(-10) scale(1.12)"/>
+      <use xlink:href="#bow" transform="translate(40 35) rotate(-12) scale(.64)"/>
+      <use xlink:href="#leaf" transform="translate(75 91) rotate(151) scale(.87)"/>
+      <use xlink:href="#leaf" transform="translate(76 93) rotate(107) scale(.67)"/>
+      <use xlink:href="#trio" x="76" y="89"/>
+      <use xlink:href="#foreground"/>
+      <use xlink:href="#glint" transform="translate(33 55) scale(.76)"/>
+      <use xlink:href="#glint" transform="translate(58 22) scale(.92)"/>
+      <use xlink:href="#glint" transform="translate(101 65) scale(.49)"/>
+      <use xlink:href="#glint" transform="translate(116 89) scale(.68)"/>
+      <use xlink:href="#pin" transform="translate(13 66) scale(.8)"/>
+      <use xlink:href="#pin" transform="translate(84 75) scale(.9)"/>
+      <g fill="#f6ce80">
+        <circle cx="30" cy="14" r="1.05"/><circle cx="47" cy="19" r=".83"/>
+        <circle cx="75" cy="32" r="1.27"/><circle cx="95" cy="49" r=".83"/>
+        <circle cx="115" cy="61" r=".8"/><circle cx="127" cy="81" r="1.1"/>
+      </g>
+    </g>
+  </g>
+  <g clip-path="url(#right)">
+    <g transform="translate(152 68)">
+      <use xlink:href="#spray" transform="translate(148 0) scale(-1 1)"/>
+      <use xlink:href="#fir" transform="translate(120 69) rotate(31) scale(1.15 .87)"/>
+      <use xlink:href="#tip" transform="translate(98 56) rotate(18) scale(.98 .77)"/>
+      <use xlink:href="#leaf" transform="translate(106 58) rotate(89)"/>
+      <ellipse cx="101" cy="74" rx="43" ry="31" fill="url(#shade)"/>
+      <use xlink:href="#cane" transform="translate(83 35) rotate(28) scale(-1 1)"/>
+      <use xlink:href="#leaf" transform="translate(119 69) rotate(40) scale(.89)"/>
+      <use xlink:href="#leaf" transform="translate(119 68) rotate(81) scale(.84)"/>
+      <use xlink:href="#trio" x="118" y="67"/>
+      <use xlink:href="#gold-ball" transform="translate(98 80) rotate(16) scale(.79)"/>
+      <use xlink:href="#bow" transform="translate(74 60) rotate(24) scale(.67)"/>
+      <use xlink:href="#leaf" transform="translate(48 90) rotate(21) scale(.66)"/>
+      <use xlink:href="#leaf" transform="translate(47 92) rotate(67) scale(.73)"/>
+      <use xlink:href="#trio" transform="translate(51 91) scale(.89)"/>
+      <use xlink:href="#foreground" transform="translate(148 0) scale(-1 1)"/>
+      <use xlink:href="#glint" transform="translate(91 70) scale(.72)"/>
+      <use xlink:href="#glint" transform="translate(102 20) scale(.88)"/>
+      <use xlink:href="#glint" transform="translate(58 16) scale(.63)"/>
+      <use xlink:href="#glint" transform="translate(44 63) scale(.54)"/>
+      <use xlink:href="#pin" transform="translate(133 71) scale(.8)"/>
+      <use xlink:href="#pin" transform="translate(41 89) scale(.75)"/>
+      <g fill="#f6ce80">
+        <circle cx="115" cy="17" r="1.05"/><circle cx="90" cy="11" r=".87"/>
+        <circle cx="40" cy="24" r="1.3"/><circle cx="36" cy="52" r=".96"/>
+        <circle cx="24" cy="61" r=".83"/><circle cx="21" cy="81" r="1.1"/>
+      </g>
+    </g>
+  </g>
+</svg>

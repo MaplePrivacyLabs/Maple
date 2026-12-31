@@ -1,0 +1,35 @@
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" width="80" height="96" viewBox="0 0 80 96">
+  <defs>
+    <radialGradient id="glass" cx=".29" cy=".21" r=".8">
+      <stop stop-color="#ffad80"/>
+      <stop offset=".18" stop-color="#ff6548"/>
+      <stop offset=".48" stop-color="#ef313a"/>
+      <stop offset=".76" stop-color="#ae112f"/>
+      <stop offset=".95" stop-color="#660e31"/>
+      <stop offset="1" stop-color="#a12b43"/>
+    </radialGradient>
+    <linearGradient id="metal">
+      <stop stop-color="#b1642b"/><stop offset=".29" stop-color="#ffe598"/>
+      <stop offset=".43" stop-color="#fff6cd"/><stop offset=".68" stop-color="#bf7739"/>
+      <stop offset="1" stop-color="#ffce70"/>
+    </linearGradient>
+    <linearGradient id="rim" x1=".1" y1="0" x2=".94" y2=".66">
+      <stop stop-color="#fffff3"/><stop offset=".52" stop-color="#ff8330"/>
+      <stop offset="1" stop-color="#f3c599"/>
+    </linearGradient>
+    <path id="ice" d="M0 0v-21m-6 5 6 5 6-5M-4-5l4-4 4 4"/>
+  </defs>
+  <circle cx="40" cy="55" r="37" fill="url(#glass)" stroke="url(#rim)" stroke-width="1.3"/>
+  <path d="M11 65Q33 88 71 64 55 92 32 87T11 65" fill="#e54542" opacity=".58"/>
+  <path d="M14 72Q41 98 68 72" fill="none" stroke="#ffab77" stroke-width="1.7"/>
+  <ellipse cx="29" cy="35" rx="18" ry="9" transform="rotate(-32 29 35)" fill="#fff" opacity=".14"/>
+  <g transform="translate(41 55) rotate(15)" stroke="#fff2bb" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <use xlink:href="#ice"/><use xlink:href="#ice" transform="rotate(60)"/><use xlink:href="#ice" transform="rotate(120)"/>
+    <use xlink:href="#ice" transform="rotate(180)"/><use xlink:href="#ice" transform="rotate(240)"/><use xlink:href="#ice" transform="rotate(300)"/>
+  </g>
+  <path d="M9 49Q10 71 41 78T75 48M17 32Q41 18 62 32" fill="none" stroke="#ffcd7e" stroke-width="2.9" stroke-linecap="round" stroke-dasharray=".4 5"/>
+  <path d="m18 27 2 8 8 1-8 2-2 8-2-8-7-2 7-1z" fill="#ffffdf"/>
+  <circle cx="40" cy="7" r="5.5" fill="none" stroke="url(#metal)" stroke-width="2.5"/>
+  <path d="M30 13q10-4 20 0l2 9q-3-2-6 0t-6-1q-3 3-6 1t-6 0z" fill="url(#metal)" stroke="#f3bd74"/>
+  <path d="M30 15h20" stroke="#8e5523" stroke-width="1.5"/>
+</svg>

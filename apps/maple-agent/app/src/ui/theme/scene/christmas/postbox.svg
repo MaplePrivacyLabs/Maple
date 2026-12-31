@@ -1,0 +1,175 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="104" height="152" viewBox="0 0 104 152">
+  <!-- The letter settles at (52, 53). The ground line is y = 144. -->
+  <defs>
+    <linearGradient id="lacquer">
+      <stop stop-color="#74243e"/>
+      <stop offset=".055" stop-color="#bc2735"/>
+      <stop offset=".16" stop-color="#fa473c"/>
+      <stop offset=".28" stop-color="#ff6243"/>
+      <stop offset=".43" stop-color="#ed3830"/>
+      <stop offset=".65" stop-color="#cf1d33"/>
+      <stop offset=".86" stop-color="#911734"/>
+      <stop offset=".96" stop-color="#681a3c"/>
+      <stop offset="1" stop-color="#b8344a"/>
+    </linearGradient>
+    <linearGradient id="brass" x2=".99" y2=".07">
+      <stop stop-color="#9b512c"/>
+      <stop offset=".09" stop-color="#f7b351"/>
+      <stop offset=".23" stop-color="#fff3b5"/>
+      <stop offset=".37" stop-color="#ffca65"/>
+      <stop offset=".58" stop-color="#ce772c"/>
+      <stop offset=".75" stop-color="#f4b94d"/>
+      <stop offset=".9" stop-color="#aa5c28"/>
+      <stop offset="1" stop-color="#ffdc88"/>
+    </linearGradient>
+    <linearGradient id="gold" x2=".47" y2="1">
+      <stop stop-color="#fffbcb"/>
+      <stop offset=".26" stop-color="#ffdc75"/>
+      <stop offset=".65" stop-color="#ef9631"/>
+      <stop offset=".9" stop-color="#ffca51"/>
+      <stop offset="1" stop-color="#ffc264"/>
+    </linearGradient>
+    <radialGradient id="gilt" cx=".29" cy=".2" r=".77">
+      <stop stop-color="#fffedf"/>
+      <stop offset=".25" stop-color="#ffe49e"/>
+      <stop offset=".63" stop-color="#f5a632"/>
+      <stop offset=".94" stop-color="#b95423"/>
+      <stop offset="1" stop-color="#e18d31"/>
+    </radialGradient>
+    <linearGradient id="cast">
+      <stop stop-color="#162537"/>
+      <stop offset=".18" stop-color="#475466"/>
+      <stop offset=".32" stop-color="#67454a"/>
+      <stop offset=".48" stop-color="#39243b"/>
+      <stop offset=".83" stop-color="#130f28"/>
+      <stop offset="1" stop-color="#34465b"/>
+    </linearGradient>
+    <linearGradient id="ice" x1=".3" y1="0" x2=".52" y2="1">
+      <stop stop-color="#fff5d7"/>
+      <stop offset=".28" stop-color="#fffef7"/>
+      <stop offset=".56" stop-color="#def6ff"/>
+      <stop offset=".86" stop-color="#a3d3ed"/>
+      <stop offset="1" stop-color="#6b9ac3"/>
+    </linearGradient>
+    <radialGradient id="shadow">
+      <stop stop-color="#061635" stop-opacity=".87"/>
+      <stop offset=".66" stop-color="#0b2045" stop-opacity=".52"/>
+      <stop offset="1" stop-color="#172b4f" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="spruce" x2=".3" y2="1">
+      <stop stop-color="#70cf9e"/>
+      <stop offset=".48" stop-color="#168664"/>
+      <stop offset="1" stop-color="#063c3d"/>
+    </linearGradient>
+    <radialGradient id="velvet" cx=".23" cy=".15" r=".9">
+      <stop stop-color="#ff9a70"/>
+      <stop offset=".36" stop-color="#ff493a"/>
+      <stop offset=".68" stop-color="#d02036"/>
+      <stop offset=".95" stop-color="#871933"/>
+      <stop offset="1" stop-color="#cf2338"/>
+    </radialGradient>
+    <path id="spray" d="M0-18q-5-2-11-8l6 1-4-5q6 2 11 6l-2-6q5 2 7 8l5-2-4 5-3 1 3 2-9 1-5-3z"/>
+    <g id="pine">
+      <use xlink:href="#spray" fill="url(#spruce)"/>
+      <path d="M-8-26Q-1-22 7-20m-7-2-1-3m2 4-5 1" stroke="#92d69c" stroke-width="1" stroke-linecap="round" fill="none"/>
+    </g>
+    <g id="berries">
+      <circle cx="-2" cy="1.4" r="2.4" fill="url(#velvet)"/>
+      <circle cx="1" cy="-1.7" r="2.25" fill="url(#gilt)"/>
+      <circle cx="2.4" cy="2.2" r="2.4" fill="url(#velvet)"/>
+    </g>
+    <path id="leaf" d="M0-13 3-7l3-1.6L5-.8l4-4.1 1 2.6 4-.6-1.3 4 1.8.8L6 7l1 2.5-6-1.1.4 5.1h-2.8l.4-5.1-6 1.1L-6 7l-8.5-5.1 1.8-.8-1.3-4 4 .6 1-2.6 4 4.1-1-7.8L-3-7z"/>
+    <path id="spark" d="M0-5 1-1 4 0 1 1 0 5-1 1-4 0-1-1z"/>
+  </defs>
+
+  <!-- Turned cast-iron foot and fluted enamel pillar. -->
+  <ellipse cx="52" cy="144" rx="52" ry="8" fill="url(#shadow)"/>
+  <ellipse cx="52" cy="143" rx="40" ry="3.6" fill="#132137" opacity=".66"/>
+  <path d="M14 138q0-3 4-4l3-12h62l3 12q4 1 4 4v4q-38 6-76 0z" fill="url(#cast)" stroke="#192138" stroke-width="1.4"/>
+  <path d="M14 138q38 5.8 76 0v2q-38 6-76 0z" fill="url(#brass)"/>
+  <path d="M18 128h68v6q-34 5-68 0z" fill="url(#lacquer)"/>
+  <path d="M18 133q36 5 68 0m-67-4q30 5 67 0" stroke="url(#brass)" stroke-width="1.3" fill="none"/>
+  <path d="M19 30h66v95q-33 6-66 0z" fill="url(#lacquer)" stroke="#68162d" stroke-width="1.3"/>
+  <path d="M21 48v75m4-60v53" fill="none" stroke="#ff9976" stroke-linecap="round" opacity=".56" stroke-width="1.4"/>
+  <path d="M80 46v79m2-79v79" fill="none" stroke="#f16b55" opacity=".36" stroke-width="1.3"/>
+  <path d="M19 31h66v18q-30-9-66 0z" fill="#5c122e" opacity=".45"/>
+  <path d="M19 118q33 6 66 0m-66 3q33 6 66 0" stroke="url(#brass)" fill="none" stroke-width="1.1"/>
+  <path d="M18 123q34 6 68 0 3 2 1 5-35 6-70 0-2-3 1-5" fill="url(#brass)" stroke="#72282b" stroke-width="1"/>
+  <path d="M20 124.3q22 4 40 2.7" fill="none" stroke="#ffe9a5" stroke-width="1"/>
+  <path d="M13 140q3-5 9-3 4 3 7 4-7 1-14 0m59-8q3-4 8-3 4 0 5 3z" fill="url(#ice)"/>
+
+  <!-- Spruce and rose hips around the embossed maple crest. -->
+  <g transform="translate(52 92)">
+    <circle cy="2" r="26" fill="#590f2c" opacity=".7"/>
+    <circle r="25" fill="#094235"/>
+    <use xlink:href="#pine"/>
+    <use xlink:href="#pine" transform="rotate(30)"/>
+    <use xlink:href="#pine" transform="rotate(60)"/>
+    <use xlink:href="#pine" transform="rotate(90)"/>
+    <use xlink:href="#pine" transform="rotate(120)"/>
+    <use xlink:href="#pine" transform="rotate(150)"/>
+    <use xlink:href="#pine" transform="rotate(180)"/>
+    <use xlink:href="#pine" transform="rotate(210)"/>
+    <use xlink:href="#pine" transform="rotate(240)"/>
+    <use xlink:href="#pine" transform="rotate(270)"/>
+    <use xlink:href="#pine" transform="rotate(300)"/>
+    <use xlink:href="#pine" transform="rotate(330)"/>
+    <circle r="17.4" fill="#44172e" stroke="#073536" stroke-width="2"/>
+    <circle r="16.6" fill="url(#lacquer)" stroke="url(#brass)" stroke-width="2.3"/>
+    <circle r="15.6" fill="#8d172d" opacity=".75"/>
+    <use xlink:href="#leaf" transform="translate(.2 1)" fill="#721027" stroke="#721027"/>
+    <use xlink:href="#leaf" fill="url(#gold)" stroke="#ffe29b" stroke-width=".7" stroke-linejoin="round"/>
+    <path d="M0-12V8L-4-4l2 1zM-13-2l6 1L0 6zM6 0l7-2L0 6z" fill="#fff7be"/>
+    <path d="M0 8V-9l2 8 3-6-1 8zm0-2 11-5-5 5-3-.4z" fill="#d77b28"/>
+    <use xlink:href="#berries" x="-20" y="-9"/>
+    <use xlink:href="#berries" x="22" y="-6"/>
+    <use xlink:href="#berries" x="-13" y="18"/>
+    <use xlink:href="#berries" x="15" y="16"/>
+    <g fill="url(#gilt)">
+      <circle cx="-22" cy="5" r="2"/>
+      <circle cx="22" cy="6" r="2"/>
+      <circle cy="23" r="2.6"/>
+    </g>
+    <path d="M-30-4q3-6 8-2l-3 1 1 3m33-20q4-5 9-1l4 5h-4l-1-2-6-1M-20 12q-7-4-8 1l3-1 1 2" fill="url(#ice)"/>
+  </g>
+  <!-- Velvet bow and brass bell. -->
+  <path d="M52 68q-9 0-14 11l5-1 1 5 8-13q6 12 10 13v-5l6 1-9-12z" fill="url(#velvet)" stroke="#781633" stroke-width="1"/>
+  <path d="M52 69q-15 10-16 2-2-12 5-10 9 4 11 8m0 0q16 11 17 1 2-12-6-9-10 6-11 8" fill="url(#velvet)" stroke="#ab1b2e"/>
+  <path d="M50 69q-10-4-11 3zm4 0q10-5 12 3z" fill="#8a1233"/>
+  <path d="M38 63q4-3 11 4m8-1q8-7 10-2" stroke="#ffad78" stroke-width="1.3" fill="none"/>
+  <circle cx="52" cy="69" r="4.8" fill="url(#gilt)" stroke="#9e3c20" stroke-width=".9"/>
+  <path d="M50 71q2-2 4 0m-2-1v3" stroke="#9a4b21" fill="none"/>
+
+  <!-- The open slot and a letter waiting for collection. -->
+  <rect x="21" y="46" width="62" height="17" rx="5" fill="#6f1533"/>
+  <rect x="21.5" y="44" width="61" height="17" rx="4.8" fill="url(#brass)" stroke="#902832" stroke-width="1.1"/>
+  <rect x="23.3" y="46" width="57.4" height="13" rx="3.2" fill="#a44423"/>
+  <rect x="25" y="48" width="54" height="9" rx="2" fill="#2c1022"/>
+  <path d="M26 57h52l-4-2H30z" fill="#603139"/>
+  <path d="M29 57l-4-11 25-5 6 16z" fill="#ffe3a8" stroke="#b97039" stroke-width=".9"/>
+  <path d="M25 46 41 53 50 41z" fill="#fff9e4" stroke="#e2a360" stroke-width=".9"/>
+  <path d="M28 47 32 46m6-1 4-1" stroke="#d63339" stroke-width="1.7"/>
+  <path d="M34 46 37 45m7-1 4-1" stroke="#357773" stroke-width="1.7"/>
+  <circle cx="41" cy="53" r="3.1" fill="url(#velvet)"/>
+  <circle cx="41" cy="53" r="1.1" fill="#ffe397"/>
+  <path d="M23 56h58v3q-29 2-58 0z" fill="url(#brass)" stroke="#8f4325" stroke-width=".6"/>
+  <path d="M24 56.5h51" stroke="#fff4ac"/>
+
+  <!-- Snow on the bell-shaped lid, a little brass finial above it. -->
+  <path d="M47 5Q47 2 52 2t5 3l-1 6 6 6H42l6-6z" fill="url(#brass)" stroke="#8c4423"/>
+  <circle cx="52" cy="7" r="6.3" fill="url(#gilt)" stroke="#ffde82" stroke-width=".9"/>
+  <path d="M12 30q10-16 43-15 27 0 37 15l-5 10q-35-5-70 0z" fill="url(#lacquer)" stroke="#7f1a30" stroke-width="1.2"/>
+  <path d="M13 30q41-6 78 0v10q-35-4-78 0z" fill="url(#lacquer)"/>
+  <path d="M14 35q33-5 76 0m-73 5q34-5 70 0" stroke="url(#brass)" stroke-width="2" fill="none"/>
+  <path d="M10 30q42-8 84 0v3q-42-7-84 0z" fill="url(#brass)"/>
+  <path d="M9 29q2-9 12-10 11-9 19-7 7-3 14 0 12-1 19 3 9-1 14 6 8 1 9 9 0 6-4 5l-2 9q-2 3-3-1l-1-10q-3-4-6-2-4 6-7 1-3-5-8-4-10 1-17-1-5-1-13 2-14-1-14 4-4 9-7 1-9 0-5-5" fill="url(#ice)" stroke="#a8dbed" stroke-width=".75"/>
+  <path d="M10 29q4-10 14-9 7-8 17-7 7-3 13 0-20 0-24 7-12 1-20 9" fill="#fff"/>
+  <path d="M12 32q4 2 10-6 10-2 18 0-15 1-18 5-4 6-10 1m38-8q6-3 13-1t15-1q4-1 11 4-8-2-14 3-7-6-11-4-7 2-14-1" fill="#a7d5ed"/>
+  <path d="M67 15q6 5 14 4m-63 5 5-2m61 6 4 1m1 4v6" stroke="#fff" stroke-width="1.6" stroke-linecap="round" fill="none"/>
+  <g fill="#fffce1">
+    <use xlink:href="#spark" x="48.5" y="5.3"/>
+    <use xlink:href="#spark" x="24" y="57"/>
+    <use xlink:href="#spark" x="72" y="125"/>
+  </g>
+</svg>

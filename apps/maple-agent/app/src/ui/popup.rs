@@ -110,6 +110,20 @@ struct Registered {
 
 impl gpui::Global for Popups {}
 
+/// Menus in cached child views also suspend ambient theme motion. Limit
+/// the check to the focused popup in this window, including submenus.
+pub(crate) fn has_focused_popup(window: &Window, cx: &App) -> bool {
+    cx.try_global::<Popups>().is_some_and(|popups| {
+        popups.0.iter().any(|entry| {
+            entry.open
+                && entry
+                    .focus
+                    .upgrade()
+                    .is_some_and(|focus| focus.contains_focused(window, cx))
+        })
+    })
+}
+
 /// The registered popups, less those whose owners were dropped.
 fn popups(cx: &mut App) -> &mut Vec<Registered> {
     let popups = &mut cx.default_global::<Popups>().0;

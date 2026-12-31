@@ -133,18 +133,7 @@ impl SettingsScreen {
         let theme_rows = vec![
             self.mode_selector_row(cx).into_any_element(),
             self.theme_selector_row(cx).into_any_element(),
-            self.application_target(
-                || SettingsTarget::Appearance(AppearanceTarget::ReduceMotion),
-                localized_toggle_row(
-                    "reduce-motion",
-                    &tr("settings-reduce-motion"),
-                    &tr("settings-reduce-motion-description"),
-                    self.settings.reduce_motion,
-                    cx.listener(|this, _event, _window, cx| {
-                        this.toggle_reduce_motion(cx);
-                    }),
-                ),
-            ),
+            self.reduce_motion_row(cx).into_any_element(),
         ];
         let chat_rows = vec![
             self.application_target(
@@ -309,6 +298,68 @@ impl SettingsScreen {
             .child(modes)
     }
 
+    fn reduce_motion_row(&self, cx: &mut Context<Self>) -> Div {
+        let title = tr("settings-reduce-motion");
+        let description = tr("settings-reduce-motion-description");
+        let on = self.settings.reduce_motion;
+        let row = div()
+            .id("setting-reduce-motion")
+            .debug_selector(|| "setting-reduce-motion".to_string())
+            .role(gpui::Role::Switch)
+            .aria_label(title.clone())
+            .aria_description(description.clone())
+            .aria_toggled(if on {
+                gpui::Toggled::True
+            } else {
+                gpui::Toggled::False
+            })
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .rounded(theme::RADIUS_SM)
+            .focus_visible(widgets::focus_ring_on(gpui::rgb(theme::bg_elevated())))
+            .hover(|style| style.cursor_pointer())
+            .on_click(cx.listener(|this, _event, _window, cx| this.toggle_reduce_motion(cx)))
+            .child(setting_copy(title, description))
+            .child(widgets::switch_track(on).id("setting-switch-reduce-motion"));
+        self.theme_control(REDUCE_MOTION_INDEX, AppearanceTarget::ReduceMotion, row, cx)
+    }
+
+    fn theme_control(
+        &self,
+        index: usize,
+        target: AppearanceTarget,
+        control: impl gpui::StatefulInteractiveElement + IntoElement,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let control = control
+            .track_focus(&self.theme_focus[index])
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                // GPUI activates clickable controls on Space/Enter key release.
+                // Keep Space out of the Vim leader without double-activating.
+                if event.keystroke.key == "space" {
+                    cx.stop_propagation();
+                } else if event.keystroke.key == "escape"
+                    && !event.keystroke.modifiers.modified()
+                    && this.theme_picker_open
+                {
+                    cx.stop_propagation();
+                    window.focus(&this.theme_focus[THEME_TOGGLE_INDEX], cx);
+                    this.toggle_theme_picker(cx);
+                }
+            }));
+        let bounds_slot = self.theme_bounds.clone();
+        div()
+            .min_w_0()
+            .on_children_prepainted(move |children, _, _| {
+                if let Some(&bounds) = children.first() {
+                    bounds_slot.borrow_mut()[index] = Some(bounds);
+                }
+            })
+            .child(self.application_target(|| SettingsTarget::Appearance(target), control))
+    }
+
     fn theme_selector_row(&self, cx: &mut Context<Self>) -> Div {
         let active_theme = cx.theme();
         let selected = self.themes.selected(self.appearance);
@@ -326,7 +377,6 @@ impl SettingsScreen {
             .aria_label(tr("settings-appearance-change-theme"))
             .aria_value(theme_label(selected))
             .aria_expanded(open)
-            .track_focus(&self.theme_toggle_focus)
             .flex()
             .flex_none()
             .items_center()
@@ -351,21 +401,6 @@ impl SettingsScreen {
             .on_click(cx.listener(|this, _event, _window, cx| {
                 this.toggle_theme_picker(cx);
             }))
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                // GPUI synthesizes `on_click` on Space/Enter key release for
-                // focused clickable elements; stop Space on key-down so
-                // Application Vim does not consume it as a leader prefix,
-                // without double-toggling the picker.
-                if event.keystroke.key == "space" {
-                    cx.stop_propagation();
-                } else if event.keystroke.key == "escape"
-                    && !event.keystroke.modifiers.modified()
-                    && this.theme_picker_open
-                {
-                    cx.stop_propagation();
-                    this.toggle_theme_picker(cx);
-                }
-            }))
             .child(theme_compact_swatch(selected))
             .child(gpui::text!(theme_label(selected)))
             .child(chevron);
@@ -383,21 +418,48 @@ impl SettingsScreen {
                     theme::Appearance::Dark => "settings-dark-theme-description",
                 }),
             ))
-            .child(self.application_target(
-                || SettingsTarget::Appearance(AppearanceTarget::ThemeToggle),
+            .child(self.theme_control(
+                THEME_TOGGLE_INDEX,
+                AppearanceTarget::ThemeToggle,
                 toggle,
+                cx,
             ));
 
         let settings = cx.entity();
+        let last_height = self.gallery_height.clone();
+        let motion_focus = self.theme_focus[REDUCE_MOTION_INDEX].clone();
+        let screen = cx.weak_entity();
         div()
             .flex()
             .flex_col()
+            // Escape followed by Tab can focus the motion switch before the
+            // fold finishes. Follow it as the gallery shrinks, never on scroll.
+            .on_children_prepainted(move |children, window, cx| {
+                let Some(gallery) = children.get(1) else {
+                    return;
+                };
+                let height = gallery.size.height;
+                if last_height.replace(height) != height && motion_focus.is_focused(window) {
+                    let screen = screen.clone();
+                    cx.defer(move |cx| {
+                        let _ = screen.update(cx, |this, cx| {
+                            this.reveal_theme_control(REDUCE_MOTION_INDEX, cx)
+                        });
+                    });
+                }
+            })
             .child(header)
             .child(crate::ui::motion::unfold_lazy(
                 "appearance-theme-gallery",
                 open,
                 move |_, cx| {
-                    settings.update(cx, |this, cx| this.theme_gallery(cx).into_any_element())
+                    settings.update(cx, |this, cx| {
+                        // Keep the gap *inside* the measured body while folding.
+                        div()
+                            .pt_3()
+                            .child(this.theme_gallery(cx))
+                            .into_any_element()
+                    })
                 },
             ))
     }
@@ -409,7 +471,6 @@ impl SettingsScreen {
             .id("setting-value-appearance")
             .role(gpui::Role::RadioGroup)
             .aria_label(tr("settings-appearance"))
-            .mt_3()
             .pt_3()
             .border_t_1()
             .border_color(gpui::rgb(theme::border_subtle()))
@@ -420,109 +481,120 @@ impl SettingsScreen {
                 |(row_idx, row)| {
                     let line = div().flex().gap_3().children(row.iter().enumerate().map(
                         |(col_idx, &preference)| {
-                            let card_index = row_idx * COLUMNS + col_idx;
-                            let active = selected == preference;
-                            let slug = preference.as_str();
-                            let card = div()
-                                .id(gpui::SharedString::from(format!(
-                                    "setting-appearance-{slug}"
-                                )))
-                                .debug_selector(move || format!("setting-appearance-{slug}"))
-                                .role(gpui::Role::RadioButton)
-                                .aria_label(theme_label(preference))
-                                .aria_toggled(if active {
-                                    gpui::Toggled::True
-                                } else {
-                                    gpui::Toggled::False
-                                })
-                                .track_focus(&self.theme_card_focus[card_index])
-                                .w_full()
-                                .flex()
-                                .flex_col()
-                                .gap_1p5()
-                                .rounded(theme::RADIUS_MD)
-                                .hover(|style| style.cursor_pointer())
-                                .focus_visible(widgets::focus_ring_on(gpui::rgb(
-                                    theme::bg_elevated(),
-                                )))
-                                .on_click(cx.listener(move |this, _event, _window, cx| {
-                                    this.choose_theme(preference, cx);
-                                }))
-                                .on_key_down(cx.listener(
-                                    move |this, event: &gpui::KeyDownEvent, window, cx| {
-                                        if let Some(next) = adjacent_card(card_index, count, event)
-                                        {
-                                            cx.stop_propagation();
-                                            window.focus(&this.theme_card_focus[next], cx);
-                                        } else if event.keystroke.key == "space" {
-                                            cx.stop_propagation();
-                                        } else if event.keystroke.key == "escape"
-                                            && !event.keystroke.modifiers.modified()
-                                            && this.theme_picker_open
-                                        {
-                                            cx.stop_propagation();
-                                            window.focus(&this.theme_toggle_focus, cx);
-                                            this.toggle_theme_picker(cx);
-                                        }
-                                    },
-                                ))
-                                .child(theme_preview_card(preference, active))
-                                .child(
-                                    div()
-                                        .px_0p5()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .truncate()
-                                                .font_weight(if active {
-                                                    gpui::FontWeight::SEMIBOLD
-                                                } else {
-                                                    gpui::FontWeight::MEDIUM
-                                                })
-                                                .text_color(gpui::rgb(if active {
-                                                    theme::text_primary()
-                                                } else {
-                                                    theme::text_secondary()
-                                                }))
-                                                .child(gpui::text!(
-                                                    id = ("theme-card-label", preference as usize),
-                                                    theme_label(preference)
-                                                )),
-                                        )
-                                        .when(active, |el| {
-                                            el.child(icon("check", px(12.), theme::accent()))
-                                        }),
-                                );
-                            // Equal-width, shrinkable flex sizing lives on
-                            // the row's direct child so `application_target`'s
-                            // wrapper div never disturbs the gallery layout.
-                            let bounds_slot = self.theme_card_bounds.clone();
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .on_children_prepainted(move |children, _, _| {
-                                    if let Some(&bounds) = children.first() {
-                                        bounds_slot.borrow_mut()[card_index] = Some(bounds);
-                                    }
-                                })
-                                .child(self.application_target(
-                                    || {
-                                        SettingsTarget::Appearance(AppearanceTarget::Theme(
-                                            preference,
-                                        ))
-                                    },
-                                    card,
-                                ))
+                            self.theme_card(
+                                preference,
+                                row_idx * COLUMNS + col_idx,
+                                count,
+                                selected == preference,
+                                cx,
+                            )
                         },
                     ));
                     // Keep the last row aligned without creating extra radio buttons.
                     line.children((row.len()..COLUMNS).map(|_| div().flex_1().min_w_0()))
                 },
             ))
+    }
+
+    fn theme_card(
+        &self,
+        preference: Preference,
+        index: usize,
+        count: usize,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let slug = preference.as_str();
+        let name = theme_label(preference);
+        let illustrated = preference
+            .fixed_palette()
+            .is_some_and(|id| id.theme().scene.is_some());
+        let description = illustrated.then(|| {
+            tr(if cx.reduce_motion() {
+                "settings-theme-motion-paused"
+            } else {
+                "settings-theme-animated"
+            })
+        });
+        let card = div()
+            .id(gpui::SharedString::from(format!(
+                "setting-appearance-{slug}"
+            )))
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .rounded(theme::RADIUS_MD)
+            .child(theme_preview_card(preference, active))
+            .child(
+                div()
+                    .px_0p5()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_xs()
+                            .truncate()
+                            .font_weight(if active {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::MEDIUM
+                            })
+                            .text_color(gpui::rgb(if active {
+                                theme::text_primary()
+                            } else {
+                                theme::text_secondary()
+                            }))
+                            .child(gpui::text!(
+                                id = ("theme-card-label", preference as usize),
+                                name.clone()
+                            )),
+                    )
+                    .when(illustrated, |row| {
+                        row.child(icon("wand-sparkles", px(12.), theme::accent_ink()))
+                    })
+                    .when(active, |row| {
+                        row.child(icon("check", px(12.), theme::accent()))
+                    }),
+            );
+
+        // A closing gallery still paints. Retire pointer, keyboard, radio and
+        // Vim targets as soon as it closes, before the next event arrives.
+        if !self.theme_picker_open {
+            return div().min_w_0().flex_1().child(card);
+        }
+        let card = card
+            .debug_selector(move || format!("setting-appearance-{slug}"))
+            .role(gpui::Role::RadioButton)
+            .aria_label(name)
+            .when_some(description, |card, text| {
+                card.aria_description(text.clone())
+                    .tooltip(widgets::tooltip(text, None))
+            })
+            .aria_toggled(if active {
+                gpui::Toggled::True
+            } else {
+                gpui::Toggled::False
+            })
+            .hover(|style| style.cursor_pointer())
+            .focus_visible(widgets::focus_ring_on(gpui::rgb(theme::bg_elevated())))
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.choose_theme(preference, cx);
+            }))
+            .on_key_down(
+                cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    if let Some(next) = adjacent_card(index, count, event) {
+                        cx.stop_propagation();
+                        window.focus(&this.theme_focus[next + 1], cx);
+                    }
+                }),
+            );
+
+        self.theme_control(index + 1, AppearanceTarget::Theme(preference), card, cx)
+            .flex_1()
     }
 
     fn chat_appearance_preview(&self) -> Div {
@@ -650,8 +722,8 @@ fn adjacent_card(index: usize, count: usize, event: &gpui::KeyDownEvent) -> Opti
     }
 }
 
-fn wall(preference: Preference) -> &'static str {
-    match preference {
+fn wall(preference: Preference) -> Option<&'static str> {
+    Some(match preference {
         Preference::Light => "themes/cloud.png",
         Preference::System | Preference::Dark => "themes/graphite.png",
         Preference::Mecha => "themes/mecha.png",
@@ -665,39 +737,65 @@ fn wall(preference: Preference) -> &'static str {
         Preference::Olive => "themes/olive.png",
         Preference::Enamel => "themes/enamel.png",
         Preference::Gilded => "themes/gilded.png",
-    }
+        Preference::WinterVillage => return None,
+    })
 }
 
 fn theme_compact_swatch(preference: Preference) -> Div {
-    div().w(px(40.)).h(px(25.)).flex_none().child(
-        gpui::img(wall(preference))
-            .size_full()
-            .rounded(px(5.))
-            .object_fit(gpui::ObjectFit::Cover),
-    )
+    let radius = px(5.);
+    let base = div().w(px(40.)).h(px(25.)).flex_none().rounded(radius);
+    if let Some(path) = wall(preference) {
+        return base.child(
+            gpui::img(path)
+                .size_full()
+                .rounded(radius)
+                .object_fit(gpui::ObjectFit::Cover),
+        );
+    }
+    let palette = preference.fixed_palette().expect("scene palette").theme();
+    base.relative()
+        .overflow_hidden()
+        .bg(gpui::rgb(palette.colors.bg_app))
+        .when_some(palette.scene, |swatch, scene| {
+            swatch.child(scene.portrait())
+        })
 }
 
 fn theme_preview_card(preference: Preference, active: bool) -> Div {
     let radius = px(10.);
+    let palette = preference.fixed_palette().expect("gallery choice").theme();
     div()
         .relative()
         .w_full()
         .aspect_ratio(1.6)
         .rounded(radius)
         .overflow_hidden()
-        .child(
-            gpui::img(wall(preference))
-                .absolute()
-                .inset_0()
-                .size_full()
-                .rounded(radius)
-                .object_fit(gpui::ObjectFit::Cover),
-        )
-        .children(
-            preference
-                .fixed_palette()
-                .map(|id| mini_window(theme::palette_for(id), preference.as_str())),
-        )
+        .map(|card| {
+            let miniature = mini_window(palette, preference.as_str());
+            if let Some(scene) = palette.scene {
+                // The miniature sits above the still landscape. No ambient
+                // surface or animation clock is installed in Settings.
+                card.bg(gpui::rgb(palette.colors.bg_app))
+                    .child(
+                        miniature
+                            .left(gpui::relative(0.16))
+                            .right(gpui::relative(0.16))
+                            .top(gpui::relative(0.07))
+                            .bottom(gpui::relative(0.40)),
+                    )
+                    .child(theme::scene::preview(scene))
+            } else {
+                card.child(
+                    gpui::img(wall(preference).expect("palette wallpaper"))
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .rounded(radius)
+                        .object_fit(gpui::ObjectFit::Cover),
+                )
+                .child(miniature)
+            }
+        })
         .child(
             div()
                 .absolute()

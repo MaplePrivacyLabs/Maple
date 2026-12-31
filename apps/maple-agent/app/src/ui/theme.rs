@@ -4,8 +4,8 @@
 //! backed by typed `Theme` structs (`palettes.rs`) so built-in finishes and
 //! future custom JSON themes share one rendering path. Cloud and Graphite
 //! preserve `docs/brand.md`'s exact light and dark
-//! palettes; the ten Maple finishes (`Mecha`, `Carbon`, `Titanium`,
-//! `Dracula`, `Patina`, `Steel`, `Olive`, `Enamel`, `Gilded`, `Christmas`) follow the same
+//! palettes; the Maple finishes (`Mecha`, `Carbon`, `Titanium`,
+//! `Dracula`, `Patina`, `Steel`, `Olive`, `Enamel`, `Gilded`, `Christmas`, `Winter Village`) follow the same
 //! 60/30/10 hierarchy and automated WCAG contrast floors. Mecha, Titanium,
 //! Enamel and Gilded also have materials (`materials.rs`). A choice
 //! made on screen goes through [`transition_to`], which eases every color,
@@ -22,6 +22,7 @@ use crate::ui::motion;
 
 mod materials;
 mod palettes;
+pub(crate) mod scene;
 
 pub use materials::{
     Face, Inlaid, Part, SendShape, WornInlay, WornKeys, bubble_inlay, bubble_text, chip_keys,
@@ -51,7 +52,7 @@ impl Appearance {
     }
 }
 
-/// Concrete resolved palette identity (13 distinct palettes).
+/// Concrete resolved palette identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PaletteId {
@@ -68,11 +69,12 @@ pub enum PaletteId {
     Gilded = 10,
     Christmas = 11,
     ChristmasLight = 12,
+    WinterVillage = 13,
 }
 
 impl PaletteId {
     #[cfg(test)]
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Dark,
         Self::Light,
         Self::Mecha,
@@ -86,6 +88,7 @@ impl PaletteId {
         Self::Gilded,
         Self::Christmas,
         Self::ChristmasLight,
+        Self::WinterVillage,
     ];
 
     fn from_u8(value: u8) -> Self {
@@ -102,6 +105,7 @@ impl PaletteId {
             10 => Self::Gilded,
             11 => Self::Christmas,
             12 => Self::ChristmasLight,
+            13 => Self::WinterVillage,
             _ => Self::Dark,
         }
     }
@@ -133,12 +137,13 @@ pub enum Preference {
     Gilded = 11,
     Christmas = 12,
     ChristmasLight = 13,
+    WinterVillage = 14,
 }
 
 impl Preference {
     /// All legacy identifiers.
     #[cfg(test)]
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::System,
         Self::Light,
         Self::Dark,
@@ -153,6 +158,7 @@ impl Preference {
         Self::Gilded,
         Self::Christmas,
         Self::ChristmasLight,
+        Self::WinterVillage,
     ];
 
     /// `copper` and `brass`, from an earlier lineup, wear the closest look
@@ -172,6 +178,7 @@ impl Preference {
             "gilded" | "brass" => Self::Gilded,
             "christmas" => Self::Christmas,
             "christmas-light" => Self::ChristmasLight,
+            "winter-village" => Self::WinterVillage,
             _ => Self::System,
         }
     }
@@ -192,6 +199,7 @@ impl Preference {
             Self::Gilded => "gilded",
             Self::Christmas => "christmas",
             Self::ChristmasLight => "christmas-light",
+            Self::WinterVillage => "winter-village",
         }
     }
 
@@ -211,6 +219,7 @@ impl Preference {
             Self::Gilded => "settings-theme-label-gilded",
             Self::Christmas => "settings-theme-label-christmas",
             Self::ChristmasLight => "settings-theme-label-christmas-light",
+            Self::WinterVillage => "settings-theme-label-winter-village",
         }
     }
 
@@ -231,6 +240,7 @@ impl Preference {
             Self::Gilded => Some(PaletteId::Gilded),
             Self::Christmas => Some(PaletteId::Christmas),
             Self::ChristmasLight => Some(PaletteId::ChristmasLight),
+            Self::WinterVillage => Some(PaletteId::WinterVillage),
         }
     }
 
@@ -257,6 +267,7 @@ impl Preference {
             11 => Self::Gilded,
             12 => Self::Christmas,
             13 => Self::ChristmasLight,
+            14 => Self::WinterVillage,
             _ => Self::System,
         }
     }
@@ -310,7 +321,16 @@ impl Appearance {
         match self {
             Self::Light => &[Light, Mecha, Titanium, ChristmasLight],
             Self::Dark => &[
-                Dark, Carbon, Dracula, Patina, Steel, Olive, Enamel, Gilded, Christmas,
+                Dark,
+                Carbon,
+                Dracula,
+                Patina,
+                Steel,
+                Olive,
+                Enamel,
+                Gilded,
+                Christmas,
+                WinterVillage,
             ],
         }
     }
@@ -418,6 +438,8 @@ pub struct Theme {
     /// What the look is made of beyond its colors (`materials.rs`); `None`
     /// for the looks that draw flat.
     material: Option<&'static Material>,
+    /// A built-in illustration can paint only in regions offered by its host.
+    pub(crate) scene: Option<&'static scene::Scene>,
     pub chart: ChartPalette,
     pub colors: ThemeColors,
 }
@@ -720,10 +742,6 @@ pub fn active() -> &'static Theme {
     active_palette_id().theme()
 }
 
-pub fn palette_for(id: PaletteId) -> &'static Theme {
-    id.theme()
-}
-
 pub fn chart() -> &'static ChartPalette {
     &active().chart
 }
@@ -898,7 +916,9 @@ color_tokens! {
     bg_default_button_active;
     text_on_default_button;
 
-    /// Switch knob in its resting (off) position over `bg_sidebar_row_selected`.
+    /// Track and knob on the raised settings surface. The track can differ
+    /// from a row highlight when a scene needs stronger separation.
+    switch_track_off;
     switch_knob_off;
 
     /// Effort slider thumb fill, a lifted bright knob.
@@ -1118,6 +1138,51 @@ mod system_appearance_tests {
     use gpui::WindowAppearance::{Dark, Light};
 
     #[test]
+    fn every_mode_preserves_both_choices_through_saved_settings() {
+        for mode in Mode::ALL {
+            for &light in Appearance::Light.choices() {
+                for &dark in Appearance::Dark.choices() {
+                    let mut selection = Selection {
+                        mode,
+                        ..Selection::DEFAULT
+                    };
+                    assert!(selection.choose(Appearance::Light, light));
+                    assert!(selection.choose(Appearance::Dark, dark));
+                    assert!(!selection.choose(Appearance::Light, dark));
+                    assert!(!selection.choose(Appearance::Dark, light));
+
+                    let mut settings = crate::settings::AppSettings::default();
+                    selection.write(&mut settings);
+                    let saved = serde_json::to_vec(&settings).unwrap();
+                    let restored = Selection::read(&serde_json::from_slice(&saved).unwrap());
+                    assert_eq!(restored, selection);
+                    let light = light.fixed_palette().unwrap();
+                    let dark = dark.fixed_palette().unwrap();
+                    assert_eq!(
+                        restored.palette(Light, None),
+                        if mode == Mode::Dark { dark } else { light }
+                    );
+                    assert_eq!(
+                        restored.palette(Dark, None),
+                        if mode == Mode::Light { light } else { dark }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_two_christmas_looks_keep_separate_identities() {
+        let settings = serde_json::from_str(r#"{"theme":"christmas"}"#).unwrap();
+        let legacy = Selection::read(&settings);
+        assert_eq!(legacy.mode, Mode::Dark);
+        assert_eq!(legacy.palette(Dark, None), PaletteId::Christmas);
+        assert!(PaletteId::Christmas.theme().scene.is_none());
+        assert!(PaletteId::ChristmasLight.theme().scene.is_none());
+        assert!(PaletteId::WinterVillage.theme().scene.is_some());
+    }
+
+    #[test]
     fn helper_overrides_stale_native_appearance_only_in_system_mode() {
         assert_eq!(
             Selection::DEFAULT.palette(Light, Some(false)),
@@ -1153,7 +1218,7 @@ mod system_appearance_tests {
 
     #[test]
     fn preference_roundtrips_every_saved_theme() {
-        assert_eq!(Preference::ALL.len(), 14);
+        assert_eq!(Preference::ALL.len(), 15);
         for (index, pref) in Preference::ALL.into_iter().enumerate() {
             assert_eq!(Preference::parse(pref.as_str()), pref);
             assert_eq!(pref as usize, index, "{pref:?} has a stable ID");
@@ -1299,7 +1364,7 @@ mod system_appearance_tests {
                 .into_iter()
                 .filter(|p| p.is_finish())
                 .count(),
-            11
+            12
         );
         for preference in Preference::ALL.into_iter().filter(|p| p.is_finish()) {
             let light = matches!(
@@ -1362,6 +1427,51 @@ mod fade_tests {
         assert_eq!(accent(), steel.accent);
         assert!(fading(), "one last frame at the end colors");
         assert!(!fading());
+        motion::set_test_now(None);
+    }
+
+    #[gpui::test]
+    fn only_the_settled_scene_paints_after_a_material_or_interrupted_fade(cx: &mut TestAppContext) {
+        let _guard = TestThemeGuard::acquire();
+        let start = Instant::now();
+        motion::set_test_now(Some(start));
+        cx.update(|cx| {
+            cx.set_reduce_motion(false);
+            apply_preference(Preference::Gilded, cx);
+            transition_to(Preference::WinterVillage, cx);
+            assert!(material().is_some());
+            assert!(
+                scene::selected(cx).is_some(),
+                "layout follows the choice immediately"
+            );
+            assert!(scene::active(cx).is_none());
+
+            motion::set_test_now(Some(start + motion::RECOLOR.duration / 8));
+            transition_to(Preference::WinterVillage, cx);
+            assert!(scene::active(cx).is_none());
+            transition_to(Preference::Carbon, cx);
+            motion::set_test_now(Some(start + motion::RECOLOR.duration * 2));
+            assert!(fading());
+            publish(cx);
+            assert!(
+                scene::active(cx).is_none(),
+                "the abandoned entrance must not run"
+            );
+
+            transition_to(Preference::WinterVillage, cx);
+            motion::set_test_now(Some(start + motion::RECOLOR.duration * 3));
+            assert!(fading());
+            publish(cx);
+            assert!(scene::active(cx).is_some());
+            assert!(material().is_none());
+
+            cx.set_reduce_motion(true);
+            transition_to(Preference::Gilded, cx);
+            assert!(scene::active(cx).is_none());
+            transition_to(Preference::WinterVillage, cx);
+            assert!(scene::active(cx).is_some());
+            assert!(material().is_none());
+        });
         motion::set_test_now(None);
     }
 
@@ -1481,6 +1591,82 @@ mod fade_tests {
 #[cfg(test)]
 mod contrast_tests {
     use super::*;
+
+    pub(super) fn assert_chat_surfaces(theme: &Theme, message: [u32; 2], header: [u32; 2]) {
+        let p = theme.colors;
+        for fill in message {
+            let selected =
+                u32::from(gpui::rgb(fill).blend(theme.transcript_selection().to_rgb())) >> 8;
+            assert!(contrast(p.text_primary, fill) >= 4.5);
+            assert!(contrast(p.text_primary, selected) >= 4.5);
+        }
+        for fill in header {
+            for ink in [p.text_muted, p.text_secondary, p.status_success] {
+                assert!(contrast(ink, fill) >= 4.5);
+            }
+        }
+    }
+
+    #[test]
+    fn scene_palettes_keep_caption_and_selected_text_legible() {
+        for id in PaletteId::ALL {
+            let theme = id.theme();
+            if theme.scene.is_none() {
+                continue;
+            }
+            let p = theme.colors;
+            let selected =
+                |background, overlay| u32::from(gpui::rgb(background).blend(overlay)) >> 8;
+            let transcript = theme.transcript_selection().to_rgb();
+            for (role, ink, fill) in [
+                ("scene caption", p.accent, p.bg_app),
+                (
+                    "sidebar details",
+                    p.text_muted,
+                    p.bg_sidebar_row_selected_hover,
+                ),
+                (
+                    "composer",
+                    p.text_primary,
+                    selected(p.bg_input, theme.text_selection()),
+                ),
+                ("assistant", p.text_primary, selected(p.bg_app, transcript)),
+                (
+                    "user",
+                    p.text_primary,
+                    selected(p.bg_user_bubble, transcript),
+                ),
+                ("code", p.code_text, selected(p.bg_code_block, transcript)),
+            ] {
+                let ratio = contrast(ink, fill);
+                assert!(ratio >= 4.5, "{} {role} contrast is {ratio:.2}:1", theme.id);
+            }
+        }
+    }
+
+    /// The motion switch sits on the raised settings card. Both the track
+    /// and the thumb must remain distinct in either resting state.
+    #[test]
+    fn scene_motion_switch_is_distinguishable_in_both_states() {
+        for theme in PaletteId::ALL.map(PaletteId::theme) {
+            let p = theme.colors;
+            if theme.scene.is_none() {
+                // Preserve the pre-scene switch styling in the original palettes.
+                assert_eq!(p.switch_track_off, p.bg_sidebar_row_selected);
+                continue;
+            }
+            for (role, a, b) in [
+                ("off track", p.switch_track_off, p.bg_elevated),
+                ("off thumb", p.switch_knob_off, p.switch_track_off),
+                ("on track", p.accent, p.bg_elevated),
+                ("on thumb", p.on_accent, p.accent),
+                ("track states", p.switch_track_off, p.accent),
+            ] {
+                let ratio = contrast(a, b);
+                assert!(ratio >= 3., "{} {role} contrast is {ratio:.2}:1", theme.id);
+            }
+        }
+    }
 
     /// Every text role must read on every resting surface in every built-in
     /// theme: 4.5:1 for body roles (WCAG AA), 3:1 for status and link colors,
@@ -1709,7 +1895,7 @@ mod contrast_tests {
                 (
                     "switch knob (off)".into(),
                     p.switch_knob_off,
-                    p.bg_sidebar_row_selected,
+                    p.switch_track_off,
                     MARK,
                 ),
                 // A selected task's title while hovered or holding its menu

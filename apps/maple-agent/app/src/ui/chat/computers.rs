@@ -380,6 +380,7 @@ impl ChatScreen {
         self.visible = visible;
         if !visible {
             self.project_folder_dialog = None;
+            self.scene_completion = None;
         }
         if changed && visible {
             self.refresh_plan_on_return(cx);

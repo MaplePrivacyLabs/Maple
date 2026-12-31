@@ -1,0 +1,157 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="240" height="220" viewBox="0 0 240 220">
+  <defs>
+    <linearGradient id="needles" x2=".03" y2="1">
+      <stop stop-color="#063237"/>
+      <stop offset=".66" stop-color="#167162"/>
+      <stop offset="1" stop-color="#0b4946"/>
+    </linearGradient>
+    <linearGradient id="frost" x2=".7" y2=".4">
+      <stop stop-color="#60909a"/>
+      <stop offset="1" stop-color="#d3eff0"/>
+    </linearGradient>
+    <linearGradient id="satin" x2=".15" y2="1">
+      <stop stop-color="#f7a838"/>
+      <stop offset=".39" stop-color="#fff1a9"/>
+      <stop offset="1" stop-color="#eb9042"/>
+    </linearGradient>
+    <radialGradient id="light">
+      <stop stop-color="#fff4bd" stop-opacity="1"/>
+      <stop offset=".18" stop-color="#ffca5b" stop-opacity=".7"/>
+      <stop offset=".56" stop-color="#ffb02d" stop-opacity=".24"/>
+      <stop offset="1" stop-color="#fe982c" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="red" cx=".35" cy=".21" r=".79">
+      <stop stop-color="#ffb184"/>
+      <stop offset=".35" stop-color="#fc6350"/>
+      <stop offset=".76" stop-color="#cf2b3d"/>
+      <stop offset="1" stop-color="#701e37"/>
+    </radialGradient>
+    <radialGradient id="gold" cx=".35" cy=".2" r=".81">
+      <stop stop-color="#fff9d4"/>
+      <stop offset=".33" stop-color="#ffe376"/>
+      <stop offset=".79" stop-color="#f29538"/>
+      <stop offset="1" stop-color="#ac472d"/>
+    </radialGradient>
+    <radialGradient id="shadow">
+      <stop stop-color="#061e32" stop-opacity=".89"/>
+      <stop offset="1" stop-color="#0d293f" stop-opacity="0"/>
+    </radialGradient>
+    <g id="bough">
+      <path fill="#092d33" d="M-29-57q-10 25-45 43l9 1-12 9q14 3 30-2l-6 7q17-1 29-5l-2 4q13-1 19-4l7 6Q13 1 27-4l-4 5q16 0 25-7l-2 6q16 0 29-6l-11-7 8-2q-20-7-38-41Z"/>
+      <path fill="url(#needles)" d="M-30-61q-14 29-43 45l15-3-17 11q19 4 37-13L-48-9l7-1-9 7q25-4 34-18l-5 9 6-2-8 8q11-1 24-11l-6 10 4-1-2 5q15-2 26-14l-2 7 7-4 3 8q6-3 9-13 6 9 17 12l-2-5q8 6 18 3l-13-11 10 1Q52-29 34-61Z"/>
+      <path fill="#319270" d="M-53-17q16-6 26-20l-5 12 9-3q-21 6-24 17l3-8Zm29 1 11-9-2 6 5-3-1 3-10 6Zm27-9 7 4-4 2-2 6 12-7 2 3 4-6 7-1-4-7 19 6 7 8 10 3-5-9 9 2-12-8-7 1-3-5-8-4-22-7Z"/>
+      <path fill="url(#frost)" d="M-39-44q-7 13-21 21 8 2 13-3 2 3 7 0l10-9q-6 2-9 0Zm47 15q13 5 20 2 7 8 15 6l-4-5q8 7 15 5l-16-11-12-1-10-5Zm-72 16 7 1q-8 8-16 4Zm33 4q5-1 12-7l-4 6-16 5Zm42-4q-6 11-12 8l4-4Zm43-2q9 5 16 4l-12-9Z"/>
+      <path fill="#f2fcf7" d="m-55-24 15-11-4 8Zm85-7 11 3 6 4-6-1Zm22 13 12 5-7-1Z"/>
+    </g>
+    <g id="bulb">
+      <circle fill="url(#light)" r="11"/>
+      <circle fill="#ffdc70" r="2.1"/>
+      <circle fill="#fffcd7" r="1.45"/>
+    </g>
+    <g id="glass">
+      <path fill="#e5b257" d="M-1.5-6h3v2h-3Z"/>
+      <circle fill="#0e2333" opacity=".6" cx="1.3" cy="1.6" r="5"/>
+      <circle r="5"/>
+      <ellipse fill="#fff8de" cx="-1.6" cy="-2" rx="1.25" ry=".88" transform="rotate(-30 -1.6 -2)"/>
+    </g>
+    <g id="bow">
+      <path fill="#db893d" d="M0 0C-32 5-12-24 0-3 14-25 28 5 0 0Z"/>
+      <path fill="#91412c" d="M0-1q-14-10-13-4t13 4q14-10 12-4 0 3-12 4Z"/>
+      <path fill="#ffdd72" d="M0-1q-13-18-16-2-1-13 8-10L0-4q12-15 15-4l-6-2Z"/>
+      <rect fill="url(#satin)" x="-3.5" y="-5" width="7" height="6" rx="2.5"/>
+    </g>
+  </defs>
+  <ellipse cx="117" cy="191" rx="111" ry="14" fill="url(#shadow)"/>
+  <ellipse cx="119" cy="175" rx="104" ry="31" fill="url(#light)" opacity=".52"/>
+  <path fill="#2d2832" d="M112 150h18l-1 36-8 5-11-3Z"/>
+  <path fill="#896248" d="m116 180 4-6 1 14-5 2Z"/>
+  <g>
+    <use xlink:href="#bough" transform="translate(120 178) scale(1 .98)"/>
+    <use xlink:href="#bough" transform="translate(120 151) scale(-.86 .91)"/>
+    <use xlink:href="#bough" transform="translate(120 128) scale(.72 .85)"/>
+    <use xlink:href="#bough" transform="translate(120 106) scale(-.57 .76)"/>
+    <use xlink:href="#bough" transform="translate(120 87) scale(.41 .58)"/>
+    <path fill="#0d3c3b" d="M120 33q-3 17-25 34l12-1-7 5q11-1 17-5l-1 5 11-4 10 3-3-5 10 2q-17-15-24-34Z"/>
+    <path fill="#298063" d="M120 33q-3 17-22 32l13-6-1 5 8-5-1 6q8-3 10-7l12 6Z"/>
+    <path fill="url(#frost)" d="M120 33q-6 17-14 22l9-2 5-6 12 9 2-1-9-15Z"/>
+  </g>
+  <!-- Winding strings of tiny lights, on top of the snow-tipped branches. -->
+  <path fill="none" stroke="#ffd16a" stroke-width=".95" opacity=".84"
+    d="M105 56q16 11 30 8M97 84q24 5 49-9M84 98q28 10 70 7m-80 30q38 5 91-16M60 148q43 11 116 11"/>
+  <g>
+    <use xlink:href="#bulb" x="105" y="56"/>
+    <use xlink:href="#bulb" x="115" y="61"/>
+    <use xlink:href="#bulb" x="126" y="64"/>
+    <use xlink:href="#bulb" x="135" y="64"/>
+    <use xlink:href="#bulb" x="97" y="84"/>
+    <use xlink:href="#bulb" x="109" y="85"/>
+    <use xlink:href="#bulb" x="122" y="84"/>
+    <use xlink:href="#bulb" x="134" y="80"/>
+    <use xlink:href="#bulb" x="146" y="75"/>
+    <use xlink:href="#bulb" x="84" y="98"/>
+    <use xlink:href="#bulb" x="97" y="102"/>
+    <use xlink:href="#bulb" x="111" y="105"/>
+    <use xlink:href="#bulb" x="126" y="106"/>
+    <use xlink:href="#bulb" x="140" y="106"/>
+    <use xlink:href="#bulb" x="154" y="105"/>
+    <use xlink:href="#bulb" x="74" y="135"/>
+    <use xlink:href="#bulb" x="87" y="136"/>
+    <use xlink:href="#bulb" x="101" y="135"/>
+    <use xlink:href="#bulb" x="117" y="133"/>
+    <use xlink:href="#bulb" x="134" y="129"/>
+    <use xlink:href="#bulb" x="149" y="125"/>
+    <use xlink:href="#bulb" x="165" y="119"/>
+    <use xlink:href="#bulb" x="60" y="148"/>
+    <use xlink:href="#bulb" x="75" y="151"/>
+    <use xlink:href="#bulb" x="91" y="154"/>
+    <use xlink:href="#bulb" x="108" y="156"/>
+    <use xlink:href="#bulb" x="126" y="158"/>
+    <use xlink:href="#bulb" x="143" y="159"/>
+    <use xlink:href="#bulb" x="160" y="159"/>
+    <use xlink:href="#bulb" x="176" y="159"/>
+  </g>
+  <g fill="url(#red)">
+    <use xlink:href="#glass" transform="translate(114 74) scale(.82)"/>
+    <use xlink:href="#glass" x="139" y="92"/>
+    <use xlink:href="#glass" x="96" y="114"/>
+    <use xlink:href="#glass" x="149" y="138"/>
+    <use xlink:href="#glass" x="82" y="164"/>
+    <use xlink:href="#glass" x="120" y="168"/>
+  </g>
+  <g fill="url(#gold)">
+    <use xlink:href="#glass" x="107" y="95"/>
+    <use xlink:href="#glass" x="128" y="118"/>
+    <use xlink:href="#glass" x="101" y="145"/>
+    <use xlink:href="#glass" x="170" y="144"/>
+  </g>
+  <!-- Star and its halo. -->
+  <g transform="translate(120 30)">
+    <circle fill="url(#light)" r="30"/>
+    <path fill="#fff7cb" d="M0-17 4-6 16-5 7 3 10 14 0 8-10 14-7 3-16-5-4-6Z"/>
+    <path fill="#ffcf65" d="M0-15 3.5-5 14-4 6 2 8 12 0 7-8 12-6 2-14-4-3.5-5Z"/>
+    <path fill="#ffed9d" d="M0 0v-15l-4 10ZM0 0l14-4-10-1ZM0 0l8 12-2-10ZM0 0l-8 12 8-5ZM0 0l-14-4 8 6Z"/>
+    <path fill="#fdeee1" opacity=".6" d="M0-29 1-9h-2ZM28-9 8-2v-1ZM-28-9l20 7v-1ZM-15 20l7-12 1 1ZM15 20 8 8 7 9Z"/>
+  </g>
+  <g transform="translate(62 171) rotate(4)">
+    <ellipse fill="url(#shadow)" cy="25" rx="37" ry="5"/>
+    <rect x="-16" width="32" height="25" rx="2" fill="#bd2b40"/>
+    <path fill="#81233a" d="M10 0h6v25h-6Z"/>
+    <path fill="#f54d4b" d="M-18-2h36v7h-36Z"/>
+    <path fill="url(#satin)" d="M-5-2h7v27h-7Z"/>
+    <use xlink:href="#bow" x="-2" y="-1"/>
+  </g>
+  <g transform="translate(89 187) rotate(-5)">
+    <rect x="-12" width="24" height="15" rx="1" fill="#db9d55"/>
+    <rect x="-13" y="-2" width="26" height="4" rx="1" fill="#f3c66d"/>
+    <path fill="#a93544" d="M-2-2h5v17h-5Z"/>
+    <use xlink:href="#bow" transform="translate(0 -1) scale(.6)"/>
+  </g>
+  <g transform="translate(155 177) rotate(-5)">
+    <rect x="-12" width="24" height="16" rx="1" fill="#274d69"/>
+    <rect x="-13" y="-2" width="26" height="5" rx="1" fill="#62879b"/>
+    <path fill="url(#satin)" d="M-3-2h6v18h-6Z"/>
+    <use xlink:href="#bow" transform="translate(0 -1) scale(.67)"/>
+  </g>
+  <path fill="#adcfde" d="M29 197q12-6 31-2l14 3Zm38 7q22-4 32-4l15 3-32-1Zm71-10q20-6 51-2l-28 1Z"/>
+</svg>

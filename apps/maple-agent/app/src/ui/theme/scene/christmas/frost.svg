@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="264" height="46" viewBox="0 0 264 46">
+  <defs>
+    <linearGradient id="snow" x1="0" y1="0" x2=".06" y2="1">
+      <stop stop-color="#fffdeb"/>
+      <stop offset=".35" stop-color="#f3ffff"/>
+      <stop offset=".58" stop-color="#bce8fa"/>
+      <stop offset="1" stop-color="#5788a8"/>
+    </linearGradient>
+    <linearGradient id="ice" x2=".3" y2="1">
+      <stop stop-color="#f6ffff"/><stop offset="1" stop-color="#8dd9ff" stop-opacity=".4"/>
+    </linearGradient>
+  </defs>
+  <!-- Left and right corners on separate rows. Only the curved ends
+       extend past the top five points of the tray. -->
+  <path fill="url(#snow)" d="M4 15Q12 5 21 5Q28 3 36 4Q50 0 61 5Q68 7 73 5Q83 3 93 5Q99 6 107 6Q98 9 87 8Q81 10 74 8Q68 9 59 8C54 9 55 11 50 10Q42 7 32 9Q13 9 4 15"/>
+  <path d="M11 11Q23 5 33 6Q45 3 55 5L63 7M77 6Q81 5 90 6M116 6Q121 4 127 6" fill="none" stroke="#f4fdff" stroke-width="1.65" stroke-linecap="round"/>
+  <path d="M23 8Q24 16 26 8M43 8L44 12L45 8" fill="url(#ice)"/>
+  <path d="M6 15 12 10 20 8 19 10 13 11Z" fill="#b1e0f2"/>
+  <g transform="translate(0 24)">
+    <path fill="url(#snow)" d="M0 6Q12 5 18 5Q27 3 33 6Q43 7 56 6Q60 6 73 3Q91 6 103 5Q116 1 131 4Q135 5 147 4Q157 1 174 5Q183 6 190 3Q203-1 215 3Q227 5 234 4Q249 3 261 16Q254 11 242 10Q235 11 231 9Q224 7 215 10Q212 12 203 9Q198 9 193 10Q182 6 169 9Q158 10 150 8Q140 7 133 9Q128 10 121 8Q117 7 106 9Q101 10 93 8Q89 7 75 9Q69 8 58 8Q33 9 28 7Q22 6 16 8L6 6Z"/>
+    <path fill="url(#ice)" d="M243 8L244 16Q246 15 247 9M250 10L252 19Q253 18 253 11M237 9L238 13L239 9"/>
+    <path d="M11 6Q18 4 28 5M56 7Q74 3 82 5M109 5Q117 2 130 4M148 5Q155 2 169 5M193 4Q201 1 215 4Q219 6 232 6Q242 4 252 10" stroke="#fbffff" stroke-width="1.45" fill="none" stroke-linecap="round"/>
+    <path d="M203 1L204 4L208 5L204 5.5L203 9L202 5.5L199 5L202 4Z" fill="#fff8ce"/>
+  </g>
+</svg>

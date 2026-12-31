@@ -1,0 +1,165 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="380" height="220" viewBox="0 0 380 220">
+  <defs>
+    <linearGradient id="roof" x2=".14" y2="1">
+      <stop stop-color="#e9faff"/>
+      <stop offset=".48" stop-color="#abcddf"/>
+      <stop offset="1" stop-color="#6589a5"/>
+    </linearGradient>
+    <linearGradient id="front" x2=".13" y2="1">
+      <stop stop-color="#452940"/>
+      <stop offset=".56" stop-color="#8f403e"/>
+      <stop offset="1" stop-color="#482937"/>
+    </linearGradient>
+    <linearGradient id="logs" x2="0" y2="1">
+      <stop stop-color="#241e32"/>
+      <stop offset=".52" stop-color="#513043"/>
+      <stop offset="1" stop-color="#1f2034"/>
+    </linearGradient>
+    <linearGradient id="light" x2="0" y2="1">
+      <stop stop-color="#fffbd0"/>
+      <stop offset=".42" stop-color="#ffcf73"/>
+      <stop offset="1" stop-color="#ff8c45"/>
+    </linearGradient>
+    <linearGradient id="path" x2=".3" y2="1">
+      <stop stop-color="#ffcd83" stop-opacity=".74"/>
+      <stop offset="1" stop-color="#ffc374" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#ffda72" stop-opacity=".92"/>
+      <stop offset=".28" stop-color="#ffa446" stop-opacity=".58"/>
+      <stop offset=".62" stop-color="#f76932" stop-opacity=".22"/>
+      <stop offset="1" stop-color="#ee652e" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="shadow">
+      <stop stop-color="#121e34" stop-opacity=".87"/>
+      <stop offset="1" stop-color="#13223b" stop-opacity="0"/>
+    </radialGradient>
+    <g id="pine">
+      <ellipse fill="url(#shadow)" cy="-1" rx="48" ry="6"/>
+      <path fill="#1a2d38" d="M-3-47h6L4 1h-8Z"/>
+      <path fill="#0a2933" d="M0-144q-4 18-13 34l7-3q-4 11-14 21l9-3q-9 14-17 19l13-2q-5 11-20 21l17-3Q-27-44-39-40l16-3q-2 11-22 25l17-2-7 7q12-1 20-5L-11-14 0-19l15 6-2-5q14 8 25 6l-7-8 13 2Q26-31 24-42l13 3Q25-52 20-61l14 3Q21-71 16-80l11 4q-10-10-17-19l12 3q-10-11-15-23l7 5Z"/>
+      <path fill="#174957" d="M0-140l13 30-6-5q4 13 15 23l-12-3 17 19-12-4 19 22-14-3q5 11 17 22l-13-3q3 13 20 24l-15-3 7 8-23-10 5-2-13-9 17 2L2-53l11 3L1-68l6 1L1-83l8 4-8-22 5 3Z"/>
+      <path fill="#527e93" d="M1-138q4 15 10 22l-10-4-9 4Zm-6 25q-4 12-12 17l6-1 6-4 5 2-3-8Zm10 4 7 8 5 5-10-4Zm-14 12q-3 9-15 18l10-2 11-9-7 2Zm17 3 13 13-8-3-5 1L2-93Zm-12 12-9 14-7 4-11 3 13-12-2 5Zm9 5 12 10 12 5-10-1-7 2L-1-72l9 3Zm-20 17q-5 10-20 16l10-1 9-4 8 1 2-8-8 4Zm25 2 13 12 9 4-14-2L3-53Zm-16 13q-5 16-32 24 14 1 25-6l-2 5 11-6 9-4-10-5-6 4Zm30 5q8 12 22 18l-17-3-8-7-5 1-4-4 13 3Z"/>
+      <path fill="#a5c9d7" d="M1-139l-5 19 5-5 6 4Zm-7 46-5 7-9 5 9-1Zm13-1 12 11-8-4Zm-14 16-7 8-8 4 10-2Zm15 2 15 11-10-3Zm-23 16-14 12 9-3Zm33 17 11 10-7-3Zm-30 0-6 9-10 6 12-4 6-6Z"/>
+    </g>
+    <g id="window">
+      <ellipse fill="url(#glow)" rx="24" ry="27" opacity=".82"/>
+      <rect x="-11" y="-14" width="22" height="28" rx="1.5" fill="#281f32"/>
+      <rect x="-9.5" y="-12.5" width="19" height="25" rx="1" fill="#bd6543"/>
+      <rect x="-8" y="-11" width="16" height="21" fill="url(#light)"/>
+      <path fill="#f27648" d="M-8-11h5L-7 0l2 10h-3ZM8-11H3L7 0 5 10h3Z"/>
+      <path fill="#673131" d="M-.8-11H1v21H-.8ZM-8-3H8v1.7H-8Z"/>
+      <path fill="#91b7cd" d="M-13 12q3-4 8-2l9 1q6-2 9 1v2h-26Z"/>
+      <path fill="#e9faff" d="M-12 12q6-4 12 0Z"/>
+    </g>
+    <g id="bulb">
+      <circle fill="url(#glow)" r="9"/>
+      <circle fill="#ffdd82" r="1.7"/>
+      <circle fill="#fffbd9" r="1"/>
+    </g>
+    <g id="post">
+      <path fill="#432b37" d="M-2-25h5V0h-5Z"/>
+      <path fill="#92b8cb" d="M-4-25q3-6 8-1v3h-8Z"/>
+      <path fill="#f1fbfd" d="M-3-26q3-5 7 0Z"/>
+    </g>
+  </defs>
+
+  <!-- Dark trees behind the roof. -->
+  <use xlink:href="#pine" transform="translate(290 170) scale(.79 .86)"/>
+  <use xlink:href="#pine" transform="translate(321 168) scale(-.58 .59)"/>
+  <use xlink:href="#pine" transform="translate(78 172) scale(-.91 1.08)"/>
+  <use xlink:href="#pine" transform="translate(112 153) scale(.71 .66)"/>
+  <ellipse fill="url(#shadow)" cx="191" cy="179" rx="173" ry="14"/>
+
+  <!-- Timber walls, amber window light and a wreath on the door. -->
+  <path fill="url(#logs)" d="m104 107 81 4 1 70-82-8Z"/>
+  <path fill="url(#front)" d="m184 125 44-51 41 44v56l-85 7Z"/>
+  <path fill="none" stroke="#211927" stroke-width="1.2" opacity=".36" d="m104 132 80 6 84-7m-164 9 80 6 84-7m-164 9 80 6 84-7m-164 9 80 6 84-7m-164 9 80 6 84-7"/>
+  <path fill="#301d2c" d="m103 118 79 4 46-55 48 54-9 5-39-42-39 50v47h-8v-49l-78-8Z"/>
+  <path fill="#322033" d="M105 120h5v54h-5Zm158 0h6v54h-6Z"/>
+  <use xlink:href="#window" transform="translate(126 147) skewY(5) scale(.92 .91)"/>
+  <use xlink:href="#window" transform="translate(160 150) skewY(5) scale(.92 .91)"/>
+  <use xlink:href="#window" transform="translate(247 149) skewY(-5)"/>
+  <circle cx="228" cy="111" r="22" fill="url(#glow)"/>
+  <circle cx="228" cy="111" r="10" fill="#482534"/>
+  <circle cx="228" cy="111" r="7.5" fill="url(#light)"/>
+  <path fill="none" stroke="#793433" stroke-width="1.5" d="M220 111h16m-8-8v16"/>
+  <path fill="#e1eff3" d="M218 105q9-11 19-1-11-5-19 1Z"/>
+  <path fill="#231e30" d="M201 180v-45q15-16 30-2v46Z"/>
+  <path fill="#95423f" d="M205 178v-41q11-12 22-2v42Z"/>
+  <path fill="#651f34" d="M207 176v-37h18v36Z"/>
+  <path fill="url(#light)" d="M206 138q11-13 20-2Z"/>
+  <path fill="none" stroke="#ad5940" d="M209 157h6v15h-6Zm8 0h6v15h-6Z"/>
+  <circle fill="#ffdb88" cx="224" cy="158" r="1.5"/>
+  <g fill="none" stroke-width="4.5">
+    <circle cx="216" cy="148" r="6" stroke="#092f32"/>
+    <circle cx="216" cy="147" r="6" stroke="#2b6953" stroke-dasharray="3 1"/>
+  </g>
+  <path fill="#ff565a" d="M216 143q-7 3-6-3 0-2 6 1 6-5 6 0 0 4-6 2l-2 5-1-2Z"/>
+  <path fill="#ffcf80" d="M210 148h2v2h-2Zm10-2h2v2h-2Zm-5 6h2v2h-2Z"/>
+  <path fill="#472d35" d="m193 180 43-4v4l-43 5Z"/>
+  <path fill="#a4c4d5" d="m193 180 5-3 33-3 5 2Z"/>
+
+  <!-- Snow-heavy eaves and the chimney. -->
+  <path fill="#312436" d="m91 120 48-49 91-5 53 52-5 6-50-47-46 55-87-8Z"/>
+  <path fill="url(#roof)" d="M89 118q6-7 13-12l32-35q4-6 16-4l70-5q10-3 14 2l-52 61-91-5Z"/>
+  <path fill="#7799b6" d="m99 117 26-25 14-17-15 23Zm59-43 54-6-45 6-18 10Zm5 42 34-31-15 21-6 12ZM93 111l35-32-12 15Z"/>
+  <path fill="#e8f7fc" d="M89 114q19-14 39-40 5-12 22-9l68-4q13-4 18 3l-9 1-73 5q-16-1-21 7-16 22-44 37Z"/>
+  <path fill="#cae5f2" d="M93 112q9-3 20 1 8 2 21 1 10-2 15 1 19-2 31 4l43-56q4-5 11 0l50 52q4 8-6 6l-9-6q-8-1-22-20l-19-18-24 31q-5 12-13 13-6 13-18 5l-22-1-2 7-2-8q-23 2-30-3l-12 1q-22 0-16-7Z"/>
+  <path fill="#eefbff" d="m175 120 47-58q5-5 12-1l51 54-12-7-44-41-28 31-2 6-11 10-5 8Zm-84-6q6-5 21-1l24 1-29 2Z"/>
+  <path fill="#b4d5e9" d="m270 112 5 4-1 14Zm-14-15 5 5-2 10Zm-87 27 5 1-2 10Zm-50-5 5 2-3 8Z"/>
+  <path fill="#6d3442" d="M140 87V54h18v27l-8 8Z"/>
+  <path fill="#42293b" d="M140 54h10v35l-10-2Z"/>
+  <path fill="#bf6551" d="M150 60h8v3h-8Zm3 6h5v3h-5Zm-3 7h8v2h-8Z"/>
+  <path fill="#213244" d="M137 52h23v6h-23Z"/>
+  <path fill="#ccdfec" d="M135 52q5-8 14-5 9-3 13 5l-3 2-23 1Z"/>
+  <path fill="#f0fbff" d="M137 50q5-6 12-3 9-3 12 4-15-3-24-1Z"/>
+
+  <!-- Swags hung under the roof. -->
+  <path fill="none" stroke="#17453d" stroke-width="3" d="M101 123q16 14 41 3 18 14 39 4m5-1q24-15 42-49 15 28 46 42"/>
+  <g>
+    <use xlink:href="#bulb" x="106" y="127"/>
+    <use xlink:href="#bulb" x="117" y="130"/>
+    <use xlink:href="#bulb" x="128" y="130"/>
+    <use xlink:href="#bulb" x="140" y="128"/>
+    <use xlink:href="#bulb" x="150" y="132"/>
+    <use xlink:href="#bulb" x="162" y="135"/>
+    <use xlink:href="#bulb" x="174" y="134"/>
+    <use xlink:href="#bulb" x="187" y="130"/>
+    <use xlink:href="#bulb" x="196" y="122"/>
+    <use xlink:href="#bulb" x="205" y="114"/>
+    <use xlink:href="#bulb" x="213" y="105"/>
+    <use xlink:href="#bulb" x="221" y="94"/>
+    <use xlink:href="#bulb" x="228" y="82"/>
+    <use xlink:href="#bulb" x="235" y="92"/>
+    <use xlink:href="#bulb" x="243" y="101"/>
+    <use xlink:href="#bulb" x="252" y="110"/>
+    <use xlink:href="#bulb" x="262" y="117"/>
+    <use xlink:href="#bulb" x="273" y="122"/>
+  </g>
+
+  <!-- Snowbank, winding footpath, a split rail fence and a lantern. -->
+  <path fill="#85a9bd" d="M58 177q32-11 63-5 18-7 41 4 16-3 31 5l-40 4-45-7Zm183 2q20-13 39-9 15-4 29 2l-33 6Z"/>
+  <path fill="#d4eaf4" d="M100 170q30-4 62 6-20-3-38-1Zm150 5q18-11 31-5Z"/>
+  <path fill="url(#path)" d="M195 183q43 2 24 12-31 15 44 25h87q-117-10-90-22 26-11-25-19Z"/>
+  <use xlink:href="#pine" transform="translate(87 181) scale(.61 .69)"/>
+  <use xlink:href="#pine" transform="translate(38 182) scale(-.45 .42)"/>
+  <use xlink:href="#pine" transform="translate(282 179) scale(-.49 .54)"/>
+  <g transform="translate(117 190) rotate(7) scale(.72)">
+    <path fill="#462635" d="M0-20h77v6H0Zm0 10h77v6H0Z"/>
+    <path fill="#abc6d9" d="M0-22q18-3 37-1t40 0v4H0Z"/>
+    <use xlink:href="#post"/>
+    <use xlink:href="#post" x="38"/>
+    <use xlink:href="#post" x="75"/>
+  </g>
+  <ellipse fill="url(#shadow)" cx="315" cy="192" rx="37" ry="5"/>
+  <ellipse fill="url(#glow)" cx="309" cy="190" rx="41" ry="9" opacity=".85"/>
+  <path fill="#142636" d="M305 191h11l-2-7h-1v-35l4-3 2-16h-17l2 16 4 3v35h-1Z"/>
+  <path fill="#293641" d="m299 131 10-8v-5h3v5l10 8Z"/>
+  <path fill="#cbdeeb" d="m298 130 8-8 6-1 11 10-15-3Z"/>
+  <circle fill="url(#glow)" cx="310" cy="139" r="29"/>
+  <path fill="url(#light)" d="M305 133h11l-1 11h-9Z"/>
+  <path fill="#633935" d="M309 132h1.5v13H309Z"/>
+  <path fill="#d33e47" d="M311 155q8-5 8-1t-7 3l3 7-5-3-4 4 2-8q-8 1-6-4Z"/>
+</svg>

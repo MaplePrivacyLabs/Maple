@@ -38,6 +38,11 @@ const THEME_CARD_COUNT: usize = {
     if dark > light { dark } else { light }
 };
 
+// The mode tabs come first. A gallery uses only the handles for this appearance.
+const THEME_TOGGLE_INDEX: usize = 0;
+const REDUCE_MOTION_INDEX: usize = THEME_CARD_COUNT + 1;
+const THEME_CONTROL_COUNT: usize = REDUCE_MOTION_INDEX + 1;
+
 mod account;
 #[cfg(feature = "acp")]
 mod acp;
@@ -304,19 +309,15 @@ pub struct SettingsScreen {
     /// Whether the inline Appearance theme gallery is unfolded. Collapsed
     /// by default so Settings → Appearance stays compact unless changing themes.
     theme_picker_open: bool,
+    gallery_height: std::rc::Rc<std::cell::Cell<gpui::Pixels>>,
     mode_focus: [gpui::FocusHandle; theme::Mode::ALL.len()],
-    /// Persistent focus handle for the theme disclosure button so Escape on a
-    /// theme card returns keyboard focus to a surviving control.
-    theme_toggle_focus: gpui::FocusHandle,
-    /// Persistent focus handles for the largest gallery so Tab/Shift-Tab reveals
-    /// focused cards inside the scrollable Settings pane.
-    theme_card_focus: [gpui::FocusHandle; THEME_CARD_COUNT],
-    /// Last painted screen bounds of each theme card, used to scroll off-screen
-    /// cards into view on keyboard focus without jumping already-visible cards.
-    theme_card_bounds:
-        std::rc::Rc<std::cell::RefCell<[Option<gpui::Bounds<gpui::Pixels>>; THEME_CARD_COUNT]>>,
+    /// Persistent focus handles and bounds let Tab and Escape reveal a choice,
+    /// the motion switch, or the disclosure without jumping already visible rows.
+    theme_focus: [gpui::FocusHandle; THEME_CONTROL_COUNT],
+    theme_bounds:
+        std::rc::Rc<std::cell::RefCell<[Option<gpui::Bounds<gpui::Pixels>>; THEME_CONTROL_COUNT]>>,
     /// Focus subscriptions attached on first render (requires the window).
-    theme_card_focus_subscriptions: Vec<Subscription>,
+    theme_focus_subscriptions: Vec<Subscription>,
     section: Section,
     #[cfg(feature = "acp")]
     developer_tab: DeveloperTab,
@@ -702,15 +703,17 @@ impl SettingsScreen {
             themes,
             appearance: themes.mode.current(cx.window_appearance()),
             theme_picker_open: false,
+            gallery_height: Default::default(),
             mode_focus: std::array::from_fn(|i| {
                 cx.focus_handle().tab_stop(true).tab_index(1 + i as isize)
             }),
-            theme_toggle_focus: cx.focus_handle().tab_stop(true).tab_index(4),
-            theme_card_focus: std::array::from_fn(|i| {
-                cx.focus_handle().tab_stop(true).tab_index(5 + i as isize)
+            theme_focus: std::array::from_fn(|i| {
+                cx.focus_handle()
+                    .tab_stop(true)
+                    .tab_index((theme::Mode::ALL.len() + 1 + i) as isize)
             }),
-            theme_card_bounds: std::rc::Rc::new(std::cell::RefCell::new([None; THEME_CARD_COUNT])),
-            theme_card_focus_subscriptions: Vec::new(),
+            theme_bounds: std::rc::Rc::new(std::cell::RefCell::new([None; THEME_CONTROL_COUNT])),
+            theme_focus_subscriptions: Vec::new(),
             settings,
             update: crate::update::Snapshot::initial(),
             section,
@@ -1457,7 +1460,7 @@ impl SettingsScreen {
     fn toggle_theme_picker(&mut self, cx: &mut Context<Self>) {
         self.theme_picker_open = !self.theme_picker_open;
         if !self.theme_picker_open {
-            self.theme_card_bounds.borrow_mut().fill(None);
+            self.theme_bounds.borrow_mut()[1..REDUCE_MOTION_INDEX].fill(None);
             if matches!(
                 self.application_vim.target,
                 Some(SettingsTarget::Appearance(AppearanceTarget::Theme(_)))
@@ -1469,11 +1472,14 @@ impl SettingsScreen {
         cx.notify();
     }
 
-    fn reveal_theme_card(&self, index: usize, cx: &mut Context<Self>) {
-        if self.section != Section::Appearance || !self.theme_picker_open || self.dialog_open() {
+    fn reveal_theme_control(&self, index: usize, cx: &mut Context<Self>) {
+        if self.section != Section::Appearance
+            || self.dialog_open()
+            || (!self.theme_picker_open && (1..REDUCE_MOTION_INDEX).contains(&index))
+        {
             return;
         }
-        let Some(card) = self.theme_card_bounds.borrow()[index] else {
+        let Some(card) = self.theme_bounds.borrow()[index] else {
             return;
         };
         let viewport = self.pane_scroll.bounds();
@@ -1524,14 +1530,13 @@ impl SettingsScreen {
             return;
         }
         self.appearance = appearance;
-        self.theme_card_bounds.borrow_mut().fill(None);
+        self.theme_bounds.borrow_mut().fill(None);
         if self.theme_picker_open {
-            if self
-                .theme_card_focus
+            if self.theme_focus[1..REDUCE_MOTION_INDEX]
                 .iter()
                 .any(|handle| handle.is_focused(window))
             {
-                window.focus(&self.theme_toggle_focus, cx);
+                window.focus(&self.theme_focus[THEME_TOGGLE_INDEX], cx);
             }
             if matches!(
                 self.application_vim.target,
@@ -1925,7 +1930,7 @@ impl SettingsScreen {
         self.section_history.clear();
         if section != Section::Appearance {
             self.theme_picker_open = false;
-            self.theme_card_bounds.borrow_mut().fill(None);
+            self.theme_bounds.borrow_mut().fill(None);
         }
         if section != Section::Account {
             self.advanced.form = None;
@@ -2052,14 +2057,18 @@ impl Render for SettingsScreen {
                 self.application_anchor.scroll_to(window, cx);
             }
         }
-        if self.theme_card_focus_subscriptions.is_empty() {
-            for (index, handle) in self.theme_card_focus.iter().enumerate() {
+        if self.theme_focus_subscriptions.is_empty() {
+            for (index, handle) in self.theme_focus.iter().enumerate() {
                 let handle = handle.clone();
-                self.theme_card_focus_subscriptions.push(cx.on_focus(
+                self.theme_focus_subscriptions.push(cx.on_focus(
                     &handle,
                     window,
-                    move |this, _window, cx| {
-                        this.reveal_theme_card(index, cx);
+                    move |_, window, cx| {
+                        // Focus events fire at the end of a draw. Defer so the
+                        // scroll change can invalidate the view for a new frame.
+                        cx.defer_in(window, move |this, _, cx| {
+                            this.reveal_theme_control(index, cx);
+                        });
                     },
                 ));
             }
@@ -2392,7 +2401,23 @@ impl SettingsScreen {
                 );
             }
         }
-        nav = nav.child(div().flex_1());
+        nav = nav.child(
+            div()
+                .flex_1()
+                .when_some(theme::scene::active(cx), |space, scene| {
+                    // Use only the gap left by the navigation labels.
+                    space.relative().child(
+                        div()
+                            .absolute()
+                            .bottom(px(-4.))
+                            .left(px(-12.))
+                            .right(px(-12.))
+                            .h_full()
+                            .max_h(px(90.))
+                            .child(scene.corner()),
+                    )
+                }),
+        );
         if visible.contains(&Section::About) {
             nav = nav.child(
                 div()

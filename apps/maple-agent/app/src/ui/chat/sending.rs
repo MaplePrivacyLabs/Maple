@@ -437,7 +437,7 @@ impl ChatScreen {
                 // included, set into the frame so it stays put while a long
                 // message scrolls inside.
                 let bubble = (!preview.text.trim().is_empty()).then(|| {
-                    transcript::user_bubble(div())
+                    transcript::user_bubble(div(), theme::scene::active(cx))
                         .debug_selector(|| "pending-send-body".to_string())
                         .max_w(gpui::relative(0.75))
                         .child(

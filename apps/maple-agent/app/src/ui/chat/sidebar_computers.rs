@@ -2478,13 +2478,15 @@ impl Sidebar {
                     .popup
                     .is_open(&SidebarPopup::OtherTask(task.target.clone()));
                 let row_bg = if menu_open {
-                    hover_bg
+                    Some(hover_bg)
                 } else if bulk_selected {
-                    theme::bg_sidebar_row_selected()
+                    Some(theme::bg_sidebar_row_selected())
                 } else if selected {
-                    theme::bg_sidebar_row_hover()
+                    Some(theme::bg_sidebar_row_hover())
+                } else if theme::scene::active(cx).is_some() {
+                    None
                 } else {
-                    theme::bg_sidebar()
+                    Some(theme::bg_sidebar())
                 };
                 let hover_group = (!renaming && !dragging).then_some(&row.group);
                 div()
@@ -2556,7 +2558,8 @@ impl Sidebar {
                                 None => column.child(row_line(
                                     task_title(
                                         &task.title,
-                                        task.activity == Some(SessionActivity::Running),
+                                        row_bg.is_some()
+                                            && task.activity == Some(SessionActivity::Running),
                                     ),
                                     hover_group,
                                     row_bg,
@@ -2606,6 +2609,7 @@ impl Sidebar {
                             ))
                         },
                     )
+                    .children(self.task_marker(row, selected && !renaming, cx))
                     // Keep this absolute overlay above the row's title and
                     // ordinary actions for both painting and hit-testing.
                     .child(self.selection_checkbox(row, bulk_selected, cx))

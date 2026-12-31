@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="144" height="100" viewBox="0 0 144 100">
+  <defs>
+    <linearGradient id="paint" x1=".37" y1="0" x2=".56" y2="1">
+      <stop stop-color="#f0463c"/><stop offset=".46" stop-color="#a62738"/><stop offset="1" stop-color="#551733"/>
+    </linearGradient>
+    <linearGradient id="sack" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#537957"/><stop offset="1" stop-color="#14373a"/>
+    </linearGradient>
+  </defs>
+  <path d="m36 69-9 21m27-18-6 18m52-20 7 19" fill="none" stroke="#dc8c49" stroke-width="5"/>
+  <path d="M17 84C0 70 0 92 22 92Q111 92 139 86" fill="none" stroke="#ffca64" stroke-width="4" stroke-linecap="round"/>
+  <path d="M78 59Q68 43 94 27L89 13l11 2 5-9 8 9 14-2-11 14q25 16 9 36z" fill="url(#sack)" stroke="#e4b365" stroke-width="2.5"/>
+  <path d="m93 25 23 1" stroke="#ffa73d" stroke-width="6"/>
+  <g fill="#df3938" stroke="#ffc676" stroke-width="2">
+    <path d="m45 16q22-26 40 10L68 19l-2 9z"/>
+    <path d="M42 46Q49 20 68 33q17 8 15 30l-30 6-24-6L22 44h11z"/>
+  </g>
+  <path d="M40 15q15-4 29 8l-2 8q-9-7-28-8zM38 27Q50 37 65 26c1 19-13 32-24 28l1-6q-12-5-4-21Z" fill="#fff3d7"/>
+  <circle cx="49" cy="28" r="7" fill="#f9b187"/>
+  <circle cx="47" cy="27" r="1.5" fill="#411928"/>
+  <circle cx="84" cy="25" r="5.5" fill="#ffffd5"/>
+  <path d="m31 44-4 10" stroke="#fff2d1" stroke-width="6"/>
+  <path d="M13 46q8-8 16 5 45 25 73-4 19-14 31-7l-10 24c-10 16-48 15-77 14Q24 77 18 55Z" fill="url(#paint)" stroke="#ffcb63" stroke-width="3.4"/>
+  <path d="M11 47q8-8 18 4 43 24 73-4 21-16 32-7" fill="none" stroke="#fff8b4" stroke-width="3.6" stroke-linecap="round"/>
+  <path d="m95 55 3 7 8 1-7 4-1 7-5-5-9 1 6-7-1-7z" fill="#ffda68"/>
+</svg>

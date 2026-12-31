@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="300" height="220" viewBox="0 0 300 220">
+  <defs>
+    <radialGradient id="shadow">
+      <stop stop-color="#0a2037" stop-opacity=".75"/>
+      <stop offset="1" stop-color="#0a2037" stop-opacity="0"/>
+    </radialGradient>
+    <g id="spruce">
+      <path fill="#0b2734" d="M-3-31h6V3h-6Z"/>
+      <path fill="#103342" d="M0-150C-3-128-7-119-14-109l6-1q-4 11-13 20l9-1q-6 12-16 19l12-1q-6 12-17 19l13-1q-7 9-18 20l12-2q-8 12-20 22 9 1 21-1l-6 6q12-1 20-5l10 5 15-5 14 5-3-6q11 3 21 1-12-10-20-22l14 2q-13-10-19-20l12 1Q20-64 16-73l11 1q-10-8-15-19l9 1q-9-10-13-20l6 1q-9-15-14-41Z"/>
+      <path fill="#1e4858" d="M0-150q3 24 14 41l-6-1q5 12 13 20l-9-1q6 12 15 19l-11-1q6 11 17 19l-12-1q7 11 19 20l-14-2q8 13 20 22l-29-9 4 6-15-9 4 7-12-11 14 2-7-9 9 2-12-15 9 1-15-18 12 5-8-12 6 1-10-11 8-2-6-12 6 1-6-14 4-2Z"/>
+      <path fill="#6691a5" d="M0-146q3 20 11 31l-6-2-1 3-4-7-5 6-4 1q7-14 9-32Zm4 33q4 12 13 20-4 0-10-4l-1 3-5-6 7 2Zm-8 8-4 9 6-3-3 7-11 1Zm9 17q8 8 14 10l-9 1-8-5-3 4-6 1 6-8Zm12 19 13 12-13-2-10-9 9 4Zm-18-3q-6 12-25 15l10-8 6-2 2 2Zm14 20 15 8 7 7-16-4-4 3-11-11 12 5Zm-31 9 5 3-19 3 16-11Zm10 6-7 11-6 1-15 6 11-10 7-1Zm31 6q15 7 18 13l-12-2-6-5-3 2-11-9 16 6Z"/>
+      <path fill="#aad4de" d="M0-143l4 17-4-5-2 2Zm6 54 11 10-9-4ZM17-69l11 11-6-2Zm-33 42-13 5 6-6Zm37-4 14 9-9-3Z"/>
+    </g>
+  </defs>
+  <!-- The window crops the middle, revealing opposite ends of one grove. -->
+  <g fill="url(#shadow)">
+    <ellipse cx="38" cy="157" rx="34" ry="6"/>
+    <ellipse cx="97" cy="164" rx="41" ry="9"/>
+    <ellipse cx="191" cy="177" rx="47" ry="9"/>
+    <ellipse cx="251" cy="168" rx="37" ry="7"/>
+  </g>
+  <use xlink:href="#spruce" transform="translate(38 156) scale(-.64 .65)"/>
+  <use xlink:href="#spruce" transform="translate(251 167) scale(.78 .69)"/>
+  <use xlink:href="#spruce" transform="translate(97 163) scale(-.99 1.01)"/>
+  <use xlink:href="#spruce" transform="translate(191 176) scale(1.03 1.09)"/>
+  <path fill="#95b6c8" d="M13 158q27-6 42-1Zm60 6q22-7 58 0H95Zm102 13q20-7 46 1Zm55-10q19-6 43 1Z"/>
+</svg>

@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="144" height="48" viewBox="-12 0 48 16">
+  <defs>
+    <linearGradient id="steel" x1="0" y1="0" x2=".18" y2="1">
+      <stop stop-color="#e6fdff"/>
+      <stop offset=".42" stop-color="#78a6cf"/>
+      <stop offset=".78" stop-color="#c5e8ff"/>
+      <stop offset="1" stop-color="#fffde4"/>
+    </linearGradient>
+    <linearGradient id="leather" x1="0" y1=".44" x2=".99" y2=".71">
+      <stop stop-color="#f28053"/>
+      <stop offset=".25" stop-color="#e5483a"/>
+      <stop offset=".71" stop-color="#aa2138"/>
+      <stop offset="1" stop-color="#6d2038"/>
+    </linearGradient>
+    <g id="boot">
+      <!-- The upcurled toe and twin posts read as a single runner at small sizes. -->
+      <path d="M-5.5 10v4m10-4v4" fill="none" stroke="#92bad9" stroke-width="2"/>
+      <path d="M-10.7 11q.5 3.2 5.2 3.3H9.1" fill="none" stroke="#1a3d5e" stroke-width="2.65" stroke-linecap="round"/>
+      <path d="M-10.7 11q.5 3.2 5.2 3.3H9.1" fill="none" stroke="url(#steel)" stroke-width="1.58" stroke-linecap="round"/>
+      <path d="M-9.6 8.5h18v3H3.2l-.6-.8H-6q-3.6 0-3.6-2.2" fill="#371e32"/>
+      <path d="M-2 1.2H7.5L8.3 9q-7.9 1-18.2 0-.3-3.1 5-3.7L-2 3Z"
+            fill="url(#leather)" stroke="#6b2032" stroke-width=".73"/>
+      <path d="M-8.1 7.2q1.4-1.2 3.6-1.1" fill="none" stroke="#ffb976" stroke-width=".9" stroke-linecap="round"/>
+      <path d="M-2.7 3.6 1.2 5.1l-4.3.9L.6 7.1" fill="none" stroke="#ffe098" stroke-width="1.05" stroke-linejoin="round"/>
+      <path d="M-2.5 1.2h10" stroke="#fff5d9" stroke-width="2.05" stroke-linecap="round"/>
+      <path d="M-9.6 9q6.9 1.2 17.5.2" fill="none" stroke="#ffbd77" stroke-width=".67"/>
+    </g>
+  </defs>
+  <use xlink:href="#boot"/>
+  <use xlink:href="#boot" transform="translate(24) scale(-1 1)"/>
+</svg>

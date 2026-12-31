@@ -1,0 +1,175 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+    width="252" height="156" viewBox="0 0 252 156">
+  <defs>
+    <radialGradient id="down" cx=".31" cy=".26" r=".83">
+      <stop stop-color="#fff5d4"/>
+      <stop offset=".46" stop-color="#ffefd1"/>
+      <stop offset=".68" stop-color="#efd6b6"/>
+      <stop offset=".86" stop-color="#b79890"/>
+      <stop offset="1" stop-color="#e5d5bc"/>
+    </radialGradient>
+    <radialGradient id="crown" cx=".31" cy=".16" r=".8">
+      <stop stop-color="#ffc373"/>
+      <stop offset=".24" stop-color="#db9357"/>
+      <stop offset=".48" stop-color="#ad6543"/>
+      <stop offset=".83" stop-color="#693c39"/>
+      <stop offset="1" stop-color="#462c34"/>
+    </radialGradient>
+    <radialGradient id="breast" cx=".22" cy=".38" r=".82">
+      <stop stop-color="#ffae4b"/>
+      <stop offset=".44" stop-color="#f67334"/>
+      <stop offset=".84" stop-color="#d5462a"/>
+      <stop offset="1" stop-color="#92252a"/>
+    </radialGradient>
+    <radialGradient id="blush">
+      <stop stop-color="#f55343"/>
+      <stop offset="1" stop-color="#e83239" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="bark" x1=".21" y1="0" x2=".58" y2="1">
+      <stop stop-color="#d59355"/>
+      <stop offset=".3" stop-color="#a25c3a"/>
+      <stop offset=".52" stop-color="#834832"/>
+      <stop offset=".83" stop-color="#593036"/>
+      <stop offset="1" stop-color="#462933"/>
+    </linearGradient>
+    <radialGradient id="knit" cx=".33" cy=".2" r=".81">
+      <stop stop-color="#5da98a"/>
+      <stop offset=".3" stop-color="#2f8062"/>
+      <stop offset=".77" stop-color="#105a49"/>
+      <stop offset="1" stop-color="#093133"/>
+    </radialGradient>
+    <linearGradient id="gold" x2=".34" y2="1">
+      <stop stop-color="#fffcba"/>
+      <stop offset=".44" stop-color="#ffd577"/>
+      <stop offset=".73" stop-color="#db8536"/>
+      <stop offset="1" stop-color="#86381c"/>
+    </linearGradient>
+    <radialGradient id="eye" cx=".42" cy=".36" r=".75">
+      <stop stop-color="#1e1f30"/>
+      <stop offset=".53" stop-color="#14141e"/>
+      <stop offset=".8" stop-color="#382127"/>
+      <stop offset="1" stop-color="#82604a"/>
+    </radialGradient>
+
+    <!-- Parts are drawn in the bird's 128 × 116 coordinate space. -->
+    <g id="legs">
+      <path fill="none" stroke="#6e3828" stroke-width="4.1" stroke-linecap="round" stroke-linejoin="round"
+          d="M49 94 46 109 38 109 36 111M46 109 49 111M64 92 63 109 57 109 54 111M63 109 68 110 69 112"/>
+      <path fill="none" stroke="#efaa65" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"
+          d="M48.5 97 45.6 108.5 38 108.5 36 110M46 108.5 49 110M63.2 97 62.5 108.5 57 108.5 54 110M63 108.5 68 109 69 111"/>
+      <path fill="none" stroke="#ffe0a0" stroke-linecap="round" d="M39 108.2H44M57 108H61"/>
+    </g>
+    <g id="body">
+      <!-- Fan of tipped tail feathers. -->
+      <path fill="#442732" d="M82 66 121 50Q131 50 124 57L114 64Q125 61 121 67 112 75 87 79Z"/>
+      <path fill="url(#bark)" d="M88 67Q100 60 121 50 127 48 126 53L112 65Q119 62 122 65L110 72 91 77Z"/>
+      <path fill="#db9a65" d="M95 63Q109 54 122 50L116 54 97 65ZM104 69 121 63 116 66Z"/>
+      <path fill="#ffe4ad" d="M119 51Q125 47 126 52L119 58 122 53Z"/>
+      <path fill="#a2694d" d="M90 55Q106 62 109 77L103 76Q100 85 85 91Z"/>
+      <path fill="url(#down)"
+          d="M23 45Q10 58 14 74L10 71Q12 80 18 83L15 84Q21 90 26 90L23 92Q34 99 44 99L42 101Q54 104 65 100L63 102Q76 100 80 95L80 98Q91 94 93 88L95 90Q105 85 105 74 101 53 71 45Z"/>
+      <path fill="#fff9df" d="M14 64Q13 78 31 85L23 84Q37 93 48 96L40 95Q24 91 18 82L22 83Q13 79 14 64Z"/>
+      <path fill="#b37853" opacity=".49" d="M55 63Q58 91 79 91L75 88Q86 91 94 82L94 84Q99 78 103 69L100 63Z"/>
+      <path fill="#e2b984" d="M61 78 66 86 63 85ZM70 86 77 90 74 90ZM81 85 89 86 85 88Z"/>
+      <path fill="url(#breast)" d="M24 44Q8 55 15 72L14 68Q21 79 30 80L28 77Q35 84 46 84L43 81Q52 84 58 80L56 78Q66 77 69 71L71 73Q74 63 68 51Z"/>
+      <path fill="#8b222c" opacity=".44" d="M16 51Q27 72 69 66L69 55Z"/>
+      <path fill="#ffc77c" d="M14 64Q16 73 23 76L20 72Q27 78 37 80L31 76Q35 81 46 84L43 83Q38 84 30 80L29 81Q17 77 14 64Z"/>
+      <path fill="#ffe5a2" d="M20 68 27 73 23 72ZM35 74 40 77 37 77ZM26 67 32 70 28 70Z"/>
+      <path fill="#fff7dc" d="M33 91 40 94 35 93ZM47 97 54 97 48 99ZM63 95 71 92 67 95Z"/>
+    </g>
+
+    <g id="head">
+      <path fill="url(#crown)" stroke="#ad6746" stroke-width=".86"
+          d="M13 38Q12 19 34 8L31 4Q38 3 44 6 46 2 54 3L51 6Q67 5 76 21L76 17Q82 25 82 34L85 31Q88 40 83 47L88 46Q86 52 79 54L82 55Q67 64 42 58 19 56 13 38Z"/>
+      <path fill="#e9aa70" d="M57 9Q75 13 77 31L73 24 72 27Q71 19 64 15L67 21Z"/>
+      <path fill="#ffdf91" d="M14 33Q17 13 40 7L36 5 45 7 49 4 47 8Q32 8 24 20L27 15Q17 23 14 33Z"/>
+      <path fill="#6b3430" d="M60 32 67 39 64 38ZM69 34 75 39 72 39ZM64 27 69 30 67 31Z"/>
+      <path fill="url(#breast)"
+          d="M13 36Q16 17 29 15L27 18Q42 11 53 24L49 23Q57 28 59 38L61 36Q64 40 62 46L67 44Q66 53 61 56L64 56Q45 66 23 55 10 49 13 36Z"/>
+      <path fill="#ffc16a" d="M14 35Q18 18 32 20L29 18Q37 16 44 23 36 20 29 24L31 22Q20 23 14 35Z"/>
+      <path fill="#ffe1a6" d="M21 25Q28 17 39 22 30 20 21 25Z"/>
+      <ellipse cx="44" cy="44" rx="13.6" ry="8.9" fill="url(#blush)" opacity=".87"/>
+      <path fill="#ffbf88" d="M40 44 44 42 43 44ZM46 45 50 43 48 45ZM51 42 54 41 53 43Z"/>
+      <!-- Upper bill. The lower half hinges behind it, beneath the cheek. -->
+      <path fill="#52232b" d="M2 41Q6 36 15 35 20 36 19 41 16 44 2 41Z"/>
+      <path fill="url(#gold)" d="M2 41Q7 34 15 35 18 36 18 38L14 40Z"/>
+      <path fill="#ffed94" d="M6 39 11 36 16 36 12 37Z"/>
+      <circle cx="14.2" cy="37.1" r=".87" fill="#633027"/>
+
+      <!-- Fir green wool, with a row of cream diamonds and two loose ends. -->
+      <path fill="#082f31" d="M15 47Q41 58 73 39L89 51Q69 68 38 66 14 62 13 53Z"/>
+      <path fill="url(#knit)" d="M16 45Q35 58 69 41 81 35 85 43L87 48Q74 62 36 64 11 60 13 51Z"/>
+      <path fill="none" stroke="#85d2a5" stroke-width="1.15" d="M16 46Q38 59 72 41"/>
+      <path fill="none" stroke="#89b78a" stroke-width="1.15" d="M14 55Q41 72 77 50"/>
+      <g fill="none" stroke="#ffe8af" stroke-width="1.44" stroke-linejoin="round">
+        <path d="M20 51 23 55 20 56 18 52ZM29 54 32 57 29 60 26 56ZM40 54 43.5 57 40 60 36.5 57ZM51 53 55 55 52 59 48 56ZM62 50 67 52 64 56 60 54Z"/>
+        <path d="M24 55 25 55M34 57H35M45 57H46M57 55H58"/>
+      </g>
+      <path fill="#14403b" d="M74 49Q85 50 88 63L84 71 77 74Q73 57 68 55Z"/>
+      <path fill="url(#knit)" d="M76 49Q85 54 86 67L76 72Q76 58 69 54Z"/>
+      <path fill="url(#knit)" d="M79 40Q90 52 103 43L108 54Q97 63 80 53Z"/>
+      <path fill="none" stroke="#eed899" stroke-width="1.67" d="M75 66 85 62M77 69 86 65M100 45 103 56M97 47 100 57"/>
+      <path fill="none" stroke="#57a679" stroke-width="2.24" stroke-linecap="round" d="M77 71 78 74M81 70 83 73M85 68 87 71M104 46 107 44M106 49 110 48M107 53 111 51"/>
+      <path fill="url(#knit)" d="M69 42Q82 34 87 44L85 51Q77 60 68 53L65 47Z"/>
+      <path fill="none" stroke="#6db28c" stroke-width="1.47" stroke-linecap="round" d="M69 44Q73 39 81 41M69 48Q73 43 77 44"/>
+      <path fill="url(#gold)" d="M77 43 79 47 83 48 79 50 78 54 75 51 71 52 73 48 71 45 75 46Z"/>
+    </g>
+
+    <!-- Three drawings keep the wing joint fixed as the feathers unfurl. -->
+    <g id="folded">
+      <path fill="url(#bark)" d="M58 63Q66 46 88 52 99 55 109 71L115 78Q117 83 108 81 108 87 98 85 96 90 88 87 84 91 75 86 56 82 58 63Z"/>
+      <path fill="#532b30" d="M61 74Q74 76 83 83L76 74 93 84 84 72 104 82 95 68 110 78 106 73 116 79Q115 83 108 81 106 87 98 85 96 90 88 87 84 91 75 86Z"/>
+      <path fill="#dc9660" d="M63 61Q72 47 93 58L99 64Q78 53 63 61ZM61 69Q76 74 83 82 72 75 66 75ZM78 73Q85 74 94 82L85 78ZM93 69 105 79 100 77Z"/>
+      <path fill="#f8c988" d="M67 64Q78 70 81 64 78 74 67 64ZM80 62Q88 67 90 63 89 71 80 62ZM74 70Q82 76 85 70 83 79 74 70Z"/>
+      <path fill="#c78b61" d="M76 85Q83 88 88 85 86 91 76 85ZM89 86 98 84Q96 89 89 86ZM99 83 108 80Q109 86 99 83ZM110 80 116 78Q116 83 110 80Z"/>
+    </g>
+    <g id="unfolding">
+      <path fill="url(#bark)" d="M60 62Q69 45 92 45L114 39Q118 39 114 45L110 49Q119 47 117 52L111 57Q119 58 111 64L106 66Q110 70 99 73 96 79 78 77 59 78 60 62Z"/>
+      <path fill="#452934" d="M86 53 114 41 106 49 90 52 116 51 106 57 111 60 88 62 105 68 96 72 77 69Z"/>
+      <path fill="#ca8754" d="M71 57Q78 48 92 47L115 39 93 51 105 50 112 52 94 54 111 57 95 58 108 63 89 60 101 66 77 63Z"/>
+      <path fill="#ffe0a4" d="M81 58 91 57 88 59ZM87 63 95 65 90 65ZM101 44 115 39 111 42ZM107 52 117 49 115 52Z"/>
+    </g>
+    <g id="raised">
+      <path fill="url(#bark)" d="M66 68Q61 47 74 37L95 15Q100 12 99 20L97 28 111 19Q117 17 115 24L108 35Q117 32 116 39L108 48Q115 50 104 58 101 70 83 73 72 75 66 68Z"/>
+      <path fill="#512d30" d="M90 44 98 22 94 40 114 22 103 39 116 36 104 48 111 50 99 59 81 65Z"/>
+      <path fill="#d28952" d="M70 49Q83 23 97 15L86 36 89 35 77 53ZM86 44 112 19 105 30ZM89 49 116 34 105 43ZM90 54 108 49 102 55Z"/>
+      <path fill="#ffd392" d="M81 30 94 16 91 22ZM94 33 111 19 106 25ZM98 44 114 35 108 40ZM91 56 105 53 100 56Z"/>
+    </g>
+    <g id="open">
+      <ellipse cx="34" cy="32" rx="9.6" ry="10.1" fill="#8f3425"/>
+      <ellipse cx="34" cy="32.6" rx="9.1" ry="9.8" fill="#ffd287"/>
+      <ellipse cx="34" cy="32" rx="8.8" ry="9.2" fill="url(#eye)"/>
+      <path fill="#ae7550" d="M29 37Q34 41 40 36 37 41 31 39Z"/>
+      <circle cx="31" cy="28.5" r="3.1" fill="#fffcf2"/>
+      <circle cx="37.5" cy="34.8" r="1.32" fill="#fff9e8"/>
+      <path fill="#fcb477" d="M24 28Q28 20 35 21 26 19 24 28Z"/>
+    </g>
+    <g id="closed">
+      <path fill="none" stroke="#47252b" stroke-width="3.5" stroke-linecap="round" d="M26 34Q33 26 42 34"/>
+      <path fill="#ffc07c" d="M28 36Q34 34 39 36 34 32 28 36Z"/>
+    </g>
+    <g id="bill">
+      <path fill="#5a2023" d="M6 40H18L14 50 5 48Q10 43 6 40Z"/>
+      <path fill="#e25346" d="M6 47Q11 43 14 46L12 50Z"/>
+      <path fill="#e48636" d="M2 48 14 46 16 43Q17 52 10 52Z"/>
+      <path fill="#ffd270" d="M2 48 14 46 8 49Z"/>
+    </g>
+    <g id="note">
+      <path fill="#91502a" transform="translate(0 1)" d="M11 2H14Q15 6 22 6L21 11Q17 11 14 8V20C14 26 1 28 1 21Q1 16 11 16Z"/>
+      <path fill="url(#gold)" d="M11 2H14Q15 6 22 6L21 11Q17 11 14 8V20C14 26 1 28 1 21Q1 16 11 16Z"/>
+      <path fill="#fff9c0" d="M12 3V17L11 6ZM3 20Q6 17 10 18L6 20Z"/>
+    </g>
+  </defs>
+
+  <!-- Sprite sheet -->
+  <use xlink:href="#body" transform="translate(0 -38)"/>
+  <use xlink:href="#head" transform="translate(0 68)"/>
+  <use xlink:href="#folded" transform="translate(78 -43)"/>
+  <use xlink:href="#unfolding" transform="translate(76 23)"/>
+  <use xlink:href="#raised" transform="translate(132 -12)"/>
+  <use xlink:href="#legs" transform="translate(164 -22)"/>
+  <use xlink:href="#open" transform="translate(174 80)"/>
+  <use xlink:href="#closed" transform="translate(200 80)"/>
+  <use xlink:href="#bill" transform="translate(196 90)"/>
+  <use xlink:href="#note" transform="translate(224 126)"/>
+</svg>

@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="150" height="160" viewBox="24 2 60 64">
+  <defs>
+    <radialGradient id="snow" cx=".29" cy=".48" r=".79">
+      <stop stop-color="#fff9e6"/>
+      <stop offset=".43" stop-color="#fffffc"/>
+      <stop offset=".69" stop-color="#e5f6ff"/>
+      <stop offset=".9" stop-color="#acd6ed"/>
+      <stop offset="1" stop-color="#85b1d6"/>
+    </radialGradient>
+    <radialGradient id="blush">
+      <stop stop-color="#ff8978" stop-opacity=".86"/>
+      <stop offset=".55" stop-color="#ff9c8c" stop-opacity=".6"/>
+      <stop offset="1" stop-color="#ffb095" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="nose" x1=".52" y1=".05" x2=".42" y2=".99">
+      <stop stop-color="#ffbb49"/>
+      <stop offset=".56" stop-color="#ff8e2d"/>
+      <stop offset="1" stop-color="#e75420"/>
+    </linearGradient>
+    <linearGradient id="scarf" x1=".04" y1=".4" x2=".97" y2=".55">
+      <stop stop-color="#ff674b"/>
+      <stop offset=".26" stop-color="#ef393a"/>
+      <stop offset=".68" stop-color="#cb203d"/>
+      <stop offset="1" stop-color="#7d1d3c"/>
+    </linearGradient>
+    <radialGradient id="felt" cx=".28" cy=".2" r=".76">
+      <stop stop-color="#ff8159"/>
+      <stop offset=".37" stop-color="#f9413d"/>
+      <stop offset=".7" stop-color="#c9223a"/>
+      <stop offset="1" stop-color="#841f3d"/>
+    </radialGradient>
+    <linearGradient id="wool" x1=".18" y1=".32" x2=".93" y2=".73">
+      <stop stop-color="#fff6dc"/>
+      <stop offset=".34" stop-color="#fffbed"/>
+      <stop offset=".67" stop-color="#f6f4f2"/>
+      <stop offset="1" stop-color="#b9d5e4"/>
+    </linearGradient>
+    <radialGradient id="fluff" cx=".25" cy=".24" r=".83">
+      <stop stop-color="#fffced"/>
+      <stop offset=".57" stop-color="#fffdf9"/>
+      <stop offset="1" stop-color="#add3e7"/>
+    </radialGradient>
+    <radialGradient id="berry" cx=".25" cy=".21" r=".81">
+      <stop stop-color="#ffb664"/>
+      <stop offset=".46" stop-color="#ff5647"/>
+      <stop offset="1" stop-color="#ca163a"/>
+    </radialGradient>
+    <path id="diamond" d="M0-2.15 2 0 0 2.15-2 0Z" fill="none" stroke="#ffe1ae" stroke-width="1.16" stroke-linejoin="round"/>
+  </defs>
+
+  <!-- Ribbed collar. -->
+  <path d="M33.6 49.3q14.8-7 33.8-.4c4.4 2 4.3 8.5 1.1 10.8-6.5 5-30.6 5.3-36.4-1.6-1.9-2.2-1.4-6.8 1.5-8.8Z"
+        fill="url(#scarf)" stroke="#861a39" stroke-width=".94"/>
+  <path d="M32 56.7Q40 65 66.8 59q-13.6 9-34.8-2.3Z" fill="#861936" opacity=".64"/>
+  <path d="M35.5 56.8q4.6 3.4 13.9 3.4" fill="none" stroke="#ffab74" stroke-opacity=".8" stroke-width=".95" stroke-linecap="round"/>
+  <path d="M37.8 55q-1.3 2.1-1.7 5.2m5-4.2q-1 2.1-1.2 5.4" fill="none" stroke="#ffda89" stroke-width="1.77"/>
+  <path d="M57.2 56q3-3 7.6-3.4 3.1.8 3.7 5.1-2.3 3.7-7.1 5-3.7-1.1-4.2-6.7Z" fill="url(#felt)"/>
+  <path d="M59 57.7q2.9.1 6.6-2.8" fill="none" stroke="#ff8b64" stroke-width="1.2" stroke-linecap="round"/>
+
+  <!-- A frosted snowball with warm reflected light from the lantern. -->
+  <path d="M29 40c0-10 8.6-18 21.8-18 13.9 0 22 8 22 18.8 0 10.6-9.1 16.4-22.6 16.4C37.5 57.2 29 50.6 29 40Z" fill="url(#snow)" stroke="#bcd8ea" stroke-width=".7"/>
+  <path d="M29.7 37q-1.1 9 5 13.7" fill="none" stroke="#ffecac" stroke-width="1.1" stroke-linecap="round"/>
+  <path d="M30.2 34.8q14.6-6.1 41.1-1.3l1 7q-19.8-8.7-42.9-1.9Z" fill="#6a95bd" opacity=".18"/>
+  <ellipse cx="36.3" cy="47.3" rx="5.6" ry="3.7" fill="url(#blush)"/>
+  <ellipse cx="60.9" cy="47.8" rx="6.4" ry="3.8" fill="url(#blush)"/>
+  <g fill="#fff5db">
+    <circle cx="34.9" cy="47" r=".62"/><circle cx="36.6" cy="48" r=".44"/>
+    <circle cx="60" cy="47.4" r=".65"/><circle cx="62" cy="48.2" r=".54"/>
+  </g>
+  <path d="M43.6 50.6q4.3 4.7 9.7-.4" stroke="#29394b" stroke-width="1.54" stroke-linecap="round" fill="none"/>
+  <path d="M39.4 47.7q8.6 3.7 10 1.1l-.1-2.5Z" fill="#967585" opacity=".3"/>
+  <path d="M47.8 43.9c3.2-.5 3.6 5.2 0 5.1-3.3-.1-9.1-.9-9.2-1.8 0-.9 5.6-2.7 9.2-3.3Z" fill="url(#nose)" stroke="#dc5928" stroke-width=".46"/>
+  <path d="M43.9 45.7l2.8-.8" stroke="#ffe49a" stroke-width=".83" stroke-linecap="round"/>
+
+  <!-- Folded red cap, with stitches following the curve of the brim. -->
+  <path d="M31.5 28.7C32.3 15 42.7 5.9 55.5 6.7c12.2.8 18.7 5.1 20.1 13.7l-6.1 1.1 1.4 9.6Z"
+        fill="url(#felt)" stroke="#ff825c" stroke-width=".87"/>
+  <path d="M58 10q7 1 13 8.8-4-2.7-5.9-2l4.6 9.4q-6-3.2-11.7-16.2Z" fill="#9e1a36" opacity=".6"/>
+  <path d="M37.5 17.3q7.8-11 20.4-8.7" stroke="#ffb472" stroke-width="1.25" stroke-linecap="round" opacity=".68" fill="none"/>
+  <path d="M35 21.4Q46 11 65.1 15.8M32.9 27q11-10.2 35-4.5" fill="none" stroke="#ffb25d" stroke-width="1.02" stroke-linecap="round"/>
+  <g opacity=".97">
+    <use xlink:href="#diamond" transform="translate(37.9 21.9) rotate(-25)"/>
+    <use xlink:href="#diamond" transform="translate(43.3 19.4) rotate(-16)"/>
+    <use xlink:href="#diamond" transform="translate(49.7 17.9) rotate(-6)"/>
+    <use xlink:href="#diamond" transform="translate(56.2 17.5)"/>
+    <use xlink:href="#diamond" transform="translate(62.5 18.4) rotate(11)"/>
+  </g>
+  <path d="M28.3 30.2c1.6-5.5 16.9-9.2 28.7-8.8 7.9.3 15.5 2.6 16.4 7.6.6 4.5-.9 8-3.4 7.7C59.6 33 43.8 33 32.6 37.9c-3.4 1.7-6-3.5-4.3-7.7Z"
+        fill="url(#wool)" stroke="#fdf6d5" stroke-width=".87"/>
+  <path d="M29.2 35.2c12.7-6.4 32.4-6.4 43.4-2.6q-.3 4.9-3.7 3.1-18.6-4.8-36.3 1.7-2.2 1-3.4-2.2Z" fill="#87a7bc" opacity=".21"/>
+  <path d="M31 30.1q-.8 2 1.3 5.5m2.6-7.4q-.7 1.9 1.6 6.3m3.1-8.2q-1 2.6 1.1 6.5m3.3-7.6q-.7 2.9 1 6.8m3.7-7.7q-.8 2.9.4 7.1m4.5-7.4q-.9 2.9.1 7.1m4.5-6.9q.7 3.3-.1 7m4.9-6.3q.8 3.6-.7 6.9m4.8-5.4q1.1 3.3-.6 6.7m4.3-4.5q.8 3.3-.5 5.6"
+        fill="none" stroke="#a49081" stroke-opacity=".28" stroke-width="1.18" stroke-linecap="round"/>
+
+  <!-- Holly sprig tucked into the brim. -->
+  <path d="M63.9 31q-6-1-9.4-5 3 .9 3.2-2.4 2.1 2 3.9-1.1 3.1 4.5 2.3 8.5Z" fill="#11604d"/>
+  <path d="M63.6 30q1.5-6.4 7-8.3-.3 2.9 2.1 4.5-2.6.4-1.4 3.5-4 2.2-7.7.3Z" fill="#278863"/>
+  <path d="M57.5 26.7 64 30l5.9-4.6" fill="none" stroke="#b5e9a0" stroke-width=".83" stroke-linecap="round"/>
+  <circle cx="64.6" cy="28.9" r="2.35" fill="url(#berry)"/>
+  <circle cx="61.6" cy="31.8" r="2.24" fill="url(#berry)"/>
+  <circle cx="66.4" cy="32.2" r="2.36" fill="url(#berry)"/>
+
+  <!-- Pom-pom. -->
+  <path d="M68.1 14.8q.4-3.9 4.7-3.1 2.8-2.5 5.2.7 4.3.8 3.2 4.2 2.1 3.2-1.1 4.8-.9 3.8-4.9 2.5-2.5 2.2-5.4-.8-3.4 0-3-3.7-2.4-3.2 1.3-4.6Z" fill="url(#fluff)"/>
+  <path d="M69.5 16.4q.1-2.5 2.6-2m3-1.1 1 .2m1 8q1.9-.6 1.6-2" fill="none" stroke="#fff" stroke-width="1.3" stroke-linecap="round"/>
+</svg>

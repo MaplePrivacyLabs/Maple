@@ -1,14 +1,14 @@
 # Motion
 
-Maple Work moves only to explain a change: where something came from, what
-state it is in now, or that the app heard the user. Motion never stands
-between the user and the next action. This page records the shared decisions;
-`app/src/ui/motion.rs` implements them.
+Maple Work uses motion to show where something came from, what state it is
+in or how the app responded to input. A theme can also animate artwork in
+space reserved for it. Motion never stands between the user and the next
+action. The shared primitives live in `app/src/ui/motion.rs`.
 
 ## Rules
 
-- **Purpose first.** Each motion shows feedback, a change of state, or where
-  something went. If removing it loses nothing, remove it.
+- **Purpose first.** Interface motion shows feedback, a change of state or
+  where something went. Decorative motion is opt-in through a theme.
 - **Never delay input.** Content is clickable and typeable the moment it is
   drawn. Sends, keyboard shortcuts, Escape and Stop act on the frame they
   arrive; nothing waits for an animation to finish. The composer is where
@@ -35,7 +35,7 @@ between the user and the next action. This page records the shared decisions;
 - **No bounce, no stagger.** Springs are damped so that they do not
   overshoot from rest, and no curve is elastic; items that arrive together
   appear together.
-- **Reduced motion.** Settings → General → Reduce motion settles every
+- **Reduced motion.** Settings → Appearance → Reduce motion settles every
   transition at its end state on the next frame and holds looping
   indicators still. Every primitive in `motion.rs` honors it; new motion
   must use those primitives rather than reading time itself.
@@ -76,6 +76,74 @@ Looping indicators (spinners, a running turn's line, a running task's
 breathing dot and title shine) use the shared 15 fps `ticker` clock and
 pause in background windows and under reduced motion, resting on a full dot
 and a plain title.
+
+## Theme scenes
+
+The resolved [theme](../app/src/ui/theme.rs) can carry a
+[scene](../app/src/ui/theme/scene.rs). Choosing **Winter Village** in the Dark
+gallery opts into the [winter scene](../app/src/ui/theme/scene/christmas.rs).
+Other palettes reserve no scene space and start no scene clock. The two
+Christmas palettes keep their own snow and holiday invitation.
+
+Reserve layout for the destination immediately. While colors and material
+finishes transition, hide the scene. Once the fade finishes, paint only
+the scene of the resolved palette in this window. Reduced motion skips
+the fade and shows the new composition at rest.
+
+| Surface | What the scene can use |
+|---|---|
+| New task | Sky above the heading, landscape below the privacy line and empty space beside the composer |
+| Conversation | Empty sky above the first visible row and margins outside the reading column |
+| Task list | Background behind the cached list, dimmed under measured rows |
+| Sidebar footer | A strip above Settings and update controls that can extend into the unused left margin of a conversation |
+| Title bar | The draggable spacer between controls |
+| Settings and gallery | A static navigation accent and a compact preview at rest |
+
+The host measures content during prepaint. Each layer draws through a
+mask in the same frame, so long drafts, attached files, prompts, localized
+text and font changes take priority. New Task leaves 14 px around the
+measured column. Expanding the composer clears its main scene. In chat
+the transcript, status, cards and editor share a centered column. The
+outer margin can grow by up to 52 px per side on medium widths. The
+scrollbar and the context menu still reach the window edge. On short
+windows the footer shrinks, then gives all its space back to the list.
+
+To add a built-in scene, assign it to a palette. Compose the surfaces
+from ordered `Layer` values. Give each layer a `Region` and a minimum
+useful size. Leave unused stacks empty. Optional styles can dress the
+New Task button, current task marker, composer rim, user messages and
+code headers. Keep existing control identity, focus, contrast, hit targets
+and keyboard behavior. Decorative canvases add no input handlers or
+accessibility nodes. Bundled SVG artwork uses GPUI's asset cache. The
+renderer needs no message text, project path, account data or network
+access. There is no external theme loader or script execution.
+
+An optional route moves a companion inside the granted strip. Position
+and velocity come from one time sample, including the passive hover test.
+The snowman's feet, scarf, spray and face follow that sample. Weather
+uses fixed-height tiles so an incoming line of text can cover flakes
+without restarting them. The snowman and robin share the visible turn's
+status. A successful turn triggers the star toss and answering notes.
+Background, replayed, cancelled and failed turns do not start a celebration.
+
+One `SceneClock` per scene and moving surface drives all its layers. Use elapsed
+time for positions and poses so the choreography survives a missed frame
+or a change of display. `SCENE_DRIFT` sets the weather cycle.
+`COMPANION_GREETING` and `COMPANION_CELEBRATION` limit one-shot gestures.
+
+Moving surfaces in a view share a GPUI display callback. Scenes target
+60 fps, or 30 fps in Low Power Mode. Faster displays can skip refreshes
+without laying out the chat. Under serious or critical thermal pressure,
+scenes fall back to the same 6 fps timer as other loops. The ordinary
+`ticker` still requests 15 fps in normal use. A narrow portrait needs
+no frames at rest. Hidden or inactive windows, focused menus, modal
+dialogs and **Reduce motion** pause animation. Normal task controls
+communicate status independently of the artwork.
+
+Run `cargo test --locked -p maple-agent-app --bin maple-agent -- scene`
+in the component shell for layout, artwork, poses, input, timing and
+chat event tests. Run the `appearance_theme` tests for keyboard and
+pointer behavior in the gallery.
 
 ## Where motion applies
 
