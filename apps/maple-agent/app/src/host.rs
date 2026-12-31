@@ -1306,11 +1306,7 @@ impl OwnerContext {
         #[cfg(feature = "proxy")]
         if matches!(
             method,
-            "login"
-                | "login_guest"
-                | "logout_and_clear"
-                | "oauth_wait_for_handoff"
-                | "oauth_complete"
+            "login" | "login_guest" | "logout_and_clear" | "oauth_complete"
         ) {
             // Wake a pending proxy restore before waiting for admission. Its
             // account validation must not hold up a local account transition.
@@ -2398,6 +2394,7 @@ async fn serve_client_inner(
         mpsc::channel::<(protocol::SensitiveMessage, bool, Option<HostFailure>)>(MAX_CALLS);
     let mut task_subscription = subscription::Subscription::default();
     let mut calls = tokio::task::JoinSet::new();
+    let closed = tokio_util::sync::CancellationToken::new();
     let result: Result<bool, String> = async {
     loop {
         tokio::select! {
@@ -2424,20 +2421,26 @@ async fn serve_client_inner(
                 }
                 let backend = backend.clone(); let responses = responses.clone(); let events = events.clone(); let receipts = receipts.clone();
                 let remote = remote.clone(); let owner=owner.clone(); let generation=generation.clone();
+                let closed = closed.clone();
                 calls.spawn(async move {
                     let id = request.id;
                     let before = backend.saved_user_id();
-                    let presented = owner.dispatch(&backend, &remote, &events, request, receipts, &generation).await;
+                    let browser_sign_in = request.method == "oauth_wait_for_handoff";
+                    let presented = backend::CALLER_CLOSED
+                        .scope(closed, owner.dispatch(&backend, &remote, &events, request, receipts, &generation))
+                        .await;
                     let failure = presented.as_ref().err().filter(|failure| failure.code != "unknown").cloned();
                     let result = presented.map_err(|failure| failure.message);
                     let after = backend.saved_user_id();
-                    if before != after {
+                    // Another sign-in may have won while this one waited for the
+                    // browser, and has reported its own change.
+                    if before != after && (result.is_ok() || !browser_sign_in) {
                         remote.shutdown().await;
                         if after.is_some() && owner.state(&backend) == StoreState::Open {
                             let resume = remote.clone();
                             tokio::spawn(async move { resume.restore().await; });
                         }
-                        if before != after { let _ = events.send(Arc::new(AgentServiceEvent::AccountChanged(after))); }
+                        let _ = events.send(Arc::new(AgentServiceEvent::AccountChanged(after)));
                     }
                     let rebind = owner.needs_rebind(&backend, &generation);
                     let _ = responses.send((protocol::SensitiveMessage(Message::Response { failure: None, id, result }), rebind, failure)).await;
@@ -2473,7 +2476,10 @@ async fn serve_client_inner(
         }
     }
     }.await;
-    // Accepted mutations finish even if their response cannot be delivered.
+    // Accepted mutations finish even if their response cannot be delivered. A
+    // browser sign-in ends with the connection that asked for it: nobody is
+    // left to cancel it, and another connection's attempt is not touched.
+    closed.cancel();
     drop(response_rx);
     while calls.join_next().await.is_some() {}
     if let Err(error) = &result {

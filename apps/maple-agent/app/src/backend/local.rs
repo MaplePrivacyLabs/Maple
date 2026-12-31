@@ -353,6 +353,11 @@ impl OAuthAttempt {
     }
 }
 
+tokio::task_local! {
+    /// Cancelled when the connection whose call is being dispatched closes.
+    pub(crate) static CALLER_CLOSED: tokio_util::sync::CancellationToken;
+}
+
 struct PendingOAuth {
     attempt: Arc<OAuthAttempt>,
     state: Option<String>,
@@ -385,6 +390,27 @@ impl PendingOAuthStore {
             previous.attempt.cancelled.send_replace(true);
         }
         attempt
+    }
+
+    /// End `attempt` when the connection that asked for it closes: nobody is
+    /// left to finish or cancel it, and it would keep its callback listener.
+    fn end_with_caller(self: &Arc<Self>, attempt: &Arc<OAuthAttempt>) {
+        let Ok(closed) = CALLER_CLOSED.try_with(Clone::clone) else {
+            return;
+        };
+        let store = Arc::downgrade(self);
+        let weak_attempt = Arc::downgrade(attempt);
+        let mut cancelled = attempt.cancelled.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = cancelled.changed() => {},
+                _ = closed.cancelled() => {
+                    if let (Some(store), Some(attempt)) = (store.upgrade(), weak_attempt.upgrade()) {
+                        store.clear(&attempt);
+                    }
+                }
+            }
+        });
     }
 
     fn set_state(&self, attempt: &Arc<OAuthAttempt>, state: String) -> Result<(), HostFailure> {
@@ -1955,10 +1981,11 @@ impl LocalBackend {
         {
             return RestoreOutcome::Valid(user_id);
         }
-        self.cancel_oauth();
+        // With nothing to restore, a browser sign-in may go on waiting.
         let Some(persisted) = self.load_persisted_auth() else {
             return RestoreOutcome::Rejected;
         };
+        self.cancel_oauth();
         let request_record = persisted.clone();
         let request = MapleApiAuthRequest {
             user_id: request_record.user_id.clone(),
@@ -2192,7 +2219,13 @@ impl LocalBackend {
         provider: OAuthProvider,
         locale: String,
     ) -> Result<String, HostFailure> {
+        // A call that outlived its connection must not replace a newer attempt.
+        if CALLER_CLOSED.try_with(|closed| closed.is_cancelled()) == Ok(true) {
+            return Err(HostFailure::new("oauth-cancelled", OAUTH_CANCELLED_MESSAGE));
+        }
+        self.require_signed_out_presented()?;
         let attempt = self.pending_oauth.begin(provider, self.sign_in_client()?);
+        self.pending_oauth.end_with_caller(&attempt);
         let mut guard = OAuthAttemptGuard {
             store: &self.pending_oauth,
             attempt: &attempt,
@@ -2352,10 +2385,13 @@ impl LocalBackend {
             attempt: &attempt,
             retain: false,
         };
-        attempt
+        let HostedHandoff { listener, prepared } = handoff;
+        let (grant, browser) = attempt
+            .while_active_presented(async { Ok(listener.receive(&prepared).await?) })
+            .await?;
+        let transition = super::AccountTransition::begin(self).await;
+        let result = attempt
             .while_active_presented(async {
-                let HostedHandoff { listener, prepared } = handoff;
-                let (grant, browser) = listener.receive(&prepared).await?;
                 let outcome = async {
                     let response = attempt
                         .client
@@ -2386,7 +2422,11 @@ impl LocalBackend {
                 // response must not hide an already committed account from the UI.
                 outcome.map(|(session, _)| session)
             })
-            .await
+            .await;
+        // Also after a failure: another sign-in may have won meanwhile, and its
+        // Local API must keep running.
+        transition.finish().await;
+        result
     }
 
     /// Complete an OAuth flow from the redirected URL (pasted by the user or

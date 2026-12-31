@@ -535,3 +535,30 @@ async fn owner_dispatch_emits_semantic_gate_failure_before_admission() {
     assert!(!store.paths().database().exists());
     assert!(!store.paths().keys().exists());
 }
+
+#[tokio::test]
+async fn a_browser_sign_in_ends_with_the_connection_that_asked_for_it() {
+    let root = directory();
+    // Accepts connections and never answers, like a user who never does.
+    let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let backend = Arc::new(LocalBackend::isolated_for_test_with_api_url(
+        root.path(),
+        format!("http://{}", stalled.local_addr().unwrap()),
+    ));
+    let mut fixture = HostFixture::new(root.path(), backend).await;
+    let abandoned = tokio::time::timeout(
+        Duration::from_millis(500),
+        fixture
+            .client
+            .call::<String>("oauth_start_localized", ("Github", "en")),
+    )
+    .await;
+    assert!(abandoned.is_err(), "the sign-in should still be waiting");
+    drop(fixture.client);
+    tokio::time::timeout(Duration::from_secs(5), &mut fixture.server)
+        .await
+        .expect("the host should not wait for an abandoned sign-in")
+        .unwrap()
+        .unwrap();
+    fixture.store.close_for_shutdown().unwrap();
+}

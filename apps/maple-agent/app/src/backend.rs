@@ -1362,10 +1362,12 @@ pub(crate) async fn dispatch_presented(
     // previous account. Restoring that same account is a reader: its network
     // validation must not prevent local history, configuration, or stop calls.
     // The restore mutex still serializes credential validation/publication.
-    // Cancelling an OAuth wait must remain independent.
+    // Cancelling an OAuth wait must remain independent, and the wait itself
+    // takes the gate only to publish: a forgotten browser tab must not hold up
+    // another way to sign in.
     if matches!(
         request.method.as_str(),
-        "cancel_oauth" | "import_attachment"
+        "cancel_oauth" | "import_attachment" | "oauth_wait_for_handoff"
     ) {
         return dispatch_inner_presented(backend, request).await;
     }
@@ -1374,21 +1376,13 @@ pub(crate) async fn dispatch_presented(
         "login"
             | "login_guest"
             | "logout_and_clear"
-            | "oauth_wait_for_handoff"
             | "oauth_complete"
             | "confirm_account_deletion"
     ) {
-        #[cfg(feature = "proxy")]
-        backend.local_api.stop().await;
-        let _account = backend.account_gate.write().await;
-        #[cfg(feature = "proxy")]
-        backend.local_api.stop().await;
-        #[cfg(feature = "proxy")]
-        let generation = backend.local_api.generation();
+        let transition = AccountTransition::begin(backend).await;
         let result = dispatch_inner_presented(backend, request).await;
-        #[cfg(feature = "proxy")]
         if result.is_ok() {
-            let _ = backend.resume_local_api(generation).await;
+            transition.finish().await;
         }
         result
     } else {
@@ -1403,6 +1397,38 @@ pub(crate) async fn dispatch_presented(
             let _ = backend.resume_local_api(generation).await;
         }
         result
+    }
+}
+
+/// An account transition: no other operation is admitted beside it.
+struct AccountTransition<'a> {
+    _account: tokio::sync::RwLockWriteGuard<'a, ()>,
+    #[cfg(feature = "proxy")]
+    backend: &'a LocalBackend,
+    #[cfg(feature = "proxy")]
+    generation: u64,
+}
+
+impl<'a> AccountTransition<'a> {
+    async fn begin(backend: &'a LocalBackend) -> Self {
+        #[cfg(feature = "proxy")]
+        backend.local_api.stop().await;
+        let _account = backend.account_gate.write().await;
+        #[cfg(feature = "proxy")]
+        backend.local_api.stop().await;
+        Self {
+            _account,
+            #[cfg(feature = "proxy")]
+            backend,
+            #[cfg(feature = "proxy")]
+            generation: backend.local_api.generation(),
+        }
+    }
+
+    /// Restart the Local API if someone is signed in.
+    async fn finish(self) {
+        #[cfg(feature = "proxy")]
+        let _ = self.backend.resume_local_api(self.generation).await;
     }
 }
 
