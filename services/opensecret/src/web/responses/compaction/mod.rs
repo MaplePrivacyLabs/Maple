@@ -1990,7 +1990,7 @@ mod tests {
             Err(ApiError::UsageLimitReached)
         ));
         assert!(matches!(
-            validate_billing_before_helpers(Some(ChatBillingAccess::for_tests(true, true)), 20_001),
+            validate_billing_before_helpers(Some(ChatBillingAccess::for_tests(true, true)), 40_001),
             Err(ApiError::FreeTokenLimitExceeded)
         ));
         assert!(validate_billing_before_helpers(
@@ -2680,8 +2680,8 @@ mod tests {
             false
         ));
         assert!(candidate_reduces_prompt(
-            19_501,
-            19_900,
+            39_501,
+            39_900,
             ACTIVE_WINDOW_TRIGGER_ROWS + 1,
             500,
             &policy,
@@ -2689,8 +2689,8 @@ mod tests {
             false
         ));
         assert!(candidate_reduces_prompt(
-            19_501,
-            19_900,
+            39_501,
+            39_900,
             ACTIVE_WINDOW_TRIGGER_ROWS + 1,
             500,
             &policy,
@@ -2698,12 +2698,12 @@ mod tests {
             false
         ));
         // A token-increasing row-pressure checkpoint must never push a Free
-        // account past its 20k token quota on either initial or post-tool
+        // account past its 40k token quota on either initial or post-tool
         // preparation (which would persist an over-quota checkpoint and 403
         // the current or subsequent turn).
         assert!(!candidate_reduces_prompt(
-            19_501,
-            20_500,
+            39_501,
+            40_500,
             ACTIVE_WINDOW_TRIGGER_ROWS + 1,
             500,
             &policy,
@@ -2711,8 +2711,8 @@ mod tests {
             false
         ));
         assert!(!candidate_reduces_prompt(
-            19_501,
-            20_500,
+            39_501,
+            40_500,
             ACTIVE_WINDOW_TRIGGER_ROWS + 1,
             500,
             &policy,
@@ -2720,12 +2720,12 @@ mod tests {
             false
         ));
         // Post-tool Free guard must NOT fail admission on already-accepted turns.
-        assert!(validate_billing_before_helpers(post_tool_free.admission_access(), 25_000).is_ok());
-        assert!(validate_billing_before_helpers(free.admission_access(), 25_000).is_err());
+        assert!(validate_billing_before_helpers(post_tool_free.admission_access(), 45_000).is_ok());
+        assert!(validate_billing_before_helpers(free.admission_access(), 45_000).is_err());
         // The same increase is allowed for a paid account within model budgets.
         assert!(candidate_reduces_prompt(
-            19_501,
-            20_500,
+            39_501,
+            40_500,
             ACTIVE_WINDOW_TRIGGER_ROWS + 1,
             500,
             &policy,
@@ -2733,8 +2733,8 @@ mod tests {
             false
         ));
         assert!(candidate_reduces_prompt(
-            19_501,
-            20_500,
+            39_501,
+            40_500,
             ACTIVE_WINDOW_TRIGGER_ROWS + 1,
             500,
             &policy,

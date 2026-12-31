@@ -103,7 +103,7 @@ const MAX_STREAMED_TOOL_CALL_NAME_BYTES: usize = 256;
 const MAX_STREAMED_TOOL_CALL_ARGUMENTS_BYTES: usize = 256 * 1024;
 const MAX_WEB_SEARCH_TOOL_TURNS_FREE: usize = 5;
 const MAX_WEB_SEARCH_TOOL_TURNS_PAID: usize = 30;
-const MAX_OUTPUT_TOKENS_FREE: u64 = 8_192;
+const MAX_OUTPUT_TOKENS_FREE: u64 = 32_768;
 const RESPONSE_EXECUTION_DEADLINE: Duration = Duration::from_secs(10 * 60);
 // Initial preparation runs inside the accepted stream. Bound it independently
 // while later tool turns retain the logical Response's absolute deadline.
@@ -2216,16 +2216,16 @@ mod tests {
         let model = "deepseek-v4-1-flash";
         let prompt = [json!({"role": "user", "content": "hello"})];
 
-        // Validation: Free caps at MAX_OUTPUT_TOKENS_FREE (8,192); Paid allows model ceiling.
+        // Validation: Free caps at MAX_OUTPUT_TOKENS_FREE (32,768); Paid allows model ceiling.
         assert!(super::validate_responses_max_output_tokens(None, model, ModelPlan::Free).is_ok());
         assert!(
             super::validate_responses_max_output_tokens(Some(1), model, ModelPlan::Free).is_ok()
         );
         assert!(
-            super::validate_responses_max_output_tokens(Some(8_192), model, ModelPlan::Free)
+            super::validate_responses_max_output_tokens(Some(32_768), model, ModelPlan::Free)
                 .is_ok()
         );
-        for bad in [0, -1, 8_193, 32_768] {
+        for bad in [0, -1, 32_769, 65_536] {
             match super::validate_responses_max_output_tokens(Some(bad), model, ModelPlan::Free) {
                 Err(ApiError::InvalidCompletionRequest(err)) => {
                     assert_eq!(err.param(), Some("max_output_tokens"));
@@ -2234,16 +2234,16 @@ mod tests {
             }
         }
         assert!(
-            super::validate_responses_max_output_tokens(Some(8_193), model, ModelPlan::Paid)
+            super::validate_responses_max_output_tokens(Some(32_769), model, ModelPlan::Paid)
                 .is_ok()
         );
 
-        // Request building: Free injects 8,192 when omitted and clamps/respects valid values;
+        // Request building: Free injects 32,768 when omitted and clamps/respects valid values;
         // Paid leaves omitted max_tokens as null.
         let mut body = responses_request_for_model(model);
         let free_omitted =
             super::build_model_turn_request_for_provider(&body, &prompt, None, ModelPlan::Free);
-        assert_eq!(free_omitted["max_tokens"], json!(8_192));
+        assert_eq!(free_omitted["max_tokens"], json!(32_768));
 
         let paid_omitted =
             super::build_model_turn_request_for_provider(&body, &prompt, None, ModelPlan::Paid);
