@@ -2,6 +2,7 @@ const ERROR_CONTRACT_HEADER = "x-opensecret-error-contract";
 const ERROR_CODE_HEADER = "x-opensecret-error-code";
 const ERROR_CONTRACT_VERSION = "1";
 const IMAGE_DESCRIPTION_UNAVAILABLE_ERROR_CODE = "image_description_unavailable";
+const BILLING_PLAN_CHECK_UNAVAILABLE_ERROR_CODE = "billing_plan_check_unavailable";
 const IMAGE_DESCRIPTION_UNAVAILABLE_STATUS = 503;
 const MAX_ERROR_CAUSE_DEPTH = 4;
 const MAX_LEGACY_ERROR_LENGTH = 4_096;
@@ -221,7 +222,8 @@ export function isChatResponseCancellationAlreadyTerminalError(error: unknown): 
 }
 
 /**
- * A non-timeout 4xx, or the explicit image-description pre-acceptance error,
+ * A non-timeout 4xx, or an explicit pre-acceptance 503 contract error
+ * (`image_description_unavailable`, `billing_plan_check_unavailable`),
  * rejected the turn before Responses persistence. The generic error-contract
  * version only describes the response schema, so other server failures remain
  * ambiguous.
@@ -231,11 +233,14 @@ export function isChatResponseDefinitelyRejectedError(error: unknown): boolean {
     const status = metadata.status ?? legacyStatusFailure(metadata)?.status;
     if (typeof status !== "number" || status === 408) return false;
     if (status >= 400 && status < 500) return true;
+    const errorCode =
+      metadata.headers instanceof Headers ? metadata.headers.get(ERROR_CODE_HEADER) : null;
     return (
       metadata.status === IMAGE_DESCRIPTION_UNAVAILABLE_STATUS &&
       metadata.headers instanceof Headers &&
       metadata.headers.get(ERROR_CONTRACT_HEADER) === ERROR_CONTRACT_VERSION &&
-      metadata.headers.get(ERROR_CODE_HEADER) === IMAGE_DESCRIPTION_UNAVAILABLE_ERROR_CODE
+      (errorCode === IMAGE_DESCRIPTION_UNAVAILABLE_ERROR_CODE ||
+        errorCode === BILLING_PLAN_CHECK_UNAVAILABLE_ERROR_CODE)
     );
   });
 }

@@ -179,10 +179,22 @@ pub enum ContextManagement {
     Compaction { compact_threshold: Option<usize> },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CompactionControls {
+    pub(super) policy: CompactionPolicy,
+    /// Whether the default sliding window (`ACTIVE_WINDOW_ROWS` / `input_budget`)
+    /// may trim older uncovered history rows. Disabled only when the caller
+    /// explicitly sends `context_management: []`.
+    pub(super) allow_sliding_window: bool,
+    /// Whether summary helper LLM calls and forced compaction recovery may run.
+    /// Paid-only (H-04).
+    pub(super) allow_summary_helpers: bool,
+}
+
 pub(super) fn policy_for(
     body: &ResponsesCreateRequest,
     model_plan: crate::model_config::ModelPlan,
-) -> Result<(CompactionPolicy, bool), ApiError> {
+) -> Result<CompactionControls, ApiError> {
     let window = model_max_ctx(&body.model);
     let output = body
         .max_output_tokens
@@ -192,12 +204,12 @@ pub(super) fn policy_for(
         return Err(ApiError::MessageExceedsContextLimit);
     }
     let mut policy = CompactionPolicy::from_context_window(window, output, 2_048.min(window / 16));
-    let enabled = match body.context_management.as_deref() {
-        // Automatic compaction is Paid-only (H-04): Free accounts are already
-        // capped well below default compaction triggers and must not spawn
-        // background summary helpers.
-        None => model_plan.is_paid(),
-        Some([]) => false,
+    let (allow_sliding_window, allow_summary_helpers) = match body.context_management.as_deref() {
+        // Automatic summary helpers are Paid-only (H-04), while the default
+        // sliding window (`ACTIVE_WINDOW_ROWS` / `input_budget`) remains active
+        // on Free so long conversations preserve the documented history boundary.
+        None => (true, model_plan.is_paid()),
+        Some([]) => (false, false),
         Some([ContextManagement::Compaction { compact_threshold }]) => {
             if !model_plan.is_paid() {
                 return Err(ApiError::InvalidCompletionRequest(
@@ -213,11 +225,15 @@ pub(super) fn policy_for(
                 }
                 policy.trigger_tokens = (*threshold).min(policy.input_budget);
             }
-            true
+            (true, true)
         }
         Some(_) => return Err(ApiError::BadRequest),
     };
-    Ok((policy, enabled))
+    Ok(CompactionControls {
+        policy,
+        allow_sliding_window,
+        allow_summary_helpers,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -454,9 +470,10 @@ fn validate_billing_before_helpers(
     match access
         .map(|access| access.check_with_tokens(i32::try_from(prompt_tokens).unwrap_or(i32::MAX)))
     {
+        None | Some(Ok(())) => Ok(()),
         Some(Err(BillingError::UsageLimitExceeded)) => Err(ApiError::UsageLimitReached),
         Some(Err(BillingError::FreeTokenLimitExceeded)) => Err(ApiError::FreeTokenLimitExceeded),
-        _ => Ok(()),
+        Some(Err(_)) => Err(ApiError::ServiceUnavailable),
     }
 }
 
@@ -807,12 +824,16 @@ async fn prepare_prompt_inner(
     billing_policy: CompactionBillingPolicy,
     mut force: bool,
 ) -> Result<PreparedPrompt, ApiError> {
-    let (mut policy, enabled) = policy_for(executor.body, executor.routing.model_plan())?;
+    let controls = policy_for(executor.body, executor.routing.model_plan())?;
+    let mut policy = controls.policy;
+    let enabled = controls.allow_summary_helpers;
     if force {
         policy.keep_recent_tokens = 0;
     }
     // `context_management: []` asks for an overflow rather than a shorter prompt.
-    let window = enabled.then_some(policy.input_budget);
+    // Free keeps `allow_sliding_window = true` with `allow_summary_helpers = false`
+    // so long Free histories retain the default sliding window without spawning helpers.
+    let window = controls.allow_sliding_window.then_some(policy.input_budget);
     tracing::debug!(
         event = "responses.compaction.policy",
         enabled,

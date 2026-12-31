@@ -285,7 +285,7 @@ fn ensure_responses_billing_access(
 ) -> Result<(), ApiError> {
     if (*app_mode != crate::AppMode::Local || billing_configured) && billing_access.is_none() {
         error!("Responses plan could not be confirmed by billing");
-        return Err(ApiError::ServiceUnavailable);
+        return Err(ApiError::BillingPlanCheckUnavailable);
     }
     Ok(())
 }
@@ -1678,8 +1678,10 @@ mod tests {
         }))
         .unwrap();
         assert!(body.context_management.is_none());
-        let (policy, enabled) =
+        let controls =
             crate::web::responses::compaction::policy_for(&body, ModelPlan::Paid).unwrap();
+        let (policy, enabled) = (controls.policy, controls.allow_summary_helpers);
+        assert!(controls.allow_sliding_window);
         assert!(enabled);
         let window = crate::tokens::model_max_ctx(&body.model);
         assert_eq!(
@@ -1707,8 +1709,10 @@ mod tests {
         assert!(body.context_management.is_none());
         assert!(body.max_output_tokens.is_none());
 
-        let (policy, enabled) =
+        let controls =
             crate::web::responses::compaction::policy_for(&body, ModelPlan::Paid).unwrap();
+        let (policy, enabled) = (controls.policy, controls.allow_summary_helpers);
+        assert!(controls.allow_sliding_window);
         assert!(enabled);
         assert_eq!(policy.input_budget, 131_072);
         assert_eq!(policy.trigger_tokens, 103_219);
@@ -1723,8 +1727,10 @@ mod tests {
         let mut body = responses_request_for_model("deepseek-v4-1-flash");
         body.max_output_tokens = Some(12_345);
         body.context_management = Some(vec![]);
-        let (policy, enabled) =
+        let controls =
             crate::web::responses::compaction::policy_for(&body, ModelPlan::Paid).unwrap();
+        let (policy, enabled) = (controls.policy, controls.allow_summary_helpers);
+        assert!(!controls.allow_sliding_window);
         assert!(!enabled);
         assert_eq!(
             policy.input_budget,
@@ -1747,8 +1753,10 @@ mod tests {
         body.context_management = Some(vec![ContextManagement::Compaction {
             compact_threshold: Some(42_000),
         }]);
-        let (policy, enabled) =
+        let controls =
             crate::web::responses::compaction::policy_for(&body, ModelPlan::Paid).unwrap();
+        let (policy, enabled) = (controls.policy, controls.allow_summary_helpers);
+        assert!(controls.allow_sliding_window);
         assert!(enabled);
         assert_eq!(policy.trigger_tokens, 42_000);
         assert_eq!(policy.input_budget, window - 12_345);
@@ -1756,8 +1764,9 @@ mod tests {
         body.context_management = Some(vec![ContextManagement::Compaction {
             compact_threshold: Some(window),
         }]);
-        let (policy, _) =
-            crate::web::responses::compaction::policy_for(&body, ModelPlan::Paid).unwrap();
+        let policy = crate::web::responses::compaction::policy_for(&body, ModelPlan::Paid)
+            .unwrap()
+            .policy;
         assert_eq!(policy.trigger_tokens, policy.input_budget);
         assert_eq!(body.max_output_tokens, Some(12_345));
 
@@ -2121,7 +2130,7 @@ mod tests {
             for billing_configured in [false, true] {
                 assert!(matches!(
                     super::ensure_responses_billing_access(&mode, billing_configured, None),
-                    Err(ApiError::ServiceUnavailable)
+                    Err(ApiError::BillingPlanCheckUnavailable)
                 ));
                 assert!(super::ensure_responses_billing_access(
                     &mode,
@@ -2142,7 +2151,7 @@ mod tests {
         // local mode stays available for offline tests/development.
         assert!(matches!(
             super::ensure_responses_billing_access(&crate::AppMode::Local, true, None),
-            Err(ApiError::ServiceUnavailable)
+            Err(ApiError::BillingPlanCheckUnavailable)
         ));
         assert!(
             super::ensure_responses_billing_access(&crate::AppMode::Local, false, None).is_ok()
@@ -2154,15 +2163,17 @@ mod tests {
         use crate::web::responses::compaction::ContextManagement;
 
         let mut body = responses_request_for_model("deepseek-v4-1-flash");
-        let (_, enabled) =
+        let controls =
             crate::web::responses::compaction::policy_for(&body, ModelPlan::Free).unwrap();
-        assert!(!enabled);
+        assert!(controls.allow_sliding_window);
+        assert!(!controls.allow_summary_helpers);
         assert!(!super::compaction_recovery_enabled(&body, ModelPlan::Free));
 
         body.context_management = Some(vec![]);
-        let (_, enabled) =
+        let controls =
             crate::web::responses::compaction::policy_for(&body, ModelPlan::Free).unwrap();
-        assert!(!enabled);
+        assert!(!controls.allow_sliding_window);
+        assert!(!controls.allow_summary_helpers);
 
         for threshold in [None, Some(1), Some(42_000)] {
             body.context_management = Some(vec![ContextManagement::Compaction {
@@ -6478,7 +6489,7 @@ fn streams_compaction_preparation(billing_access: Option<ChatBillingAccess>) -> 
 }
 
 fn compaction_recovery_enabled(body: &ResponsesCreateRequest, model_plan: ModelPlan) -> bool {
-    compaction::policy_for(body, model_plan).is_ok_and(|(_, enabled)| enabled)
+    compaction::policy_for(body, model_plan).is_ok_and(|controls| controls.allow_summary_helpers)
 }
 
 /// Context and conversation data after building prompt

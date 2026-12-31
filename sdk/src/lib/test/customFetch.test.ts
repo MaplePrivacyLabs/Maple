@@ -934,8 +934,15 @@ describe("queued Chat ownership through Transport V2", () => {
     await expect(pending).rejects.toMatchObject({ code: "chat_account_credential_mismatch" });
   });
 
-  for (const status of [403, 408, 500, 503]) {
-    test(`truncated authenticated ${status} body retains the correct acceptance classification`, async () => {
+  for (const [label, status, code] of [
+    ["403", 403, undefined],
+    ["408", 408, undefined],
+    ["500", 500, undefined],
+    ["503 image_description_unavailable", 503, "image_description_unavailable"],
+    ["503 billing_plan_check_unavailable", 503, "billing_plan_check_unavailable"],
+    ["503 uncoded", 503, undefined]
+  ] as const) {
+    test(`truncated authenticated ${label} body retains the correct acceptance classification`, async () => {
       const deps = dependencies(async (input) => {
         input.beforeSend?.();
         return result(
@@ -947,20 +954,19 @@ describe("queued Chat ownership through Transport V2", () => {
             }),
             {
               status,
-              headers:
-                status === 503
-                  ? {
-                      "x-opensecret-error-contract": "1",
-                      "x-opensecret-error-code": "image_description_unavailable"
-                    }
-                  : undefined
+              headers: code
+                ? {
+                    "x-opensecret-error-contract": "1",
+                    "x-opensecret-error-code": code
+                  }
+                : undefined
             }
           )
         );
       }, user);
       const response = await createCustomFetchWithDependencies(options, deps)(url, requestInit);
       const error = await response.text().catch((error: unknown) => error);
-      if (status === 403 || status === 503) expect(error).toMatchObject(marker);
+      if (status === 403 || code !== undefined) expect(error).toMatchObject(marker);
       else expect(error).not.toHaveProperty("definitelyNotDispatched");
     });
   }

@@ -51,6 +51,24 @@ describe("chat response error ownership", () => {
         })
       })
     ).toBe(true);
+    expect(
+      isChatResponseDefinitelyRejectedError({
+        status: 503,
+        headers: new Headers({
+          "x-opensecret-error-contract": "1",
+          "x-opensecret-error-code": "billing_plan_check_unavailable"
+        })
+      })
+    ).toBe(true);
+    expect(
+      isImageDescriptionUnavailableError({
+        status: 503,
+        headers: new Headers({
+          "x-opensecret-error-contract": "1",
+          "x-opensecret-error-code": "billing_plan_check_unavailable"
+        })
+      })
+    ).toBe(false);
   });
 
   test("keeps transport failures, server failures, and request timeouts ambiguous", () => {

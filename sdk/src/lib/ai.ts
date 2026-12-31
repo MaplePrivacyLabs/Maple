@@ -23,7 +23,8 @@ import {
 export const REQUEST_NOT_DISPATCHED_CODE = "opensecret_request_not_dispatched";
 const ERROR_CONTRACT_VERSION = "1";
 const IMAGE_DESCRIPTION_UNAVAILABLE_ERROR_CODE = "image_description_unavailable";
-const IMAGE_DESCRIPTION_UNAVAILABLE_STATUS = 503;
+const BILLING_PLAN_CHECK_UNAVAILABLE_ERROR_CODE = "billing_plan_check_unavailable";
+const PRE_ACCEPTANCE_UNAVAILABLE_STATUS = 503;
 
 /** Orthogonal dispatch metadata that preserves the source error's code and name. */
 export interface RequestNotDispatchedMarker {
@@ -405,12 +406,13 @@ export function createCustomFetchWithDependencies(
         throw capacityError;
       }
       if (!response.ok) {
+        const errorCode = response.headers.get(INFERENCE_CAPACITY_CODE_HEADER);
         const preAcceptanceRejection =
           (response.status >= 400 && response.status < 500 && response.status !== 408) ||
-          (response.status === IMAGE_DESCRIPTION_UNAVAILABLE_STATUS &&
+          (response.status === PRE_ACCEPTANCE_UNAVAILABLE_STATUS &&
             response.headers.get(INFERENCE_CAPACITY_CONTRACT_HEADER) === ERROR_CONTRACT_VERSION &&
-            response.headers.get(INFERENCE_CAPACITY_CODE_HEADER) ===
-              IMAGE_DESCRIPTION_UNAVAILABLE_ERROR_CODE);
+            (errorCode === IMAGE_DESCRIPTION_UNAVAILABLE_ERROR_CODE ||
+              errorCode === BILLING_PLAN_CHECK_UNAVAILABLE_ERROR_CODE));
         // Preserve Fetch status/headers for OpenAI. Even a truncated error body
         // retains the authenticated pre-acceptance result through its marker.
         if (preAcceptanceRejection) {
