@@ -27,6 +27,9 @@ pub struct BillingStatus {
     /// Stripe-style status: `active`, `trialing`, `past_due`, `canceled`…
     #[serde(default)]
     pub subscription_status: Option<String>,
+    /// Management records are independent of the effective plan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subscriptions: Vec<SubscriptionState>,
     /// Unix seconds.
     #[serde(default)]
     pub current_period_end: Option<i64>,
@@ -60,6 +63,23 @@ pub struct BillingStatus {
     pub plan_rank: Option<f64>,
     #[serde(default)]
     pub plan_display_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SubscriptionState {
+    pub provider: String,
+    pub state: String,
+}
+
+impl BillingStatus {
+    pub fn has_failed_renewal(&self) -> bool {
+        self.subscriptions.iter().any(|subscription| {
+            matches!(
+                (subscription.provider.as_str(), subscription.state.as_str()),
+                ("stripe", "past_due" | "unpaid") | ("apple", "billing_retry")
+            )
+        })
+    }
 }
 
 /// One purchasable plan from `GET /v1/maple/products` (public).
@@ -347,6 +367,21 @@ mod tests {
         assert!(status.is_subscribed);
         assert_eq!(status.total_tokens, None);
         assert_eq!(status.current_period_end, None);
+    }
+
+    #[test]
+    fn management_state_survives_the_host_round_trip() {
+        let status: BillingStatus = serde_json::from_str(
+            r#"{"product_name":"Free","subscription_status":"active","subscriptions":[
+                {"provider":"stripe","state":"past_due","selected":false,"manage":"portal"}
+            ]}"#,
+        )
+        .unwrap();
+        let wire = serde_json::to_value(status).unwrap();
+        let mut received: BillingStatus = serde_json::from_value(wire).unwrap();
+        assert!(received.has_failed_renewal());
+        received.subscriptions[0].state = "active".into();
+        assert!(!received.has_failed_renewal());
     }
 
     #[test]

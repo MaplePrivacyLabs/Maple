@@ -25,6 +25,7 @@ pub struct PlanGate {
     /// Set for an anonymous account: it has no email and signs in on the
     /// website with this id.
     guest_account_id: Option<SharedString>,
+    payment_failed: bool,
     checking: bool,
     signing_out: bool,
     notice: Option<UiText>,
@@ -35,14 +36,26 @@ pub struct PlanGate {
 impl EventEmitter<PlanGateEvent> for PlanGate {}
 
 impl PlanGate {
-    pub fn new(guest_account_id: Option<String>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        guest_account_id: Option<String>,
+        payment_failed: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             guest_account_id: guest_account_id.map(Into::into),
+            payment_failed,
             checking: false,
             signing_out: false,
             notice: None,
             focus: cx.focus_handle(),
             focus_pending: true,
+        }
+    }
+
+    pub fn set_payment_failed(&mut self, failed: bool) {
+        if self.payment_failed != failed {
+            self.notice = None;
+            self.payment_failed = failed;
         }
     }
 
@@ -72,12 +85,23 @@ impl PlanGate {
     }
 
     fn open_website(&mut self, cx: &mut Context<Self>) {
-        self.notice = Some(
-            match crate::backend::open_in_browser(crate::billing::PRICING_URL, "pricing") {
-                Ok(()) => UiText::key("flows-plan-opened"),
-                Err(message) => message.into(),
-            },
-        );
+        let (url, page, opened) = if self.payment_failed {
+            (
+                format!("{}/settings/billing", crate::billing::PORTAL_RETURN_URL),
+                "billing",
+                "flows-plan-billing-opened",
+            )
+        } else {
+            (
+                crate::billing::PRICING_URL.to_owned(),
+                "pricing",
+                "flows-plan-opened",
+            )
+        };
+        self.notice = Some(match crate::backend::open_in_browser(&url, page) {
+            Ok(()) => UiText::key(opened),
+            Err(message) => message.into(),
+        });
         cx.notify();
     }
 
@@ -170,7 +194,11 @@ impl Render for PlanGate {
                         div()
                             .text_sm()
                             .text_color(gpui::rgb(theme::text_secondary()))
-                            .child(tr(BODY)),
+                            .child(tr(if self.payment_failed {
+                                "flows-plan-failed"
+                            } else {
+                                BODY
+                            })),
                     )
                     .when_some(self.guest_account_id.clone(), |card, id| {
                         card.child(self.render_guest_id(id, cx))
@@ -236,7 +264,11 @@ impl Render for PlanGate {
                                         button(
                                             widgets::primary_button("plan-gate-website"),
                                             "plan-gate-website",
-                                            tr("flows-plan-upgrade"),
+                                            tr(if self.payment_failed {
+                                                "flows-plan-billing"
+                                            } else {
+                                                "flows-plan-upgrade"
+                                            }),
                                         )
                                         .on_click(
                                             cx.listener(|this, _, _, cx| this.open_website(cx)),
@@ -270,7 +302,7 @@ mod tests {
     ) -> (Entity<Host>, &'a mut gpui::VisualTestContext) {
         let guest = guest.map(str::to_string);
         let (host, cx) = cx.add_window_view(move |_, cx| {
-            let gate = cx.new(|cx| PlanGate::new(guest, cx));
+            let gate = cx.new(|cx| PlanGate::new(guest, false, cx));
             cx.subscribe(&gate, |host: &mut Host, _, event: &PlanGateEvent, _| {
                 host.events.push(*event)
             })
@@ -295,7 +327,7 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let _locale = super::super::i18n::TestLocalizationGuard::enable();
-        let gate = cx.new(|cx| PlanGate::new(Some("guest-fixture".into()), cx));
+        let gate = cx.new(|cx| PlanGate::new(Some("guest-fixture".into()), false, cx));
         gate.update(cx, |gate, cx| {
             gate.finish_check(Some(STILL_FREE), cx);
             gate.signing_out = true;

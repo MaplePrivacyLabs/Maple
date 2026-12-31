@@ -5,6 +5,17 @@ export function isKnownFreePlan(billingStatus: BillingStatus | null | undefined)
   return planGroup(billingStatus) === "free";
 }
 
+export function hasFailedRenewal(status: BillingStatus | null | undefined): boolean {
+  return (
+    isKnownFreePlan(status) &&
+    !!status?.subscriptions?.some(
+      ({ provider, state }) =>
+        (provider === "stripe" && (state === "past_due" || state === "unpaid")) ||
+        (provider === "apple" && state === "billing_retry")
+    )
+  );
+}
+
 /** Every paid plan includes API access, paid models and uploads. */
 export function hasApiAccess(billingStatus: BillingStatus | null | undefined): boolean {
   return isPaidPlan(billingStatus);

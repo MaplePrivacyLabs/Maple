@@ -92,6 +92,8 @@ impl PlanTier {
 pub enum PlanAccess {
     /// The billing service names the Free plan.
     Blocked,
+    /// Free with a failed payment on a recurring subscription.
+    PaymentFailed,
     /// Any other plan the billing service names, including one this build
     /// does not know.
     Allowed,
@@ -103,6 +105,9 @@ pub enum PlanAccess {
 impl PlanAccess {
     pub fn from_status(status: &Result<BillingStatus, String>) -> Self {
         match status {
+            Ok(status) if names_free_plan(status) && status.has_failed_renewal() => {
+                Self::PaymentFailed
+            }
             Ok(status) if names_free_plan(status) => Self::Blocked,
             Ok(_) => Self::Allowed,
             Err(_) => Self::Unknown,
@@ -114,7 +119,7 @@ impl PlanAccess {
     /// plan lowers it.
     pub fn gated(self, was_gated: bool) -> bool {
         match self {
-            Self::Blocked => true,
+            Self::Blocked | Self::PaymentFailed => true,
             Self::Allowed => false,
             Self::Unknown => was_gated,
         }
@@ -457,6 +462,27 @@ mod tests {
                 for_sale,
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn failed_renewal_explains_only_a_confirmed_free_plan() {
+        for (provider, state, expected) in [
+            ("stripe", "past_due", PlanAccess::PaymentFailed),
+            ("stripe", "unpaid", PlanAccess::PaymentFailed),
+            ("apple", "billing_retry", PlanAccess::PaymentFailed),
+            ("apple", "grace", PlanAccess::Blocked),
+            ("stripe", "canceled", PlanAccess::Blocked),
+        ] {
+            let mut status: BillingStatus = serde_json::from_value(serde_json::json!({
+                "plan_group": "free",
+                "subscriptions": [{"provider": provider, "state": state}]
+            }))
+            .unwrap();
+            assert_eq!(PlanAccess::from_status(&Ok(status.clone())), expected);
+            assert!(expected.gated(false));
+            status.plan_group = Some("individual".into());
+            assert_eq!(PlanAccess::from_status(&Ok(status)), PlanAccess::Allowed);
         }
     }
 
