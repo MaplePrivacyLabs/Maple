@@ -298,6 +298,9 @@ impl ChatScreen {
             Ok(decision) => match super::action_intents::decode_send_decision(decision) {
                 super::action_intents::DecodedSendOutcome::Admitted { run_id, .. } => {
                     self.acknowledge_send_preview(&send_id, &run_id);
+                    if send.queue_edit_restore.is_none() && self.is_selected(&session) {
+                        self.record_referral_send(&session, cx);
+                    }
                     // Now that the queue edit was admitted, return the stashed
                     // composer draft if the user is still on this task with an
                     // empty composer.

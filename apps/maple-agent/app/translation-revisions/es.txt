@@ -311,6 +311,8 @@ chat-queue-next-turn af933f2f37669432
 chat-queue-remove 88aa4df45b3b6de1
 chat-queue-send-now a36a55f66a60511a
 chat-recent-projects c99c4880bde55214
+chat-referral-reward 68fded050de216a5
+chat-referral-title c36e24e722eb543c
 chat-remote-computer 0c63b40a9d34efd4
 chat-remote-computer-settings 34705b763cab4fdb
 chat-remote-update-action 82970a465ed1dc7c

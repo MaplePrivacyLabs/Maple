@@ -31,6 +31,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { uuidv4 } from "@/utils/uuid";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { useReferralReminder } from "./useReferralReminder";
 import { Sidebar, SidebarToggle } from "@/components/Sidebar";
 import { ResizableSidebarLayout } from "@/components/ResizableSidebarLayout";
 import { MapleWordmark } from "@/components/MapleWordmark";
@@ -1397,6 +1398,11 @@ export function UnifiedChat({ isVisible = true }: { isVisible?: boolean }) {
     composer: createChatComposerState(selectedProjectId ?? null)
   });
   const activeRuntimeKeyRef = useRef(renderedRuntimeKey);
+  const user = os.auth.user?.user;
+  const { onAccepted, reminder } = useReferralReminder(
+    user?.login_method?.toLowerCase() === "guest" ? undefined : user?.id,
+    renderedRuntimeKey
+  );
 
   const subscribeToActiveRuntime = useCallback(
     (listener: () => void) => runtimeStore.subscribeKey(renderedRuntimeKey, listener),
@@ -5176,6 +5182,7 @@ export function UnifiedChat({ isVisible = true }: { isVisible?: boolean }) {
             );
 
             if (!runtimeStore.setAssistantStreaming(runtimeKey, run.token, true)) return null;
+            if (isRuntimeSelected(runtimeKey)) onAccepted(runtimeKey);
             try {
               return await processStreamingResponse(
                 stream,
@@ -5548,6 +5555,7 @@ export function UnifiedChat({ isVisible = true }: { isVisible?: boolean }) {
       isWebSearchEnabled,
       effectiveReasoningEffort,
       model,
+      onAccepted,
       openai,
       processStreamingResponse,
       queryClient,
@@ -5589,7 +5597,14 @@ export function UnifiedChat({ isVisible = true }: { isVisible?: boolean }) {
       isOpen={isSidebarOpen}
       onOpenChange={setIsSidebarOpen}
       onTransitionChange={setIsSidebarTransitioning}
-      sidebar={<Sidebar chatId={chatId} isOpen={isSidebarOpen} onToggle={toggleSidebar} />}
+      sidebar={
+        <Sidebar
+          reminder={isVisible && reminder}
+          chatId={chatId}
+          isOpen={isSidebarOpen}
+          onToggle={toggleSidebar}
+        />
+      }
       userId={os.auth.user?.user.id}
     >
       {/* Main Content */}

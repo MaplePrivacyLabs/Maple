@@ -2707,6 +2707,8 @@ settings-command-line-error-remove = No se pudo eliminar { $path }: { $detail }
 settings-command-line-error-invalid-path = La ruta del comando no es válida.
 settings-command-line-error-task-failed = No se pudo completar el cambio de la línea de comandos.
 
+chat-referral-title = Invita a un amigo
+chat-referral-reward = Recibe 10 USD de uso adicional tras su segundo mes de pago.
 settings-billing-invite-friends = Invitar amigos
 settings-billing-invite-friends-description = Comparte tu enlace de invitación y consulta tus recompensas en la web.
 settings-billing-opened-the-invite-page-in-your-browser = Se abrió la página de invitaciones en tu navegador.

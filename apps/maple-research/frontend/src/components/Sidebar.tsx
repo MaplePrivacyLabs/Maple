@@ -28,10 +28,12 @@ import {
 
 export function Sidebar({
   chatId,
+  reminder,
   isOpen,
   onToggle
 }: {
   chatId?: string;
+  reminder?: React.ReactNode;
   isOpen: boolean;
   onToggle: () => void;
 }) {
@@ -325,6 +327,7 @@ export function Sidebar({
             className="pointer-events-none absolute bottom-0 left-0 z-[8] h-8 w-[calc(100%-10px)] max-w-full bg-gradient-to-b from-transparent to-muted/75 dark:to-[hsl(var(--sidebar)/0.75)]"
           />
         </div>
+        {isOpen && reminder}
         <div className="w-full border-t border-border/25 px-4 pb-4 pt-2">
           <AccountMenu />
         </div>

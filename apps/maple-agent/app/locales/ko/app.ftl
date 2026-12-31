@@ -2809,6 +2809,8 @@ settings-command-line-error-remove = { $path } 파일을 제거할 수 없어요
 settings-command-line-error-invalid-path = 명령 경로가 올바르지 않아요.
 settings-command-line-error-task-failed = 명령줄 변경을 완료할 수 없어요.
 
+chat-referral-title = 친구 초대
+chat-referral-reward = 친구가 유료 플랜을 두 달 이용하면 10달러의 추가 사용 크레딧을 받아요.
 settings-billing-invite-friends = 친구 초대
 settings-billing-invite-friends-description = 웹에서 초대 링크를 공유하고 리워드를 확인하세요.
 settings-billing-opened-the-invite-page-in-your-browser = 브라우저에서 초대 페이지를 열었습니다.
