@@ -87,10 +87,11 @@ export function useUsageRequests(accountId: string | undefined, apiKeyId?: strin
   });
 }
 
-export function useUsagePrices() {
+export function useUsagePrices({ enabled = true }: { enabled?: boolean } = {}) {
   return useQuery({
     queryKey: usageKeys.prices,
     queryFn: () => getBillingService().getUsagePrices(),
+    enabled,
     staleTime: PRICES_STALE_MS
   });
 }

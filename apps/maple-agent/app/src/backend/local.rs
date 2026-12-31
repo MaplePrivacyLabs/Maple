@@ -251,6 +251,10 @@ pub struct LocalBackend {
     flags_url: String,
     /// Cached billing JWT per user id. Replaced after a 401.
     billing_tokens: tokio::sync::Mutex<HashMap<String, String>>,
+    /// Cached public model price table (1-hour TTL) for Usage Settings and
+    /// composer Fast-mode cost multipliers.
+    usage_prices_cache:
+        tokio::sync::Mutex<Option<(std::time::Instant, crate::billing::UsagePrices)>>,
 }
 
 pub(crate) fn configured_client_id() -> Uuid {
@@ -1437,6 +1441,7 @@ impl LocalBackend {
             billing,
             flags_url: crate::flags::configured_flags_url(),
             billing_tokens: tokio::sync::Mutex::new(HashMap::new()),
+            usage_prices_cache: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -2829,10 +2834,24 @@ impl LocalBackend {
     }
 
     /// Current model prices. Public on the billing API, no token needed.
+    /// Cached in memory for 1 hour so composer Fast tooltips and Usage Settings
+    /// share one lightweight read across local and paired computers.
     pub async fn usage_prices_presented(&self) -> Result<crate::billing::UsagePrices, HostFailure> {
-        self.timed_billing(self.billing.usage_prices())
+        const USAGE_PRICES_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+        {
+            let guard = self.usage_prices_cache.lock().await;
+            if let Some((fetched_at, prices)) = guard.as_ref()
+                && fetched_at.elapsed() < USAGE_PRICES_TTL
+            {
+                return Ok(prices.clone());
+            }
+        }
+        let prices = self
+            .timed_billing(self.billing.usage_prices())
             .await?
-            .map_err(|error| usage_failure(error.to_string().into(), "Could not load prices"))
+            .map_err(|error| usage_failure(error.to_string().into(), "Could not load prices"))?;
+        *self.usage_prices_cache.lock().await = Some((std::time::Instant::now(), prices.clone()));
+        Ok(prices)
     }
 
     /// Start a card or Bitcoin checkout for `credits` prepaid API credits in

@@ -185,6 +185,87 @@ pub(super) fn selectable_catalog_models(catalog: &maple_sdk::ModelCatalogRespons
         .collect()
 }
 
+/// Base model ID when `model_id` is a fast-tier variant (either listed in
+/// `catalog.data` with `variant_kind == "fast"` + `variant_of`, or referenced
+/// by a base model's `fast_variant.model_id` when the fast entry itself is
+/// omitted on non-Max plans).
+pub fn catalog_fast_base_id<'a>(
+    catalog: &'a maple_sdk::ModelCatalogResponse,
+    model_id: &str,
+) -> Option<&'a str> {
+    if let Some(entry) = catalog.data.iter().find(|entry| entry.id == model_id)
+        && entry.variant_kind.as_deref() == Some("fast")
+        && let Some(base) = entry
+            .variant_of
+            .as_deref()
+            .filter(|base| !base.trim().is_empty())
+    {
+        return Some(base);
+    }
+    catalog
+        .data
+        .iter()
+        .find(|entry| {
+            entry
+                .fast_variant
+                .as_ref()
+                .is_some_and(|fast| fast.model_id == model_id)
+        })
+        .map(|entry| entry.id.as_str())
+}
+
+/// Resolves the base model entry and its `fast_variant` metadata for `model_id`
+/// (accepting either the base model ID or its fast variant ID).
+pub fn catalog_fast_variant<'a>(
+    catalog: &'a maple_sdk::ModelCatalogResponse,
+    model_id: &str,
+) -> Option<(
+    &'a maple_sdk::CatalogModel,
+    &'a maple_sdk::CatalogFastVariant,
+)> {
+    let base_id = catalog_fast_base_id(catalog, model_id).unwrap_or(model_id);
+    let base = catalog.data.iter().find(|entry| entry.id == base_id)?;
+    let variant = base
+        .fast_variant
+        .as_ref()
+        .filter(|fast| !fast.model_id.trim().is_empty())?;
+    Some((base, variant))
+}
+
+/// True when `model_id` is listed in `catalog.data` as a fast variant whose
+/// base model is also listed in `catalog.data`.
+pub fn catalog_is_fast_variant_entry(
+    catalog: &maple_sdk::ModelCatalogResponse,
+    model_id: &str,
+) -> bool {
+    let Some(entry) = catalog.data.iter().find(|entry| entry.id == model_id) else {
+        return false;
+    };
+    if entry.variant_kind.as_deref() != Some("fast") {
+        return false;
+    }
+    entry
+        .variant_of
+        .as_deref()
+        .is_some_and(|base| catalog.data.iter().any(|candidate| candidate.id == base))
+}
+
+/// True when `left` and `right` are the base and fast-tier models of the same
+/// catalog model pair.
+pub fn catalog_is_fast_pair(
+    catalog: &maple_sdk::ModelCatalogResponse,
+    left: &str,
+    right: &str,
+) -> bool {
+    if left == right {
+        return false;
+    }
+    let Some((base, variant)) = catalog_fast_variant(catalog, left) else {
+        return false;
+    };
+    (left == base.id && right == variant.model_id) || (right == base.id && left == variant.model_id)
+}
+
 /// The names surfaces show for the catalog's models and aliases, with
 /// Research's precedence: the short name, then the full one, then the id.
 /// IDs remain the keys used for selection and persisted tasks.
@@ -282,18 +363,39 @@ fn write_model_choice(
 }
 
 /// The level picked on New Task with `model_id`, while that is the model
-/// picked there. New Task remembers one model and level, not one per model.
+/// picked there (or its base/fast pair in the cached catalog). New Task
+/// remembers one model and level, not one per model.
 pub(super) fn new_task_pick(
     paths: &AgentPathLayout,
     user_id: &str,
     model_id: &str,
 ) -> Result<Option<ThinkingLevel>, String> {
-    if model_choice_inner(paths, user_id)?.as_deref() != Some(model_id) {
+    let choice = model_choice_inner(paths, user_id)?;
+    let matches_choice = match choice.as_deref() {
+        Some(saved) if saved == model_id => true,
+        Some(saved) => read_cached_catalog_sync(paths, user_id)
+            .is_some_and(|catalog| catalog_is_fast_pair(&catalog, saved, model_id)),
+        None => false,
+    };
+    if !matches_choice {
         return Ok(None);
     }
     Ok(load_agent_config_inner(paths, user_id)
         .map_err(|error| error.to_string())?
         .default_thinking_level)
+}
+
+fn read_cached_catalog_sync(
+    paths: &AgentPathLayout,
+    user_id: &str,
+) -> Option<maple_sdk::ModelCatalogResponse> {
+    let (store, account) = cache_handle(paths, user_id)?;
+    store
+        .account_setting(account, MODEL_CATALOG_CACHE_KEY)
+        .ok()
+        .flatten()
+        .and_then(|value| serde_json::from_value::<CachedModelCatalog>(value).ok())
+        .map(|record| record.catalog)
 }
 
 /// Remember `model` and `level` as picked together on New Task: the pair
@@ -335,7 +437,12 @@ impl AgentRuntimeHandle {
         // Older builds read the pick from `agent.defaults`.
         let mut config =
             load_agent_config_inner(self.paths(), &self.user_id).map_err(|e| e.to_string())?;
-        if previous.as_deref() != Some(model.as_str()) {
+        let preserve_thinking = previous.as_deref().is_some_and(|prev| {
+            prev == model.as_str()
+                || read_cached_catalog_sync(self.paths(), &self.user_id)
+                    .is_some_and(|catalog| catalog_is_fast_pair(&catalog, prev, &model))
+        });
+        if !preserve_thinking {
             config.default_thinking_level = None;
         }
         config.default_model = model;
@@ -387,7 +494,22 @@ impl AgentRuntimeHandle {
                 .as_deref()
                 .unwrap_or(DEFAULT_AGENT_MODEL)
         };
-        let default_model = resolve_default_model(&models, choice.as_deref(), suggested, unchecked);
+        // If a saved fast-tier model is no longer offered (e.g. after downgrading
+        // off Max), fall back to its base model when offered rather than jumping
+        // to an unrelated default.
+        let effective_choice = choice.as_deref().and_then(|saved| {
+            if models.iter().any(|candidate| candidate == saved) {
+                Some(saved)
+            } else {
+                catalog
+                    .as_ref()
+                    .and_then(|catalog| catalog_fast_base_id(catalog, saved))
+                    .or_else(|| saved.strip_suffix("-fast"))
+                    .filter(|base| models.iter().any(|candidate| candidate == base))
+                    .or(Some(saved))
+            }
+        });
+        let default_model = resolve_default_model(&models, effective_choice, suggested, unchecked);
         models.retain(|model| model != &default_model);
         models.insert(0, default_model);
         Ok(models)
@@ -526,7 +648,10 @@ impl AgentRuntimeHandle {
 
 #[cfg(test)]
 mod tests {
-    use super::catalog_model_labels;
+    use super::{
+        catalog_fast_base_id, catalog_fast_variant, catalog_is_fast_pair,
+        catalog_is_fast_variant_entry, catalog_model_labels,
+    };
 
     #[test]
     fn model_labels_follow_research_catalog_precedence() {
@@ -553,5 +678,94 @@ mod tests {
         assert_eq!(labels["alias-a"], "Alias");
         assert_eq!(labels["alias-b"], "Automatic");
         assert_eq!(labels["alias-c"], "alias-c");
+    }
+
+    #[test]
+    fn fast_variant_helpers_resolve_pairs_and_downgraded_back_references() {
+        let max_catalog: maple_sdk::ModelCatalogResponse =
+            serde_json::from_value(serde_json::json!({
+                "object": "list",
+                "data": [
+                    {
+                        "id": "deepseek-v4-1-flash-1214",
+                        "fast_variant": {
+                            "model_id": "deepseek-v4-1-flash-1214-fast",
+                            "available": true,
+                            "speed_multiplier": 3.0,
+                            "speed_label": "~3x",
+                            "required_plan": "max",
+                            "experimental": true,
+                            "badges": ["Experimental"]
+                        }
+                    },
+                    {
+                        "id": "deepseek-v4-1-flash-1214-fast",
+                        "variant_of": "deepseek-v4-1-flash-1214",
+                        "variant_kind": "fast"
+                    },
+                    { "id": "glm-5-3" }
+                ]
+            }))
+            .unwrap();
+        assert_eq!(
+            catalog_fast_base_id(&max_catalog, "deepseek-v4-1-flash-1214-fast"),
+            Some("deepseek-v4-1-flash-1214")
+        );
+        assert_eq!(
+            catalog_fast_base_id(&max_catalog, "deepseek-v4-1-flash-1214"),
+            None
+        );
+        assert!(catalog_is_fast_variant_entry(
+            &max_catalog,
+            "deepseek-v4-1-flash-1214-fast"
+        ));
+        assert!(!catalog_is_fast_variant_entry(
+            &max_catalog,
+            "deepseek-v4-1-flash-1214"
+        ));
+        assert!(catalog_is_fast_pair(
+            &max_catalog,
+            "deepseek-v4-1-flash-1214",
+            "deepseek-v4-1-flash-1214-fast"
+        ));
+        assert!(catalog_is_fast_pair(
+            &max_catalog,
+            "deepseek-v4-1-flash-1214-fast",
+            "deepseek-v4-1-flash-1214"
+        ));
+        assert!(!catalog_is_fast_pair(
+            &max_catalog,
+            "deepseek-v4-1-flash-1214",
+            "glm-5-3"
+        ));
+        let (base, variant) =
+            catalog_fast_variant(&max_catalog, "deepseek-v4-1-flash-1214-fast").expect("pair");
+        assert_eq!(base.id, "deepseek-v4-1-flash-1214");
+        assert_eq!(variant.model_id, "deepseek-v4-1-flash-1214-fast");
+
+        // Downgraded user (Free/Pro): fast entry omitted from data[], but base still
+        // advertises fast_variant with available=false so base fallback resolves cleanly.
+        let locked_catalog: maple_sdk::ModelCatalogResponse =
+            serde_json::from_value(serde_json::json!({
+                "object": "list",
+                "data": [{
+                    "id": "deepseek-v4-1-flash-1214",
+                    "fast_variant": {
+                        "model_id": "deepseek-v4-1-flash-1214-fast",
+                        "available": false,
+                        "speed_label": "~3x",
+                        "required_plan": "max",
+                        "experimental": true
+                    }
+                }]
+            }))
+            .unwrap();
+        assert_eq!(
+            catalog_fast_base_id(&locked_catalog, "deepseek-v4-1-flash-1214-fast"),
+            Some("deepseek-v4-1-flash-1214")
+        );
+        let (_, locked_variant) =
+            catalog_fast_variant(&locked_catalog, "deepseek-v4-1-flash-1214-fast").expect("locked");
+        assert!(!locked_variant.available);
     }
 }

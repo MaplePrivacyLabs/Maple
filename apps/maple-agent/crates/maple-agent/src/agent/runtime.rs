@@ -812,7 +812,7 @@ impl AgentRuntime {
     /// picker open. A model's levels rarely change, and every selected task
     /// and model asks for them, so none of those reads waits on the network
     /// once a cache exists. `None` when there is no cache and the fetch fails.
-    async fn thinking_catalog(&self) -> Option<maple_sdk::ModelCatalogResponse> {
+    pub(super) async fn thinking_catalog(&self) -> Option<maple_sdk::ModelCatalogResponse> {
         super::catalog::cached_catalog_no_wait(&self.host.paths, &self.user_id, &self.api).await
     }
 
@@ -859,11 +859,22 @@ impl AgentRuntime {
         }
     }
 
-    /// The level picked for `task`'s next model, when that is `model_id`.
-    pub(super) fn next_level(&self, task: &str, model_id: &str) -> Option<ThinkingLevel> {
+    /// The level picked for `task`'s next model, when that is `model_id` (or
+    /// its base/fast catalog pair).
+    pub(super) fn next_level(
+        &self,
+        task: &str,
+        model_id: &str,
+        catalog: Option<&maple_sdk::ModelCatalogResponse>,
+    ) -> Option<ThinkingLevel> {
         lock(&self.next_thinking)
             .get(task)
-            .filter(|(model, _)| model == model_id)
+            .filter(|(model, _)| {
+                model == model_id
+                    || catalog.is_some_and(|catalog| {
+                        super::catalog_is_fast_pair(catalog, model, model_id)
+                    })
+            })
             .map(|(_, level)| *level)
     }
 
@@ -1452,35 +1463,82 @@ impl AgentRuntime {
         row: &TaskRow,
         model: Model,
     ) -> Option<(String, AgentTimelineItem)> {
-        let changed = session
-            .model()
-            .is_none_or(|previous| previous.id != model.id);
+        let previous_id = session.model().map(|previous| previous.id);
+        let previous_level = session.thinking_level();
+        let changed = previous_id
+            .as_deref()
+            .is_none_or(|previous| previous != model.id);
         let model_id = model.id.clone();
+        let has_pending_thinking = lock(&self.next_thinking).contains_key(&row.id);
+        let catalog = if changed || has_pending_thinking {
+            self.thinking_catalog().await
+        } else {
+            None
+        };
+        let is_fast_pair = changed
+            && previous_id.as_deref().is_some_and(|prev| {
+                catalog
+                    .as_ref()
+                    .is_some_and(|catalog| super::catalog_is_fast_pair(catalog, prev, &model_id))
+            });
+        let picked = lock(&self.next_thinking)
+            .remove(&row.id)
+            .filter(|(picked, _)| {
+                picked == &model_id
+                    || catalog.as_ref().is_some_and(|catalog| {
+                        super::catalog_is_fast_pair(catalog, picked, &model_id)
+                    })
+            })
+            .map(|(_, level)| model.clamp_thinking_level(level));
         let level = if changed {
-            let picked = lock(&self.next_thinking)
-                .remove(&row.id)
-                .filter(|(picked, _)| *picked == model_id)
-                .map(|(_, level)| level);
             Some(match picked {
                 Some(level) => level,
+                None if is_fast_pair => model.clamp_thinking_level(previous_level),
                 None => self.recommended_level(&model).await,
             })
         } else {
-            None
+            picked
         };
         self.models.register_models([model.clone()]);
         session.set_model(model).await;
         let level = level?;
         session.set_thinking_level(level).await;
-        if row.message_count == 0 {
+        if !changed || row.message_count == 0 {
             return None;
         }
-        let model_name = self.model_label(&model_id).await;
-        let text = format!("Switched to {model_name}");
-        let label = AgentTimelineLabel {
-            kind: "model-switched".into(),
-            name: Some(model_name),
-            detail: None,
+        let (text, label) = if is_fast_pair {
+            let fast_on = catalog
+                .as_ref()
+                .is_some_and(|catalog| super::catalog_is_fast_variant_entry(catalog, &model_id));
+            if fast_on {
+                (
+                    "Fast mode on".to_string(),
+                    AgentTimelineLabel {
+                        kind: "fast-mode-on".into(),
+                        name: None,
+                        detail: None,
+                    },
+                )
+            } else {
+                (
+                    "Fast mode off".to_string(),
+                    AgentTimelineLabel {
+                        kind: "fast-mode-off".into(),
+                        name: None,
+                        detail: None,
+                    },
+                )
+            }
+        } else {
+            let model_name = self.model_label(&model_id).await;
+            (
+                format!("Switched to {model_name}"),
+                AgentTimelineLabel {
+                    kind: "model-switched".into(),
+                    name: Some(model_name),
+                    detail: None,
+                },
+            )
         };
         let id = format!("model-switch-{}", pi_ai::now_ms());
         session.extension_context().append_entry(

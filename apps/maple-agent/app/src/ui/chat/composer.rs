@@ -34,6 +34,8 @@ pub(super) enum ComposerControl {
     /// `+`: the attach popover.
     Add,
     Model,
+    /// `⚡`: fast-tier toggle for models that advertise a `fast_variant`.
+    Fast,
     Dictate,
     /// The integrations, in the frame's strip.
     Integrations,
@@ -43,9 +45,10 @@ pub(super) enum ComposerControl {
 
 impl ComposerControl {
     /// The box's row, then its frame's strip.
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Add,
         Self::Model,
+        Self::Fast,
         Self::Dictate,
         Self::Integrations,
         Self::Mode,
@@ -414,6 +417,7 @@ impl ChatScreen {
             .filter(move |control| match control {
                 ComposerControl::Add => visible.add,
                 ComposerControl::Model => visible.model,
+                ComposerControl::Fast => visible.fast,
                 ComposerControl::Dictate => visible.dictate,
                 ComposerControl::Integrations => visible.integrations,
                 ComposerControl::Mode => visible.mode,
@@ -436,6 +440,7 @@ impl ChatScreen {
         match control {
             ComposerControl::Add => self.open_add(cx),
             ComposerControl::Model => self.open_model_panel(cx),
+            ComposerControl::Fast => self.activate_fast_toggle(cx),
             ComposerControl::Dictate => self.toggle_recording(cx),
             ComposerControl::Integrations => {
                 self.popup.open(ChatPopup::Integrations, cx);
@@ -538,9 +543,11 @@ impl ChatScreen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let label = self
+        let display_model = self
             .selected_model
             .as_deref()
+            .map(|model| self.model_sections.display_model_id(model));
+        let label = display_model
             .map(|model| self.model_label(model))
             .map(str::to_string)
             .unwrap_or_else(|| tr("chat-model").to_string());
@@ -601,6 +608,61 @@ impl ChatScreen {
         )
         // The model's name truncates before the row squeezes Send.
         .min_w_0()
+    }
+
+    /// Composer `⚡ Fast` pill beside the model chip, driven purely from
+    /// precomputed `fast_mode_ui` (zero catalog scanning or formatting per frame).
+    fn render_fast_toggle(&self, selected: bool, cx: &mut Context<Self>) -> Option<Div> {
+        let fast = self.fast_mode_ui.as_ref()?;
+        let ink = if fast.active {
+            chip_ink(theme::accent_ink_strong(), |face| face.label)
+        } else {
+            chip_color(false)
+        };
+        let icon_color = if fast.active {
+            chip_ink(theme::accent_ink_strong(), |face| face.label)
+        } else if fast.available {
+            chip_color(false)
+        } else {
+            chip_ink(theme::text_muted(), |face| face.label)
+        };
+        let button = div()
+            .id("composer-fast-toggle")
+            .debug_selector(|| "composer-fast-toggle".to_string())
+            .role(gpui::Role::Button)
+            .aria_label(fast.tooltip.clone())
+            .tab_index(0)
+            .focus_visible(widgets::focus_ring_on(gpui::rgb(theme::bg_sidebar_pill())))
+            .on_key_down(ChatScreen::sidebar_button_key_down)
+            .h_8()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .map(|el| theme::plate(el, theme::RADIUS_LG))
+            .text_xs()
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(gpui::rgb(ink));
+        let button = if fast.active && theme::chip_keys().is_none() {
+            button
+                .bg(gpui::rgb(theme::accent_container()))
+                .active(|style| style.bg(gpui::rgb(theme::bg_sidebar_row_selected())))
+                .hover_bg(gpui::rgb(theme::bg_sidebar_pill()))
+        } else {
+            chip_surface(button, fast.active)
+        };
+        let button = button
+            .hover(|style| style.cursor_pointer())
+            .tooltip(widgets::tooltip(fast.tooltip.clone(), None))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.activate_fast_toggle(cx);
+            }))
+            .child(icon("zap", px(14.), icon_color))
+            .child(div().whitespace_nowrap().child(tr("chat-fast")))
+            .when(!fast.available, |el| {
+                el.child(icon("lock", px(12.), icon_color))
+            });
+        Some(vim_mark(div().flex_none().child(button), selected))
     }
 
     /// The round button. Its outer shell `.id("composer-primary")` stays
@@ -1141,7 +1203,10 @@ impl ChatScreen {
     /// effort slider docked under them. A pick applies from the task's next
     /// message and closes the panel; Left and Right step the effort.
     fn model_menu(&self, cx: &mut Context<Self>) -> Menu<Self> {
-        let selected = self.selected_model.as_deref();
+        let selected = self
+            .selected_model
+            .as_deref()
+            .map(|model| self.model_sections.display_model_id(model));
         let mut menu = Menu::new("model-menu", px(320.))
             .label(tr("chat-model"))
             .max_height(px(480.))
@@ -1929,7 +1994,7 @@ impl ChatScreen {
         let (controls, controls_held) = if listening {
             (self.render_listening(cx).into_any_element(), false)
         } else {
-            let controls = vec![
+            let mut controls = vec![
                 self.render_add_button(selected_control == Some(ComposerControl::Add), window, cx)
                     .into_any_element(),
                 self.render_model_chip(
@@ -1939,6 +2004,11 @@ impl ChatScreen {
                 )
                 .into_any_element(),
             ];
+            if let Some(fast_toggle) =
+                self.render_fast_toggle(selected_control == Some(ComposerControl::Fast), cx)
+            {
+                controls.push(fast_toggle.into_any_element());
+            }
             self.reveal_composer_controls(controls)
         };
         let aside = self.audio_caps.transcription.then(|| {
@@ -2665,6 +2735,14 @@ pub(super) struct ModelSections {
     experimental: HashSet<String>,
     popular: HashSet<String>,
     new: HashSet<String>,
+    /// Fast-tier variant IDs mapped to their base model ID (`variant_kind == "fast"`).
+    /// Hidden from the model dropdown whenever the base model is also listed,
+    /// because the adjacent composer `⚡ Fast` toggle controls them.
+    fast_variants: HashMap<String, String>,
+    /// Lookup from any fast-tier model ID (whether listed in `data` or referenced
+    /// only via a base model's `fast_variant.model_id` on non-Max plans) back to
+    /// its base model ID, for graceful downgraded-user fallback.
+    fast_base_by_id: HashMap<String, String>,
 }
 
 /// The badge string the catalog marks an experimental model with.
@@ -2676,6 +2754,22 @@ const NEW_BADGE: &str = "New";
 
 impl ModelSections {
     pub(super) fn from_catalog(catalog: &maple_sdk::ModelCatalogResponse) -> Self {
+        let fast_variants: HashMap<String, String> = catalog
+            .data
+            .iter()
+            .filter(|model| model.variant_kind.as_deref() == Some("fast"))
+            .filter_map(|model| Some((model.id.clone(), model.variant_of.clone()?)))
+            .collect();
+        let mut fast_base_by_id = fast_variants.clone();
+        for model in &catalog.data {
+            if let Some(variant) = &model.fast_variant
+                && !variant.model_id.trim().is_empty()
+            {
+                fast_base_by_id
+                    .entry(variant.model_id.clone())
+                    .or_insert_with(|| model.id.clone());
+            }
+        }
         Self {
             groups: catalog.groups.clone(),
             group_of: catalog
@@ -2701,7 +2795,46 @@ impl ModelSections {
                 .filter(|model| model.badges.iter().any(|badge| badge == POPULAR_BADGE))
                 .map(|model| model.id.clone())
                 .collect(),
+            fast_variants,
+            fast_base_by_id,
         }
+    }
+
+    pub(super) fn fast_base_of(&self, model: &str) -> Option<&str> {
+        self.fast_base_by_id.get(model).map(String::as_str)
+    }
+
+    pub(super) fn display_model_id<'a>(&'a self, model: &'a str) -> &'a str {
+        self.fast_base_of(model).unwrap_or(model)
+    }
+
+    /// Carry forward previously observed `fast -> base` relationships across
+    /// catalog refreshes so a mid-session Max -> Team transition (where the
+    /// server omits `fast_variant` entirely) can still recover the base model.
+    pub(super) fn retain_fast_bases_from(&mut self, previous: &Self) {
+        for (fast, base) in &previous.fast_base_by_id {
+            self.fast_base_by_id
+                .entry(fast.clone())
+                .or_insert_with(|| base.clone());
+        }
+    }
+
+    /// When `model` is no longer offered in `offered` AND represents a fast
+    /// variant whose base model IS offered (via catalog metadata, retained
+    /// mapping, or `-fast` suffix), returns that base model ID. Returns `None`
+    /// for offered models or unrelated legacy models so existing tasks never
+    /// silently jump to an unrelated default.
+    pub(super) fn resolve_unavailable_fast_base<'a>(
+        &'a self,
+        model: &'a str,
+        offered: &[String],
+    ) -> Option<&'a str> {
+        if offered.is_empty() || offered.iter().any(|candidate| candidate == model) {
+            return None;
+        }
+        self.fast_base_of(model)
+            .or_else(|| model.strip_suffix("-fast"))
+            .filter(|base| offered.iter().any(|candidate| candidate == base))
     }
 
     pub(super) fn is_experimental(&self, model: &str) -> bool {
@@ -2736,26 +2869,36 @@ impl ModelSections {
         &self,
         models: &'a [String],
     ) -> Vec<(Option<SharedString>, Vec<&'a str>)> {
+        let visible: Vec<&'a str> = models
+            .iter()
+            .map(String::as_str)
+            .filter(|model| {
+                !self
+                    .fast_variants
+                    .get(*model)
+                    .is_some_and(|base| models.iter().any(|candidate| candidate == base))
+            })
+            .collect();
         let served = |model: &str| {
             self.group_of
                 .get(model)
                 .filter(|id| self.groups.iter().any(|group| &group.id == *id))
         };
-        let rest: Vec<&str> = models
+        let rest: Vec<&str> = visible
             .iter()
-            .map(String::as_str)
+            .copied()
             .filter(|model| served(model).is_none())
             .collect();
-        if rest.len() == models.len() {
+        if rest.len() == visible.len() {
             return vec![(None, rest)];
         }
         let mut sections: Vec<_> = self
             .groups
             .iter()
             .filter_map(|group| {
-                let members: Vec<&str> = models
+                let members: Vec<&str> = visible
                     .iter()
-                    .map(String::as_str)
+                    .copied()
                     .filter(|model| served(model) == Some(&group.id))
                     .collect();
                 (!members.is_empty()).then(|| (Some(group_heading(group)), members))

@@ -13,6 +13,7 @@ import {
   type SidebarSearchState
 } from "./LocalStateContextDef";
 import { aliasModelName, migrateStickyModelName } from "@/utils/utils";
+import { FAST_MODE_STORAGE_KEY } from "@/services/fastMode";
 
 export const QUICK_MODEL_ALIAS = "auto:quick";
 export const POWERFUL_MODEL_ALIAS = "auto:powerful";
@@ -98,6 +99,7 @@ function resetSelectedModelOnce(storage: LocalStateStorage | null): void {
 
     storage.removeItem("selectedModel");
     storage.removeItem(SELECTED_MODEL_METADATA_KEY);
+    storage.removeItem(FAST_MODE_STORAGE_KEY);
     storage.setItem(SELECTED_MODEL_RESET_AT_KEY, new Date().toISOString());
   } catch {
     // Ignore storage errors
@@ -127,6 +129,16 @@ function getInitialModel(storage: LocalStateStorage | null): string {
   }
 
   return DEFAULT_MODEL_ID;
+}
+
+// Fast mode defaults to OFF until the user explicitly toggles it on, matching
+// client-side model stickiness once chosen.
+function getInitialFastMode(storage: LocalStateStorage | null): boolean {
+  try {
+    return storage?.getItem(FAST_MODE_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
 }
 
 function normalizeAvailableModels(models: OpenSecretModel[]): OpenSecretModel[] {
@@ -206,10 +218,12 @@ export const LocalStateProvider = ({
 }) => {
   const [modelState, setModelState] = useState(() => {
     const model = getInitialModel(storage);
+    const fastMode = getInitialFastMode(storage);
     const cachedSelectedModel = getCachedSelectedModelMetadata(model, storage);
 
     return {
       model,
+      fastMode,
       availableModels: cachedSelectedModel ? [cachedSelectedModel] : ([] as OpenSecretModel[]),
       modelAliases: DEFAULT_MODEL_ALIASES,
       hasWhisperModel: true // Default to true to avoid hiding button during loading
@@ -265,6 +279,23 @@ export const LocalStateProvider = ({
     [storage]
   );
 
+  const setFastMode = useCallback(
+    (enabled: boolean) => {
+      try {
+        if (enabled) {
+          storage?.setItem(FAST_MODE_STORAGE_KEY, "true");
+        } else {
+          storage?.removeItem(FAST_MODE_STORAGE_KEY);
+        }
+      } catch (error) {
+        console.error("Failed to save fast mode preference to localStorage:", error);
+      }
+
+      setModelState((prev) => (prev.fastMode === enabled ? prev : { ...prev, fastMode: enabled }));
+    },
+    [storage]
+  );
+
   const setAvailableModels = useCallback((models: OpenSecretModel[]) => {
     setModelState((prev) => ({
       ...prev,
@@ -286,15 +317,17 @@ export const LocalStateProvider = ({
   const modelValue = useMemo<ModelState>(
     () => ({
       model: modelState.model,
+      fastMode: modelState.fastMode,
       availableModels: modelState.availableModels,
       modelAliases: modelState.modelAliases,
       setModel,
+      setFastMode,
       setAvailableModels,
       setModelAliases,
       hasWhisperModel: modelState.hasWhisperModel,
       setHasWhisperModel
     }),
-    [modelState, setAvailableModels, setHasWhisperModel, setModel, setModelAliases]
+    [modelState, setAvailableModels, setFastMode, setHasWhisperModel, setModel, setModelAliases]
   );
   const billingValue = useMemo<BillingState>(
     () => ({ billingStatus, setBillingStatus }),

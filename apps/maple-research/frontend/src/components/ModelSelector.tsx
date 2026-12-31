@@ -1,4 +1,4 @@
-import { ChevronDown, Check, Lock, ChevronLeft, Zap, Brain } from "lucide-react";
+import { ChevronDown, Check, Lock, ChevronLeft, Sparkles, Brain } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -19,12 +19,17 @@ import type {
   OpenSecretModelAlias,
   OpenSecretModelCatalog
 } from "@/state/LocalStateContextDef";
+import {
+  isFastVariantEntry,
+  resolveBaseModelForFastMode,
+  shouldHideFastVariantInPicker
+} from "@/services/fastMode";
 
 const PRIMARY_MODELS = [
   {
     id: QUICK_MODEL_ALIAS,
     label: "Quick",
-    icon: Zap,
+    icon: Sparkles,
     description: "Fast, everyday responses",
     access: "free" as ModelAccessTier,
     capabilities: { vision: false, reasoning: true }
@@ -79,6 +84,7 @@ export function ModelSelector() {
   const {
     model,
     setModel,
+    setFastMode,
     availableModels,
     setAvailableModels,
     modelAliases,
@@ -89,6 +95,8 @@ export function ModelSelector() {
   const os = useOpenSecret();
   const isFetching = useRef(false);
   const hasFetched = useRef(false);
+  const lastBillingScopeRef = useRef<string | null>(null);
+  const lastUserIdRef = useRef<string | null | undefined>(undefined);
   const currentModelRef = useRef(model);
   const [upgradeDialogOpen, setUpgradeDialogOpen] = useState(false);
   const [selectedModelName, setSelectedModelName] = useState<string>("");
@@ -107,18 +115,59 @@ export function ModelSelector() {
   }, [modelAliases]);
 
   const reconcileSelectedConcreteModel = useCallback(
-    (models: OpenSecretModel[]) => {
+    (models: OpenSecretModel[], aliases: OpenSecretModelAlias[] = []) => {
       const currentModel = currentModelRef.current;
-      if (!currentModel || isAutoModelAlias(currentModel)) return;
+      if (!currentModel) return;
+
+      if (isAutoModelAlias(currentModel)) {
+        const aliasTargetId = aliases.find((alias) => alias.id === currentModel)?.target_model;
+        const targetModel = aliasTargetId
+          ? models.find((availableModel) => availableModel.id === aliasTargetId)
+          : undefined;
+        if (targetModel && !targetModel.fast_variant?.available) {
+          setFastMode(false);
+        }
+        return;
+      }
 
       const selectedModel = models.find((availableModel) => availableModel.id === currentModel);
       if (selectedModel) {
+        // Migrate legacy persisted `*-fast` selections into base model + Fast toggle.
+        if (isFastVariantEntry(selectedModel) && selectedModel.variant_of) {
+          const baseModel = models.find(
+            (availableModel) => availableModel.id === selectedModel.variant_of
+          );
+          if (baseModel) {
+            setModel(baseModel.id, baseModel);
+            setFastMode(Boolean(baseModel.fast_variant?.available));
+            return;
+          }
+        }
+        if (!selectedModel.fast_variant?.available) {
+          setFastMode(false);
+        }
         setModel(currentModel, selectedModel);
       } else {
+        // If a downgraded user (including Max -> Team where fast_variant is omitted)
+        // had a persisted fast model ID, land cleanly on its base model.
+        const strippedBase = currentModel.endsWith("-fast")
+          ? currentModel.slice(0, -"-fast".length)
+          : null;
+        const baseForRemovedFast =
+          models.find((availableModel) => availableModel.fast_variant?.model_id === currentModel) ??
+          (strippedBase
+            ? models.find((availableModel) => availableModel.id === strippedBase)
+            : undefined);
+        if (baseForRemovedFast) {
+          setModel(baseForRemovedFast.id, baseForRemovedFast);
+          setFastMode(false);
+          return;
+        }
+        setFastMode(false);
         setModel(QUICK_MODEL_ALIAS);
       }
     },
-    [setModel]
+    [setFastMode, setModel]
   );
 
   const fetchCatalog = useCallback(async () => {
@@ -140,7 +189,7 @@ export function ModelSelector() {
           setAvailableModels(selectableModels);
           setModelAliases(catalog.aliases);
           setHasWhisperModel(catalog.audio?.transcription?.available ?? hasCatalogWhisperModel);
-          reconcileSelectedConcreteModel(selectableModels);
+          reconcileSelectedConcreteModel(selectableModels, catalog.aliases);
 
           return;
         } catch (error) {
@@ -162,9 +211,10 @@ export function ModelSelector() {
         setHasWhisperModel(
           models.some((availableModel) => availableModel.id === "whisper-large-v3")
         );
+        const fallbackAliases = buildFallbackModelAliases(availableGenerateModels);
         setAvailableModels(availableGenerateModels);
-        setModelAliases(buildFallbackModelAliases(availableGenerateModels));
-        reconcileSelectedConcreteModel(availableGenerateModels);
+        setModelAliases(fallbackAliases);
+        reconcileSelectedConcreteModel(availableGenerateModels, fallbackAliases);
       }
     } catch (error) {
       if (import.meta.env.DEV) {
@@ -175,9 +225,29 @@ export function ModelSelector() {
     }
   }, [os, reconcileSelectedConcreteModel, setAvailableModels, setHasWhisperModel, setModelAliases]);
 
+  const currentUserId = os.auth.user?.user.id ?? null;
+  const billingPlanScope = billingStatus
+    ? `${billingStatus.product_name ?? ""}|${billingStatus.subscription_status ?? ""}`
+    : null;
+
   useEffect(() => {
+    const userChanged =
+      lastUserIdRef.current !== undefined && lastUserIdRef.current !== currentUserId;
+    const planChanged =
+      billingPlanScope !== null &&
+      lastBillingScopeRef.current !== null &&
+      lastBillingScopeRef.current !== billingPlanScope;
+
+    lastUserIdRef.current = currentUserId;
+    if (billingPlanScope !== null) {
+      lastBillingScopeRef.current = billingPlanScope;
+    }
+
+    if (userChanged || planChanged) {
+      hasFetched.current = false;
+    }
     void fetchCatalog();
-  }, [fetchCatalog]);
+  }, [billingPlanScope, currentUserId, fetchCatalog]);
 
   const getAlias = useCallback(
     (modelId: string): OpenSecretModelAlias | undefined => {
@@ -251,6 +321,12 @@ export function ModelSelector() {
       setSelectedModelName(getDisplayNameText(targetModel));
       setUpgradeDialogOpen(true);
       return;
+    }
+
+    const currentBaseId = resolveBaseModelForFastMode(model, availableModels, modelAliases)?.id;
+    const nextBaseId = resolveBaseModelForFastMode(targetModel, availableModels, modelAliases)?.id;
+    if (targetModel !== model && (!nextBaseId || nextBaseId !== currentBaseId)) {
+      setFastMode(false);
     }
 
     setModel(targetModel);
@@ -424,6 +500,7 @@ export function ModelSelector() {
                 ) : (
                   [...availableModels]
                     .filter(isSelectableChatModel)
+                    .filter((m) => !shouldHideFastVariantInPicker(m, availableModels))
                     // Remove duplicates by id
                     .filter(
                       (m, index, self) => self.findIndex((model) => model.id === m.id) === index
@@ -465,6 +542,14 @@ export function ModelSelector() {
                               );
                               setUpgradeDialogOpen(true);
                             } else {
+                              const currentBaseId = resolveBaseModelForFastMode(
+                                model,
+                                availableModels,
+                                modelAliases
+                              )?.id;
+                              if (availableModel.id !== currentBaseId) {
+                                setFastMode(false);
+                              }
                               setModel(availableModel.id, availableModel);
                               setShowAdvanced(false);
                             }

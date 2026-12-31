@@ -51,7 +51,10 @@ use std::sync::{Arc, RwLock};
 
 use crate::maple_api::{MapleApiSession, account_scope};
 pub use attachments::{AgentAttachment, AgentImageUpload};
-pub use catalog::catalog_model_labels;
+pub use catalog::{
+    catalog_fast_base_id, catalog_fast_variant, catalog_is_fast_pair,
+    catalog_is_fast_variant_entry, catalog_model_labels,
+};
 pub(crate) use config::maple_workspace_path;
 use config::*;
 pub use config::{

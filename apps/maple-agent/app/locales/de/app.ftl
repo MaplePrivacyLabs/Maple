@@ -1606,6 +1606,20 @@ chat-model-group-more = Weitere Modelle
 chat-model-experimental = Experimentell
 # $model is the model display name; include its catalog badge in the accessible row name.
 chat-model-experimental-row = { $model }, experimentell
+# Composer toggle for models that advertise a fast-tier variant.
+chat-fast = Schnell
+chat-fast-cost-uniform = { $ratio } Nutzungskosten
+chat-fast-cost-cached = { $ratio } Nutzungskosten ({ $cached } im Cache)
+chat-fast-cost-split = { $input } Eingabe / { $output } Ausgabe
+chat-fast-cost-higher = Höhere Nutzungskosten
+chat-fast-speed-faster = { $speed } schneller
+chat-fast-speed-generic = Schnellere Antworten
+chat-fast-tooltip-on = Schnellmodus ein · { $speed } · { $cost }
+chat-fast-tooltip-on-experimental = Schnellmodus ein · { $speed } · { $cost } · Experimentell
+chat-fast-tooltip-off = Schnellmodus · { $speed } · { $cost }
+chat-fast-tooltip-off-experimental = Schnellmodus · { $speed } · { $cost } · Experimentell
+chat-fast-tooltip-locked = Schnellmodus (Max) · { $speed } · { $cost } · Auf Max upgraden
+chat-fast-tooltip-locked-no-cost = Schnellmodus (Max) · { $speed } · Auf Max upgraden
 chat-model-new = Neu
 # $model is the model display name; include its catalog badge in the accessible row name.
 chat-model-new-row = { $model }, neu
@@ -2118,6 +2132,8 @@ runtime-error-task-file-changed = Die Datei hat sich beim Herunterladen geänder
 
 # $name is a model name, not translated.
 runtime-timeline-model-switched = Zu { $name } gewechselt
+runtime-timeline-fast-mode-on = Schnellmodus ein
+runtime-timeline-fast-mode-off = Schnellmodus aus
 runtime-error-email-required = E-Mail-Adresse eingeben
 runtime-error-password-required = Passwort eingeben
 runtime-error-account-id = Das ist keine gültige Konto-ID

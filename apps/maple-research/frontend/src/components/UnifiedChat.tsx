@@ -81,7 +81,9 @@ import {
   continueChatComposerListBeforeInput
 } from "@/components/chatComposerListContinuation";
 import { ComposerHoverTooltip } from "@/components/chat/ComposerHoverTooltip";
+import { FastModeMobileNotice, FastModeToggle } from "@/components/chat/FastModeToggle";
 import { ThinkingLevelSelector } from "@/components/chat/ThinkingLevelSelector";
+import { resolveEffectiveRequestModel } from "@/services/fastMode";
 import {
   getStoredThinkingLevel,
   resolveModelReasoning,
@@ -1354,7 +1356,7 @@ export function UnifiedChat({ isVisible = true }: { isVisible?: boolean }) {
   const isLandscapeMobile = useIsLandscapeMobile();
   const isCompactLayout = isMobile || isLandscapeMobile;
   const openai = useOpenAI();
-  const { model, hasWhisperModel, availableModels, modelAliases } = useModelState();
+  const { model, fastMode, hasWhisperModel, availableModels, modelAliases } = useModelState();
   const { billingStatus } = useBillingState();
   const { selectedProjectId, setSelectedProjectId } = useSelectedProjectState();
   const os = useOpenSecret();
@@ -1651,8 +1653,15 @@ export function UnifiedChat({ isVisible = true }: { isVisible?: boolean }) {
   // Thinking level - persisted in localStorage; only levels the selected
   // model's catalog entry publishes are ever sent.
   const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevelChoice>(getStoredThinkingLevel);
+  const effectiveRequestModel = resolveEffectiveRequestModel(
+    model,
+    fastMode,
+    availableModels,
+    modelAliases,
+    DEFAULT_MODEL_ID
+  );
   const selectedModelReasoning = resolveModelReasoning(
-    model || DEFAULT_MODEL_ID,
+    effectiveRequestModel,
     availableModels,
     modelAliases
   );
@@ -4895,7 +4904,7 @@ export function UnifiedChat({ isVisible = true }: { isVisible?: boolean }) {
       const metadata: ChatQueuedMessageMetadata = {
         queueId: uuidv4(),
         messageId: uuidv4(),
-        model: model || DEFAULT_MODEL_ID,
+        model: effectiveRequestModel,
         webSearchEnabled: isWebSearchEnabled,
         reasoningEffort: effectiveReasoningEffort,
         createdMs: Date.now()
@@ -5547,6 +5556,7 @@ export function UnifiedChat({ isVisible = true }: { isVisible?: boolean }) {
       isCompactLayout,
       isWebSearchEnabled,
       effectiveReasoningEffort,
+      effectiveRequestModel,
       model,
       openai,
       processStreamingResponse,
@@ -5863,9 +5873,13 @@ export function UnifiedChat({ isVisible = true }: { isVisible?: boolean }) {
                         id="message"
                       />
 
+                      <FastModeMobileNotice />
+
                       <div className="grid shrink-0 grid-cols-[minmax(0,1fr)_auto] items-end gap-x-2 gap-y-2 px-2 pb-2 pt-1">
                         <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
                           <ModelSelector />
+
+                          <FastModeToggle disabled={isRecordingForActive} />
 
                           <ThinkingLevelSelector
                             reasoning={selectedModelReasoning}
@@ -6126,9 +6140,13 @@ export function UnifiedChat({ isVisible = true }: { isVisible?: boolean }) {
                       id="message"
                     />
 
+                    <FastModeMobileNotice />
+
                     <div className="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-x-2 gap-y-2 px-2 pb-2 landscape-short:pb-1.5 pt-1">
                       <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
                         <ModelSelector />
+
+                        <FastModeToggle disabled={isRecordingForActive} />
 
                         <ThinkingLevelSelector
                           reasoning={selectedModelReasoning}

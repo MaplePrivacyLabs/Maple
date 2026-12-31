@@ -1592,6 +1592,30 @@ chat-model-group-more = More models
 chat-model-experimental = Experimental
 # $model is the model display name; include its catalog badge in the accessible row name.
 chat-model-experimental-row = { $model }, Experimental
+# Composer toggle for models that advertise a fast-tier variant.
+chat-fast = Fast
+# $ratio is a billing-derived cost multiplier such as "8x".
+chat-fast-cost-uniform = { $ratio } usage cost
+# $ratio is the base input/output cost multiplier (e.g. "8x"); $cached is the cached-input multiplier (e.g. "4x").
+chat-fast-cost-cached = { $ratio } usage cost ({ $cached } cached)
+# $input is the input-token cost multiplier (e.g. "5x"); $output is the output-token cost multiplier (e.g. "8x").
+chat-fast-cost-split = { $input } input / { $output } output cost
+chat-fast-cost-higher = Higher usage cost
+# $speed is the server-supplied speed multiplier label such as "~3x".
+chat-fast-speed-faster = { $speed } faster
+chat-fast-speed-generic = Faster responses
+# $speed is a localized speed phrase (e.g. "~3x faster"); $cost is a localized cost phrase (e.g. "8x usage cost").
+chat-fast-tooltip-on = Fast mode on · { $speed } · { $cost }
+# $speed is a localized speed phrase (e.g. "~3x faster"); $cost is a localized cost phrase (e.g. "8x usage cost").
+chat-fast-tooltip-on-experimental = Fast mode on · { $speed } · { $cost } · Experimental
+# $speed is a localized speed phrase (e.g. "~3x faster"); $cost is a localized cost phrase (e.g. "8x usage cost").
+chat-fast-tooltip-off = Fast mode · { $speed } · { $cost }
+# $speed is a localized speed phrase (e.g. "~3x faster"); $cost is a localized cost phrase (e.g. "8x usage cost").
+chat-fast-tooltip-off-experimental = Fast mode · { $speed } · { $cost } · Experimental
+# $speed is a localized speed phrase (e.g. "~3x faster"); $cost is a localized cost phrase (e.g. "8x usage cost").
+chat-fast-tooltip-locked = Fast mode (Max) · { $speed } · { $cost } · Upgrade to Max
+# $speed is a localized speed phrase (e.g. "~3x faster").
+chat-fast-tooltip-locked-no-cost = Fast mode (Max) · { $speed } · Upgrade to Max
 chat-model-new = New
 # $model is the model display name; include its catalog badge in the accessible row name.
 chat-model-new-row = { $model }, New
@@ -2136,6 +2160,8 @@ runtime-error-task-file-changed = The file changed while it downloaded. Try agai
 
 # $name is a model name, not translated.
 runtime-timeline-model-switched = Switched to { $name }
+runtime-timeline-fast-mode-on = Fast mode on
+runtime-timeline-fast-mode-off = Fast mode off
 runtime-error-email-required = Enter an email address
 runtime-error-password-required = Enter a password
 runtime-error-account-id = That is not a valid account ID
