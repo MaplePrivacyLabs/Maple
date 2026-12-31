@@ -339,18 +339,6 @@ fn validate_responses_max_output_tokens(
     Ok(())
 }
 
-fn free_post_tool_prompt_exceeds_limit(
-    billing_access: Option<ChatBillingAccess>,
-    estimated_tokens: usize,
-) -> bool {
-    billing_access.is_some_and(|access| {
-        matches!(
-            access.check_with_tokens(i32::try_from(estimated_tokens).unwrap_or(i32::MAX)),
-            Err(BillingError::FreeTokenLimitExceeded)
-        )
-    })
-}
-
 fn maple_web_search_v2_prompt(max_tool_turns: usize, model_plan: ModelPlan) -> String {
     let max_open_urls = tools::MAX_OPEN_URLS;
     if model_plan.is_paid() {
@@ -2265,18 +2253,6 @@ mod tests {
         let free_small =
             super::build_model_turn_request_for_provider(&body, &prompt, None, ModelPlan::Free);
         assert_eq!(free_small["max_tokens"], json!(4_096));
-    }
-
-    #[test]
-    fn h04_free_post_tool_prompt_limit_triggers_graceful_stop_only_on_free_overflow() {
-        let free = Some(ChatBillingAccess::for_tests(true, true));
-        let paid = Some(ChatBillingAccess::for_tests(true, false));
-
-        assert!(!super::free_post_tool_prompt_exceeds_limit(free, 20_000));
-        assert!(super::free_post_tool_prompt_exceeds_limit(free, 20_001));
-        assert!(super::free_post_tool_prompt_exceeds_limit(free, usize::MAX));
-        assert!(!super::free_post_tool_prompt_exceeds_limit(paid, 50_000));
-        assert!(!super::free_post_tool_prompt_exceeds_limit(None, 50_000));
     }
 
     #[test]
@@ -8084,7 +8060,7 @@ async fn setup_completion_processor(
                 }
 
                 let next_turn_tools_enabled = tools_requested && !force_final_without_tools;
-                let mut next = match prepare_persisted_context(
+                let next = match prepare_persisted_context(
                     state,
                     user,
                     body,
@@ -8106,46 +8082,6 @@ async fn setup_completion_processor(
                         ))
                     }
                 };
-                if next_turn_tools_enabled
-                    && free_post_tool_prompt_exceeds_limit(
-                        context.billing_access,
-                        next.estimated_tokens,
-                    )
-                {
-                    info!(
-                        response_uuid = %persisted.response.uuid,
-                        estimated_tokens = next.estimated_tokens,
-                        tool_turn_count,
-                        "Free-tier post-tool prompt exceeded token limit; disabling further tool calls for final answer"
-                    );
-                    force_final_without_tools = true;
-                    if model_reasoning_replay(&body.model, true)
-                        != model_reasoning_replay(&body.model, false)
-                    {
-                        next = match prepare_persisted_context(
-                            state,
-                            user,
-                            body,
-                            model_plan,
-                            context,
-                            user_key,
-                            response_execution.clone(),
-                            execution_policy.deadline,
-                            cache_policy,
-                            false,
-                            false,
-                        )
-                        .await
-                        {
-                            Ok(prompt) => prompt,
-                            Err(error) => {
-                                return ResponseTerminal::Failed(
-                                    PublicResponseFailure::from_api_error(&error),
-                                )
-                            }
-                        };
-                    }
-                }
                 prompt_messages = next.messages;
                 prompt_token_estimate = next.estimated_tokens;
                 kagi_allowed_urls.extend(next.allowed_urls);
