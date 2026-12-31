@@ -134,6 +134,9 @@ fn err_kind_msg(error: &SdkError) -> (&'static str, String) {
         | SdkError::Utf8(_)
         | SdkError::Base64Decode(_) => ("Config", "invalid request configuration".into()),
         SdkError::InvalidResponse(detail) => ("Protocol", format!("invalid response: {detail}")),
+        SdkError::Passkey2faRequired | SdkError::PasskeyRestartRequired => {
+            ("Protocol", error.to_string())
+        }
         SdkError::Cbor(_) | SdkError::Crypto(_) => {
             ("Attestation", "attestation decode failed".into())
         }
@@ -767,4 +770,23 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MapleResponse>()?;
     m.add_class::<MapleClient>()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SdkError, err_kind_msg};
+
+    #[test]
+    fn passkey_2fa_directs_users_to_update_or_sign_in_on_the_web() {
+        let (kind, message) = err_kind_msg(&SdkError::Passkey2faRequired);
+        assert_eq!(kind, "Protocol");
+        assert!(message.contains("update your app or sign in on the web"));
+    }
+
+    #[test]
+    fn passkey_restart_directs_users_back_to_the_password_step() {
+        let (kind, message) = err_kind_msg(&SdkError::PasskeyRestartRequired);
+        assert_eq!(kind, "Protocol");
+        assert!(message.contains("Start again from the password step"));
+    }
 }

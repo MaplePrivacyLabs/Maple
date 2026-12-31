@@ -20,6 +20,7 @@ test-python:
     cd python
     cargo fmt --check
     cargo clippy --locked --all-targets -- -D warnings
+    cargo test --locked --lib
     tmp=$(mktemp -d)
     trap 'rm -rf -- "$tmp"' EXIT
     python3 -m venv "$tmp/build"
