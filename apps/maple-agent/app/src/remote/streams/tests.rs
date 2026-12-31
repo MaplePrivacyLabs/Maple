@@ -35,6 +35,37 @@ pub(in crate::remote) fn command(id: u64, method: Method) -> Command {
     }
 }
 
+pub(super) async fn request(connection: &Connection) -> (Command, SendStream) {
+    let (tx, mut rx) = connection.accept_bi().await.unwrap();
+    let header = Header::read(&mut rx).await.unwrap();
+    (header.body(&mut rx).await.unwrap(), tx)
+}
+
+pub(super) async fn response(tx: &mut SendStream, id: u64, value: serde_json::Value) {
+    reply(
+        tx,
+        &Message::Response {
+            failure: None,
+            id,
+            result: Ok(value),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// The refusal a viewer gets instead of a stream the host would drop.
+pub(super) fn refusal_code(message: Message) -> String {
+    match message {
+        Message::Response {
+            result: Err(_),
+            failure: Some(failure),
+            ..
+        } => failure.code,
+        _ => panic!("expected a coded refusal"),
+    }
+}
+
 async fn receive(
     connection: &Connection,
     capacity: &Capacity,

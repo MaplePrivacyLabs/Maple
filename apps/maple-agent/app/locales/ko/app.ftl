@@ -1770,6 +1770,20 @@ chat-send-mode-changed-restored = 메시지를 보내지 않았어요: 권한이
 # $mode is the mode now active on the task, such as Read only.
 chat-send-mode-changed-retained = 메시지를 보내지 않았어요: 권한이 { $mode } 모드로 바뀌었어요. 초안은 보존했어요.
 chat-compacting-wait = 이 작업을 압축하는 중이에요. 끝날 때까지 기다려 주세요.
+# 되감기는 보낸 프롬프트 이전으로 대화를 되돌립니다.
+chat-rewind = 되감기
+chat-rewind-label = 이 프롬프트로 되감기
+chat-rewind-title = 이 프롬프트로 되감을까요?
+chat-rewind-body = 이 프롬프트와 그 뒤의 내용이 대화에서 삭제됩니다.
+chat-rewind-actions-kept = 이미 수행한 파일 편집과 기타 작업은 그대로 유지됩니다.
+chat-rewind-attachments = 첨부 파일은 돌아오지 않아요. 보내기 전에 다시 추가하세요.
+chat-rewind-draft-replaced = 메시지 상자의 초안이 바뀝니다.
+chat-rewind-busy = 작업이 바쁜 상태예요. 끝난 뒤 다시 시도하세요.
+chat-rewind-target-changed = 해당 프롬프트가 더 이상 대화에 없어요. 대화 기록을 새로 불러왔어요.
+chat-rewind-before-compaction = 해당 프롬프트는 마지막 압축 이전이라 되감을 수 없어요.
+chat-rewind-unsupported-task = 이 작업은 되감을 수 없어요.
+chat-rewinding = 되감는 중…
+chat-rewinding-wait = 이미 되감는 중이에요. 끝날 때까지 기다려 주세요.
 chat-btw-no-attachments = 곁가지 질문에는 첨부 파일을 포함할 수 없어요. 파일을 제거하거나 기본 대화에서 보내 주세요.
 chat-remote-update-action = 원격 컴퓨터 업데이트…
 # $message is the underlying error, which may be untranslated.
@@ -2046,6 +2060,8 @@ runtime-error-remote-tools-unsupported = 여기에서 원격 컴퓨터의 도구
 runtime-error-remote-tools-unconfirmed = 원격 컴퓨터의 도구를 확인하지 못했어요. 다시 시도하거나 해당 컴퓨터의 Maple을 업데이트하세요.
 runtime-error-remote-task-files-unsupported = 원격 컴퓨터에서 파일을 다운로드하려면 해당 컴퓨터의 Maple을 업데이트하세요.
 runtime-error-remote-task-files-unconfirmed = 원격 컴퓨터가 파일을 보낼 수 있는지 확인하지 못했어요. 다시 시도하거나 해당 컴퓨터의 Maple을 업데이트하세요.
+runtime-error-remote-rewind-unsupported = 작업을 되감으려면 원격 컴퓨터의 Maple을 업데이트하세요.
+runtime-error-remote-rewind-unconfirmed = 원격 컴퓨터가 작업 되감기를 지원하는지 확인하지 못했어요. 다시 시도하세요.
 runtime-error-task-file-missing = 작업 폴더에서 이 파일을 찾지 못했어요.
 runtime-error-task-file-outside = Maple은 작업 폴더 안의 파일만 열어요.
 runtime-error-task-file-folder = 다른 컴퓨터의 폴더는 다운로드할 수 없어요.

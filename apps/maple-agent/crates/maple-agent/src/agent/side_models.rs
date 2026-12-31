@@ -40,7 +40,7 @@ pub(super) const SUMMARY_MODEL: &str = UTILITY_SIDE_MODEL;
 /// letting the backend switch or fail over vision models without a client release.
 pub(super) const IMAGE_DESCRIPTION_MODEL: &str = "auto:vision";
 /// Every model asked beside a task.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(super) const SIDE_MODELS: [&str; 3] = [TITLE_MODEL, SUMMARY_MODEL, IMAGE_DESCRIPTION_MODEL];
 
 const IMAGE_DESCRIPTION_TIMEOUT: Duration = Duration::from_secs(60);

@@ -1065,10 +1065,10 @@ impl MapleApiSession {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 struct TestMapleApiAuthEventSink;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl MapleApiAuthEventSink for TestMapleApiAuthEventSink {
     fn auth_changed(&self, _snapshot: &MapleApiAuthSnapshot) {}
 }
@@ -1094,13 +1094,13 @@ impl MapleApiSession {
 }
 
 /// A verifier for the configured environment, separate from every other test's.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn test_release_verifier() -> ReleaseVerifier {
     let environment = crate::open_secret_config::configured_pcr0_environment().unwrap();
     ReleaseVerifier::new(environment).unwrap()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn test_maple_api_session(user_id: &str) -> Arc<MapleApiSession> {
     let user_id = normalized_user_id(user_id).unwrap();
     let account_scope = account_scope(&user_id).unwrap();

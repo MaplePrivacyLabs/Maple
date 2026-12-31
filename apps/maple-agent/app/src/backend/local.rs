@@ -14,7 +14,7 @@ use std::sync::Arc;
 use maple_agent::agent::{
     AgentCreateSessionRequest, AgentDesktopQueueSnapshot, AgentEventSink, AgentIntegration,
     AgentIntegrationPermissionKind, AgentIntegrationPermissions, AgentProjectTrustStatus,
-    AgentQueueControlRequest, AgentRenameSessionRequest, AgentRuntimeStatus,
+    AgentQueueControlRequest, AgentRenameSessionRequest, AgentRewound, AgentRuntimeStatus,
     AgentSendMessageRequest, AgentServiceEvent, AgentSessionDetail, AgentSessionSummary,
     AgentSetIntegrationEnabledRequest, AgentSetToolEnabledRequest, AgentSetupIntegrationRequest,
     AgentSlashCommand, AgentStartRequest, AgentSubagent, AgentTaskState, AgentToolSwitch,
@@ -235,6 +235,14 @@ pub struct LocalBackend {
     row_reader: Option<Arc<maple_agent::store::RowReader>>,
     #[cfg(test)]
     pub(super) ui_fixture: bool,
+    /// UI tests stub the rewind reply here; each call is recorded.
+    #[cfg(test)]
+    pub(super) rewind_calls: std::sync::Mutex<Vec<(String, String, i64, i64)>>,
+    #[cfg(test)]
+    pub(super) rewind_reply: std::sync::Mutex<Option<Result<AgentRewound, HostFailure>>>,
+    /// Scripted answers for the rewind capability probe, consumed one per call.
+    #[cfg(test)]
+    pub(super) rewind_probe: std::sync::Mutex<std::collections::VecDeque<Option<bool>>>,
     pub(crate) account_gate: Arc<tokio::sync::RwLock<()>>,
     restore_lock: tokio::sync::Mutex<()>,
     ui_settings_gate: tokio::sync::Mutex<()>,
@@ -1427,6 +1435,12 @@ impl LocalBackend {
             row_reader,
             #[cfg(test)]
             ui_fixture: false,
+            #[cfg(test)]
+            rewind_calls: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            rewind_reply: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            rewind_probe: std::sync::Mutex::new(std::collections::VecDeque::new()),
             restore_lock: tokio::sync::Mutex::new(()),
             ui_settings_gate: tokio::sync::Mutex::new(()),
             account_gate: Arc::new(tokio::sync::RwLock::new(())),
@@ -3853,6 +3867,35 @@ impl LocalBackend {
             .map_err(compaction_failure)
     }
 
+    /// Rewind a session to just before one of its prompts; reload the session
+    /// afterwards. The prompt's text comes back for the caller to offer up.
+    pub async fn rewind_session(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        rows_epoch: i64,
+        row_seq: i64,
+    ) -> Result<AgentRewound, HostFailure> {
+        #[cfg(test)]
+        {
+            self.rewind_calls.lock().unwrap().push((
+                user_id.to_string(),
+                session_id.to_string(),
+                rows_epoch,
+                row_seq,
+            ));
+            if let Some(reply) = self.rewind_reply.lock().unwrap().take() {
+                return reply;
+            }
+        }
+        self.service
+            .handle_for_user(user_id)
+            .await?
+            .rewind_session(session_id.to_string(), rows_epoch, row_seq)
+            .await
+            .map_err(rewind_failure)
+    }
+
     /// The subagents still working for a task. A task whose run ended can
     /// still have a background subagent; this rebuilds the card for it.
     pub async fn session_subagents(
@@ -4376,6 +4419,21 @@ fn compaction_failure(error: String) -> HostFailure {
     }
 }
 
+/// A refused rewind, coded so the app can word the refusal for the user.
+fn rewind_failure(error: String) -> HostFailure {
+    if error == maple_agent::agent::REWIND_BUSY_ERROR {
+        HostFailure::new("rewind-busy", error)
+    } else if error == maple_agent::agent::REWIND_UNSUPPORTED_TASK_ERROR {
+        HostFailure::new("rewind-unsupported-task", error)
+    } else if error == maple_agent::agent::REWIND_TARGET_CHANGED_ERROR {
+        HostFailure::new("rewind-target-changed", error)
+    } else if error == maple_agent::agent::REWIND_BEFORE_COMPACTION_ERROR {
+        HostFailure::new("rewind-before-compaction", error)
+    } else {
+        HostFailure::from(error)
+    }
+}
+
 #[cfg(test)]
 #[path = "project_names_tests.rs"]
 mod project_names_tests;
@@ -4397,6 +4455,117 @@ mod tests {
         assert_eq!(running.code, "already-compacting");
         let failed = compaction_failure("Compaction failed: the model refused".into());
         assert_eq!(failed.code, "unknown");
+    }
+
+    #[test]
+    fn rewind_refusals_keep_their_codes() {
+        let cases = [
+            (maple_agent::agent::REWIND_BUSY_ERROR, "rewind-busy"),
+            (
+                maple_agent::agent::REWIND_UNSUPPORTED_TASK_ERROR,
+                "rewind-unsupported-task",
+            ),
+            (
+                maple_agent::agent::REWIND_TARGET_CHANGED_ERROR,
+                "rewind-target-changed",
+            ),
+            (
+                maple_agent::agent::REWIND_BEFORE_COMPACTION_ERROR,
+                "rewind-before-compaction",
+            ),
+        ];
+        for (refusal, code) in cases {
+            let failure = rewind_failure(refusal.into());
+            assert_eq!(failure.code, code, "{refusal}");
+            assert_eq!(failure.message, refusal);
+        }
+        let failed = rewind_failure("The rewind failed".into());
+        assert_eq!(failed.code, "unknown");
+    }
+
+    #[tokio::test]
+    async fn paired_rewind_checks_the_account_and_preserves_the_busy_code_and_prompt() {
+        use maple_agent::agent::{
+            AgentRewound, AgentRunHandle, AgentRunTerminal, AgentSendMessageRequest,
+        };
+        use maple_agent::store::{OpenTaskPageRequest, PageTransport};
+        use serde_json::json;
+
+        async fn terminal(mut run: AgentRunHandle) -> AgentRunTerminal {
+            let end = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                run.terminal.wait_for(Option::is_some),
+            )
+            .await
+            .expect("the run ends")
+            .unwrap();
+            end.expect("the run reports its terminal state")
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let backend = signed_in_backend(root.path());
+        let user = "fixture-user";
+        let handle = backend.service.handle_for_user(user).await.unwrap();
+        let model = handle.start_scripted(root.path()).await;
+        let task = handle.create_session(None).await.unwrap().session.id;
+        let send = |text: &str| {
+            handle.send_message(AgentSendMessageRequest {
+                session_id: task.clone(),
+                text: text.into(),
+                model: Some("glm-5-3".into()),
+                context_limit: Some(200_000),
+                vision_capable: false,
+                steer: false,
+                queue_id: None,
+                attachments: Vec::new(),
+                expected_settings: None,
+                action: None,
+            })
+        };
+        model.push_text("Reply");
+        let run = send("First prompt").await.unwrap();
+        assert_eq!(terminal(run).await, AgentRunTerminal::Completed);
+
+        let page = handle
+            .open_task_page(
+                OpenTaskPageRequest {
+                    task: task.clone(),
+                    limit_rows: None,
+                    limit_bytes: None,
+                },
+                PageTransport::Remote,
+            )
+            .await
+            .unwrap();
+        let prompt = page
+            .rows
+            .iter()
+            .find(|row| row.item.role.as_deref() == Some("user"))
+            .unwrap();
+        let rewind = |account: &str| {
+            dispatch_over_wire(
+                &backend,
+                "rewind_session",
+                json!([account, task, prompt.rows_epoch, prompt.row_seq]),
+            )
+        };
+        let refused = rewind("other-user").await.unwrap_err();
+        assert_eq!(refused.code, "deletion-account-changed");
+
+        model.push_hang();
+        let active = send("Next prompt").await.unwrap();
+        let busy = rewind(user).await.unwrap_err();
+        assert_eq!(busy.code, "rewind-busy");
+        handle
+            .cancel_desktop_run(active.run_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(terminal(active).await, AgentRunTerminal::Cancelled);
+
+        let result = rewind(user).await.unwrap();
+        let rewound: AgentRewound = serde_json::from_value(result).unwrap();
+        assert_eq!(rewound.text, "First prompt");
+        handle.stop().await.unwrap();
     }
 
     #[test]

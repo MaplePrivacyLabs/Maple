@@ -616,6 +616,32 @@ pub(super) fn while_task_idle<T>(
     })
 }
 
+/// Like [`while_task_idle`], for a caller that already holds the task's rewind
+/// slot. That slot excludes runs, compactions, deletes and unloads, so the
+/// run/compaction admission is redundant; the service-open and external-agent
+/// checks remain.
+pub(super) fn while_task_open<T>(
+    state: &ServiceState,
+    account: AccountId,
+    uuid: &str,
+    action: impl FnOnce() -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    while_service_open(state, || {
+        let runtime = state
+            .runtime
+            .try_lock()
+            .map_err(|_| StoreError::Busy)?
+            .clone();
+        match runtime.filter(|runtime| runtime.store.account() == account) {
+            Some(runtime) => runtime
+                .external_agents
+                .while_session_idle(uuid, || Ok(action()))
+                .map_err(|_| StoreError::Busy)?,
+            None => action(),
+        }
+    })
+}
+
 fn while_all_tasks_idle<T>(
     state: &ServiceState,
     action: impl FnOnce() -> Result<T, StoreError>,

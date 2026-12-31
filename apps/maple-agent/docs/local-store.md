@@ -166,6 +166,44 @@ These are interface limits, not new model-input or tool-output policies. Existin
 input and attachment admission limits, tool-output truncation and temporary
 spill behavior still apply before content becomes saved history.
 
+## Rewinding a task
+
+A rewind cuts a task's conversation back to just before one of its prompts. The
+prompt and every turn after it leave the conversation and the model's context;
+the task's later state in effect becomes what it was before that prompt. The
+prompt's text comes back to the caller so it can be offered up for editing.
+
+The host records a rewind with one appended `Custom` entry, type `maple.rewind`,
+whose data is `{"target": "<entry id of the prompt>", "from": "<entry id that was newest>"}`.
+The entry is the move: everything before it on the new branch stays visible,
+everything after stays in the store. The rows derived from the removed turns are
+rebuilt into a fresh row epoch; the source entries are never edited or deleted.
+
+Removed turns stay in the encrypted store until the task is deleted, the same
+as any other part of its source history. No surface shows them again, and the
+next context built for the model does not include them.
+
+A rewind never crosses the latest compaction. The store's record of where the
+model's context starts only moves forward, so a rewind is limited to prompts
+sent after the task's most recent compaction; a prompt from before it is
+refused. The rewind itself never moves that record.
+
+A rewind is allowed only while the task is idle: no run, no compaction, no
+other rewind, no background agent still working on it, and never for a task an
+editor started over ACP. The prompt named by a rewind request must be a user
+prompt on the task's current branch with no compaction after it; a stale row, a
+row older than the latest compaction or a row that is not a prompt is refused,
+and nothing changes.
+
+After a rewind the task keeps the model and thinking level it had just before,
+not the ones the earlier turn used. Only the prompt's text comes back;
+attachments it carried stay in the store with the removed turns.
+
+A rewind doesn't clean up agents that the removed turns started. Their hidden
+child tasks stay in the store, unreachable from the conversation, and go when
+the task is deleted. Sessions that an outside agent keeps for itself are its
+own and are not removed.
+
 ## Plain and password modes
 
 Plain mode uses the same SQLite/SQLCipher engine without a database key. OS file

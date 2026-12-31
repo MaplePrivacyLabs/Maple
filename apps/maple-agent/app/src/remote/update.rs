@@ -30,6 +30,7 @@ pub const TASK_FILES_CAPABILITY: &str = "task_files_v1";
 /// `resolve_task_settings_change`, guarded `send_message` decisions, and
 /// atomic `resolve_send` receipt sealing.
 pub const TASK_SETTINGS_CAPABILITY: &str = "task_settings_v1";
+pub const TASK_REWIND_CAPABILITY: &str = "task_rewind_v1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolInfo {
@@ -55,6 +56,7 @@ impl ProtocolInfo {
                 TOOL_SWITCHES_CAPABILITY.into(),
                 TASK_FILES_CAPABILITY.into(),
                 TASK_SETTINGS_CAPABILITY.into(),
+                TASK_REWIND_CAPABILITY.into(),
             ],
         }
     }
@@ -270,6 +272,10 @@ impl PeerInfo {
 
     pub fn supports_task_files(&self) -> bool {
         self.protocol.supports(TASK_FILES_CAPABILITY)
+    }
+
+    pub fn supports_task_rewind(&self) -> bool {
+        self.protocol.supports(TASK_REWIND_CAPABILITY)
     }
 
     pub fn supports_task_settings(&self) -> bool {
@@ -1141,6 +1147,13 @@ mod tests {
         assert!(running.matches_release(&release));
         running.build = Some("552".into());
         assert!(!running.matches_release(&release));
+    }
+
+    #[test]
+    fn current_host_advertises_task_rewind() {
+        let info = current_peer_for_compatibility();
+        info.validate().unwrap();
+        assert!(info.supports_task_rewind());
     }
 
     #[test]

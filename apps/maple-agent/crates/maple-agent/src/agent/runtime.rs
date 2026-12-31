@@ -332,7 +332,7 @@ impl AgentRuntime {
                 return Err(if self.runs.is_running(session_id) {
                     "Stop the running agent before unloading this task".into()
                 } else {
-                    "Wait for compaction to finish before unloading this task".into()
+                    "Wait for the compaction or rewind to finish before unloading this task".into()
                 });
             }
             let Some(task) = sessions.get_mut(session_id) else {
@@ -1663,7 +1663,7 @@ impl AgentRuntime {
             .register_classifier_api(pi_ai::system_one::API, classifier);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn use_stream_fn(&self, stream: Arc<dyn pi_ai::StreamFn>) {
         self.models.register_api(super::provider::MAPLE_API, stream);
     }

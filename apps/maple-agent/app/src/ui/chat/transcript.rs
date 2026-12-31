@@ -150,6 +150,8 @@ impl ChatScreen {
                     render: &render_ctx,
                     speech: chat.speech.as_ref(),
                     speech_available: chat.audio_caps.speech,
+                    rewind_rows: &chat.rewindable_rows,
+                    rewind_available: chat.rewind_available(),
                     position: (ix + 1, chat.timeline.len()),
                     reveal: chat.row_motion.disclosure(&item.id, now, reduced),
                     // Steps of one turn that sit next to each other share
@@ -1100,6 +1102,63 @@ pub(super) fn attachment_metadata(
         })
 }
 
+/// Hover-revealed button that rewinds the conversation to just before a
+/// prompt. Shown only on the rows the caller decided could be rewound.
+/// Keyboard focus reveals it too, on a fill of its own, so the focus ring
+/// surrounds a readable label.
+fn rewind_message_button(
+    item_id: &str,
+    group: &SharedString,
+    chat: &gpui::WeakEntity<ChatScreen>,
+) -> crate::ui::motion::HoverBackground {
+    let label = tr("chat-rewind-label");
+    let id = item_id.to_string();
+    let chat = chat.clone();
+    let row_id = id.clone();
+    div()
+        .id(SharedString::from(format!("rewind-message-{item_id}")))
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
+        .debug_selector({
+            let id = id.clone();
+            move || format!("rewind-message-{id}")
+        })
+        .tooltip(widgets::tooltip(label, None))
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_1p5()
+        .py_0p5()
+        .rounded(theme::RADIUS_SM)
+        .text_xs()
+        .text_color(gpui::rgb(theme::text_muted()))
+        .opacity(0.)
+        .group_hover(group.clone(), |style| style.opacity(1.))
+        .key_context("Button")
+        .tab_index(0)
+        .focus_visible(|style| {
+            widgets::focus_ring_on(gpui::rgb(theme::bg_sidebar_pill()))(style.opacity(1.))
+        })
+        .hover(|style| {
+            style
+                .text_color(gpui::rgb(theme::text_secondary()))
+                .cursor_pointer()
+        })
+        .hover_bg(gpui::rgb(theme::bg_sidebar_pill()))
+        // Enter and Space reach here as a keyboard click on release.
+        .on_click(move |_event, _window, cx| {
+            cx.stop_propagation();
+            chat.update(cx, |chat, cx| chat.request_rewind_for_row(&row_id, cx))
+                .ok();
+        })
+        .on_key_down(ChatScreen::sidebar_button_key_down)
+        .child(icon("undo-2", px(12.), theme::text_secondary()))
+        .child(gpui::text!(
+            id = SharedString::from(format!("rewind-label-{item_id}")),
+            tr("chat-rewind")
+        ))
+}
+
 /// All file references count as message content, including retired images.
 pub(super) fn attachment_refs(item: &AgentTimelineItem) -> impl Iterator<Item = (&str, &str)> {
     attachment_metadata(item).map(|attachment| (attachment.id, attachment.name))
@@ -1455,6 +1514,8 @@ fn render_message(item: &AgentTimelineItem, revision: u64, transcript: &Transcri
     let display = transcript.derived.get(item, revision).text.clone();
     let copy = (!text.trim().is_empty())
         .then(|| copy_message_button(&item.id, &group, display.clone(), transcript.render.view));
+    let rewind =
+        is_user && transcript.rewind_available && transcript.rewind_rows.contains(&item.id);
     if is_user {
         let user_ctx = RenderCtx {
             selection: ctx.selection.clone(),
@@ -1504,7 +1565,10 @@ fn render_message(item: &AgentTimelineItem, revision: u64, transcript: &Transcri
                     .items_center()
                     .gap_2()
                     .child(timestamp_label(item, &group, transcript.messages))
-                    .children(copy),
+                    .children(copy)
+                    .when(rewind, |row| {
+                        row.child(rewind_message_button(&item.id, &group, transcript.chat))
+                    }),
             )
     } else {
         typography::chat_reading(div())
@@ -3276,6 +3340,63 @@ mod refusal_tests {
             .map(|label| label.to_string())
             .collect();
         assert_eq!(labels, ["touch denied.txt: the user declined it."]);
+    }
+}
+
+#[cfg(test)]
+mod rewind_button_tests {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use gpui::{TestAppContext, div, px};
+
+    use super::*;
+
+    struct Host {
+        background: Rc<RefCell<gpui::Fill>>,
+        opacity: Rc<Cell<f32>>,
+    }
+
+    impl gpui::Render for Host {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let group = SharedString::from("rewind-row");
+            let button = rewind_message_button("u1", &group, &gpui::WeakEntity::new_invalid())
+                .observe_paint(self.background.clone(), self.opacity.clone());
+            div()
+                .size_full()
+                .p(px(40.))
+                .child(div().group(group).child(button))
+        }
+    }
+
+    /// Keyboard focus with the pointer elsewhere shows the button at full
+    /// opacity on its own fill, so the ring surrounds a readable label
+    /// rather than tinting the whole button.
+    #[gpui::test]
+    fn keyboard_focus_shows_the_label_on_its_own_fill(cx: &mut TestAppContext) {
+        let background = Rc::new(RefCell::new(gpui::Fill::default()));
+        let opacity = Rc::new(Cell::new(1.));
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (_, cx) = cx.add_window_view(|_, _| Host {
+            background: background.clone(),
+            opacity: opacity.clone(),
+        });
+        cx.run_until_parked();
+        assert_eq!(opacity.get(), 0., "hidden until hovered or focused");
+
+        // A key press makes focus visible, as Tab does in the app.
+        cx.simulate_keystrokes("tab");
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        assert_eq!(opacity.get(), 1.);
+        assert_eq!(
+            *background.borrow(),
+            gpui::Fill::from(gpui::rgb(theme::bg_sidebar_pill()))
+        );
     }
 }
 

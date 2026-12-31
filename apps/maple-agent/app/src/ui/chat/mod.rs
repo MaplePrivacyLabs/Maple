@@ -263,6 +263,13 @@ struct TranscriptCtx<'a> {
     asked: Option<step::Asked>,
     /// For the reply that ends a turn: the files the turn changed.
     changes: Option<changes::ReplyChanges<'a>>,
+    /// Ids of the rows a rewind may start from, as of the last timeline
+    /// change: user messages with a saved identity, at or below the last
+    /// compaction notice.
+    rewind_rows: &'a HashSet<String>,
+    /// Whether the task could be rewound at all right now, independent of
+    /// the row.
+    rewind_available: bool,
 }
 
 /// Text-to-speech progress for one message.
@@ -553,6 +560,18 @@ pub struct ChatScreen {
     composer_view: composer::ComposerViewState,
     /// Whether a paired remote host advertises `task_settings_v1` (always `Some(true)` locally).
     remote_task_settings_supported: Option<bool>,
+    /// Whether the selected computer advertises `task_rewind_v1`, cached
+    /// per connection. `None` until the probe answers; a failed probe
+    /// keeps the previous answer, so a stale `Some(false)` clears on the
+    /// next successful probe.
+    remote_task_rewind_supported: Option<bool>,
+    /// The task whose rewind is in flight, if any. Blocks a second rewind
+    /// and the composer's submit while it is set.
+    rewind_in_flight: Option<String>,
+    /// Rows a rewind may start from, as of the last timeline change:
+    /// user messages with a saved identity at or below the last
+    /// compaction notice. Rebuilt when the timeline changes.
+    rewindable_rows: HashSet<String>,
     /// Successfully completed tasks that have not been opened since their
     /// terminal event. This is intentionally independent of selection and
     /// project grouping; the sidebar derives presentation from it.
@@ -1679,6 +1698,7 @@ impl ChatScreen {
             hasher.finish()
         };
         let remote_task_settings_supported = backend.remote_host().is_none().then_some(true);
+        let remote_task_rewind_supported = backend.remote_host().is_none().then_some(true);
         Self {
             backend,
             user_id,
@@ -1699,6 +1719,9 @@ impl ChatScreen {
             recovery: recovery::RecoverySupervisor::new(std::time::Instant::now(), peer_seed),
             composer_view: composer::ComposerViewState::default(),
             remote_task_settings_supported,
+            remote_task_rewind_supported,
+            rewind_in_flight: None,
+            rewindable_rows: HashSet::new(),
             completed_unread_sessions: HashSet::new(),
             failed_unread_sessions: HashSet::new(),
             finished_runs: std::collections::VecDeque::new(),
@@ -1972,6 +1995,7 @@ impl ChatScreen {
     /// the lifecycle lock across network round trips; issuing any local
     /// read after it would queue behind that lock.
     fn start(&self, cx: &mut Context<Self>) {
+        self.refresh_remote_rewind_support(cx);
         let backend = self.backend.clone();
         let user = self.user_id.clone();
         self.call_semantic(
@@ -3817,6 +3841,7 @@ impl ChatScreen {
         self.pages.weights.clear();
         self.bound_transcript_window(true);
         self.rebuild_turns();
+        self.refresh_rewindable_rows();
         self.turn_changes.clear();
         self.timeline_index = self
             .timeline
@@ -4003,6 +4028,117 @@ impl ChatScreen {
                 }
             },
         );
+    }
+
+    /// Open the rewind confirmation for the prompt at `row_id`, if the
+    /// row and the task are still rewindable right now.
+    fn request_rewind_for_row(&mut self, row_id: &str, cx: &mut Context<Self>) {
+        if self.rewind_in_flight.is_some() || self.confirm.is_some() {
+            return;
+        }
+        let Some(session_id) = self.selected_session.clone() else {
+            return;
+        };
+        if !self.rewind_available() {
+            return;
+        }
+        let Some(item) = self.timeline.iter().find(|item| item.id == row_id) else {
+            return;
+        };
+        if !self.rewindable_rows.contains(&item.id) {
+            return;
+        }
+        let Some(persisted) = item.persisted.clone() else {
+            return;
+        };
+        let has_attachments = transcript::attachment_metadata(item).next().is_some();
+        let has_draft = self
+            .composer
+            .as_ref()
+            .is_some_and(|composer| !composer.read(cx).text_ref().trim().is_empty());
+        self.open_confirm(
+            dialogs::ConfirmDialog::Rewind {
+                task: session_id,
+                rows_epoch: persisted.rows_epoch,
+                row_seq: persisted.row_seq,
+                has_attachments,
+                has_draft,
+            },
+            cx,
+        );
+    }
+
+    /// Start the rewind the user confirmed. The host is the authority on
+    /// whether the row still points where this dialog saw it; a refusal
+    /// comes back coded.
+    fn begin_rewind(
+        &mut self,
+        task: String,
+        rows_epoch: i64,
+        row_seq: i64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.rewind_in_flight.is_some() {
+            return;
+        }
+        self.rewind_in_flight = Some(task.clone());
+        cx.notify();
+        let backend = self.backend.clone();
+        let user_id = self.user_id.clone();
+        let rewound_task = task.clone();
+        self.call_semantic(
+            async move {
+                backend
+                    .call_presented::<maple_agent::agent::AgentRewound>(
+                        "rewind_session",
+                        (&user_id, &task, rows_epoch, row_seq),
+                    )
+                    .await
+                    .map_err(crate::ui::task::Failure::from)
+            },
+            cx,
+            move |this, result, cx| {
+                this.rewind_in_flight = None;
+                match result {
+                    Ok(reply) => this.finish_rewind(&rewound_task, reply.text, cx),
+                    Err(failure) => {
+                        let code = failure.host_code().map(str::to_owned);
+                        match code.as_deref() {
+                            Some("rewind-target-changed") if this.is_selected(&rewound_task) => {
+                                this.reload_timeline(&rewound_task, cx);
+                            }
+                            Some("remote-rewind-unsupported") => {
+                                this.remote_task_rewind_supported = Some(false);
+                            }
+                            _ => {}
+                        }
+                        this.notice = Some(failure.into());
+                        cx.notify();
+                    }
+                }
+            },
+        );
+    }
+
+    /// The host rewound the task: put the prompt's text back where the
+    /// user can edit it, and reload the transcript. The cut transcript and
+    /// the restored composer are the feedback, so no notice is set. If
+    /// the user switched tasks while the rewind ran, the text waits as
+    /// that task's draft.
+    fn finish_rewind(&mut self, task: &str, text: String, cx: &mut Context<Self>) {
+        let draft_target = crate::settings::ComposerDraftTarget::Session {
+            id: task.to_string(),
+        };
+        if self.is_selected(task) {
+            if let Some(composer) = self.composer.clone() {
+                composer.update(cx, |input, cx| input.set_text(&text, cx));
+            }
+            self.reload_timeline(task, cx);
+        }
+        // The composer's observer saves the draft too, but don't depend on
+        // when it flushes; the rewound prompt is the draft now.
+        self.set_composer_draft(draft_target, &text, true);
+        cx.notify();
     }
 
     /// Leave the selected task's presentation without discarding anything
@@ -4578,6 +4714,95 @@ impl ChatScreen {
         self.backend.remote_host().is_none() || self.remote_task_settings_supported != Some(false)
     }
 
+    /// Whether the selected computer can rewind tasks. The local host
+    /// always can; a paired computer must have advertised `task_rewind_v1`
+    /// on a probe that got an answer. An unanswered probe proves nothing,
+    /// so the button stays hidden until then.
+    pub(super) fn remote_supports_task_rewind(&self) -> bool {
+        self.backend.remote_host().is_none() || self.remote_task_rewind_supported == Some(true)
+    }
+
+    /// Ask the paired host whether it can rewind. A probe that fails
+    /// proves nothing, so it leaves the cached answer alone and the button
+    /// stays hidden; the failure is not remembered, so the next refresh
+    /// asks again.
+    fn refresh_remote_rewind_support(&self, cx: &mut Context<Self>) {
+        if self.backend.remote_host().is_none() {
+            return;
+        }
+        let backend = self.backend.clone();
+        self.call_semantic(
+            async move {
+                Ok::<_, crate::ui::task::Failure>(backend.remote_supports_task_rewind().await)
+            },
+            cx,
+            |this, result, cx| {
+                if let Ok(Some(supported)) = result {
+                    this.remote_task_rewind_supported = Some(supported);
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    /// Whether the selected task could rewind right now, before the
+    /// per-row checks. Every way any task can be busy counts: a rewind of
+    /// any task hides the button everywhere until it settles, the same
+    /// rule the click handler applies.
+    fn rewind_available(&self) -> bool {
+        let Some(session_id) = self.selected_session.as_deref() else {
+            return false;
+        };
+        if !self.remote_supports_task_rewind() {
+            return false;
+        }
+        let acp = self
+            .sessions
+            .iter()
+            .any(|session| session.id == session_id && session.acp);
+        if acp
+            || self.active_runs.contains_key(session_id)
+            || self.compacting_sessions.contains(session_id)
+            || self.send_pending()
+            || self.current_question().is_some()
+            || self.loading_session.is_some()
+            || self.reload_pending
+            || self.selected_mode_change_pending()
+            || self.queue_edit.is_some()
+        {
+            return false;
+        }
+        self.rewind_in_flight.is_none()
+    }
+
+    /// Rebuild the saved set of rows a rewind may start from: user
+    /// messages with a saved identity, at or below the last compaction
+    /// notice. Runs when the timeline changes, not per render.
+    fn refresh_rewindable_rows(&mut self) {
+        let mut last_compaction = None;
+        for (index, item) in self.timeline.iter().enumerate() {
+            if item
+                .label
+                .as_ref()
+                .is_some_and(|label| label.kind == "compacted")
+            {
+                last_compaction = Some(index);
+            }
+        }
+        self.rewindable_rows = self
+            .timeline
+            .iter()
+            .enumerate()
+            .filter(|(index, item)| {
+                item.item_type == "message"
+                    && item.role.as_deref() == Some("user")
+                    && item.persisted.is_some()
+                    && last_compaction.is_none_or(|cut| *index > cut)
+            })
+            .map(|(_, item)| item.id.clone())
+            .collect();
+    }
+
     fn observe_remote_capability_from_incarnation(&mut self, incarnation: Option<&str>) {
         if self.backend.remote_host().is_some() {
             self.remote_task_settings_supported = Some(incarnation.is_some());
@@ -4948,6 +5173,10 @@ impl ChatScreen {
             session_setup_pending: self.session_setup_pending,
             send_pending: self.send_pending(),
             is_compacting: self.compacting(),
+            is_rewinding: matches!(
+                (&self.rewind_in_flight, self.selected_session.as_deref()),
+                (Some(rewinding), Some(selected)) if rewinding == selected
+            ),
             thinking_saving: self.thinking_saving,
             mode_change_pending: self.selected_mode_change_pending(),
             remote_task_settings_unsupported: !self.remote_supports_task_settings(),
@@ -7494,8 +7723,18 @@ impl ChatScreen {
     /// message/thinking text on the item with the same id; otherwise merge
     /// fields, keeping the previous value when the incoming field is absent.
     ///
-    /// Apply, ignore, or defer an incoming occurrence while history is open.
     fn apply_timeline_item(
+        &mut self,
+        session_id: &str,
+        item: AgentTimelineItem,
+    ) -> TimelineItemOutcome {
+        let outcome = self.apply_timeline_item_inner(session_id, item);
+        self.refresh_rewindable_rows();
+        outcome
+    }
+
+    /// Apply, ignore, or defer an incoming occurrence while history is open.
+    fn apply_timeline_item_inner(
         &mut self,
         session_id: &str,
         item: AgentTimelineItem,
@@ -7930,6 +8169,7 @@ impl ChatScreen {
             return;
         }
         self.invalidate_turn_timing();
+        self.refresh_remote_rewind_support(cx);
         let epoch = self.recovery.begin_recovery_snapshot();
         self.sync_host_recovery_from_supervisor();
         self.host_recovery.events = Some(Vec::new());

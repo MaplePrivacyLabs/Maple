@@ -44,6 +44,9 @@ const TASK_FILES_UNCONFIRMED: &str =
     "Could not confirm that the remote computer can send files. Try again, or update Maple there.";
 const TASK_FILES_UNSUPPORTED: &str =
     "Update Maple on the remote computer to download files from it.";
+const REWIND_UNCONFIRMED: &str =
+    "Could not confirm that the remote computer can rewind tasks. Try again.";
+const REWIND_UNSUPPORTED: &str = "Update Maple on the remote computer to rewind tasks.";
 const TASK_SETTINGS_UNCONFIRMED: &str = "Could not confirm that the remote computer supports guarded task settings. Try again, or update Maple there.";
 const TASK_SETTINGS_UNSUPPORTED: &str =
     "Update Maple on the remote computer to change task settings or send messages there.";
@@ -153,6 +156,7 @@ pub struct Client {
     tool_switches: OnceCell<bool>,
     task_files: OnceCell<bool>,
     task_settings: OnceCell<bool>,
+    task_rewind: OnceCell<bool>,
     scratch_project: OnceCell<bool>,
     recent_projects: OnceCell<bool>,
     discovery_timeout: Duration,
@@ -179,6 +183,7 @@ impl Client {
             tool_switches: OnceCell::new(),
             task_files: OnceCell::new(),
             task_settings: OnceCell::new(),
+            task_rewind: OnceCell::new(),
             scratch_project: OnceCell::new(),
             recent_projects: OnceCell::new(),
             discovery_timeout: DISCOVERY_TIMEOUT,
@@ -205,6 +210,12 @@ impl Client {
                 check: super::update::PeerInfo::supports_task_files,
                 unconfirmed: ("remote-task-files-unconfirmed", TASK_FILES_UNCONFIRMED),
                 unsupported: ("remote-task-files-unsupported", TASK_FILES_UNSUPPORTED),
+            },
+            Method::RewindSession => CodedGate {
+                support: &self.task_rewind,
+                check: super::update::PeerInfo::supports_task_rewind,
+                unconfirmed: ("remote-rewind-unconfirmed", REWIND_UNCONFIRMED),
+                unsupported: ("remote-rewind-unsupported", REWIND_UNSUPPORTED),
             },
             Method::UpdateTaskSettings
             | Method::ResolveTaskSettingsChange
@@ -576,6 +587,8 @@ mod folder_tests;
 
 #[cfg(test)]
 mod permission_tests;
+#[cfg(test)]
+mod rewind_tests;
 
 #[cfg(test)]
 mod task_file_tests;

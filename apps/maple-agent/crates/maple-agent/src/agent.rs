@@ -75,7 +75,10 @@ use store::TaskStore;
 pub use surface::{
     AGENT_SURFACE_INACTIVE_ERROR, AgentSurfaceAccess, AgentSurfaceLease, AgentSurfaceSession,
 };
-pub use tasks::{ALREADY_COMPACTING_ERROR, NOTHING_TO_COMPACT_ERROR};
+pub use tasks::{
+    ALREADY_COMPACTING_ERROR, NOTHING_TO_COMPACT_ERROR, REWIND_BEFORE_COMPACTION_ERROR,
+    REWIND_BUSY_ERROR, REWIND_TARGET_CHANGED_ERROR, REWIND_UNSUPPORTED_TASK_ERROR,
+};
 
 /// Run one cell in this build's bundled CPython, unpacking it first where it
 /// travels inside the executable, and return the interpreter's version and
@@ -1264,6 +1267,9 @@ impl AgentRuntimeHandle {
             .resolve_slash_command(Some(&self.user_id), working_dir, command, args)
     }
 }
+
+#[cfg(any(test, feature = "test-support"))]
+mod test_support;
 
 /// The runtime on a scripted provider, which other modules' tests use too.
 #[cfg(test)]

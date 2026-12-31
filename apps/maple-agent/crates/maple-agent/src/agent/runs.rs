@@ -490,6 +490,50 @@ struct ManualCompaction {
     session: Option<AgentSession>,
 }
 
+/// Active rewind holding the task against sends, deletes, unloads and other
+/// rewinds, the way [`ManualCompaction`] holds it for `/compact`. Deliberately
+/// separate from the compaction slot: a rewind is not a compaction and must
+/// not surface in `RuntimeStatus` as one.
+struct ManualRewind {
+    stopped: CancellationToken,
+    session: Option<AgentSession>,
+}
+
+/// RAII lease for one rewind. Dropping it on completion, error, or
+/// cancellation removes the scheduler slot and wakes waiters; the runtime
+/// status does not change, since a rewind reports nothing there.
+pub(super) struct RewindGuard {
+    runtime: Arc<AgentRuntime>,
+    session_id: String,
+}
+
+impl RewindGuard {
+    pub(super) fn attach_session(&self, session: AgentSession) {
+        let mut state = self.runtime.runs.state();
+        if let Some(activity) = state.rewinds.get_mut(&self.session_id) {
+            activity.session = Some(session.clone());
+            if activity.stopped.is_cancelled() {
+                session.abort();
+            }
+        }
+    }
+}
+
+impl Drop for RewindGuard {
+    fn drop(&mut self) {
+        let removed = self
+            .runtime
+            .runs
+            .state()
+            .rewinds
+            .remove(&self.session_id)
+            .is_some();
+        if removed {
+            self.runtime.runs.finished.notify_waiters();
+        }
+    }
+}
+
 /// RAII lease for one manual `/compact` operation. Dropping it on completion,
 /// error, or cancellation removes the scheduler slot, wakes waiters, and
 /// broadcasts updated runtime status.
@@ -635,6 +679,7 @@ pub(super) struct Runs {
 struct RunsState {
     runs: HashMap<String, ActiveRun>,
     compactions: HashMap<String, ManualCompaction>,
+    rewinds: HashMap<String, ManualRewind>,
     queues: HashMap<String, DesktopQueue>,
 }
 
@@ -824,7 +869,7 @@ impl Runs {
         activities
     }
 
-    /// The tasks with any active chat run or manual compaction.
+    /// The tasks with any active chat run, manual compaction or rewind.
     pub(super) fn running_task_ids(&self) -> HashSet<String> {
         let state = self.state();
         state
@@ -832,6 +877,7 @@ impl Runs {
             .values()
             .map(|run| run.session_id.clone())
             .chain(state.compactions.keys().cloned())
+            .chain(state.rewinds.keys().cloned())
             .collect()
     }
 
@@ -840,12 +886,14 @@ impl Runs {
         self.state().run_of(session_id).is_some()
     }
 
-    /// Whether `session_id` has any active scheduler activity (chat run or
-    /// manual compaction). Use this for deletion, unloading, eviction, and
-    /// maintenance exclusion.
+    /// Whether `session_id` has any active scheduler activity (chat run,
+    /// manual compaction or rewind). Use this for deletion, unloading,
+    /// eviction, and maintenance exclusion.
     pub(super) fn is_busy(&self, session_id: &str) -> bool {
         let state = self.state();
-        state.run_of(session_id).is_some() || state.compactions.contains_key(session_id)
+        state.run_of(session_id).is_some()
+            || state.compactions.contains_key(session_id)
+            || state.rewinds.contains_key(session_id)
     }
 
     /// Whether `session_id` is currently compacting (manual `/compact` or
@@ -877,8 +925,8 @@ impl Runs {
         self.state().queues.remove(session_id);
     }
 
-    /// Stop every run and manual compaction and wait for them to end, aborting
-    /// runs that take longer than [`RUN_SHUTDOWN_TIMEOUT`].
+    /// Stop every run, manual compaction and rewind and wait for them to
+    /// end, aborting runs that take longer than [`RUN_SHUTDOWN_TIMEOUT`].
     pub(super) async fn stop_all(&self) {
         let tasks: Vec<tokio::task::JoinHandle<()>> = {
             let mut state = self.state();
@@ -886,6 +934,12 @@ impl Runs {
             for compaction in state.compactions.values() {
                 compaction.stopped.cancel();
                 if let Some(session) = &compaction.session {
+                    session.abort();
+                }
+            }
+            for rewind in state.rewinds.values() {
+                rewind.stopped.cancel();
+                if let Some(session) = &rewind.session {
                     session.abort();
                 }
             }
@@ -910,12 +964,18 @@ impl Runs {
             finished.as_mut().enable();
             {
                 let state = self.state();
-                if state.compactions.is_empty() {
+                if state.compactions.is_empty() && state.rewinds.is_empty() {
                     break;
                 }
                 for compaction in state.compactions.values() {
                     compaction.stopped.cancel();
                     if let Some(session) = &compaction.session {
+                        session.abort();
+                    }
+                }
+                for rewind in state.rewinds.values() {
+                    rewind.stopped.cancel();
+                    if let Some(session) = &rewind.session {
                         session.abort();
                     }
                 }
@@ -928,6 +988,7 @@ impl Runs {
             let mut state = self.state();
             state.runs.clear();
             state.compactions.clear();
+            state.rewinds.clear();
         }
         self.finished.notify_waiters();
     }
@@ -1357,6 +1418,34 @@ impl AgentRuntime {
         })
     }
 
+    /// Atomically claim the rewind slot for `session_id` under the shared
+    /// scheduler lock. Fails if a chat run, a manual compaction or another
+    /// rewind is already active on the task. Unlike a compaction, a rewind
+    /// does not surface in `RuntimeStatus`.
+    pub(super) fn begin_rewind(self: &Arc<Self>, session_id: &str) -> Result<RewindGuard, String> {
+        {
+            let mut state = self.runs.state();
+            if state.rewinds.contains_key(session_id)
+                || state.compactions.contains_key(session_id)
+                || state.run_of(session_id).is_some()
+            {
+                return Err(super::tasks::REWIND_BUSY_ERROR.to_string());
+            }
+            let stopped = self.lifetime.child_token();
+            state.rewinds.insert(
+                session_id.to_string(),
+                ManualRewind {
+                    stopped,
+                    session: None,
+                },
+            );
+        };
+        Ok(RewindGuard {
+            runtime: Arc::clone(self),
+            session_id: session_id.to_string(),
+        })
+    }
+
     fn set_run_compacting(&self, run_id: &str, compacting: bool) {
         let changed = {
             let mut state = self.runs.state();
@@ -1421,6 +1510,9 @@ impl AgentRuntime {
             if state.compactions.contains_key(&session_id) {
                 return Err(super::tasks::COMPACTING_BUSY_ERROR.into());
             }
+            if state.rewinds.contains_key(&session_id) {
+                return Err(super::tasks::REWIND_BUSY_ERROR.into());
+            }
             if state.run_of(&session_id).is_some() {
                 return Err("This task already has an active run".into());
             }
@@ -1462,6 +1554,13 @@ impl AgentRuntime {
                         active = true;
                         compaction.stopped.cancel();
                         if let Some(session) = &compaction.session {
+                            session.abort();
+                        }
+                    }
+                    if let Some(rewind) = state.rewinds.get(session_id) {
+                        active = true;
+                        rewind.stopped.cancel();
+                        if let Some(session) = &rewind.session {
                             session.abort();
                         }
                     }
@@ -1637,6 +1736,9 @@ impl AgentRuntime {
         let mut state = self.runs.state();
         if state.compactions.contains_key(session_id) {
             return Err(super::tasks::COMPACTING_BUSY_ERROR.to_string());
+        }
+        if state.rewinds.contains_key(session_id) {
+            return Err(super::tasks::REWIND_BUSY_ERROR.to_string());
         }
         let joinable = match state.run_of(session_id) {
             Some((run_id, run)) if run.stageable() => Some(run_id.clone()),
@@ -1951,7 +2053,9 @@ impl AgentRuntime {
             finished.as_mut().enable();
             let plan = {
                 let mut state = self.runs.state();
-                if state.compactions.contains_key(session_id) {
+                if state.compactions.contains_key(session_id)
+                    || state.rewinds.contains_key(session_id)
+                {
                     Plan::Wait
                 } else {
                     match state.run_of(session_id) {

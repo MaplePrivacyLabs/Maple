@@ -14,6 +14,8 @@ default = ["acp"]
 acp = ["dep:agent-client-protocol"]
 # Explicit synthetic-fixture diagnostics; absent from product package builds.
 store-bench = []
+# Let host dispatch tests run tasks against a scripted model.
+test-support = []
 
 [dependencies]
 maple-agent-kdf = { path = "../maple-agent-kdf" }
