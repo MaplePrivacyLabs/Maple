@@ -1225,7 +1225,7 @@ pub(super) fn user_bubble(bubble: Div, scene: Option<&'static theme::scene::Scen
         .border_color(gpui::rgb(theme::user_bubble_border()))
         .text_color(gpui::rgb(theme::bubble_text()))
         .children(theme::bubble_inlay(theme::RADIUS_MD - px(1.)))
-        .when_some(scene.and_then(|s| s.message), |bubble, paint| paint(bubble))
+        .when_some(scene, |bubble, scene| scene.message(bubble))
 }
 
 /// The row of a user message's attachments, above its text. The message

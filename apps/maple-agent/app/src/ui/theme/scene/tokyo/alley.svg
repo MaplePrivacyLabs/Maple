@@ -1,0 +1,160 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="900" height="224" viewBox="0 0 900 224">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#0a1022" stop-opacity="0"/>
+      <stop offset=".38" stop-color="#1b235d"/>
+      <stop offset=".77" stop-color="#655acc"/>
+      <stop offset="1" stop-color="#f69edd"/>
+    </linearGradient>
+    <linearGradient id="rain" x2="0" y2="1">
+      <stop stop-color="#d094ea"/>
+      <stop offset=".13" stop-color="#6866ce"/>
+      <stop offset=".42" stop-color="#354482"/>
+      <stop offset=".76" stop-color="#15234e"/>
+      <stop offset="1" stop-color="#090f24"/>
+    </linearGradient>
+    <linearGradient id="arcade" x2="0" y2="1">
+      <stop stop-color="#101634"/>
+      <stop offset=".32" stop-color="#20184d"/>
+      <stop offset=".85" stop-color="#553473"/>
+      <stop offset="1" stop-color="#22204a"/>
+    </linearGradient>
+    <linearGradient id="reflection" x2="0" y2="1">
+      <stop stop-color="#fffffa"/>
+      <stop offset=".26" stop-color="#ddf6ff" stop-opacity=".85"/>
+      <stop offset="1" stop-color="#66aeff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="night" x2="0" y2="1">
+      <stop stop-color="#0a1022"/>
+      <stop offset="1" stop-color="#0a1022" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="mist">
+      <stop stop-color="#ffe9f4"/>
+      <stop offset=".28" stop-color="#daa0ff" stop-opacity=".83"/>
+      <stop offset="1" stop-color="#c82fbc" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="peach">
+      <stop stop-color="#ffb981"/>
+      <stop offset=".57" stop-color="#ff3968" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#d12c8e" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="blue">
+      <stop stop-color="#c3ffff"/>
+      <stop offset=".32" stop-color="#51deff" stop-opacity=".84"/>
+      <stop offset="1" stop-color="#1678f8" stop-opacity="0"/>
+    </radialGradient>
+    <g id="building">
+      <path fill="url(#arcade)" d="M0 0 69 31v76L0 118z"/>
+      <path fill="#282058" d="M70 31h13v76H70z"/>
+      <path d="M2 35 68 54M2 59l66 14M2 106l66-6" stroke="#171539" stroke-width="3"/>
+      <path d="M4 24 65 45M4 30 65 49M3 49l63 16" stroke="#6485ce" stroke-dasharray="4 2 3 1" stroke-width="2.5"/>
+      <path d="M7 12v94m13-88v85m14-79v82m13-78v70m13-64v69" stroke="#121536" stroke-width="2.5"/>
+      <path d="M0 63 68 76v20L0 100z" fill="#8667da"/>
+      <path d="M0 68 64 78v15L0 95z" fill="#ff9ebd"/>
+      <path d="M2 64v31m6-29v31m15-25v27m5-30v27m12-21v18m6-21v24m14-19v19m5-17v15" stroke="#34345b" stroke-width="3"/>
+      <path d="M-5 64l74 14v-4L0 57z" fill="#1d1a42"/>
+      <path d="M4 61l66 14" stroke="#629eff" stroke-width="2"/>
+      <path d="M-2 96l68-3v3l-68 5z" fill="#45255f"/>
+      <path d="M1 96l63-3" stroke="#ff63a3" stroke-width="1.5"/>
+      <path d="M-9 16h18v39H-9z" fill="#15102e"/>
+      <path d="M-7 18H6v34H-7z" fill="#db3288" stroke="#ffb1e3"/>
+      <path d="M-4 22h7l-2 4h-4m-1 5h7l-4 6m-2 4 6 6m0-5-6 6" fill="none" stroke="#ffecd8" stroke-width="2"/>
+      <path d="M33 39h10v28H33z" fill="#437cc0" stroke="#79cbf5"/>
+      <path d="M37 43v20" stroke="#c7faff" stroke-width="4" stroke-dasharray="2 3"/>
+    </g>
+    <path id="windows" d="M0 0h16M1 4h20M0 8h13M3 13h17M1 17h12M1 21h19M3 26h14M1 30h18" stroke-dasharray="2 3 3 1" stroke-width="1.6"/>
+    <path id="streak" d="M5 0h14l5 15-2 4 3 9-5 4 12 1-8 4 3 11-8-1 9 4-7 3 13 2-2 4-13-1 17 4-24 1 8-5-12-1 3-5-7-7 8-3-9-4 10-6-5-3 4-7-7-4z"/>
+    <path id="shine" d="M0 0h36l-24 1.4 14 1H8l9-1zM-4 7l33-1-5 2zm23 4 32-1-20 2zm0 5 10 1H-9l17-2zM8 24l34-1-12 2z"/>
+    <g id="umbrella">
+      <path d="M0 7q3-9 16-8T32 7Q27 4 25 8 20 5 16 9q-5-4-8-1-2-4-8-1" fill="#282351"/>
+      <path d="M1 6q14-13 30 0M9 7l7-8 7 8" fill="none" stroke="#ff74b0" stroke-width="1.1"/>
+      <path d="M16-2v22m-4-6 4 3m-2-3-4 3-1 9 12 1-1-9-4-4m-5 9 1 14h2l2-10 2 10h2l1-13" fill="#191840" stroke="#191840" stroke-width="1.2"/>
+      <circle cx="15" cy="11" r="3.6" fill="#1a1742"/>
+      <path d="M19 17l3 7 1-5" fill="none" stroke="#936ed0" stroke-width="1.4"/>
+    </g>
+    <linearGradient id="fade" x2="0" y2="1">
+      <stop offset=".008" stop-color="white" stop-opacity="0"/>
+      <stop offset=".13" stop-color="white"/>
+    </linearGradient>
+    <mask id="rise"><rect width="900" height="224" fill="url(#fade)"/></mask>
+  </defs>
+  <g mask="url(#rise)">
+  <path d="M0 0h900v116H0z" fill="url(#sky)"/>
+  <path d="M356 113V61h20V46h16v8h23V40h13v-7h7v3h10v33h7V56h13V44h12v31h10V64h7v-5h10v9h7V40h20v16h6v-8h12v11h21v55z" fill="#292c75"/>
+  <g stroke="#689cff">
+    <use xlink:href="#windows" x="417" y="43"/>
+    <use xlink:href="#windows" x="508" y="47"/>
+    <use xlink:href="#windows" x="453" y="72"/>
+  </g>
+  <path d="M344 117V46h38v15h12V46h31v32h6V58h14v-5h9v16h5v17h15V72h8v4h10v16h9V68h15v-8h10v9h18V41h30v7h38v68z" fill="#392a79"/>
+  <g stroke="#e892ff">
+    <use xlink:href="#windows" x="400" y="51"/>
+    <use xlink:href="#windows" x="432" y="69"/>
+    <use xlink:href="#windows" x="507" y="80"/>
+    <use xlink:href="#windows" x="547" y="58"/>
+  </g>
+  <ellipse cx="470" cy="110" rx="147" ry="67" fill="url(#mist)"/>
+  <path d="M0 108h900v116H0z" fill="url(#rain)"/>
+  <path d="M0 106h429L319 224H0zm900 0H505l127 118h268z" fill="#101334" opacity=".8"/>
+  <path d="M444 111 203 224h-41zm58 0 225 113h-23zm-26 0L372 224h-23zm16 0 46 113h16z" fill="#3e4688" opacity=".45"/>
+  <path d="M474 108 430 224h71l-12-116z" fill="url(#reflection)" opacity=".48"/>
+  <path d="M463 109 322 224m192-115 145 115M429 114 139 224m395-111 287 111" stroke="#799add" stroke-width="1.4" stroke-dasharray="28 7 13 3" opacity=".56"/>
+  <path d="M480 114 64 224m420-112 375 112M312 177h356m-379 27h493m-454-54h281m-222-10h197" stroke="#111841" stroke-width="1.2" opacity=".65"/>
+  <ellipse cx="337" cy="166" rx="127" ry="81" fill="url(#peach)" opacity=".54"/>
+  <ellipse cx="589" cy="152" rx="143" ry="89" fill="url(#blue)" opacity=".52"/>
+  <g opacity=".73">
+    <use xlink:href="#streak" fill="#ff488c" transform="translate(382 119) skewX(-31) scale(1.3 1.21)"/>
+    <use xlink:href="#streak" fill="#ffbb7e" transform="translate(330 126) skewX(-44) scale(1.7 1.14)"/>
+    <use xlink:href="#streak" fill="#ffc4a2" transform="translate(282 142) skewX(-44) scale(1.6 .89)"/>
+    <use xlink:href="#streak" fill="#47d6fc" transform="translate(618 120) skewX(37) scale(1.5 1.26)"/>
+    <use xlink:href="#streak" fill="#3f83ff" transform="translate(533 116) skewX(29) scale(1.2 1.46)"/>
+    <use xlink:href="#streak" fill="#fa62c1" transform="translate(651 137) skewX(34) scale(1.8 1.16)"/>
+    <use xlink:href="#streak" fill="#ff85c9" transform="translate(411 110) skewX(-24) scale(1 .79)"/>
+  </g>
+  <g fill="#ffbcbe" opacity=".79">
+    <use xlink:href="#shine" x="366" y="136"/>
+    <use xlink:href="#shine" x="329" y="157"/>
+    <use xlink:href="#shine" x="279" y="175"/>
+    <use xlink:href="#shine" x="203" y="195"/>
+    <use xlink:href="#shine" x="632" y="141"/>
+    <use xlink:href="#shine" x="709" y="190"/>
+  </g>
+  <g fill="#9cfeff" opacity=".73">
+    <use xlink:href="#shine" x="569" y="138"/>
+    <use xlink:href="#shine" x="597" y="171"/>
+    <use xlink:href="#shine" x="664" y="179"/>
+    <use xlink:href="#shine" x="427" y="119"/>
+    <use xlink:href="#shine" x="340" y="172"/>
+  </g>
+  <g fill="#101833" opacity=".7">
+    <use xlink:href="#shine" transform="translate(211 195) scale(3 1)"/>
+    <use xlink:href="#shine" transform="translate(296 154) scale(2 1)"/>
+    <use xlink:href="#shine" transform="translate(560 149) scale(4 1)"/>
+    <use xlink:href="#shine" transform="translate(653 192) scale(3 1)"/>
+    <use xlink:href="#shine" transform="translate(422 157) scale(2 1)"/>
+  </g>
+
+  <!-- Streets recede on opposite sides of the same crossing. -->
+  <use xlink:href="#building" transform="translate(411 63) scale(.48 .44)"/>
+  <use xlink:href="#building" transform="translate(354 42) scale(.87 .7)"/>
+  <use xlink:href="#building" transform="translate(283 18) scale(1.1 1.06)"/>
+  <use xlink:href="#building" transform="translate(169 2) scale(1.73 1.32)"/>
+  <use xlink:href="#building" transform="translate(0 5) scale(2.1 1.5)"/>
+  <use xlink:href="#building" transform="translate(547 57) scale(-.54 .49)"/>
+  <use xlink:href="#building" transform="translate(595 47) scale(-.74 .68)"/>
+  <use xlink:href="#building" transform="translate(662 25) scale(-1.04 .96)"/>
+  <use xlink:href="#building" transform="translate(743 2) scale(-1.34 1.31)"/>
+  <use xlink:href="#building" transform="translate(921 5) scale(-2.24 1.5)"/>
+  <ellipse cx="348" cy="106" rx="48" ry="53" fill="url(#peach)" opacity=".54"/>
+  <ellipse cx="603" cy="101" rx="76" ry="61" fill="url(#blue)" opacity=".55"/>
+  <path d="M198-10q68 87 228 84m-72-66q32 85 248 49M300 11q126 83 341 3M342 43q116 75 293-7m-213 9q16 29 148 33m22-56q34 61 144 38" stroke="#121437" stroke-width="1.7" fill="none"/>
+  <path d="M344 46q116 75 294-7M302 18q113 88 336 0" stroke="#c2c7ff" stroke-dasharray="2.7 19" stroke-linecap="round" stroke-width="3" fill="none"/>
+  <path d="M379 109V64h-18m216 51V70h20M402 108V80h19m109 26V84h-11" stroke="#1a163d" stroke-width="2.2" fill="none"/>
+  <path d="M359 64h15m211 6h14M414 80h8m96 4h7" stroke="#fff0ba" stroke-width="3"/>
+  <use xlink:href="#umbrella" transform="translate(392 95) scale(.82)"/>
+  <use xlink:href="#umbrella" transform="translate(518 101) scale(.46)"/>
+  <use xlink:href="#umbrella" transform="translate(446 98) scale(.54)"/>
+  <use xlink:href="#umbrella" transform="translate(564 90) scale(.93)"/>
+  <path d="M0 0h900v44H0z" fill="url(#night)"/>
+  </g>
+</svg>

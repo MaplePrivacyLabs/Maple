@@ -5573,7 +5573,7 @@ mod startup_theme_tests {
                         assert_eq!(theme.id, choice.as_str());
                         assert_eq!(
                             theme::scene::active(cx).is_some(),
-                            id.theme().scene.is_some()
+                            id.theme().scene().is_some()
                         );
                         done.set(true);
                     },

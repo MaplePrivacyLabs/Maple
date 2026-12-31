@@ -80,10 +80,15 @@ and a plain title.
 ## Theme scenes
 
 The resolved [theme](../app/src/ui/theme.rs) can carry a
-[scene](../app/src/ui/theme/scene.rs). Choosing **Winter Village** in the Dark
-gallery opts into the [winter scene](../app/src/ui/theme/scene/christmas.rs).
-Other palettes reserve no scene space and start no scene clock. The two
-Christmas palettes keep their own snow and holiday invitation.
+[scene](../app/src/ui/theme/scene.rs). Choose it in the current Light or
+Dark gallery. Other palettes reserve no scene space and start no scene
+clock. Both Christmas palettes retain their separate snow and invitation.
+
+| Theme | Appearance | Companion and setting |
+|---|---|---|
+| [Winter Village](../app/src/ui/theme/scene/christmas.rs) | Dark | A snowman skates under the northern lights and tosses a star |
+| [Midnight Tokyo](../app/src/ui/theme/scene/tokyo.rs) | Dark | A station cat follows a neon fish between trains |
+| [Sakura](../app/src/ui/theme/scene/sakura.rs) | Light | A dancer opens a folding fan by the lake and a shrine fox greets the pointer |
 
 Reserve layout for the destination immediately. While colors and material
 finishes transition, hide the scene. Once the fade finishes, paint only
@@ -108,23 +113,40 @@ outer margin can grow by up to 52 px per side on medium widths. The
 scrollbar and the context menu still reach the window edge. On short
 windows the footer shrinks, then gives all its space back to the list.
 
-To add a built-in scene, assign it to a palette. Compose the surfaces
-from ordered `Layer` values. Give each layer a `Region` and a minimum
-useful size. Leave unused stacks empty. Optional styles can dress the
-New Task button, current task marker, composer rim, user messages and
-code headers. Keep existing control identity, focus, contrast, hit targets
-and keyboard behavior. Decorative canvases add no input handlers or
-accessibility nodes. Bundled SVG artwork uses GPUI's asset cache. The
-renderer needs no message text, project path, account data or network
-access. There is no external theme loader or script execution.
+### Adding a built-in scene
 
-An optional route moves a companion inside the granted strip. Position
-and velocity come from one time sample, including the passive hover test.
-The snowman's feet, scarf, spray and face follow that sample. Weather
-uses fixed-height tiles so an incoming line of text can cover flakes
-without restarting them. The snowman and robin share the visible turn's
-status. A successful turn triggers the star toss and answering notes.
-Background, replayed, cancelled and failed turns do not start a celebration.
+1. Define the [palette](../app/src/ui/theme/palettes.rs) and add one row to
+   the appropriate gallery in the [catalog](../app/src/ui/theme/catalog.rs).
+   Use the next free numeric ID and a unique settings string. Connect the
+   scene, add the label and search terms in [each language](localization.md)
+   and test both the colors and the artwork. The catalog supplies the
+   picker order, native appearance and saved preference mapping.
+2. Compose each surface from ordered `Layer` values. Choose a `Region` and
+   the minimum size at which that layer earns a repaint. Leave unused
+   stacks empty. Supply a compact composition for the gallery. Its clock
+   stays at rest even while another scene is running.
+3. Use the optional [control decorations](../app/src/ui/theme/scene/controls.rs)
+   for the button, current task, composer rim, messages or code headers.
+   A button or header painting yields space to translated labels. Message
+   corners must fit in the smallest bubble's top or right padding.
+   Keep the original controls, hit targets, keyboard behavior and contrast.
+4. Bundle the illustrations with the scene. GPUI caches each SVG at 2×.
+   A [sprite sheet](../app/src/ui/theme/scene/sprites.rs) can supply many
+   poses or particles. An `Atlas` positions a character's parts in design
+   coordinates and snaps them to device pixels. Changing the pose or
+   resizing the window reuses the same texture.
+
+Each companion can set an `actor_limit` and a route in two dimensions.
+Position, velocity, gesture and the passive pointer test use the same time
+sample. The host clamps the route to the space it granted the actor.
+Use `seed` for repeatable variation across particles and `fade_horizon`
+to soften a skyline clipped by a growing response.
+
+Decorative layers add no controls or accessibility nodes. The host passes
+the visible task's coarse state. Only a successful foreground turn starts
+a celebration. The painters need no message text, project path, account
+data or network access. All recipes ship in the app. There is no external
+theme loader or script execution.
 
 One `SceneClock` per scene and moving surface drives all its layers. Use elapsed
 time for positions and poses so the choreography survives a missed frame

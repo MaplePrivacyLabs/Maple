@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+    width="220" height="204" viewBox="0 0 220 204">
+  <defs>
+    <linearGradient id="gold" x2=".18" y2=".79">
+      <stop stop-color="#af623d"/><stop offset=".33" stop-color="#fff6b0"/>
+      <stop offset=".73" stop-color="#f8c45d"/><stop offset="1" stop-color="#bb623b"/>
+    </linearGradient>
+    <linearGradient id="wood">
+      <stop stop-color="#613946"/><stop offset=".44" stop-color="#be6949"/><stop offset=".58" stop-color="#874053"/><stop offset="1" stop-color="#532747"/>
+    </linearGradient>
+    <linearGradient id="paper" x2=".08" y2=".97">
+      <stop stop-color="#ffbf77"/><stop offset=".27" stop-color="#fb6952"/><stop offset=".75" stop-color="#cd2947"/><stop offset="1" stop-color="#841640"/>
+    </linearGradient>
+    <radialGradient id="inside" cy=".21" r=".75">
+      <stop stop-color="#e74443"/><stop offset="1" stop-color="#6f223e"/>
+    </radialGradient>
+    <radialGradient id="nightshade" cy="0" cx=".5" r=".85">
+      <stop stop-color="#423049" stop-opacity=".67"/><stop offset="1" stop-color="#460f41" stop-opacity="0"/>
+    </radialGradient>
+    <path id="flower" fill="#ffedd0" d="M0-2Q-1-7-5-6V-4L-7-5Q-8-1-3-1-9-1-8 4L-6 3-6 5Q-1 5-1 2-1 6 2 8L3 6 5 7Q7 3 2 1 6 4 9 1L7-1 9-2Q7-6 2-2 6-6 4-8L2-7 1-9Q-2-7 0-2Z"/>
+    <g id="lotus">
+      <use xlink:href="#flower"/><circle r="2.55" fill="#c43548"/><circle r="1.3" fill="#f8de7b"/>
+    </g>
+    <g id="tassel">
+      <path d="M0 0 -3 27" fill="none" stroke="#773345" stroke-width="1.2"/>
+      <path d="M-3 15-9 27-9 36-7 34-7 38-5 36-3 39-1 36 1 37 2 27Z" fill="url(#paper)"/>
+      <path d="M-3 14 -8 35M-2 24 -5 36M0 24 0 34" stroke="#ff9564"/>
+      <path fill="url(#gold)" d="M-4 5-8 11-3 17 1 10ZM-6 19H0V24H-6Z"/>
+    </g>
+    <clipPath id="dome">
+      <path d="M-105 68Q-99 38-62 21-33 9 0 4 72 13 103 66L104 69Q6 29-105 68Z"/>
+    </clipPath>
+  </defs>
+  <g transform="translate(92 9) rotate(-15)">
+    <path d="M-105 66Q-60 5 0 9 67 9 104 67L75 81Q7 103-78 81Z" fill="url(#inside)" stroke="#7e2443" stroke-width="2"/>
+    <path stroke="#e88351" fill="none" stroke-width="1.8" d="M-4 28-103 66M-4 28-78 80M-4 28-57 86M-4 28-31 90M-4 28-14 91M0 26 11 90M0 26 37 89M0 26 60 85M0 26 77 80M0 26 101 67"/>
+    <path stroke="#d06346" fill="none" stroke-width="1.5" d="M-89 74Q-12 99 82 77M-98 70Q1 86 90 71"/>
+    <path fill="url(#nightshade)" d="M-105 67Q0-27 103 67 0 111-105 67Z"/>
+    <path fill="url(#wood)" d="M-4 22H4V199H-4Z"/>
+    <path fill="url(#gold)" d="M-5 42H5V61H-5ZM-5 68H5V72H-5ZM-5 121H5V127H-5ZM-5 152H5V157H-5Z"/>
+    <path stroke="#e8aa65" fill="none" stroke-width="1.3" d="M0 62-57 45M1 62 60 45M0 62 21 43M-2 62-26 43"/>
+    <g clip-path="url(#dome)">
+      <rect x="-108" y="3" width="216" height="70" fill="url(#paper)"/>
+      <path d="M0 5-103 68-82 60ZM0 5-59 55-38 53ZM0 5-19 48H1ZM0 5 19 48 40 53ZM0 5 59 55 78 60ZM0 5 97 59 97 38Z" fill="#ac1b45" opacity=".55"/>
+      <path d="M0 5-82 60-77 57ZM0 5-38 49-36 52ZM0 5 1 50 4 49ZM0 5 40 52 46 53ZM0 5 79 59 84 58Z" fill="#ffb56f"/>
+      <path d="M-104 60Q1 23 103 58" fill="none" stroke="#9e2444" stroke-width="9"/>
+      <path d="M-105 56Q2 19 103 54M-105 60Q-5 24 103 58M-105 64Q-5 27 103 62" fill="none" stroke="url(#gold)" stroke-width="1.35"/>
+      <path stroke="#8d3141" stroke-width="1.1" fill="none" d="M0 5-100 52M0 5-103 68M0 5-82 60M0 5-59 55M0 5-38 52M0 5-19 50M0 5V50M0 5 19 49M0 5 40 53M0 5 59 55M0 5 78 60M0 5 105 65M0 5 98 49"/>
+      <path stroke="#ffe4a2" stroke-width=".9" fill="none" d="M0 5-82 60M0 5-38 52M0 5V50M0 5 40 53M0 5 78 60"/>
+      <path fill="#822b42" d="M-41 18-10 2H10L41 18Q-2 6-41 18Z"/>
+      <use xlink:href="#lotus" transform="translate(-56 36) scale(1.15)"/>
+      <use xlink:href="#lotus" transform="translate(-41 37) rotate(23) scale(.56)"/>
+      <use xlink:href="#lotus" transform="translate(-28 23) rotate(-11) scale(.46)"/>
+      <use xlink:href="#lotus" transform="translate(29 26) scale(.68)"/>
+      <use xlink:href="#lotus" transform="translate(50 29) rotate(22) scale(.94)"/>
+      <use xlink:href="#lotus" transform="translate(58 40) rotate(41) scale(.61)"/>
+    </g>
+    <path d="M-105 68Q6 29 104 69" stroke="#4d293d" stroke-width="2.3" fill="none"/>
+    <path d="M-104 66Q6 27 104 67" stroke="url(#gold)" stroke-width="1.6" fill="none"/>
+    <path d="M-13 9-8 3H8L15 9Z" fill="#603049"/>
+    <path d="M-6 0H6V5H-6ZM-14 8H14V10H-14Z" fill="url(#gold)"/>
+    <use xlink:href="#tassel" transform="translate(102 68) rotate(15)"/>
+    <use xlink:href="#tassel" transform="translate(-104 68) rotate(15)"/>
+    <use xlink:href="#tassel" transform="translate(-57 53) rotate(15) scale(.75)"/>
+  </g>
+</svg>

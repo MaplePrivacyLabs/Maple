@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="102" height="242" viewBox="0 0 102 242">
+  <defs>
+    <radialGradient id="light">
+      <stop stop-color="#4470ff" stop-opacity=".47"/>
+      <stop offset="1" stop-color="#144ad3" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="blue" x2="0" y2="1">
+      <stop stop-color="#473087"/>
+      <stop offset="1" stop-color="#101c39"/>
+    </linearGradient>
+    <path id="letters" d="M25 90h20v18H24m11 10v21M24 147v24q9 2 21-2m-19-8 16-8m-7 29v21"/>
+    <path id="cup" d="M21 47h25q-2 15-13 15T21 47zm26 1q14 3-4 10M19 65h29M30 43q-7-4 0-9m9 8q-7-4 0-9"/>
+  </defs>
+  <ellipse cx="39" cy="134" rx="62" ry="120" fill="url(#light)"/>
+  <path d="M96 0v227m-48-170h56m-56 129h56" stroke="#10112b" stroke-width="8"/>
+  <path d="M94 0v230M49 54h55m-55 128h55" stroke="#594b98" stroke-width="1.6"/>
+  <path d="M4-4q50 27 98 12M22-5q34 69 80 36M60-5l9 86q17 45 33 27m-38 18q24 77 40 26" fill="none" stroke="#070b21" stroke-width="2"/>
+  <path d="M77-2q-2 25-8 29m0 23q11 26 28 12m-28 2q16 35 33 12" fill="none" stroke="#5e549c" stroke-width="1.6"/>
+  <rect x="17" y="39" width="44" height="181" rx="7" fill="#211d49" stroke="#18213d" stroke-width="8"/>
+  <rect x="12" y="29" width="44" height="190" rx="5" fill="url(#blue)" stroke="#477cff" stroke-width="6"/>
+  <rect x="12" y="29" width="44" height="190" rx="5" fill="none" stroke="#aeebff" stroke-width="2.3"/>
+  <path d="M62 47v166m4-169v165" stroke="#22205b" stroke-width="3"/>
+  <path d="M60 75v78m0 8v35" stroke="#ff5ecd" stroke-width="2.4"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <use xlink:href="#cup" stroke="#ff2881" stroke-width="6.6"/>
+    <use xlink:href="#cup" stroke="#fff7d2" stroke-width="2.3"/>
+    <use xlink:href="#letters" stroke="#158aff" stroke-width="7.6"/>
+    <use xlink:href="#letters" stroke="#86ebff" stroke-width="5.5"/>
+    <use xlink:href="#letters" stroke="#e3ffff" stroke-width="2.6"/>
+    <path d="M18 76h31" stroke="#ff5195" stroke-width="2.4"/>
+  </g>
+  <path d="M75 136h15v26H75z" fill="#31639c"/>
+  <path d="M79 140h7m-7 5h6m-6 10h7" stroke="#a7d8ff" stroke-width="2"/>
+</svg>

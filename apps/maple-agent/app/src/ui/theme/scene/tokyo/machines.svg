@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="232" height="224" viewBox="0 0 232 224">
+  <defs>
+    <linearGradient id="casing" x2=".45" y2=".83">
+      <stop stop-color="#d3fcff"/>
+      <stop offset=".26" stop-color="#91f9ff"/>
+      <stop offset=".58" stop-color="#5376cc"/>
+      <stop offset="1" stop-color="#373389"/>
+    </linearGradient>
+    <linearGradient id="red" x2=".6" y2=".85">
+      <stop stop-color="#ff8099"/>
+      <stop offset=".38" stop-color="#e93278"/>
+      <stop offset="1" stop-color="#771b59"/>
+    </linearGradient>
+    <linearGradient id="fridge" x2="0" y2=".9">
+      <stop stop-color="#e3faff"/>
+      <stop offset=".3" stop-color="#91eafa"/>
+      <stop offset="1" stop-color="#4daeea"/>
+    </linearGradient>
+    <radialGradient id="bloom">
+      <stop stop-color="#61ffff"/>
+      <stop offset=".52" stop-color="#41b8ff" stop-opacity=".47"/>
+      <stop offset="1" stop-color="#5545fa" stop-opacity="0"/>
+    </radialGradient>
+    <g id="sodas">
+      <path d="M0 4h5v8H0zm24-1h6v9h-6zm17 1h5v8h-5z" fill="#ff4d78"/>
+      <path d="M8 2h5v10H8zm24 2h6v8h-6zm24 1h5v7h-5z" fill="#1a468f"/>
+      <path d="M16 5h5v7h-5zm32-1h6v8h-6z" fill="#ffb53e"/>
+      <path d="M1 7h3m5-2h3m5 4h3m5-1h4m4-1h4m4 2h5m3-2h4m4 1h3" stroke="#fffcdf" stroke-width="1.7"/>
+      <path d="M-2 13h66v5H-2z" fill="#1d3777"/>
+      <path d="M0 15h64" stroke="#91f6ff" stroke-width="2" stroke-dasharray="5 3"/>
+    </g>
+    <g id="display">
+      <rect width="68" height="58" rx="3" fill="url(#fridge)" stroke="#241f53" stroke-width="2"/>
+      <use xlink:href="#sodas" x="3" y="1"/>
+      <use xlink:href="#sodas" transform="translate(65 20) scale(-1 1)"/>
+      <use xlink:href="#sodas" x="3" y="39"/>
+      <path d="M0 2h67M0 21h67M0 39h67" stroke="#f1ffff" stroke-width="2.6"/>
+      <path d="M3 0h25L3 25zm13 58 52-58v15L32 58z" fill="#f8ffff" opacity=".29"/>
+      <rect x="47" y="60" width="21" height="30" rx="2" fill="#151839"/>
+      <path d="M53 64h12" stroke="#ffe196" stroke-width="3"/>
+      <circle cx="55" cy="73" r="4" fill="#73c0ed"/>
+      <path d="M51 74h8M51 82h10" stroke="#061936" stroke-width="2"/>
+      <path d="M52 85h12" stroke="#ff5888" stroke-width="2"/>
+      <rect x="8" y="88" width="50" height="13" rx="2" fill="#171a40" stroke="#6195cb" stroke-width="1.7"/>
+      <path d="M12 92h41" stroke="#060f24" stroke-width="4"/>
+      <path d="M6 107h55m-56 3h56m-56 3h56" stroke="#141430" stroke-width="1.65" stroke-dasharray="2 1"/>
+      <path d="M1 61h26" stroke="#fffbc5" stroke-width="1.8"/>
+    </g>
+    <g id="fish" fill="#f9fffd">
+      <path d="M0 6Q12-7 26 5L33 1v11l-7-4Q12 19 0 6"/>
+      <circle cx="7" cy="5" r="2" fill="#3b68c2"/>
+      <path d="m15 2 4-6 4 6m-9 10 4 4 3-6"/>
+    </g>
+  </defs>
+  <!-- Narrow retail frontage. -->
+  <path fill="#12112f" d="m36 51 96-20 33-14 67-17v183L37 152z"/>
+  <path fill="#25366a" d="m66 51 93-20 73-6v51L66 84z"/>
+  <path d="M147 49h85m-84-6h84m-84-6h84" stroke="#1a1648" stroke-width="4"/>
+  <path d="m32 57 200-26v8L32 64z" fill="#202048"/>
+  <path d="M36 62 232 38" stroke="#6d7edf" stroke-width="2.5"/>
+  <path d="m56 48 85-20v23L56 60z" fill="#193867" stroke="#5deaff" stroke-width="1.5"/>
+  <path d="m60 52 47-10m-46 13 47-8" stroke="#3fd9fa" stroke-width="2" stroke-dasharray="4 2 8 1.5"/>
+  <use xlink:href="#fish" transform="translate(108 40) skewY(-10) scale(.85)"/>
+  <path d="M232 171 44 151 2 154l230 43z" fill="#363862"/>
+  <path d="m15 156 217 35v7z" fill="#7171b0"/>
+  <path d="m1 154 231 44v7L9 158z" fill="#151d48"/>
+  <path d="m38 159 88 12m8 4 29 5m27 6 42 8" stroke="#92ebff" stroke-width="2"/>
+  <path d="m45 166 71 12-24 2 38 8-27 1 60 14-44-3 53 22-61-16-3-6-30-4 26-3-52-12 19 2z" fill="#ff4996" opacity=".53"/>
+  <path d="m99 180 85 15-23 1 66 12-53-2 48 17-29-2-51-11 16-3-32-9 16-4z" fill="#52dfff" opacity=".8"/>
+  <path d="m154 215 53 8h23m-97-19 36 2m-47-17 61 13m-16-8 37 8" stroke="#9ffcff" stroke-width="1.8"/>
+  <!-- Two generations of machines along a covered sidewalk. -->
+  <path d="m42 72 20-5v90l-20-8z" fill="#341a47"/>
+  <g transform="matrix(.69 -.024 0 .746 58 69)">
+    <path d="M0 0h77v117H0z" fill="url(#red)" stroke="#6d2558" stroke-width="2.2"/>
+    <g transform="translate(4 2)">
+      <use xlink:href="#display"/>
+      <path d="M0 82q14-28 40-11-17-5-26 4L2 85zm29 0 10-8-3 8" fill="#ffe5c4"/>
+    </g>
+  </g>
+  <path d="M107 66 121 55v117l-13-14z" fill="#362b72" stroke="#099deb" stroke-width="1.8"/>
+  <g transform="matrix(.98 -.04 0 .994 122 55)">
+    <rect width="77" height="121" rx="2" fill="url(#casing)" stroke="#515dbe" stroke-width="2.2"/>
+    <g transform="translate(4 3)">
+      <use xlink:href="#display"/>
+      <path d="M1 70h39v12H1z" fill="#4873d7"/>
+      <use xlink:href="#fish" transform="translate(4 71) scale(.87)"/>
+    </g>
+    <path d="M0 0v120m1-119h75" stroke="#c9fcff" stroke-width="2"/>
+    <path d="M75 4v111" stroke="#ff41a5" stroke-width="2"/>
+  </g>
+  <ellipse cx="151" cy="88" rx="80" ry="85" fill="url(#bloom)" opacity=".29"/>
+  <path d="M116 174h70m-132-15h52" stroke="#080d20" stroke-width="5.5"/>
+  <!-- Conduit, utility mast and fluorescent fixture. -->
+  <path d="M211 26v127m9-132v132M108 69V18h13M185 8v22" stroke="#100e27" stroke-width="4" fill="none"/>
+  <path d="m160 10 32-7 31-2M70 45l20-17h17m101 96h12" fill="none" stroke="#544574" stroke-width="2.1"/>
+  <path d="m143 43 83-8-6 8-80 7z" fill="#080f2a"/>
+  <path d="m147 49 68-7" stroke="#9eeeff" stroke-width="2.4"/>
+  <path d="M208 2h9v187h-9zM190 21h42M43 74v74" stroke="#0b0f24" stroke-width="5" fill="#1c183d"/>
+  <path d="M208 45v141M43 81v58" stroke="#8888d4" stroke-width="1.6"/>
+  <path d="M208 96h9v32h-9z" fill="#284d9a"/>
+  <path d="M210 99h5m-5 4h5m-5 5h5m-5 13h5" stroke="#9aeeff" stroke-width="2.3"/>
+  <rect x="202" y="144" width="30" height="35" rx="4" fill="#1b3051"/>
+  <path d="M204 150h27m-27 6h27" stroke="#477695" stroke-width="3.1"/>
+</svg>

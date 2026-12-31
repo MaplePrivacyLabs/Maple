@@ -575,7 +575,7 @@ impl Drop for SceneFrame {
 impl SceneFrame {
     fn request(self, window: &Window) {
         window.on_next_frame(move |window, cx| {
-            if loops_paused(window, cx) || !window.is_visible() {
+            if loops_paused(window, cx) {
                 return;
             }
             let tick = now();
@@ -1713,7 +1713,7 @@ mod scene_tests {
         impl Render for Surface {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 let host = div().size_full().relative();
-                let scene = PaletteId::WinterVillage.theme().scene.unwrap();
+                let scene = PaletteId::WinterVillage.theme().scene().unwrap();
                 match self {
                     Self::Welcome | Self::FullComposer | Self::Covered => {
                         let full = matches!(self, Self::FullComposer);

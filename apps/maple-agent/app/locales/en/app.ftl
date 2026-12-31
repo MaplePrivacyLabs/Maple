@@ -74,7 +74,7 @@ settings-filter-placeholder = Filter settings…
 settings-filter-empty = No matching sections.
 # Hidden filter terms per section: former page names and the controls that moved there. Comma-separated, matched as plain substrings.
 settings-keywords-general = defaults, language, notifications, vim, voice, speech, agent instructions, system prompt, command line, cli, maple-agent
-settings-keywords-appearance = theme, appearance, auto, dark, light, system, cloud, graphite, dracula, carbon, titanium, mecha, patina, steel, olive, enamel, gilded, motion, font, text size, tool details, summaries, christmas, winter village, winter, snow, snowman, animation
+settings-keywords-appearance = theme, appearance, auto, dark, light, system, cloud, graphite, dracula, carbon, titanium, mecha, patina, steel, olive, enamel, gilded, motion, font, text size, tool details, summaries, christmas, winter village, winter, snow, snowman, animation, midnight tokyo, neon, rain, cat, sakura, cherry blossom, petals, fan, anime, companion
 settings-keywords-shortcuts = keyboard, bindings, hotkeys
 settings-keywords-integrations = mcp, servers, coding agents, computer use, custom server
 settings-keywords-tools = web, python, terminal, shell, files, read, write, edit, search
@@ -128,6 +128,8 @@ settings-theme-label-gilded = Gilded
 settings-theme-label-christmas = Christmas
 settings-theme-label-christmas-light = { settings-theme-label-christmas }
 settings-theme-label-winter-village = Winter Village
+settings-theme-label-midnight-tokyo = Midnight Tokyo
+settings-theme-label-sakura = Sakura
 christmas-invite = Add a little holiday cheer?
 christmas-try = Try Christmas
 christmas-pause = Pause snowfall

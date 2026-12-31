@@ -3308,10 +3308,8 @@ impl Sidebar {
                     .child(icon(name, px(16.), color))
                     .child(label)
                     .map(|button| {
-                        if !search
-                            && let Some(finish) = theme::scene::active(cx).and_then(|s| s.new_task)
-                        {
-                            finish(button)
+                        if !search && let Some(scene) = theme::scene::active(cx) {
+                            scene.new_task(button)
                         } else {
                             button.hover_bg(gpui::rgb(theme::bg_sidebar_row_hover()))
                         }
@@ -4341,8 +4339,8 @@ impl Sidebar {
         if !current || !self.selected_tasks.is_empty() {
             return None;
         }
-        let marker = theme::scene::active(cx)?.selected_task?;
-        Some(marker().group_hover(row.group.clone(), |style| style.opacity(0.)))
+        let marker = theme::scene::active(cx)?.selected_task()?;
+        Some(marker.group_hover(row.group.clone(), |style| style.opacity(0.)))
     }
 
     /// One task row: title, its project, and hover actions. The last

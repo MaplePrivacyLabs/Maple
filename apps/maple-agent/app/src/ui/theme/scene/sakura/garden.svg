@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+    width="324" height="388" viewBox="0 0 324 388">
+  <defs>
+    <linearGradient id="bloom" x2=".18" y2="1">
+      <stop stop-color="#ffdfdc"/><stop offset=".33" stop-color="#ffacb7"/><stop offset=".66" stop-color="#e7738d"/><stop offset="1" stop-color="#b3436a"/>
+    </linearGradient>
+    <linearGradient id="moss" x2=".18" y2="1">
+      <stop stop-color="#c4c080"/><stop offset=".32" stop-color="#7e9666"/><stop offset="1" stop-color="#245859"/>
+    </linearGradient>
+    <linearGradient id="stone" x2=".28" y2="1">
+      <stop stop-color="#9f9ba1"/><stop offset=".35" stop-color="#6d7085"/><stop offset=".79" stop-color="#514b65"/><stop offset="1" stop-color="#303b51"/>
+    </linearGradient>
+    <linearGradient id="pillar">
+      <stop stop-color="#a89899"/><stop offset=".42" stop-color="#938695"/><stop offset=".65" stop-color="#686177"/><stop offset="1" stop-color="#4f4863"/>
+    </linearGradient>
+    <radialGradient id="shine">
+      <stop stop-color="#fffcc4"/><stop offset=".53" stop-color="#ffcc61"/><stop offset="1" stop-color="#fa6642"/>
+    </radialGradient>
+    <radialGradient id="aura">
+      <stop stop-color="#ffbf5c"/><stop offset="1" stop-color="#ffab55" stop-opacity="0"/>
+    </radialGradient>
+    <g id="blossom">
+      <path fill="url(#bloom)" d="M0-6 3-8Q8-7 5-3 12-3 8 2H6Q7 6 3 8L0 4-2 8Q-7 8-6 2-9 1-8-3H-4Q-6-8-2-8Z"/>
+      <circle r="2.6" fill="#b23959"/><circle r="1.3" fill="#ffd789"/>
+    </g>
+    <g id="bunch">
+      <path fill="#a54265" d="M-34-2Q-38-9-24-12-23-19-6-17-3-22 11-15 25-19 28-7 36-4 31 5 37 10 19 10 11 18 0 14-22 21-21 10-34 8-34-2Z"/>
+      <path fill="url(#bloom)" d="M-36 2Q-41-7-29-12-32-19-19-19-14-25-6-17 3-25 14-17 28-18 28-8 37-10 38 1 29 4 30 9L17 8Q7 19-3 10-17 18-21 5Z"/>
+      <path fill="#fca7b2" d="M-36-4Q-41-11-21-14-24-21-13-18-8-22 0-18L5-22 9-19Q19-24 22-16L28-13 17-11 8-5 3-9-6-5-14-8Z"/>
+      <path fill="#ffe2d9" d="M-23-11Q-24-19-14-17-12-24-3-16L-10-12-15-15ZM3-17 8-21 12-17 15-18 16-15 9-14ZM-5 1 0-5 6-3 4-1 9 2 1 5Z"/>
+      <use xlink:href="#blossom" transform="translate(-27 -5) rotate(-11) scale(.84)"/>
+      <use xlink:href="#blossom" transform="translate(21 -6) rotate(22) scale(1.1)"/>
+      <use xlink:href="#blossom" transform="translate(0 10) rotate(45) scale(.8)"/>
+      <use xlink:href="#blossom" transform="translate(-9 -10) scale(.7)"/>
+      <path fill="#8d325c" d="M-21 3-17-2-12 1-15 5ZM11 5 16 2 19 4 15 8Z"/>
+    </g>
+    <g id="cloud">
+      <use xlink:href="#bunch" transform="translate(-27 2) rotate(-3) scale(.98 1.08)"/>
+      <use xlink:href="#bunch" transform="translate(28 -3) rotate(18) scale(.83)"/>
+      <use xlink:href="#bunch" transform="translate(0 -17) rotate(-8) scale(1.2)"/>
+      <use xlink:href="#blossom" transform="translate(8 7) rotate(-8) scale(1.3)"/>
+      <use xlink:href="#blossom" transform="translate(-10 12) rotate(-22) scale(.84)"/>
+    </g>
+    <g id="tree">
+      <g opacity=".8">
+        <use xlink:href="#cloud" transform="translate(212 71) scale(1.21 .86)"/>
+        <use xlink:href="#cloud" transform="translate(294 106) rotate(16) scale(.96)"/>
+      </g>
+      <path fill="#492d44" d="M237 210 274 186Q290 167 280 132L265 103 247 85 237 56 255 79 270 85 256 59 281 87Q289 94 290 111L299 89 297 61 307 84 325 56 309 97 299 132Q310 163 301 181L326 202 309 219Z"/>
+      <path fill="#815050" d="M250 201Q288 184 289 151L295 130 300 157 295 177 300 174 294 186 323 205 288 198 269 207ZM280 107Q255 71 206 86 157 117 105 75 181 99 202 76 239 70 275 83ZM263 87 240 60 230 57 225 34 252 58 268 75ZM293 100Q316 78 328 41L304 61Z"/>
+      <path fill="#b37563" d="M259 195Q284 173 283 155L288 168 277 188ZM247 84 263 91 249 78ZM281 103 289 126 287 111ZM284 201 296 194 311 198Z"/>
+      <path fill="none" stroke="#613549" stroke-width="3.2" stroke-linecap="round" d="M178 86 125 88 78 74 46 74M120 84 93 62 86 47M215 77 190 59 159 55 114 31M276 61 239 43 204 14M239 43 198 44 182 23M302 145 307 125 326 104"/>
+      <use xlink:href="#cloud" transform="translate(172 52) rotate(9) scale(1.45 .91)"/>
+      <use xlink:href="#cloud" transform="translate(216 41) rotate(-3) scale(1.16 .84)"/>
+      <use xlink:href="#cloud" transform="translate(284 41) rotate(7) scale(1.32 .96)"/>
+      <use xlink:href="#cloud" transform="translate(80 70) rotate(6) scale(.98 .74)"/>
+      <use xlink:href="#cloud" transform="translate(236 81) rotate(13) scale(.91 .87)"/>
+      <use xlink:href="#bunch" transform="translate(144 91) rotate(14) scale(.76)"/>
+      <use xlink:href="#bunch" transform="translate(169 73) rotate(11) scale(.9)"/>
+      <use xlink:href="#bunch" transform="translate(296 90) rotate(-33) scale(1.16)"/>
+      <use xlink:href="#blossom" transform="translate(119 89) scale(.93)"/>
+      <use xlink:href="#blossom" transform="translate(56 89) scale(.65)"/>
+      <use xlink:href="#blossom" transform="translate(220 104) scale(.99)"/>
+    </g>
+    <g id="rock">
+      <path fill="url(#stone)" d="M-43-4-34-23-15-32 17-31 38-14 44-2 26 6-28 8Z"/>
+      <path fill="#4b475f" d="M-33-20-5-18 0-5 32-15 43-3 19 4-15 8-40 3Z"/>
+      <path fill="#b49a94" d="M-42-5-33-23-10-29-27-22-32-15Z"/>
+      <path fill="url(#moss)" d="M-42-14-31-24-25-31-12-29-7-37 11-35 19-30 26-31 35-18 19-21 13-16 4-20-8-16-12-21-25-17Z"/>
+      <path fill="#c5c984" d="M-35-20-26-29-20-28-10-32-22-24ZM-6-34 4-36 13-30 1-32-8-27Z"/>
+    </g>
+    <g id="grass">
+      <path fill="#315d5c" d="M0 1Q-4-27-33-38L-17-33-23-46-13-37-16-45-7-39Q-7-65-17-85-1-67 1-35 9-69 24-76 10-57 11-35 24-49 39-49 19-35 14-21 33-35 44-29L13-9 6 0Z"/>
+      <path fill="url(#moss)" d="M0-10Q-10-25-32-26-17-31-10-22L-20-44-7-23-8-62 0-22 21-56 7-18 38-38 19-18 8-8Z"/>
+      <path fill="none" stroke="#b2bd82" stroke-width="1.2" d="M-5-12-25-37M-2-20-9-51M5-29 13-54M9-22 30-41"/>
+    </g>
+    <g id="stone-lamp">
+      <path fill="url(#pillar)" d="M-30 3V-4L-25-10H-16L-12-21V-54H13V-21L18-11H24L30-4V3Z"/>
+      <path fill="#bba699" d="M-14-19-11-49-6-49-7-20-11-12-26-6-19-12Z"/>
+      <path fill="#523c51" d="M-14-46H14V-37H-14ZM-28-10H27V-7H-28Z"/>
+      <path fill="url(#stone)" d="M-29-61H29V-55L17-48H-17L-29-55ZM-23-97H23V-61H-23Z"/>
+      <path fill="#e7b684" d="M-21-94H21V-65H-21Z"/>
+      <path fill="url(#shine)" d="M-18-93H18V-66H-18Z"/>
+      <path fill="#463547" d="M-20-96H20V-90H-20ZM-21-67H21V-63H-21ZM-14-94H-10V-66H-14ZM10-94H14V-66H10ZM-1-92H1V-66H-1Z"/>
+      <path fill="#ffdf9d" d="M-28-61H29V-58H-28Z"/>
+      <path fill="url(#stone)" d="M-42-93Q-15-105-8-121H8Q18-103 42-93L34-89Q0-96-34-89Z"/>
+      <path fill="#b6928d" d="M-39-95Q-15-105-8-121L3-120-12-106-23-99Z"/>
+      <path fill="url(#moss)" d="M-39-95-26-103-23-102-17-112-8-113-7-118 6-114 15-113 22-104 34-100 40-95 17-99 8-97 1-105-9-100-21-98Z"/>
+      <path fill="#443749" d="M0-140-8-130-7-124-11-121H11L7-124 8-130Z"/>
+      <path fill="#ae8d87" d="M-2-136-6-130-4-125-1-130Z"/>
+      <path fill="none" stroke="#f0bd73" stroke-width="1.7" d="M-34-93Q0-99 34-93M-8-122H8"/>
+      <circle cy="-80" r="43" fill="url(#aura)" opacity=".54"/>
+      <use xlink:href="#blossom" transform="translate(18 -102) rotate(22) scale(.73)"/>
+    </g>
+    <clipPath id="right"><rect width="324" height="248"/></clipPath>
+    <clipPath id="left"><rect y="252" width="324" height="136"/></clipPath>
+  </defs>
+  <g clip-path="url(#right)">
+    <use xlink:href="#tree" transform="translate(0 7)"/>
+    <use xlink:href="#rock" transform="translate(258 202) scale(1.27 .97)"/>
+    <use xlink:href="#grass" transform="translate(310 226) scale(1.2)"/>
+    <use xlink:href="#rock" transform="translate(313 242) scale(1.72 1.11)"/>
+    <use xlink:href="#rock" transform="translate(210 235) scale(1.11 .88)"/>
+    <use xlink:href="#stone-lamp" transform="translate(211 221) scale(.83)"/>
+    <use xlink:href="#grass" transform="translate(240 244) scale(.8 .7)"/>
+    <use xlink:href="#rock" transform="translate(245 252) scale(1.23 .72)"/>
+    <use xlink:href="#bunch" transform="translate(283 213) rotate(12) scale(.94)"/>
+    <use xlink:href="#bunch" transform="translate(317 236) rotate(-15) scale(1.23)"/>
+    <use xlink:href="#bunch" transform="translate(174 243) rotate(-11) scale(.82)"/>
+    <use xlink:href="#blossom" transform="translate(122 236) rotate(35) scale(.84 .38)"/>
+  </g>
+  <g clip-path="url(#left)">
+    <use xlink:href="#grass" transform="translate(49 367) rotate(24) scale(1.06 1.26)"/>
+    <use xlink:href="#grass" transform="translate(12 363) rotate(-12) scale(1.39 1.13)"/>
+    <use xlink:href="#grass" transform="translate(91 391) rotate(55) scale(.9)"/>
+    <use xlink:href="#rock" transform="translate(17 375) scale(1.28)"/>
+    <use xlink:href="#rock" transform="translate(98 390) scale(1.12 .78)"/>
+    <use xlink:href="#cloud" transform="translate(26 357) scale(.9 1.1)"/>
+    <use xlink:href="#bunch" transform="translate(73 382) rotate(-15) scale(.95)"/>
+    <use xlink:href="#blossom" transform="translate(146 377) scale(.96 .44)"/>
+    <use xlink:href="#blossom" transform="translate(165 383) scale(.54 .34)"/>
+    <use xlink:href="#blossom" transform="translate(192 359) scale(.62 .32)"/>
+    <use xlink:href="#blossom" transform="translate(243 369) scale(.73 .31)"/>
+  </g>
+</svg>

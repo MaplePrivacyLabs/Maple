@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="56" height="82" viewBox="0 0 56 82">
+  <defs>
+    <radialGradient id="g" cx=".47" cy=".52" r=".64">
+      <stop stop-color="#ffe291"/>
+      <stop offset=".42" stop-color="#ff8353"/>
+      <stop offset=".74" stop-color="#fb214b"/>
+      <stop offset="1" stop-color="#a21152"/>
+    </radialGradient>
+  </defs>
+  <path d="M28 9V1m-8 67 8 8 8-8" fill="none" stroke="#632443" stroke-width="2.4"/>
+  <path d="M14 13q14-6 28 0 10 4 10 26T40 67q-12 5-24 0Q4 62 4 39t10-26z" fill="url(#g)" stroke="#ff3653" stroke-width="2"/>
+  <g fill="none" stroke="#8d1848" opacity=".7" stroke-width="1.4">
+    <path d="M9 19q19-9 38 0m-40 5q21-8 42 0M5 29q23-7 46 0M5 35q23-6 46 0M5 41q23-4 46 0M5 47q23-1 46 0M5 52q23 3 46 0M7 57q21 6 42 0M10 62q18 7 36 0"/>
+  </g>
+  <path fill="#251127" d="M17 6h22v7H17zm0 61h22v7H17z"/>
+  <path d="M18 13h20m-20 54h20" stroke="#ffc966" stroke-width="2"/>
+  <path d="M14 36q14-9 28 0M14 39h28q-2 13-14 13T14 39M21 54h14M20 30l14-8m-8 9 13-6" fill="none" stroke="#66223b" stroke-width="3.4"/>
+  <path d="M22 75h12l-1 6H23z" fill="#d6324f"/>
+</svg>

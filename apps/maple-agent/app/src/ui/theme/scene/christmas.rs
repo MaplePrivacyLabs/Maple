@@ -11,7 +11,8 @@ mod sleigh;
 mod weather;
 
 use super::{
-    Frame, Glide, Layer, Layout, Rect, Region, Scene, artwork, dot, glow, rect, snowman, village,
+    Frame, Glide, Layer, Layout, Rect, Region, Scene, artwork, dot, glow, rect, seed, snowman,
+    village,
 };
 use crate::ui::motion;
 use gpui::{App, Pixels, Window, px};
@@ -58,23 +59,22 @@ pub(crate) const WINTER_VILLAGE: Scene = Scene {
     rail: &[Layer::new(Region::Portrait, snowman::paint)],
     trim: &[Layer::new(Region::Full, lights::trim).min_size(120., 20.)],
     corner: &[Layer::new(Region::Full, village::sprig).min_size(84., 25.)],
-    new_task: Some(chrome::new_task),
-    selected_task: Some(chrome::selected_task),
-    composer: Some(chrome::composer),
-    message: Some(chrome::message),
-    code_header: Some(chrome::code_header),
+    controls: chrome::CONTROLS,
 };
 
 /// Distribute the path across all usable ice. Even when only one side
 /// of the original clearing has room, the skates never slide in place.
-fn glide(seconds: f32, left: Pixels, right: Pixels) -> (Pixels, Glide) {
+fn glide(seconds: f32, left: Pixels, right: Pixels) -> (gpui::Point<Pixels>, Glide) {
     let mut skate = snowman::skating(seconds);
     let reach = (left + right) * 0.5;
     skate.velocity *= (reach / px(38.)).min(1.);
-    ((right - left) * 0.5 + reach * skate.offset, skate)
+    (
+        gpui::point((right - left) * 0.5 + reach * skate.offset, px(0.)),
+        skate,
+    )
 }
 
-fn across_lake(layout: Layout, actor: Rect, seconds: f32) -> (Pixels, Glide) {
+fn across_lake(layout: Layout, actor: Rect, seconds: f32) -> (gpui::Point<Pixels>, Glide) {
     let band = layout.area(Region::Landscape);
     let (house, tree) = village::foreground(band);
     let fence = house.left() + house.size.width * (324. / 380.);
@@ -87,7 +87,7 @@ fn across_lake(layout: Layout, actor: Rect, seconds: f32) -> (Pixels, Glide) {
     )
 }
 
-fn across_park(layout: Layout, actor: Rect, seconds: f32) -> (Pixels, Glide) {
+fn across_park(layout: Layout, actor: Rect, seconds: f32) -> (gpui::Point<Pixels>, Glide) {
     let park = layout.bounds;
     let left = (actor.left() - park.left() - park.size.width * 0.23).max(px(0.));
     let right = (park.right() - actor.right() - px(7.)).max(px(0.));
@@ -105,17 +105,6 @@ fn right_margin(bounds: Rect, frame: Frame, window: &mut Window, cx: &mut App) {
     weather::right(bounds, frame, window, cx);
     greenery::corner(bounds, true, frame, window, cx);
     robin::paint(bounds, frame, window, cx);
-}
-
-// A particle's identity depends only on its index. Adding more flakes as a
-// window grows preserves the existing field and never restarts a trajectory.
-fn seed(i: usize, stream: u32) -> f32 {
-    let mut bits = (i as u32).wrapping_mul(0x9e37_79b9).wrapping_add(stream);
-    bits ^= bits >> 16;
-    bits = bits.wrapping_mul(0x7feb_352d);
-    bits ^= bits >> 15;
-    bits = bits.wrapping_mul(0x846c_a68b);
-    ((bits ^ (bits >> 16)) >> 8) as f32 / 16_777_216.
 }
 
 #[cfg(test)]

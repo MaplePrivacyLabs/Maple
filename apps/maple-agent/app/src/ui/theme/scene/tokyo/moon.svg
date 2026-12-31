@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="172" height="118" viewBox="0 0 172 118">
+  <defs>
+    <radialGradient id="mist">
+      <stop stop-color="#fcffff"/>
+      <stop offset=".28" stop-color="#dcfcff" stop-opacity=".88"/>
+      <stop offset=".56" stop-color="#5aeeff" stop-opacity=".44"/>
+      <stop offset="1" stop-color="#367aff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="luna" x2=".39" y2="1">
+      <stop stop-color="#f5fffa"/>
+      <stop offset=".54" stop-color="#c7fbff"/>
+      <stop offset="1" stop-color="#8ec1fa"/>
+    </linearGradient>
+    <linearGradient id="wisp">
+      <stop stop-color="#7691fe" stop-opacity="0"/>
+      <stop offset=".36" stop-color="#d9edff" stop-opacity=".91"/>
+      <stop offset=".79" stop-color="#bac4ff" stop-opacity=".82"/>
+      <stop offset="1" stop-color="#7e90f9" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <circle cx="86" cy="59" r="59" fill="url(#mist)"/>
+  <circle cx="86" cy="59" r="29" fill="url(#luna)" stroke="#dcfff9" stroke-width="2"/>
+  <path d="M83 32q-6 2-7 7l4 3-1 5-5-1-3 5-2-5-6-1q4-9 20-13m1 41 7-7 5-2-1-5 5-3 4 5 8 2-4 7-6 1-4 6-10-2zm16-25 8-2 4 7h-7l-2-3-6 1zM65 66q5-5 11 4l-3 6 5 8-13-12z" fill="#79b6e6" opacity=".24"/>
+  <path d="M0 82q33-9 53-6 20-1 32 0l-23 3 67-1q-5 3-62 3L0 85zM90 60q31-2 36-7 22-3 46 0l-29 3 29 1zM85 40l37-3 38 1-29 2z" fill="url(#wisp)"/>
+  <path d="M23 88l53-3-30 3zm85-26 59-3-47 4z" fill="#ecfaff" opacity=".6"/>
+</svg>

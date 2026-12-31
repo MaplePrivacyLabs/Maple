@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="336" height="190" viewBox="0 0 336 190">
+  <defs>
+    <linearGradient id="wall" x2="1" y2=".3">
+      <stop stop-color="#10182f"/>
+      <stop offset=".24" stop-color="#372063"/>
+      <stop offset=".76" stop-color="#8c3777"/>
+      <stop offset="1" stop-color="#212355"/>
+    </linearGradient>
+    <linearGradient id="window" x2=".25" y2="1">
+      <stop stop-color="#4a3688"/>
+      <stop offset=".3" stop-color="#e251a4"/>
+      <stop offset=".67" stop-color="#ff8c81"/>
+      <stop offset="1" stop-color="#ffd874"/>
+    </linearGradient>
+    <linearGradient id="wet" x2="0" y2="1">
+      <stop stop-color="#784882"/>
+      <stop offset=".52" stop-color="#292558"/>
+      <stop offset="1" stop-color="#101229"/>
+    </linearGradient>
+    <linearGradient id="wax" x2=".9" y2=".45">
+      <stop stop-color="#1b164a"/>
+      <stop offset=".48" stop-color="#110c2d"/>
+      <stop offset=".63" stop-color="#38205a"/>
+      <stop offset="1" stop-color="#100d2f"/>
+    </linearGradient>
+    <linearGradient id="sunset" x2="0" y2="1">
+      <stop stop-color="#6740b2"/>
+      <stop offset=".64" stop-color="#ff76a3"/>
+      <stop offset="1" stop-color="#ffcd88"/>
+    </linearGradient>
+    <radialGradient id="pink">
+      <stop stop-color="#ff418c" stop-opacity=".8"/>
+      <stop offset="1" stop-color="#ff327d" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="aqua">
+      <stop stop-color="#51effe" stop-opacity=".94"/>
+      <stop offset="1" stop-color="#3b81ee" stop-opacity="0"/>
+    </radialGradient>
+    <path id="letters" d="M0 1v17Q10 16 16 6m8-4h15v15H23m24-8h15m9-9v18m1-12 12 6m-6-13 2 3m3-4 2 3"/>
+    <g id="vinyl">
+      <circle r="37" fill="#13112f" stroke="#ffb077" stroke-width="2"/>
+      <circle r="35" fill="url(#wax)" stroke="#ff4f95" stroke-width="1"/>
+      <g stroke="#483268" fill="none" stroke-width="1.3">
+        <circle r="31"/><circle r="28"/><circle r="25"/><circle r="19"/><circle r="15"/>
+      </g>
+      <path d="M-34 1A34 34 0 0 1-25-23l17 13-1 6zM30 17q-5 9-12 12L4 10l6-6z" fill="#bfa1ed" opacity=".46"/>
+      <path d="M-34-4q2-13 16-24M15 30q11-5 16-15" fill="none" stroke="#8ceaff" stroke-width="1.8"/>
+      <circle r="12" fill="#fe456d"/>
+      <path d="M-12 0h24A12 12 0 0 1-12 0" fill="#ffd782"/>
+      <circle r="3" fill="#15152f" stroke="#ffbad3"/>
+    </g>
+    <g id="album">
+      <rect width="27" height="28" rx="1" fill="url(#sunset)" stroke="#2d2351" stroke-width="1.5"/>
+      <circle cx="17" cy="13" r="6" fill="#ffebb4"/>
+      <path d="m1 23 11-10 14 10v4H1z" fill="#24255c"/>
+      <path d="m8 17 4-4 6 4-4-1-2 2-1-2z" fill="#f0eeff"/>
+      <path d="M3 4h12m-12 3h7" stroke="#fff4dc" stroke-width="1.3"/>
+    </g>
+    <g id="disc">
+      <rect width="27" height="28" rx="1" fill="#272758" stroke="#46718d" stroke-width="1.5"/>
+      <circle cx="13" cy="14" r="10" fill="#0a1029" stroke="#80cbf1"/>
+      <circle cx="13" cy="14" r="4" fill="#fd5595"/>
+      <path d="M3 19 22 3" stroke="#fff7f5" stroke-width="1.6" opacity=".46"/>
+    </g>
+    <g id="rack">
+      <rect width="68" height="48" rx="2" fill="#1c1941" stroke="#9f5ca8" stroke-width="2"/>
+      <use xlink:href="#album" transform="translate(5 4)"/>
+      <use xlink:href="#disc" transform="translate(36 4)"/>
+      <path d="M2 39h64" stroke="#ff908d" stroke-width="6" stroke-dasharray="5 1 2 1 1 3"/>
+      <path d="M0 33h68" stroke="#944669" stroke-width="5"/>
+      <path d="M0 32h68" stroke="#ffe1a1" stroke-width="1.4"/>
+    </g>
+  </defs>
+  <path fill="url(#wet)" d="m0 139 212-11 124 7v55H0z"/>
+  <path d="M0 156h336M2 171h334M101 147 51 190m110-40-16 40m58-49 66 49m-5-51 72 45" stroke="#151536" stroke-width="2"/>
+  <path d="m47 151 120-2-11 5-44 1 12 2 32 2-46 2-18 8-31-1 18-4-40-2 28-4-28 1zm5 22h80l-15 3-44 3 22 4-66-3z" fill="#fa4d9c" opacity=".62"/>
+  <path d="m228 141 35 8-4 5 25 11-39-3 6-5-44-3zm41 24 27 6-12 1 41 6-9 5-52-6 13-3-29-2z" fill="#6decff" opacity=".65"/>
+  <path d="M23 163h74m33-9h29m-103 19h62m153-16h49m-41 19h15" stroke="#ffc8ee" stroke-width="1.3"/>
+  <!-- Record bins and a glowing window. -->
+  <path d="M18 19 228 4l70 17v119l-280 8z" fill="url(#wall)"/>
+  <path d="M30 39h192v106H30z" fill="url(#window)"/>
+  <path d="M44 44h161v75H44z" fill="#321d51" stroke="#ff897f" stroke-width="1.9"/>
+  <path d="M32 39v107m107-109v104m12-102v110m64-113v106m62-114v111" stroke="#171433" stroke-width="5"/>
+  <path d="M61 49v42m13-42v42m67-42v42m23-42v42m18-42v42" stroke="#823f8b" stroke-width="2"/>
+  <ellipse cx="100" cy="84" rx="71" ry="64" fill="url(#pink)"/>
+  <use xlink:href="#vinyl" x="95" y="83"/>
+  <path d="M108 40v10m2-10v10" stroke="#251437" stroke-width="1.6"/>
+  <path d="M154 52h48v35h-48z" fill="#1a1841" stroke="#3d4c94" stroke-width="2"/>
+  <path d="M158 58h38m-39 25h40" stroke="#fc5aa4" stroke-width="1.4"/>
+  <path d="M63 114h71v32H63z" fill="#211437"/>
+  <path d="M66 121h63" stroke="#c66185" stroke-width="6" stroke-dasharray="4 1.3 1.3 1 3 1.3"/>
+  <path d="M66 130h64" stroke="#6ad4e4" stroke-width="7" stroke-dasharray="1.2 1.3 4 1.3 2.1 1"/>
+  <use xlink:href="#rack" transform="translate(143 93) scale(.96)"/>
+  <use xlink:href="#rack" transform="translate(21 113) scale(.89)"/>
+  <use xlink:href="#rack" transform="translate(144 120) scale(.74)"/>
+  <path d="M223 44h48v96h-48z" fill="#131537" stroke="#6272ab" stroke-width="3"/>
+  <path d="M228 47h39v63h-39z" fill="url(#window)"/>
+  <path d="M228 88h39v19h-39z" fill="#13183b"/>
+  <path d="M231 94h34m-34 8h28" stroke="#ffebae" stroke-width="4" stroke-dasharray="2 1 3 2"/>
+  <use xlink:href="#album" transform="translate(234 57) rotate(-7 14 14)"/>
+  <path d="M222 104h8v18h-8" fill="none" stroke="#ffcf74" stroke-width="2.8"/>
+  <!-- The sign says レコード, drawn in bent glass. -->
+  <path d="M0 15 228 2l83 18v22L0 47z" fill="#0c1230"/>
+  <path d="M1 17 225 4l80 17M0 42l312-4" stroke="#305fa4" stroke-width="4" fill="none"/>
+  <path d="M1 17 225 4l80 17M0 42l312-4" stroke="#79e6ff" stroke-width="1.5" fill="none"/>
+  <g transform="matrix(1.26 -.05 0 1 81 16)" fill="none" stroke-linejoin="round" stroke-linecap="round">
+    <use xlink:href="#letters" stroke="#cc2074" stroke-width="7.6"/>
+    <use xlink:href="#letters" stroke="#ff5bac" stroke-width="4.7"/>
+    <use xlink:href="#letters" stroke="#ffebd4" stroke-width="2.3"/>
+  </g>
+  <path d="M26 25h19m-23 5h22m158-12h17m-19 5h21m49 5h20" stroke="#b489ea" stroke-dasharray="2 2" stroke-width="2.3"/>
+  <path d="M12 0v131M285 3v146M0 70h32m248-20h56m-58 61h58" stroke="#0b0e22" stroke-width="5"/>
+  <path d="M291 49v60" stroke="#6e6aa2" stroke-width="2"/>
+  <ellipse cx="294" cy="78" rx="42" ry="65" fill="url(#aqua)" opacity=".4"/>
+  <rect x="285" y="44" width="37" height="77" rx="5" fill="#163465" stroke="#229dff" stroke-width="6"/>
+  <rect x="285" y="44" width="37" height="77" rx="5" fill="none" stroke="#93faff" stroke-width="2.2"/>
+  <path d="M293 75v-5a10 10 0 0 1 20 0v5m-17-3v9m14-9v9M293 99h21m-6-6 6 6-6 6" stroke="#8cffff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <path d="M8 1q79 12 169-2m53 2q45 28 105 11m-63-10q38 33 67 32" stroke="#12112f" stroke-width="1.8" fill="none"/>
+</svg>

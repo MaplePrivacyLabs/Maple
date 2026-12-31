@@ -1,16 +1,13 @@
-//! Curated built-in Maple Work themes.
-//!
-//! `GRAPHITE` and `CLOUD` preserve the exact brand-kit dark and light palettes
-//! (`docs/brand.md`) so existing Standard Maple (`Auto`, `Cloud`, `Graphite`)
-//! users see zero visual regression. The Maple finishes (`Mecha`,
-//! `Carbon`, `Titanium`, `Dracula`, `Patina`, `Steel`, `Olive`, `Enamel`,
-//! `Gilded`, `Christmas`, `Winter Village`) list every role and meet every floor in
-//! `ui::theme::contrast_tests` without exemptions. Carbon, Titanium and Steel
-//! wear Maple orange; the others carry an accent of their own. A finish's
-//! chart keeps the validated light or dark series with its own gridlines.
+//! The catalog combines these role colors and chart ramps with each finish.
+//! Graphite and Cloud preserve the dark and light palettes in docs/brand.md.
+//! All finishes are held to the same floors by `theme::contrast_tests`.
 
-use super::materials::{ENAMEL_MATERIAL, GILDED_MATERIAL, MECHA_MATERIAL, TITANIUM_MATERIAL};
-use super::{Appearance, ChartPalette, PaletteId, Theme, ThemeColors};
+use super::{ChartPalette, ThemeColors};
+
+pub(super) struct Palette {
+    pub(super) colors: ThemeColors,
+    pub(super) chart: ChartPalette,
+}
 
 const LIGHT_CHART_SERIES: [u32; 5] = [0x2f7ed8, 0x1a9e7a, 0xe09b12, 0x7a5cc8, 0xd2578f];
 const DARK_CHART_SERIES: [u32; 5] = [0x3987e5, 0x199e70, 0xc98500, 0x9085e9, 0xd55181];
@@ -47,11 +44,7 @@ const CLOUD_CHART: ChartPalette = ChartPalette {
     axis: 0xd4d4d4,
 };
 
-pub(super) const GRAPHITE: Theme = Theme {
-    id: "dark",
-    appearance: Appearance::Dark,
-    material: None,
-    scene: None,
+pub(super) const GRAPHITE: Palette = Palette {
     chart: GRAPHITE_CHART,
     colors: ThemeColors {
         bg_app: 0x18181c,
@@ -120,11 +113,7 @@ pub(super) const GRAPHITE: Theme = Theme {
     },
 };
 
-pub(super) const CLOUD: Theme = Theme {
-    id: "light",
-    appearance: Appearance::Light,
-    material: None,
-    scene: None,
+pub(super) const CLOUD: Palette = Palette {
     chart: CLOUD_CHART,
     colors: ThemeColors {
         bg_app: 0xffffff,
@@ -195,11 +184,7 @@ pub(super) const CLOUD: Theme = Theme {
 
 /// White armour plates, a yellow selection, cobalt controls and a red
 /// send plate. Light.
-pub(super) const MECHA: Theme = Theme {
-    id: "mecha",
-    appearance: Appearance::Light,
-    material: Some(&MECHA_MATERIAL),
-    scene: None,
+pub(super) const MECHA: Palette = Palette {
     chart: ChartPalette {
         grid: 0xdce0e7,
         axis: 0xbec6d3,
@@ -273,11 +258,7 @@ pub(super) const MECHA: Theme = Theme {
 };
 
 /// Carbon fibre: true black, silver hairlines, Maple orange. Dark.
-pub(super) const CARBON: Theme = Theme {
-    id: "carbon",
-    appearance: Appearance::Dark,
-    material: None,
-    scene: None,
+pub(super) const CARBON: Palette = Palette {
     chart: ChartPalette {
         grid: 0x2a2a2d,
         axis: 0x3a3a3e,
@@ -352,11 +333,7 @@ pub(super) const CARBON: Theme = Theme {
 
 /// Satin titanium: cool silver surfaces, graphite type, Maple orange.
 /// Light.
-pub(super) const TITANIUM: Theme = Theme {
-    id: "titanium",
-    appearance: Appearance::Light,
-    material: Some(&TITANIUM_MATERIAL),
-    scene: None,
+pub(super) const TITANIUM: Palette = Palette {
     chart: ChartPalette {
         grid: 0xd4d9dd,
         axis: 0xb9c1c8,
@@ -431,11 +408,7 @@ pub(super) const TITANIUM: Theme = Theme {
 
 /// Dracula (draculatheme.com) as #1653 first drew it, with its own purple
 /// accent. Dark.
-pub(super) const DRACULA: Theme = Theme {
-    id: "dracula",
-    appearance: Appearance::Dark,
-    material: None,
-    scene: None,
+pub(super) const DRACULA: Palette = Palette {
     chart: ChartPalette {
         grid: 0x44475a,
         axis: 0x6272a4,
@@ -509,11 +482,7 @@ pub(super) const DRACULA: Theme = Theme {
 };
 
 /// Verdigris: copper left to the weather, verdigris accent. Dark.
-pub(super) const PATINA: Theme = Theme {
-    id: "patina",
-    appearance: Appearance::Dark,
-    material: None,
-    scene: None,
+pub(super) const PATINA: Palette = Palette {
     chart: ChartPalette {
         grid: 0x2a3a34,
         axis: 0x3a4f47,
@@ -587,11 +556,7 @@ pub(super) const PATINA: Theme = Theme {
 };
 
 /// Blued steel: cool gunmetal, Maple orange accent. Dark.
-pub(super) const STEEL: Theme = Theme {
-    id: "steel",
-    appearance: Appearance::Dark,
-    material: None,
-    scene: None,
+pub(super) const STEEL: Palette = Palette {
     chart: ChartPalette {
         grid: 0x2a3846,
         axis: 0x3a4b5e,
@@ -665,11 +630,7 @@ pub(super) const STEEL: Theme = Theme {
 };
 
 /// Olive drab and bone: field-gear olive, a bone accent. Dark.
-pub(super) const OLIVE: Theme = Theme {
-    id: "olive",
-    appearance: Appearance::Dark,
-    material: None,
-    scene: None,
+pub(super) const OLIVE: Palette = Palette {
     chart: ChartPalette {
         grid: 0x323827,
         axis: 0x434a37,
@@ -744,11 +705,7 @@ pub(super) const OLIVE: Theme = Theme {
 
 /// Lapis enamel: deep blue surfaces, porcelain type, pale blue controls.
 /// Dark.
-pub(super) const ENAMEL: Theme = Theme {
-    id: "enamel",
-    appearance: Appearance::Dark,
-    material: Some(&ENAMEL_MATERIAL),
-    scene: None,
+pub(super) const ENAMEL: Palette = Palette {
     chart: ChartPalette {
         grid: 0x334977,
         axis: 0x49669a,
@@ -822,11 +779,7 @@ pub(super) const ENAMEL: Theme = Theme {
 };
 
 /// Black and gold: warm blacks, ivory reading text, gold type. Dark.
-pub(super) const GILDED: Theme = Theme {
-    id: "gilded",
-    appearance: Appearance::Dark,
-    material: Some(&GILDED_MATERIAL),
-    scene: None,
+pub(super) const GILDED: Palette = Palette {
     chart: ChartPalette {
         grid: 0x353022,
         axis: 0x4a3f2a,
@@ -901,8 +854,7 @@ pub(super) const GILDED: Theme = Theme {
 
 // A Maple Christmas keeps the brand controls and chart series. The
 // winter sky, snow and tree sit behind the task, never behind chat text.
-const CHRISTMAS: Theme = Theme {
-    id: "christmas",
+pub(super) const CHRISTMAS: Palette = Palette {
     colors: ThemeColors {
         bg_sidebar: 0x1f2026,
         bg_sidebar_chrome: 0x1f2026,
@@ -919,8 +871,7 @@ const CHRISTMAS: Theme = Theme {
     ..GRAPHITE
 };
 
-const CHRISTMAS_LIGHT: Theme = Theme {
-    id: "christmas-light",
+pub(super) const CHRISTMAS_LIGHT: Palette = Palette {
     colors: ThemeColors {
         bg_app: 0xfcfdff,
         bg_sidebar: 0xedf3f6,
@@ -950,11 +901,7 @@ const CHRISTMAS_LIGHT: Theme = Theme {
     ..CLOUD
 };
 
-const WINTER_VILLAGE: Theme = Theme {
-    id: "winter-village",
-    appearance: Appearance::Dark,
-    material: None,
-    scene: Some(&super::scene::WINTER_VILLAGE),
+pub(super) const WINTER_VILLAGE: Palette = Palette {
     chart: ChartPalette {
         grid: 0x263e49,
         axis: 0x466571,
@@ -1027,21 +974,148 @@ const WINTER_VILLAGE: Theme = Theme {
     },
 };
 
-pub(super) fn lookup(id: PaletteId) -> &'static Theme {
-    match id {
-        PaletteId::Dark => &GRAPHITE,
-        PaletteId::Light => &CLOUD,
-        PaletteId::Mecha => &MECHA,
-        PaletteId::Carbon => &CARBON,
-        PaletteId::Titanium => &TITANIUM,
-        PaletteId::Christmas => &CHRISTMAS,
-        PaletteId::ChristmasLight => &CHRISTMAS_LIGHT,
-        PaletteId::WinterVillage => &WINTER_VILLAGE,
-        PaletteId::Dracula => &DRACULA,
-        PaletteId::Patina => &PATINA,
-        PaletteId::Steel => &STEEL,
-        PaletteId::Olive => &OLIVE,
-        PaletteId::Enamel => &ENAMEL,
-        PaletteId::Gilded => &GILDED,
-    }
-}
+pub(super) const MIDNIGHT_TOKYO: Palette = Palette {
+    chart: ChartPalette {
+        grid: 0x252c50,
+        axis: 0x546889,
+        ..GRAPHITE_CHART
+    },
+    colors: ThemeColors {
+        bg_app: 0x0a1022,
+        bg_sidebar: 0x11132b,
+        bg_elevated: 0x1d2240,
+        bg_sidebar_card: 0x1c1c3a,
+        bg_sidebar_pill: 0x26284e,
+        bg_input: 0x10182f,
+        bg_user_bubble: 0x281f46,
+        bg_code_block: 0x080f20,
+        bg_tool_card: 0x141c35,
+        border: 0x384368,
+        border_subtle: 0x242f50,
+        text_primary: 0xf3f3ff,
+        text_sidebar: 0xd8ddff,
+        text_heading: 0xfffaff,
+        text_secondary: 0xc9d6ef,
+        text_muted: 0xb6c6e4,
+        text_faint: 0x92a2c2,
+        accent: 0x65ecef,
+        accent_hover: 0x91ffff,
+        on_accent: 0x021628,
+        accent_fill: 0x65ecef,
+        accent_fill_hover: 0x91ffff,
+        accent_container: 0x183c55,
+        accent_ink: 0x8cf6ff,
+        accent_ink_strong: 0x8cf6ff,
+        status_running: 0x97dffe,
+        status_success: 0x77ebc3,
+        status_error: 0xff8ca5,
+        on_error: 0x220c1b,
+        spell_error: 0xff89ab,
+        status_warning: 0xffc084,
+        code_text: 0xd8f6ff,
+        link: 0x82daff,
+        badge_fill: 0x421e4d,
+        badge_text: 0xffbded,
+        permission_fill: 0x29203a,
+        permission_border: 0xac6998,
+        bg_composer_tray: 0x172039,
+        composer_frame_border: 0x344974,
+        composer_focus: 0x65ecef,
+        border_strong: 0x566d9b,
+        user_bubble_border: 0x644e8b,
+        bg_sidebar_chrome: 0x11132b,
+        bg_sidebar_row_hover: 0x202546,
+        bg_sidebar_row_selected: 0x242e55,
+        switch_track_off: 0x626eb3,
+        bg_sidebar_row_selected_hover: 0x2c365d,
+        sidebar_running: 0x80ebff,
+        sidebar_running_shine: 0xfdeaff,
+        sidebar_finished: 0x7fecce,
+        sidebar_failed: 0xff8ca5,
+        display_text: 0xdaeeff,
+        send_top: 0x89fdff,
+        send_bottom: 0x43d3f2,
+        bg_title_control: 0x27335a,
+        bg_title_control_hover: 0x334171,
+        text_cursor: 0x9afaff,
+        bg_default_button: 0xedf6ff,
+        bg_default_button_hover: 0xfffdff,
+        bg_default_button_active: 0xcadcf8,
+        text_on_default_button: 0x08132c,
+        switch_knob_off: 0xf0f0f5,
+        slider_thumb: 0xf5f5f8,
+    },
+};
+
+pub(super) const SAKURA: Palette = Palette {
+    chart: ChartPalette {
+        grid: 0xe5cfd3,
+        axis: 0xb68890,
+        ..CLOUD_CHART
+    },
+    colors: ThemeColors {
+        bg_app: 0xfff6f4,
+        bg_sidebar: 0xf3e1e3,
+        bg_elevated: 0xfffbfa,
+        bg_sidebar_card: 0xfbecef,
+        bg_sidebar_pill: 0xe8ced3,
+        bg_input: 0xfffdfb,
+        bg_user_bubble: 0xf9e2e9,
+        bg_code_block: 0xfaeef0,
+        bg_tool_card: 0xfffbf8,
+        border: 0xd6b6be,
+        border_subtle: 0xe9d3d6,
+        text_primary: 0x351a32,
+        text_sidebar: 0x4d2d40,
+        text_heading: 0x39162b,
+        text_secondary: 0x60394c,
+        text_muted: 0x684256,
+        text_faint: 0x895f6c,
+        accent: 0x800e40,
+        accent_hover: 0x9a1644,
+        on_accent: 0xfffbfb,
+        accent_fill: 0x800e40,
+        accent_fill_hover: 0x9a1644,
+        accent_container: 0xf7ced8,
+        accent_ink: 0x830d42,
+        accent_ink_strong: 0x830d42,
+        status_running: 0x8e1745,
+        status_success: 0x126448,
+        status_error: 0xaf1433,
+        on_error: 0xffffff,
+        spell_error: 0xbd123f,
+        status_warning: 0x863f0b,
+        code_text: 0x45243a,
+        link: 0x922657,
+        badge_fill: 0xf4d4df,
+        badge_text: 0x79103f,
+        permission_fill: 0xfff1df,
+        permission_border: 0xb56549,
+        bg_composer_tray: 0xf9e8ec,
+        composer_frame_border: 0xd6acba,
+        composer_focus: 0xa01755,
+        border_strong: 0xb47c8d,
+        user_bubble_border: 0xc6859b,
+        bg_sidebar_chrome: 0xf3e1e3,
+        bg_sidebar_row_hover: 0xeccfd6,
+        bg_sidebar_row_selected: 0xf0c6cf,
+        switch_track_off: 0x71948f,
+        bg_sidebar_row_selected_hover: 0xeec3d0,
+        sidebar_running: 0x971f45,
+        sidebar_running_shine: 0xbd3a6b,
+        sidebar_finished: 0x095941,
+        sidebar_failed: 0xaf1433,
+        display_text: 0x772141,
+        send_top: 0xa91b53,
+        send_bottom: 0x801139,
+        bg_title_control: 0xf5dbe0,
+        bg_title_control_hover: 0xeabdc9,
+        text_cursor: 0x821544,
+        bg_default_button: 0x491c35,
+        bg_default_button_hover: 0x5f2743,
+        bg_default_button_active: 0x35152b,
+        text_on_default_button: 0xfffdf9,
+        switch_knob_off: 0xffffff,
+        slider_thumb: 0xffffff,
+    },
+};

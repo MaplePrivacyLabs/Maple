@@ -1,0 +1,313 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="720" height="540" viewBox="0 0 720 540">
+  <!-- The pieces in defs share a 240-unit drawing, centered at 120 with the boards at 216.
+       The atlas below places each pose on a transparent tile for GPUI. -->
+  <defs>
+    <linearGradient id="raven" x2=".2" y2="1">
+      <stop stop-color="#482758"/><stop offset=".45" stop-color="#241736"/><stop offset=".8" stop-color="#3a1c47"/><stop offset="1" stop-color="#863d6b"/>
+    </linearGradient>
+    <linearGradient id="plum" x2=".18" y2="1">
+      <stop stop-color="#271a38"/><stop offset=".24" stop-color="#563464"/><stop offset=".57" stop-color="#34203e"/><stop offset="1" stop-color="#20132f"/>
+    </linearGradient>
+    <linearGradient id="silk" x1=".3" x2=".72" y2="1">
+      <stop stop-color="#fff6da"/><stop offset=".35" stop-color="#fffdf1"/><stop offset=".76" stop-color="#ffdfce"/><stop offset="1" stop-color="#ff96a5"/>
+    </linearGradient>
+    <linearGradient id="crimson" x1=".3" x2=".76" y2="1">
+      <stop stop-color="#ff8460"/><stop offset=".33" stop-color="#f83043"/><stop offset=".72" stop-color="#cb133f"/><stop offset="1" stop-color="#791944"/>
+    </linearGradient>
+    <linearGradient id="jade" x1=".08" x2=".62" y2="1">
+      <stop stop-color="#58dfca"/><stop offset=".42" stop-color="#139c9e"/><stop offset="1" stop-color="#23405d"/>
+    </linearGradient>
+    <linearGradient id="gold" x1=".25" x2=".59" y2="1">
+      <stop stop-color="#fff9cb"/><stop offset=".44" stop-color="#ffcb59"/><stop offset=".67" stop-color="#e7862e"/><stop offset="1" stop-color="#fff2a2"/>
+    </linearGradient>
+    <radialGradient id="skin" cx=".44" cy=".66" r=".56">
+      <stop stop-color="#fff9e9"/><stop offset=".64" stop-color="#ffe9cf"/><stop offset="1" stop-color="#ed9b9c"/>
+    </radialGradient>
+    <radialGradient id="blush">
+      <stop stop-color="#ff566a" stop-opacity=".83"/><stop offset="1" stop-color="#ff6980" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="iris" x2=".15" y2="1">
+      <stop stop-color="#1c142e"/><stop offset=".28" stop-color="#30204d"/><stop offset=".52" stop-color="#9b3486"/><stop offset=".78" stop-color="#fe5470"/><stop offset="1" stop-color="#ffa448"/>
+    </linearGradient>
+    <linearGradient id="bloom" x2=".2" y2="1">
+      <stop stop-color="#fff9dc"/><stop offset=".43" stop-color="#ffb1b7"/><stop offset=".74" stop-color="#ff617e"/><stop offset="1" stop-color="#b31f59"/>
+    </linearGradient>
+    <path id="petal" d="M0 0C-6-2-6-9-2-10L0-8 2-10C6-9 6-2 0 0Z"/>
+    <g id="sakura" fill="url(#bloom)" stroke="#96245a" stroke-width=".65" stroke-linejoin="round">
+      <use xlink:href="#petal"/><use xlink:href="#petal" transform="rotate(72)"/><use xlink:href="#petal" transform="rotate(144)"/>
+      <use xlink:href="#petal" transform="rotate(216)"/><use xlink:href="#petal" transform="rotate(288)"/>
+      <path d="M0-5V0L5-2 0 0 3 4 0 0-3 4 0 0-5-2 0 0" fill="none" stroke="#fff6b6" stroke-width="1.1"/>
+      <circle r="2.2" fill="#ffd349"/>
+    </g>
+    <g id="print">
+      <path d="M0 0Q-3-1-3-4T0-7Q3-7 3-4T0 0Q2-4 5-4T7-1Q6 2 0 0Q6 1 5 5T1 6Q-1 4 0 0Q0 6-3 6T-6 3Q-5 0 0 0Q-6 2-7-1T-4-5Q-2-4 0 0"/>
+      <circle r="1.5" fill="#ffb74d"/>
+    </g>
+    <path id="star" d="M0-6Q.9-.9 5 0Q.9.9 0 6Q-.9.9-5 0Q-.9-.9 0-6Z"/>
+    <!-- Windswept hair mass, including the back of the asymmetrical side knot. -->
+    <g id="hair">
+      <path d="M87 60Q121 35 161 66L165 105 95 110Z" fill="#30182f"/>
+      <path d="M86 47Q119 16 157 48C166 56 166 78 178 90Q192 108 210 100Q206 111 188 112Q198 122 218 122Q209 133 188 126Q198 137 210 134C187 156 141 113 139 90Q116 139 62 144Q78 136 77 133C51 143 26 135 20 123Q31 130 44 122Q28 124 25 110Q37 116 49 110C30 111 21 101 25 93C35 110 76 91 86 47Z" fill="url(#raven)" stroke="#30172c" stroke-width="2.4"/>
+      <path d="M85 73Q62 122 23 123Q57 138 89 109Q77 131 45 136Q87 137 110 87M155 63Q166 121 202 126Q158 123 155 63Z" fill="#5b315f"/>
+      <path d="M77 96Q41 126 20 107M79 119Q50 152 24 131M152 76Q164 113 208 115M166 103Q195 146 223 126" fill="none" stroke="#4d2246" stroke-width="1.5" stroke-linecap="round"/>
+      <path fill="#d3849c" d="M45 116Q31 118 29 114L36 115 37 113ZM49 127L63 122 53 128 52 126ZM178 114L184 116 183 118 192 120Q183 120 178 114Z"/>
+    </g>
+    <g id="head" stroke-linecap="round" stroke-linejoin="round">
+      <!-- Back knot and flared silk hair bow. -->
+      <path d="M125 36C125 5 153 5 160 18Q170 19 169 32Q182 37 171 50L155 61Z" fill="url(#plum)" stroke="#29132e" stroke-width="2.4"/>
+      <path d="M137 17Q154 10 161 26L153 20 154 23ZM165 30Q174 39 163 47Q170 38 165 30" fill="#855284"/>
+      <path d="M152 43C157 30 171 19 179 22Q185 30 179 37L183 46Q177 53 159 50Q180 57 177 70L157 62Z" fill="url(#crimson)" stroke="#701932" stroke-width="2"/>
+      <path d="M158 45L177 27 169 40 176 39 160 47M161 49L176 61 165 58" fill="#ff9171"/>
+      <path d="M179 26L176 38 179 45M165 54L174 65" fill="none" stroke="#ffde76" stroke-width="2"/>
+      <path d="M79 54Q75 25 95 21Q115 5 143 19Q163 24 164 56L159 82 134 83 94 82Z" stroke="#27142e" stroke-width="2.6" fill="url(#plum)"/>
+      <!-- Ears, heart-shaped jaw and flushed cheeks. -->
+      <path d="M87 61C75 47 69 74 91 74M151 62C171 45 170 75 151 76" fill="#ffb99e" stroke="#8a3648" stroke-width="2.3"/>
+      <path d="M82 52C85 33 96 30 122 29C150 29 159 41 154 63Q154 79 135 86C126 89 124 92 117 92Q109 92 99 86Q81 80 82 52Z" fill="url(#skin)" stroke="#733049" stroke-width="2.2"/>
+      <path d="M85 53Q89 47 100 50L98 53Q110 52 118 42Q115 47 117 54Q124 52 126 49Q127 54 132 55Q132 48 134 48L143 55 149 56 145 72 154 65 157 32 89 29Z" fill="#ee9697" opacity=".69"/>
+      <ellipse cx="95" cy="72" rx="12" ry="7" fill="url(#blush)"/>
+      <ellipse cx="141" cy="72" rx="13" ry="7.4" fill="url(#blush)"/>
+      <path d="M89 73L91 70M93 73L95 70M97 73L98 71M136 73L138 70M140 74L142 70M144 73L146 70" stroke="#e07778" stroke-width="1.1"/>
+      <path d="M114 70L115 71 117 70" fill="#d88175" stroke="#d88175"/>
+      <path d="M91 53Q97 47 106 50M126 50Q138 46 144 53" fill="none" stroke="#763847" stroke-width="1.65"/>
+      <!-- Swooping fringe, rim light, tapered sidelocks. -->
+      <path d="M131 28Q129 44 119 49Q117 46 121 39Q116 47 103 50Q106 48 107 44C99 49 86 48 86 64Q85 75 93 82C79 81 77 68 78 59Q76 65 71 64Q76 59 75 45Q78 23 97 20C111 8 126 12 133 17C157 13 165 44 162 55C158 69 170 80 169 93Q162 90 157 80Q159 91 148 96Q154 84 148 66L148 53Q135 49 132 39L132 47Q125 41 131 28Z" fill="url(#plum)" stroke="#24152f" stroke-width="2.1"/>
+      <path d="M132 19C116 12 102 17 91 28Q106 19 121 22Q109 24 103 34Q118 24 126 28Q123 30 121 35Q127 27 132 26C139 24 151 32 157 40Q152 23 132 19Z" fill="#714376"/>
+      <path d="M121 31Q95 59 87 48Q108 46 121 31ZM89 29Q80 38 79 55Q87 45 95 38Q85 54 96 47L106 37Q91 45 95 32ZM139 30Q142 42 155 47L147 39Q157 44 157 56Q157 64 161 76Q157 73 160 85Q150 70 153 51Q141 44 139 30Z" fill="#41234b"/>
+      <path d="M78 42Q89 26 104 27L99 30 111 28 103 34 100 32 91 37 91 34 86 40 84 38ZM132 24Q147 24 155 39L143 31 144 34 137 29 136 31Z" fill="#b67b99"/>
+      <path d="M95 24Q111 12 128 19M82 38L87 33M94 31L97 30M142 27L146 29M150 75L154 86" stroke="#ffd4ad" stroke-width="1.7" fill="none"/>
+      <path d="M128 20C119 6 106 4 100 14Q106 10 113 12M129 22Q108 10 95 24M139 23Q124 10 99 36M90 40Q72 48 74 67Q75 77 83 79M148 56C154 78 147 79 144 84M82 54Q76 76 90 85" fill="none" stroke="#4a224b" stroke-width="1.5"/>
+      <!-- A pin tipped with a jade teardrop, a pink cluster and a gold comb. -->
+      <path d="M148 52L167 18M150 49L180 35" stroke="#6a253f" stroke-width="4"/>
+      <path d="M148 52L167 18M150 49L180 35" stroke="url(#gold)" stroke-width="2"/>
+      <path d="M164 21Q161 14 170 12Q174 19 164 21Z" fill="#31c1ac" stroke="#825048" stroke-width="1.3"/>
+      <circle cx="179" cy="34" r="3.5" fill="url(#gold)" stroke="#904d3c"/>
+      <path d="M92 38L80 48M94 41L82 52" stroke="url(#gold)" stroke-width="2.3"/>
+      <use xlink:href="#sakura" transform="translate(158 46) rotate(-14) scale(1.34)"/>
+      <use xlink:href="#sakura" transform="translate(146 35) rotate(18) scale(.77)"/>
+      <use xlink:href="#sakura" transform="translate(169 56) rotate(30) scale(.76)"/>
+      <circle cx="149.5" cy="46" r="3" fill="url(#gold)"/>
+      <use xlink:href="#star" transform="translate(166 33) scale(.84)" fill="#fff7cb"/>
+      <use xlink:href="#star" transform="translate(95 30) scale(.6)" fill="#fff7cb"/>
+    </g>
+    <!-- Jewel irises are mirror pairs. Catchlights both face the same sun. -->
+    <g id="eye">
+      <path d="M-10 3Q-12-9 0-9Q10-9 10 4Q6 12-3 9Q-9 9-10 3" fill="#fffdf1"/>
+      <ellipse rx="7.8" ry="9.3" fill="url(#iris)" stroke="#32172f" stroke-width="1.7"/>
+      <ellipse cy="-1" rx="3.75" ry="6.5" fill="#251436"/>
+      <path d="M-5 3L-2 6 1 6 5 3 4 6 1 8-3 7Z" fill="#ffaf62"/>
+      <path d="M-5-4L-3-4M-5 4L-5 1M5 3L6 0" stroke="#ff8eae" stroke-width="1.1"/>
+      <path d="M-10 2L-12-2 -10-2 -14-6 -10-5 -13-10 -7-8Q3-15 10-6L11-2Q4-11-5-6Q-9-4-9 2Z" fill="#23142c"/>
+      <path d="M-8 6Q-5 10 1 10Q-7 10-8 6M-8-9Q-2-13 6-9" stroke="#69223a" stroke-width="1.3" fill="none"/>
+    </g>
+    <g id="shine" fill="#fffef7">
+      <ellipse cx="-3.4" cy="-4.2" rx="2.65" ry="2.9"/>
+      <circle cx="4.3" cy="-2.4" r="1.1"/>
+      <use xlink:href="#star" transform="translate(3.1 4) scale(.59)" fill="#fff6af"/>
+      <circle cx="-2.2" cy="6" r="1" fill="#fff5bd"/>
+    </g>
+    <path id="happy" d="M-13-2L-9-1 -10-4 -6-2C-1-6 8-5 11 6Q2-3-9 5L-9 3Z" fill="#2c132f"/>
+    <path id="closed" d="M-12-2L-8 0Q0 6 10 0Q5 9-8 4L-11 4 -9 2Z" fill="#391934"/>
+    <g id="song">
+      <path d="M-7-4Q0-2 7-4Q6 4 1 6Q-5 7-7-4Z" fill="#83213b" stroke="#8b3246" stroke-linejoin="round" stroke-width="1.55"/>
+      <path d="M-4 2Q0-1 4 2Q1 9-4 2" fill="#fa657a"/>
+      <path d="M-6-3Q0-1 6-3Q1 1-6-3" fill="#fff6e5"/>
+    </g>
+    <path id="smile" d="M-6-1Q-1 4 6-2" fill="none" stroke="#962d44" stroke-width="2.4" stroke-linecap="round"/>
+    <ellipse id="wonder" rx="2.9" ry="3.4" fill="#ad394c" stroke="#862143"/>
+    <g id="drop">
+      <path d="M6 1V29M13 0V15" fill="none" stroke="#c97631" stroke-width="1.6"/>
+      <circle cx="13" cy="16" r="3" fill="url(#gold)" stroke="#953833"/>
+      <circle cx="6" cy="12" r="3.2" fill="url(#gold)" stroke="#b23e3b"/>
+      <path d="M6 17Q-3 30 6 30Q15 30 6 17Z" fill="url(#jade)" stroke="#88314b" stroke-width="1.6"/>
+      <path d="M6 30L2 38 6 36 11 38Z" fill="#ff4a57"/>
+    </g>
+
+    <!-- Geta, tabi and a sweeping layered hem. -->
+    <g id="geta">
+      <path d="M95 184H113L111 210Q100 216 87 211Q84 207 97 201Z" fill="#fff3e4" stroke="#4b2840" stroke-width="2"/>
+      <path d="M95 187L112 185 109 200 99 205Z" fill="#cc7385" opacity=".58"/>
+      <path d="M87 208Q91 211 114 207L113 214 109 217 100 217 99 215 96 215 95 217 88 217 86 213Z" fill="#542540" stroke="#31142e" stroke-width="1.8"/>
+      <path d="M87 211Q95 214 112 211" fill="none" stroke="#f29244" stroke-width="1.5"/>
+      <path d="M109 210Q102 200 91 205Q96 197 111 206Z" fill="url(#crimson)" stroke="#b22842" stroke-width="1.2"/>
+      <circle cx="95" cy="205" r="2" fill="#ffc86c"/>
+    </g>
+    <g id="skirt" stroke-linejoin="round">
+      <path d="M99 122H142Q150 152 183 174Q167 181 164 189L149 188Q146 193 138 193L133 199 113 197Q104 203 90 197L84 193Q74 195 70 187L55 184Q84 159 99 122Z" fill="#6a183e" stroke="#52203a" stroke-width="2.7"/>
+      <path d="M60 182Q80 182 95 166L86 191 109 181 108 195 136 183 137 192 152 176 166 183 174 173 144 127 95 141Z" fill="#ffd6b9"/>
+      <path d="M96 125H144C149 145 169 161 184 171Q170 177 158 177L163 183Q146 187 137 185L136 191Q116 194 107 189Q96 194 78 188L82 182Q70 184 55 179Q77 165 96 125Z" fill="url(#crimson)" stroke="#821c40" stroke-width="2.15"/>
+      <path d="M93 133L98 137Q86 163 64 177Q80 161 93 133M113 134L111 185Q116 178 122 185C118 159 121 144 124 140M127 133C140 156 149 173 157 181Q145 176 140 172L143 180Q137 170 127 133M133 129L143 132Q155 160 178 169Q155 161 133 129" fill="#ff6658"/>
+      <path d="M104 131L109 137Q94 175 78 188Q94 162 104 131M116 131Q111 157 107 189L103 183 109 147ZM128 136Q138 167 137 185L131 183ZM138 131L144 130 159 177Q151 167 138 131" fill="#a31643"/>
+      <path d="M60 177Q73 180 89 177L86 184Q96 187 110 184Q122 188 133 186L132 181Q148 184 157 180L154 173Q166 175 178 170" fill="none" stroke="url(#gold)" stroke-width="2.7"/>
+      <path d="M69 171Q82 169 93 165L90 177Q100 180 112 177Q122 179 130 178L129 172Q139 176 151 175M144 165Q157 166 168 164" fill="none" stroke="#ff9c66" stroke-width="1.4"/>
+      <use xlink:href="#print" transform="translate(83 165) scale(.67)" fill="#ffe5be"/>
+      <use xlink:href="#sakura" transform="translate(95 176) rotate(26) scale(.92)"/>
+      <use xlink:href="#print" transform="translate(104 166) scale(.73)" fill="#fff9dd"/>
+      <use xlink:href="#print" transform="translate(144 162) scale(.72)" fill="#ffc674"/>
+      <use xlink:href="#sakura" transform="translate(158 169) rotate(-18) scale(.72)"/>
+      <path d="M78 169L70 172 77 166ZM94 158L101 150 99 158ZM145 174L140 171 142 177Z" fill="#fff5c6"/>
+    </g>
+    <!-- The long sleeves pivot at the shoulder. Brocade has two folds of
+         contrasting lining, cloud tracery and a branch of flowering plum. -->
+    <g id="sleeve" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M106 89C88 88 80 100 62 91L52 90Q43 103 51 132Q54 148 48 168C64 174 93 166 96 147L100 124 109 117Z" fill="url(#silk)" stroke="#74304a" stroke-width="2.6"/>
+      <path d="M52 92Q43 108 51 128Q58 110 52 92Z" fill="#8e2146" stroke="#5c2243" stroke-width="2"/>
+      <path d="M60 97Q62 126 72 138Q64 127 61 115L64 140Q60 130 59 122ZM98 98L97 141Q84 148 88 163Q91 130 74 105Q83 118 91 118Z" fill="#f5b2a7"/>
+      <path d="M53 91Q52 121 60 132Q56 126 57 147Q59 155 54 169L47 169Q53 151 50 139Q47 128 53 91Z" fill="url(#crimson)" stroke="#a42442" stroke-width="1.3"/>
+      <path d="M56 94Q56 129 63 134M59 93Q59 120 66 130" fill="none" stroke="#ea4145" stroke-width="1.45"/>
+      <path d="M51 143Q71 155 91 124Q85 143 96 138Q92 171 48 168Z" fill="url(#crimson)"/>
+      <path d="M48 166Q68 166 79 158Q68 166 66 169Q85 165 92 152Q79 175 47 169Z" fill="#971941"/>
+      <path d="M51 145Q79 155 94 125M51 163Q83 166 94 144" fill="none" stroke="url(#gold)" stroke-width="1.9"/>
+      <path d="M83 102Q83 125 68 142L75 125 68 116M81 114L87 109" fill="none" stroke="#ca6659" stroke-width="1.45"/>
+      <use xlink:href="#sakura" transform="translate(77 116) rotate(16) scale(.78)"/>
+      <use xlink:href="#print" transform="translate(69 132) rotate(21) scale(.87)" fill="#e24c60"/>
+      <use xlink:href="#print" transform="translate(88 107) scale(.56)" fill="#f66868"/>
+      <use xlink:href="#print" transform="translate(84 130) scale(.6)" fill="#e72f57"/>
+      <use xlink:href="#print" transform="translate(63 150) scale(.78)" fill="#fff8cb"/>
+      <path d="M69 103Q72 106 69 110Q65 108 69 103M82 138Q84 142 79 146Q77 141 82 138" fill="#ef8166"/>
+    </g>
+    <g id="kimono" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M107 81H130L135 93 115 106 102 94Z" fill="#ffba9b" stroke="#872945" stroke-width="1.9"/>
+      <path d="M99 88L106 84 117 98 130 84 144 90Q154 100 144 124L95 131Q89 117 92 99Z" fill="url(#silk)" stroke="#7b2849" stroke-width="2.1"/>
+      <path d="M106 87L122 106 114 112 96 90M141 89L110 120 103 113 130 84" fill="#e92e49" stroke="#a92c4b" stroke-width="1.45"/>
+      <path d="M105 88L117 103M132 88L107 114" stroke="#fff5de" stroke-width="3"/>
+      <path d="M116 103L104 114 113 115 139 90" stroke="#9b2445" stroke-width="1.9" fill="none"/>
+      <use xlink:href="#print" transform="translate(138 107) scale(.67)" fill="#f04e63"/>
+      <use xlink:href="#print" transform="translate(101 106) scale(.51)" fill="#f55c6c"/>
+      <path d="M143 119Q163 101 166 117L159 129 165 140Q154 143 142 131Z" fill="url(#crimson)" stroke="#6f203f" stroke-width="1.8"/>
+      <path d="M146 121L159 113 154 122 160 121 149 128Z" fill="#ff9a65"/>
+      <path d="M94 113Q120 119 144 112L146 132Q119 139 94 134Z" fill="url(#jade)" stroke="#43283d" stroke-width="2.1"/>
+      <path d="M94 115Q114 120 144 114M95 132Q119 136 145 130" stroke="url(#gold)" stroke-width="3" fill="none"/>
+      <path d="M97 120L105 129 114 121 122 130 129 121 136 128 142 119" fill="none" stroke="#6ef4cc" stroke-width="1.45"/>
+      <path d="M93 124Q117 130 146 123" fill="none" stroke="#6e1532" stroke-width="5.5"/>
+      <path d="M93 123Q117 129 146 122" fill="none" stroke="#ff9b44" stroke-width="2.8"/>
+      <path d="M125 126Q104 118 107 126Q110 132 125 126Q118 131 115 143L121 141 123 146 125 126 133 144 136 140 142 141 126 126Q143 130 143 122Q142 118 125 126Z" fill="url(#crimson)" stroke="#aa294b" stroke-width="1.6"/>
+      <use xlink:href="#sakura" transform="translate(125 126) rotate(24) scale(.93)"/>
+      <path d="M128 133L132 149" stroke="#efa335" stroke-width="1.8"/>
+      <circle cx="132" cy="148" r="3" fill="url(#gold)" stroke="#9e3040"/>
+      <path d="M132 150L129 157 134 155 139 156 135 149Z" fill="url(#gold)"/>
+    </g>
+
+    <g id="grip" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M53 100L48 101Q40 97 39 101Q37 109 43 112L53 111Z" fill="#ffdbbc" stroke="#8a344b" stroke-width="1.8"/>
+      <path d="M42 100L46 103 42 105 45 108 42 110M53 102Q42 99 46 105L49 106" fill="none" stroke="#ce7163" stroke-width="1.38"/>
+    </g>
+    <g id="palm">
+      <path d="M188 101L194 99Q196 97 196 94Q199 92 198 100Q203 94 207 95L203 101Q210 98 209 101Q204 111 194 111L188 112Z" fill="#ffe2c0" stroke="#853248" stroke-width="1.9" stroke-linejoin="round"/>
+      <path d="M195 104Q197 102 198 100M201 104L205 100" fill="none" stroke="#d77871" stroke-width="1.3"/>
+    </g>
+    <g id="wave">
+      <path d="M188 99Q184 94 187 92L193 97 193 89Q195 85 197 96Q200 85 202 90L201 98Q205 93 206 96Q206 102 201 107Q198 111 188 111Z" fill="#ffdab7" stroke="#842746" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M192 99Q197 99 198 104" fill="none" stroke="#d77871" stroke-width="1.3"/>
+    </g>
+    <g id="fan" stroke-linejoin="round">
+      <path d="M-37-22Q-35-28-31-29L-25-35 -16-39 -8-42 0-42 8-42 16-39 25-35 31-29Q35-28 37-22L14-8Q0-18-14-8Z" fill="url(#jade)" stroke="#3f2540" stroke-width="2.6"/>
+      <path d="M-37-22L-31-29 -15-13ZM-25-35L-16-39 -7-16ZM-8-42L0-42 0-18ZM8-42L16-39 7-16ZM25-35L31-29 15-13Z" fill="#fdfff6" opacity=".31"/>
+      <path d="M-37-22L-31-29 -25-35 -16-39 -8-42 0-42 8-42 16-39 25-35 31-29 37-22M-33-20Q0-54 33-20" fill="none" stroke="url(#gold)" stroke-width="2.1"/>
+      <path d="M-16-11Q0-23 16-11L0 0Z" fill="#68223c" stroke="#792443" stroke-width="1.6"/>
+      <path d="M-23-21L0 0 23-21M-14-24L0 0 14-24M-6-24L0 0 6-24" stroke="#ffd688" stroke-width="1.55" fill="none"/>
+      <path d="M-37-22L0 0 37-22M0 0V6" stroke="#80203d" stroke-width="4.5" fill="none"/>
+      <path d="M-37-22L0 0 37-22M0 0V6" stroke="url(#gold)" stroke-width="2.3" fill="none"/>
+      <path d="M-28-21Q-18-21-4-32Q7-35 13-29L20-28 12-20Q9-26 2-24Q-7-18-28-21Z" fill="#eef8d2" opacity=".86"/>
+      <use xlink:href="#sakura" transform="translate(-8 -26) rotate(12) scale(.82)"/>
+      <use xlink:href="#sakura" transform="translate(5 -29) rotate(-24) scale(.58)"/>
+      <use xlink:href="#print" transform="translate(17 -24) scale(.57)" fill="#fff8c9"/>
+      <circle r="2.8" fill="url(#gold)" stroke="#763841"/>
+    </g>
+    <g id="streamer" stroke-linejoin="round">
+      <path d="M149 113C172 133 189 82 224 88Q201 90 191 106L209 106C182 115 179 141 144 129Z" fill="url(#crimson)" stroke="#80213e" stroke-width="2.2"/>
+      <path d="M149 120C182 137 179 97 210 91Q191 100 187 108L200 108Q178 111 172 125Z" fill="#ff7767"/>
+      <path d="M148 127Q173 140 186 117" stroke="#ffb440" stroke-width="2" fill="none"/>
+      <use xlink:href="#print" transform="translate(174 118) scale(.62)" fill="#ffeebb"/>
+    </g>
+    <radialGradient id="shade">
+      <stop stop-color="#69183a" stop-opacity=".55"/><stop offset=".68" stop-color="#93314d" stop-opacity=".22"/><stop offset="1" stop-color="#ad3051" stop-opacity="0"/>
+    </radialGradient>
+    <g id="shadow">
+      <ellipse cx="120" cy="216" rx="68" ry="10" fill="url(#shade)"/>
+      <ellipse cx="120" cy="216" rx="37" ry="3.5" fill="#86344a" opacity=".28"/>
+    </g>
+
+    <g id="leftEye"><use xlink:href="#eye"/><use xlink:href="#shine"/></g>
+    <g id="rightEye"><use xlink:href="#eye" transform="scale(-1 1)"/><use xlink:href="#shine"/></g>
+    <g id="sparkEye">
+      <path d="M-10-4Q-5-11 6-7Q12-5 8 5Q1 13-6 6Z" fill="#ff8649"/>
+      <use xlink:href="#star" transform="scale(1.75)" fill="#fff8c9"/>
+      <use xlink:href="#star" transform="translate(-6 -6) scale(.42)" fill="#fff"/>
+    </g>
+    <g id="crane" stroke-linejoin="round" stroke="#8e2846" stroke-width="1.75">
+      <path d="M15 29L12 15 3 18 12 8 19 16 21 19 47 8 39 20 27 34 19 32Z" fill="#ffbdac"/>
+      <path d="M3 18L12 8 15 11 13 14Z" fill="#db1840"/>
+      <path d="M12 12L17 25 24 18 16 30Z" fill="#fff8dd" stroke="none"/>
+      <path d="M23 24L47 8 27 32Z" fill="#ffeccd"/>
+      <path d="M19 29L26 3 37 14 30 23 24 32Z" fill="#fff3dd"/>
+      <path d="M26 3L27 19 19 29Z" fill="#ee3750"/>
+      <path d="M16 30L32 21 26 34Z" fill="url(#crimson)"/>
+      <path d="M25 31L29 26M30 11L34 15" stroke="#ffdf70" stroke-width="1.6"/>
+    </g>
+    <g id="heart">
+      <path d="M0 11C-4 7-13 2-12-5Q-10-15 0-7Q10-15 12-5Q13 2 0 11Z" fill="url(#crimson)" stroke="#9a1643" stroke-width="1.7"/>
+      <path d="M-8-4Q-7-8-4-6" stroke="#fff1cf" stroke-width="2.4" fill="none" stroke-linecap="round"/>
+    </g>
+  </defs>
+
+  <!-- Head poses. Tiles are 144 x 108, with the face pivot at (72,56). -->
+  <use xlink:href="#head" transform="translate(-48) rotate(-8 120 56)"/>
+  <use xlink:href="#head" transform="translate(96) rotate(-4 120 56)"/>
+  <use xlink:href="#head" transform="translate(240) rotate(0 120 56)"/>
+  <use xlink:href="#head" transform="translate(384) rotate(4 120 56)"/>
+  <use xlink:href="#head" transform="translate(528) rotate(8 120 56)"/>
+
+  <!-- Hair, jacket, skirt, tabi. -->
+  <use xlink:href="#hair" transform="translate(-12 94)"/>
+  <use xlink:href="#kimono" transform="translate(148 36)"/>
+  <use xlink:href="#skirt" transform="translate(273 1)"/>
+  <use xlink:href="#geta" transform="translate(382 -74)"/>
+  <use xlink:href="#geta" transform="translate(630 -74) scale(-1 1)"/>
+
+  <!-- Faces, gestures and details. -->
+  <use xlink:href="#leftEye" transform="translate(480 160)"/>
+  <use xlink:href="#rightEye" transform="translate(508 160)"/>
+  <use xlink:href="#happy" transform="translate(536 160)"/>
+  <use xlink:href="#closed" transform="translate(564 160)"/>
+  <use xlink:href="#sparkEye" transform="translate(592 160) scale(.76)"/>
+  <use xlink:href="#smile" transform="translate(477 180)"/>
+  <use xlink:href="#song" transform="translate(499 180)"/>
+  <use xlink:href="#wonder" transform="translate(521 180)"/>
+  <use xlink:href="#grip" transform="translate(432 98)"/>
+  <use xlink:href="#palm" transform="translate(308 101)"/>
+  <use xlink:href="#wave" transform="translate(340 101)"/>
+  <use xlink:href="#drop" transform="translate(555 178)"/>
+  <use xlink:href="#shadow" transform="translate(500 14)"/>
+  <use xlink:href="#streamer" transform="translate(474 32)"/>
+  <use xlink:href="#sakura" transform="translate(593 187)"/>
+  <use xlink:href="#star" fill="#fffbc7" stroke="#ef9940" stroke-width=".86" transform="translate(595 207) scale(1.3)"/>
+  <use xlink:href="#crane" transform="translate(610 176)"/>
+  <use xlink:href="#heart" transform="translate(482 233)"/>
+  <use xlink:href="#happy" transform="translate(522 231) scale(-1 1)"/>
+
+  <!-- Sleeves. The vertical bias at the cuffs follows the lift of each wrist. -->
+  <use xlink:href="#sleeve" transform="matrix(1 -0.34 0 1 -32 224.04)"/>
+  <use xlink:href="#sleeve" transform="matrix(1 -0.17 0 1 48 206.02)"/>
+  <use xlink:href="#sleeve" transform="matrix(1 0 0 1 128 188)"/>
+  <use xlink:href="#sleeve" transform="matrix(1 0.17 0 1 208 169.98)"/>
+  <use xlink:href="#sleeve" transform="matrix(1 0.34 0 1 288 151.96)"/>
+  <use xlink:href="#sleeve" transform="matrix(-1 -0.34 0 1 112 368.04)"/>
+  <use xlink:href="#sleeve" transform="matrix(-1 -0.17 0 1 192 350.02)"/>
+  <use xlink:href="#sleeve" transform="matrix(-1 0 0 1 272 332)"/>
+  <use xlink:href="#sleeve" transform="matrix(-1 0.17 0 1 352 313.98)"/>
+  <use xlink:href="#sleeve" transform="matrix(-1 0.34 0 1 432 295.96)"/>
+
+  <!-- Fan sweep and unfolding poses, 96 x 68 per angle, pivot (48,46). -->
+  <use xlink:href="#fan" transform="translate(448 298) rotate(-48)"/>
+  <use xlink:href="#fan" transform="translate(544 298) rotate(-38)"/>
+  <use xlink:href="#fan" transform="translate(640 298) rotate(-28)"/>
+  <use xlink:href="#fan" transform="translate(448 366) rotate(-18)"/>
+  <use xlink:href="#fan" transform="translate(544 366) rotate(-8)"/>
+  <use xlink:href="#fan" transform="translate(640 366) rotate(2)"/>
+  <use xlink:href="#fan" transform="translate(448 434) rotate(12)"/>
+  <use xlink:href="#fan" transform="translate(544 434) rotate(22)"/>
+  <use xlink:href="#fan" transform="translate(640 434) rotate(32)"/>
+  <use xlink:href="#fan" transform="translate(448 502) rotate(-8) scale(0.25 1)"/>
+  <use xlink:href="#fan" transform="translate(544 502) rotate(-8) scale(0.5 1)"/>
+  <use xlink:href="#fan" transform="translate(640 502) rotate(-8) scale(0.75 1)"/>
+</svg>

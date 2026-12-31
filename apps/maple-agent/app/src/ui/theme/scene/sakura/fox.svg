@@ -1,0 +1,140 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+    width="232" height="206" viewBox="0 0 232 206">
+  <defs>
+    <linearGradient id="gold" x2=".15" y2="1">
+      <stop stop-color="#dd7d24"/><stop offset=".31" stop-color="#ffe971"/><stop offset=".52" stop-color="#fffbc1"/>
+      <stop offset=".7" stop-color="#fba934"/><stop offset="1" stop-color="#cc6723"/>
+    </linearGradient>
+    <linearGradient id="gilt" x2=".5" y2=".91">
+      <stop stop-color="#f5933c"/><stop offset=".42" stop-color="#ffcd70"/><stop offset=".69" stop-color="#f38a39"/>
+      <stop offset="1" stop-color="#c54939"/>
+    </linearGradient>
+    <linearGradient id="chest" x2=".32" y2=".88">
+      <stop stop-color="#b14e3a"/><stop offset=".48" stop-color="#f9993c"/>
+      <stop offset=".74" stop-color="#ffbf61"/><stop offset="1" stop-color="#e3642e"/>
+    </linearGradient>
+    <linearGradient id="hat" x2=".22" y2=".86">
+      <stop stop-color="#ffe697"/><stop offset=".38" stop-color="#ffb449"/><stop offset=".75" stop-color="#fa8238"/>
+      <stop offset="1" stop-color="#a63836"/>
+    </linearGradient>
+    <linearGradient id="white" x2=".16" y2="1">
+      <stop stop-color="#fffdf1"/><stop offset=".65" stop-color="#ffedd8"/>
+      <stop offset="1" stop-color="#e4b3ad"/>
+    </linearGradient>
+    <linearGradient id="ear" x2="0" y2="1">
+      <stop stop-color="#963443"/><stop offset=".46" stop-color="#fd7772"/><stop offset="1" stop-color="#ffc6a0"/>
+    </linearGradient>
+    <linearGradient id="silk" x2=".18" y2=".88">
+      <stop stop-color="#9a143f"/><stop offset=".38" stop-color="#d32945"/><stop offset=".58" stop-color="#ec4450"/>
+      <stop offset="1" stop-color="#9c1334"/>
+    </linearGradient>
+    <linearGradient id="eye" x2="0" y2="1">
+      <stop stop-color="#301533"/><stop offset=".46" stop-color="#582149"/>
+      <stop offset=".82" stop-color="#b64c32"/><stop offset="1" stop-color="#fb963f"/>
+    </linearGradient>
+    <radialGradient id="cheek">
+      <stop stop-color="#fa7180"/><stop offset="1" stop-color="#f67483" stop-opacity="0"/>
+    </radialGradient>
+    <path id="paw" fill="url(#white)" stroke="#80343d" stroke-width="1.6"
+        d="M-7-7Q-18-4-14 2-12 6-2 5 9 7 9 1 10-6 3-8Z"/>
+    <g id="feet">
+      <use xlink:href="#paw"/>
+      <path d="M-9 3Q-10 0-7-2M-3 5Q-5 1-2-2" fill="none" stroke="#d18472" stroke-width="1.2"/>
+    </g>
+    <g id="bell">
+      <circle r="10" fill="url(#gold)" stroke="#832e35" stroke-width="1.9"/>
+      <ellipse rx="11" ry="2.2" fill="url(#gold)" stroke="#ce6a27" stroke-width=".9"/>
+      <path d="M0 4V10" stroke="#652d36" stroke-width="1.6"/>
+      <circle cy="4" r="2.1" fill="#692837"/><circle cx="-3" cy="-5" r="2.8" fill="#ffffed"/>
+    </g>
+    <g id="cherry">
+      <path fill="#ffebd6" stroke="#b9264f" stroke-width=".99"
+          d="M0-4C-3-11-11-8-7-3Q-15-2-10 4L-6 4Q-8 9-2 10L1 6Q8 12 9 5L6 2Q13 0 9-5L4-4Q6-10 0-10L-1-8Z"/>
+      <path fill="#ff7c90" d="M0-2-6-6-2-2-7 1-2 1-4 7 0 3 5 6 3 1 7-2 2-1 2-7Z"/>
+      <circle r="2.4" fill="#bf3960"/><circle r="1.3" fill="#ffe184"/>
+    </g>
+  </defs>
+  <!-- Portrait. Pale markings on the cheeks recall a kitsune mask. -->
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <path fill="url(#hat)" stroke="#6c3341" stroke-width="2.15"
+        d="M15 52Q4 36 8 5 18 3 42 26 47 21 55 24L51 19 62 22 69 19 69 24 79 28C89 17 105 5 117 4Q121 32 107 54L113 56 109 60 118 69 105 70 114 75 99 80Q91 93 66 96 24 100 15 80L4 76 10 70 3 68 12 60 8 57Z"/>
+    <path fill="#733449" d="M7 6Q6 17 10 26L15 24 15 20 20 23 23 16 28 16Q22 8 7 6ZM98 14 103 20 108 18 110 24 117 23 117 5Q106 6 98 14Z"/>
+    <path fill="url(#ear)" stroke="#b53c41" stroke-width="1.1"
+        d="M14 14Q28 20 35 32L18 46Q11 28 14 14ZM110 14Q100 18 86 35L103 49Q110 32 110 14Z"/>
+    <path fill="#fff2d4" d="M17 28 22 33 23 26 30 37 21 47 16 39 20 41ZM91 39 102 24 101 34 107 27 101 45 95 47Z"/>
+    <path fill="#ef6f31" d="M32 41 38 31Q50 25 55 27L49 31 62 32 58 35 70 32Q75 32 86 39L77 45 65 39 58 54 50 43 44 46ZM14 52 25 43 21 51 31 50 25 57ZM88 49 103 52 91 57Z"/>
+    <path fill="#ffe5a8" d="M29 41 39 29Q49 23 51 25L44 28 53 30 46 35Q39 33 29 41ZM71 27 79 30 86 39 80 36 75 36 77 34Z"/>
+    <path fill="url(#white)" d="M6 65 15 61 11 56Q25 55 38 63L42 66Q45 60 53 55 68 58 71 67 87 55 104 57L100 62 114 67 101 69 110 74 97 77Q81 97 57 94 27 94 16 78L7 75 15 71 6 69 11 67Z"/>
+    <path fill="#fffaf0" d="M16 65 25 63Q41 62 43 69L53 61Q66 61 72 71 87 61 101 65L91 71 99 74Q83 79 72 88L73 85 59 92 49 84 48 89 35 83 35 86 22 76 25 73Z"/>
+    <ellipse cx="26" cy="69" rx="13" ry="7" fill="url(#cheek)"/>
+    <ellipse cx="88" cy="69" rx="13" ry="7" fill="url(#cheek)"/>
+    <path fill="#b52343" d="M52 34 57 40 52 49 47 40ZM24 52Q20 50 24 46L33 44Q28 48 24 52ZM74 44Q87 41 91 50L83 47 74 46ZM21 64 30 68 24 69ZM91 64 81 68 87 69Z"/>
+    <path fill="#fee389" d="M52 37 54 41 52 45 50 41Z"/>
+    <path fill="#5e2435" stroke="#5e2435" d="M48 69Q53 66 59 68L57 72Q53 75 48 69Z"/>
+    <ellipse fill="#fff6ef" cx="51.5" cy="69.4" rx="1.8" ry=".87"/>
+    <path stroke="#6d2436" stroke-width="1.9" fill="none" d="M53 73Q50 81 44 76M53 73Q57 81 63 76"/>
+    <path fill="#fc8898" d="M49 79Q53 88 58 79L53 76Z"/>
+    <path stroke="#b65149" stroke-width="1.28" fill="none" d="M19 72 5 72M23 74 11 79M92 73 118 70M91 76 107 81"/>
+    <path fill="#9c1e41" stroke="#7a1e3a" stroke-width="1.13" d="M98 34Q115 22 117 32L110 39 113 48 107 49 103 58 98 43 84 43 85 35Z"/>
+    <path d="M104 42 110 53 107 50 104 56 100 42" fill="#f44354"/>
+    <use xlink:href="#cherry" transform="translate(98 37) rotate(21) scale(1.03)"/>
+    <use xlink:href="#cherry" transform="translate(108 30) rotate(-11) scale(.58)"/>
+  </g>
+  <!-- Tail curls behind the hind leg. -->
+  <g transform="translate(124 0)" stroke-linejoin="round">
+    <path fill="url(#gilt)" stroke="#783546" stroke-width="2.2"
+        d="M13 79Q21 66 32 58L25 59C49 47 57 42 56 28L51 30Q55 24 48 17L45 20 43 5C64 6 88 20 88 41L93 35Q98 45 95 61L101 53C103 82 81 102 50 102L25 101Q5 98 13 79Z"/>
+    <path fill="#d55c36" d="M27 90Q66 85 72 77L67 79 83 64 85 72 94 63Q83 93 60 96L31 98Z"/>
+    <path fill="#fed47c" d="M34 66 55 51 50 59 64 54Q56 68 31 73L40 68ZM76 36 79 58 89 53 81 68 74 63 69 69Z"/>
+    <path fill="url(#white)" d="M45 7Q73 10 82 31L85 44 88 42 89 55 82 49 79 59 72 40 67 51 64 39 52 43Q62 33 57 25L54 27 49 14 47 17Z"/>
+    <path fill="#fffcef" d="M48 9Q72 11 80 29L72 23 74 34 63 21 61 24 52 16Z"/>
+  </g>
+  <!-- Torso, scarf, bell and paws. -->
+  <g transform="translate(0 106)" stroke-linejoin="round">
+    <ellipse cx="63" cy="91" rx="58" ry="6" fill="#6c3445" opacity=".35"/>
+    <path fill="url(#chest)" stroke="#733140" stroke-width="2.1"
+        d="M24 29C36 3 73 15 87 32L99 44 96 46Q118 66 105 82L110 84 96 91Q56 89 36 88 17 85 22 58L18 62Z"/>
+    <path fill="#dd6138" d="M73 41Q108 45 103 74L99 69 93 79 87 72 74 76 72 48Z"/>
+    <path fill="url(#white)" d="M27 25Q62 1 85 37L77 34 83 52 75 50Q86 65 76 75L74 68 64 83 59 76 56 82 47 76 40 82Q26 78 27 67L18 74 23 57 17 61Z"/>
+    <path fill="#fff8e9" stroke="#c66751" stroke-width="1.5" d="M57 64 56 87 69 86 72 57"/>
+    <use xlink:href="#feet" transform="translate(66 87)"/>
+    <use xlink:href="#feet" transform="translate(88 85) rotate(-8) scale(.84 .91)"/>
+    <path fill="url(#silk)" stroke="#781638" stroke-width="1.7"
+        d="M21 25Q21 9 34 11L73 13Q91 19 87 32L80 36 72 55 51 64Q34 63 27 50Z"/>
+    <path fill="none" stroke="url(#gold)" stroke-width="2.2" d="M26 32Q39 68 68 50L79 36M27 26Q45 60 82 30"/>
+    <path fill="url(#silk)" stroke="#721939" stroke-width="1.6" d="M80 23Q96 15 105 21L99 32 109 46 102 47 98 58 84 39 90 55 81 49 77 52Z"/>
+    <path fill="none" stroke="#ffb347" stroke-width="1.62" d="M85 33 103 48M92 22 100 29"/>
+    <use xlink:href="#bell" transform="translate(49 47)"/>
+  </g>
+  <!-- Bright eye pair and blink. -->
+  <g transform="translate(128 112)">
+    <g id="open">
+      <path d="M3 5 8 6Q16-1 22 5C28 12 23 24 15 24Q7 24 7 11L3 10 6 8Z" fill="#462039"/>
+      <ellipse cx="15.7" cy="13.5" rx="7.5" ry="8.5" fill="url(#eye)"/>
+      <ellipse cx="14.8" cy="11.7" rx="4.5" ry="6.9" fill="#321333"/>
+      <circle fill="white" cx="12" cy="9" r="3.6"/>
+      <circle fill="#fffce5" cx="19" cy="16" r="1.55"/>
+      <path stroke="#ffdf74" stroke-width="1.6" fill="none" d="M12 19Q16 22 20 19"/>
+    </g>
+    <use xlink:href="#open" transform="translate(42 0)"/>
+  </g>
+  <g transform="translate(128 142)">
+    <path stroke="#65253b" stroke-linecap="round" fill="none" stroke-width="3.2" d="M6 7Q14-2 24 7M48 7Q56-2 66 7"/>
+  </g>
+  <!-- The foreleg turns palm out for a wave. -->
+  <g transform="translate(182 58)">
+    <path fill="#fff8e9" stroke="#c66751" stroke-width="1.5" d="M27 54Q26 71 29 85L43 86 45 69"/>
+    <use xlink:href="#feet" transform="translate(34 87)"/>
+  </g>
+  <g transform="translate(149 177)">
+    <path fill="url(#white)" stroke="#83344a" stroke-width="1.7"
+        d="M-8 17Q-17 9-15-5-11-14-6-10-2-17 3-11 10-12 12-5 15 1 9 11C8 22-2 24-8 17Z"/>
+    <path fill="#d45268" d="M-8 6Q-11 3-6 1-3-5 1 0 10 6 4 8L-2 7Z"/>
+    <g fill="#ff8190">
+      <circle cx="-9" cy="-4" r="2.6"/><circle cx="-2" cy="-7" r="2.8"/><circle cx="6" cy="-5" r="2.7"/>
+    </g>
+  </g>
+  <path fill="#fffecf" d="M185 162Q184 175 199 176 184 176 185 191 185 177 170 176 185 175 185 162Z"/>
+  <path fill="url(#silk)" d="M215 185C211 181 199 172 205 165Q210 161 215 168 221 161 226 166C231 172 219 182 215 185Z"/>
+  <ellipse fill="#ffe5d8" cx="209" cy="168" rx="2.3" ry="1.6"/>
+</svg>

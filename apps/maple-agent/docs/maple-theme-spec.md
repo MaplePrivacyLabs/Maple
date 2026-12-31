@@ -226,9 +226,9 @@ Settings → Appearance has three modes. System follows the device while
 Light and Dark keep a fixed appearance. The gallery uses the current
 appearance, including when the device changes while Settings is open.
 
-- Light offers Cloud (default), Mecha, Titanium and Christmas.
+- Light offers Cloud (default), Mecha, Titanium, Christmas and Sakura.
 - Dark offers Graphite (default), Carbon, Dracula, Patina, Steel, Olive,
-  Enamel, Gilded, Christmas and Winter Village.
+  Enamel, Gilded, Christmas, Winter Village and Midnight Tokyo.
 
 All themes are available year-round on every plan. A Maple Christmas turns
 Maple’s square dots into snow, a tree on New Task and a bell in conversations.
@@ -265,8 +265,11 @@ to Carbon and Brass to Gilded. On the next appearance edit Maple writes
 the mode and both choices together. An invalid or mismatched palette
 falls back independently of the other choice.
 
-Each finish is a `Theme` in `app/src/ui/theme/palettes.rs` and lists every
-role. `text_roles_read_on_every_surface` and `rendered_pairs_meet_their_floors`
+The [catalog](../app/src/ui/theme/catalog.rs) assigns each finish to one
+gallery and pairs its stable settings ID and translated label with a palette,
+preview and optional material. Passing trains and station lights use
+`midnight-tokyo` in Dark. The petal scene uses `sakura` in Light. Every
+[palette](../app/src/ui/theme/palettes.rs) lists every color role. `text_roles_read_on_every_surface` and `rendered_pairs_meet_their_floors`
 pin the pairs the app draws, and every finish meets them without exemptions:
 4.5:1 for body text and labels; 3:1 for status and link colors and for marks,
 knobs and focus rings. The legacy accent button fills with `accent_fill`

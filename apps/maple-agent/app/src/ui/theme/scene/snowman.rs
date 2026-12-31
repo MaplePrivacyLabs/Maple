@@ -106,7 +106,7 @@ fn pose(frame: Frame) -> Pose {
             frame.seconds,
             frame.greeting,
             frame.celebration,
-            frame.skate,
+            frame.travel,
         )
     } else {
         (0., 0., 0., Skate::default())
@@ -366,7 +366,7 @@ pub(super) fn paint(bounds: Bounds<Pixels>, frame: Frame, window: &mut Window, c
     let ground = rink.rect(point(16. + 7. * pose.hop, 84.), 70. - 14. * pose.hop, 14.);
     let _ = window.paint_image(ground, ground, Default::default(), ice, 0, false);
     if frame.moving {
-        spray(rink, frame.skate, pose.hop, window);
+        spray(rink, frame.travel, pose.hop, window);
     }
     // The two boots share a texture, but alternate between gliding and lifting.
     for (index, foot) in pose.feet.into_iter().enumerate() {
@@ -525,7 +525,7 @@ mod tests {
             };
             let frozen = pose(Frame {
                 seconds: 3.3,
-                skate: skating(3.3),
+                travel: skating(3.3),
                 pointer: Some(point(1., 1.)),
                 greeting: 0.6,
                 celebration: 0.5,
@@ -571,7 +571,7 @@ mod tests {
             if v == 0. {
                 let p = pose(Frame {
                     moving: true,
-                    skate,
+                    travel: skate,
                     ..Frame::default()
                 });
                 assert!(p.feet.iter().all(|foot| (ICE_LEVEL - foot.y).abs() < 1e-5));
@@ -597,7 +597,7 @@ mod tests {
             for (greeting, celebration) in [(0., 0.), (0.6, 0.), (0.6, 0.49)] {
                 let p = pose(Frame {
                     seconds,
-                    skate,
+                    travel: skate,
                     moving: true,
                     greeting,
                     celebration,

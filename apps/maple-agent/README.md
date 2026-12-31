@@ -196,7 +196,9 @@ agent runtime; its desktop Agent page points users to Maple Work.
   Light and Dark. **Settings → Appearance** offers **Christmas** in both.
   In the Dark gallery, **Winter Village** adds a snowy village, a skating
   snowman and a robin by the reply box. Hover over the snowman to say hello.
-  When a task finishes, watch for the star toss. **Reduce motion** keeps
+  When a task finishes, watch for the star toss. **Midnight Tokyo** brings
+  passing trains and a station cat to Dark. Choose **Sakura** in Light for
+  falling petals, a fan dancer and a shrine fox. **Reduce motion** keeps
   the artwork still. See [theme scenes](docs/motion.md#theme-scenes) for
   layout and animation details.
   On Linux, the protected GUI starts a portal-only child of the same executable
