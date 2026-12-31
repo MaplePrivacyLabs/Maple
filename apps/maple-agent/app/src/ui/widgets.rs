@@ -366,7 +366,7 @@ pub fn checkbox_mark(checked: bool) -> AnyElement {
                 .justify_center()
                 .when(checked > 0., |square| {
                     square.child(div().flex().opacity(checked).child(
-                        icon("check", px(14.), theme::on_accent()).with_transformation(
+                        icon("check", px(14.), theme::on_accent_mark()).with_transformation(
                             gpui::Transformation::scale(gpui::size(scale, scale)),
                         ),
                     ))
@@ -390,7 +390,7 @@ pub fn switch_track(on: bool) -> Div {
     let off_track: Hsla = gpui::rgb(theme::bg_sidebar_row_selected()).into();
     let on_track = accent();
     let knob_off: Hsla = gpui::rgb(theme::switch_knob_off()).into();
-    let knob_on: Hsla = gpui::rgb(theme::on_accent()).into();
+    let knob_on: Hsla = gpui::rgb(theme::on_accent_mark()).into();
     div()
         .flex_none()
         .w(px(34.))

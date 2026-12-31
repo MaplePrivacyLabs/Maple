@@ -823,8 +823,13 @@ color_tokens! {
     accent;
     /// Hover for accent fills.
     accent_hover;
-    /// Text and icons placed on an accent fill.
+    /// A label on an accent fill.
     on_accent;
+    /// Marks on an accent or status fill: the send arrow, a checkbox's
+    /// check, an on switch's knob, the effort slider's stops, a finished
+    /// step's check and the recording square. `on_accent` in every theme
+    /// but Cloud and Graphite, whose marks stay light under an Ink label.
+    on_accent_mark;
     /// The accent button's fill behind its `on_accent` label: the accent,
     /// a deeper or paler step where the accent itself suits marks better
     /// than a label (Titanium, Enamel, Gilded).
@@ -1551,26 +1556,37 @@ mod contrast_tests {
                     "{name}: on_error on status_error is {err_ratio:.2}:1"
                 ));
             }
-            // All new non-brand-locked themes keep >= 4.5:1 on accent fills
-            // under a label in all three button states, and
-            // 3:1 for the marks on the bare accent (a checkbox's check, an
-            // on switch's knob).
+            // Every theme keeps >= 4.5:1 on accent fills under a label in
+            // all three button states.
+            for (label, bg) in [
+                ("accent_fill", palette.accent_fill),
+                ("accent_fill_hover", palette.accent_fill_hover),
+                (
+                    "accent_fill_pressed",
+                    shaded(palette.accent_fill, palette.on_accent, true),
+                ),
+            ] {
+                let ratio = contrast(palette.on_accent, bg);
+                if ratio < 4.5 {
+                    failures.push(format!(
+                        "{name}: on_accent on {label} is {ratio:.2}:1 (< 4.5:1)"
+                    ));
+                }
+            }
+            // All new non-brand-locked themes keep >= 4.5:1 for the send
+            // arrow at the foot of its gradient, and 3:1 for the marks on
+            // the bare accent (a checkbox's check, an on switch's knob).
+            // Cloud and Graphite keep their light marks: their shortfalls
+            // are listed in `rendered_pairs_meet_their_floors`.
             if !matches!(id, PaletteId::Dark | PaletteId::Light) {
                 for (label, bg, floor) in [
-                    ("accent_fill", palette.accent_fill, 4.5),
-                    ("accent_fill_hover", palette.accent_fill_hover, 4.5),
-                    (
-                        "accent_fill_pressed",
-                        shaded(palette.accent_fill, palette.on_accent, true),
-                        4.5,
-                    ),
                     ("send_bottom", palette.send_bottom, 4.5),
                     ("accent", palette.accent, 3.),
                 ] {
-                    let ratio = contrast(palette.on_accent, bg);
+                    let ratio = contrast(palette.on_accent_mark, bg);
                     if ratio < floor {
                         failures.push(format!(
-                            "{name}: on_accent on {label} is {ratio:.2}:1 (< {floor}:1)"
+                            "{name}: on_accent_mark on {label} is {ratio:.2}:1 (< {floor}:1)"
                         ));
                     }
                 }
@@ -1617,7 +1633,11 @@ mod contrast_tests {
             (PaletteId::Dark, "completed plan check"),
             (PaletteId::Dark, "recording stop square"),
             (PaletteId::Dark, "send arrow (top)"),
+            (PaletteId::Dark, "switch knob (on)"),
+            (PaletteId::Dark, "checkbox check"),
             (PaletteId::Light, "send arrow (top)"),
+            (PaletteId::Light, "switch knob (on)"),
+            (PaletteId::Light, "checkbox check"),
             (PaletteId::Light, "switch knob (off)"),
             // maple-900, the darkest brand coral, on the selected fill
             (
@@ -1688,24 +1708,31 @@ mod contrast_tests {
                 // transcript plan step, composer dictation and Send
                 (
                     "completed plan check".into(),
-                    p.on_accent,
+                    p.on_accent_mark,
                     p.status_success,
                     MARK,
                 ),
                 (
                     "recording stop square".into(),
-                    p.on_accent,
+                    p.on_accent_mark,
                     p.status_error,
                     MARK,
                 ),
-                ("send arrow (top)".into(), p.on_accent, p.send_top, MARK),
+                (
+                    "send arrow (top)".into(),
+                    p.on_accent_mark,
+                    p.send_top,
+                    MARK,
+                ),
                 (
                     "send arrow (bottom)".into(),
-                    p.on_accent,
+                    p.on_accent_mark,
                     p.send_bottom,
                     MARK,
                 ),
-                // widgets::switch_track
+                // widgets::checkbox_mark and widgets::switch_track
+                ("checkbox check".into(), p.on_accent_mark, p.accent, MARK),
+                ("switch knob (on)".into(), p.on_accent_mark, p.accent, MARK),
                 (
                     "switch knob (off)".into(),
                     p.switch_knob_off,
@@ -1905,16 +1932,16 @@ mod contrast_tests {
                 ),
                 (
                     "send arrow (top)",
-                    p.on_accent,
+                    p.on_accent_mark,
                     p.send_top,
-                    (p.send_top, p.on_accent),
+                    (p.send_top, p.on_accent_mark),
                     MARK,
                 ),
                 (
                     "send arrow (bottom)",
-                    p.on_accent,
+                    p.on_accent_mark,
                     p.send_bottom,
-                    (p.send_top, p.on_accent),
+                    (p.send_top, p.on_accent_mark),
                     MARK,
                 ),
                 (
@@ -1926,9 +1953,9 @@ mod contrast_tests {
                 ),
                 (
                     "recording stop square",
-                    p.on_accent,
+                    p.on_accent_mark,
                     p.status_error,
-                    (p.status_error, p.on_accent),
+                    (p.status_error, p.on_accent_mark),
                     MARK,
                 ),
                 (
