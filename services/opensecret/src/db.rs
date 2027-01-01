@@ -219,6 +219,16 @@ pub struct PasskeyStepUpProof<'a> {
     pub(crate) deployment: &'a str,
 }
 
+/// A validated passkey rename committed after locking `users FOR UPDATE` and
+/// confirming the caller's durable session and account passkey inventory.
+pub struct PasskeyRenameCommit<'a> {
+    pub user_id: Uuid,
+    pub project_id: i32,
+    pub caller_session_id: Uuid,
+    pub passkey_id: Uuid,
+    pub new_label: &'a str,
+}
+
 /// A verified WebAuthn assertion whose usage metadata and resulting
 /// authorization commit in one transaction with the credential snapshot the
 /// ceremony authenticated against.
@@ -478,6 +488,27 @@ fn verify_passkey_bijection_in_tx(
     )
     .map_err(|_| DBError::StaleCredentialState)?;
     Ok(passkeys)
+}
+
+/// Counts OAuth connections and OAuth seed wrappings for `user_id` inside an
+/// active transaction without loading ciphertext blobs.
+fn user_has_oauth_state_in_tx(conn: &mut PgConnection, user_id: Uuid) -> Result<bool, DBError> {
+    use crate::models::schema::{user_oauth_connections, user_seed_wrappings};
+
+    let oauth_connections: i64 = user_oauth_connections::table
+        .filter(user_oauth_connections::user_id.eq(user_id))
+        .count()
+        .get_result(conn)?;
+    if oauth_connections > 0 {
+        return Ok(true);
+    }
+
+    let oauth_wraps: i64 = user_seed_wrappings::table
+        .filter(user_seed_wrappings::user_id.eq(user_id))
+        .filter(user_seed_wrappings::credential_kind.eq(CredentialKind::OAuth.as_str()))
+        .count()
+        .get_result(conn)?;
+    Ok(oauth_wraps > 0)
 }
 
 /// Verifies inside an active transaction (with the owning `users` row locked
@@ -925,6 +956,17 @@ pub trait DBConnection {
         user_id: Uuid,
         passkey_id: Uuid,
         new_label: &str,
+    ) -> Result<UserPasskey, DBError>;
+    /// Renames a passkey in one transaction: locks `users FOR UPDATE` first,
+    /// verifies the caller's durable session is still active, re-checks
+    /// password-only account eligibility and passkey wrap bijection, and
+    /// updates the label.
+    fn rename_passkey_atomic(
+        &self,
+        rename: PasskeyRenameCommit<'_>,
+        deployment: &str,
+        enclave_key: &[u8],
+        now: i64,
     ) -> Result<UserPasskey, DBError>;
     /// Commits a verified passkey assertion in one transaction: locks `users`
     /// `FOR UPDATE`, verifies the caller session for step-up, re-checks the
@@ -2031,8 +2073,6 @@ impl DBConnection for PostgresConnection {
         enclave_key: &[u8],
         now: i64,
     ) -> Result<UserPasskey, DBError> {
-        use crate::models::schema::{user_oauth_connections, user_seed_wrappings};
-
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
         conn.transaction::<_, DBError, _>(|conn| {
             let (_locked_user, verified_caller) =
@@ -2048,16 +2088,7 @@ impl DBConnection for PostgresConnection {
                     now,
                 )?;
 
-            let oauth_connections: i64 = user_oauth_connections::table
-                .filter(user_oauth_connections::user_id.eq(user_id))
-                .count()
-                .get_result(conn)?;
-            let oauth_wraps: i64 = user_seed_wrappings::table
-                .filter(user_seed_wrappings::user_id.eq(user_id))
-                .filter(user_seed_wrappings::credential_kind.eq(CredentialKind::OAuth.as_str()))
-                .count()
-                .get_result(conn)?;
-            if oauth_connections > 0 || oauth_wraps > 0 {
+            if user_has_oauth_state_in_tx(conn, user_id)? {
                 return Err(DBError::StaleCredentialState);
             }
 
@@ -2374,6 +2405,57 @@ impl DBConnection for PostgresConnection {
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
         UserPasskey::update_label_for_user(conn, user_id, passkey_id, new_label)
             .map_err(DBError::from)
+    }
+
+    fn rename_passkey_atomic(
+        &self,
+        rename: PasskeyRenameCommit<'_>,
+        deployment: &str,
+        enclave_key: &[u8],
+        now: i64,
+    ) -> Result<UserPasskey, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        conn.transaction::<_, DBError, _>(|conn| {
+            use diesel::OptionalExtension;
+
+            let locked_user = users::table
+                .filter(users::uuid.eq(rename.user_id))
+                .for_update()
+                .first::<User>(conn)
+                .optional()?
+                .ok_or(DBError::UserNotFound)?;
+
+            if locked_user.project_id != rename.project_id {
+                return Err(DBError::InvalidSessionState);
+            }
+
+            AuthSessionRow::verify_active_caller_user_session_in_tx(
+                conn,
+                rename.caller_session_id,
+                rename.user_id,
+                rename.project_id,
+                deployment,
+                enclave_key,
+                now,
+            )?;
+
+            if locked_user.is_guest()
+                || locked_user.password_enc.is_none()
+                || user_has_oauth_state_in_tx(conn, rename.user_id)?
+            {
+                return Err(DBError::StaleCredentialState);
+            }
+
+            verify_passkey_bijection_in_tx(conn, rename.user_id, rename.project_id, enclave_key)?;
+
+            UserPasskey::update_label_for_user(
+                conn,
+                rename.user_id,
+                rename.passkey_id,
+                rename.new_label,
+            )
+            .map_err(DBError::from)
+        })
     }
 
     fn commit_passkey_assertion_atomic(

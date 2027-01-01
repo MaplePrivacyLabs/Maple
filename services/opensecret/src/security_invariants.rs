@@ -3333,6 +3333,10 @@ fn passkey_routes_are_user_only_and_absent_from_the_host_safe_router() {
         7,
         "the passkey router must serve exactly its ceremony routes (list, step-up start/finish, register start/finish, rename, delete)"
     );
+    assert!(
+        passkey_router.contains(".route_layer(from_fn(require_durable_user_session))"),
+        "the passkey router must enforce a live durable user session across all 7 routes"
+    );
 }
 
 #[test]

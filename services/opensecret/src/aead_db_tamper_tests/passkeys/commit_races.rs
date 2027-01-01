@@ -152,6 +152,16 @@ fn passkey_usage(
         .unwrap()
 }
 
+fn passkey_label(app_state: &AppState, passkey_id: Uuid) -> Option<String> {
+    let conn = &mut app_state.db.get_pool().get().unwrap();
+    user_passkeys::table
+        .filter(user_passkeys::id.eq(passkey_id))
+        .select(user_passkeys::label)
+        .first(conn)
+        .optional()
+        .unwrap()
+}
+
 fn recovery_wrap_id(app_state: &AppState, user: &User) -> Option<i64> {
     app_state
         .db
@@ -435,10 +445,13 @@ enum Operation {
     Login,
     StepUp,
     ChangePassword,
+    Rename,
     RecoveryEnroll,
     RecoveryRotate,
     RecoveryDisable,
 }
+
+const RENAMED_RACE_LABEL: &str = "Renamed During Race";
 
 impl Operation {
     fn applies_to(self, invalidation: Invalidation) -> bool {
@@ -526,6 +539,13 @@ impl Operation {
                     Some(&token),
                 ))
             }
+            Operation::Rename => Job::Route(v2_request(
+                "PATCH",
+                &format!("/protected/passkeys/{}", acct.passkey_id),
+                json!({ "label": RENAMED_RACE_LABEL }),
+                transport,
+                Some(&token),
+            )),
             Operation::RecoveryEnroll => {
                 let grant = acct.step_up(h, &token, "recovery_enroll", transport).await;
                 managed(grant, "POST", "/protected/recovery-code/enroll")
@@ -592,6 +612,7 @@ async fn run_cell(
 
     let sessions_before = active_user_session_ids(&h.app_state, acct.user());
     let usage_before = passkey_usage(&h.app_state, acct.passkey_id);
+    let label_before = passkey_label(&h.app_state, acct.passkey_id);
     let recovery_before = recovery_wrap_id(&h.app_state, acct.user());
 
     let barrier = open_user_lock_barrier(&h.database_url, acct.user().uuid).0;
@@ -630,6 +651,7 @@ async fn run_cell(
         );
     }
     let usage_after = passkey_usage(&h.app_state, acct.passkey_id);
+    let label_after = passkey_label(&h.app_state, acct.passkey_id);
 
     match order {
         CommitOrder::InvalidationFirst => {
@@ -645,7 +667,7 @@ async fn run_cell(
                 "{case}: operation must be rejected: {}",
                 operation_out.body
             );
-            for field in ["access_token", "step_up_token", "recovery_code"] {
+            for field in ["access_token", "step_up_token", "recovery_code", "passkey"] {
                 assert!(
                     operation_out.body.get(field).is_none(),
                     "{case}: rejected operation returned {field}"
@@ -660,6 +682,9 @@ async fn run_cell(
             assert!(zombies.is_empty(), "{case}: zombie sessions {zombies:?}");
             if usage_after.is_some() {
                 assert_eq!(usage_after, usage_before, "{case}: usage must not advance");
+            }
+            if label_after.is_some() {
+                assert_eq!(label_after, label_before, "{case}: label must not change");
             }
             let expected_recovery = if invalidation.deletes_recovery_code() {
                 None
@@ -679,6 +704,18 @@ async fn run_cell(
                 "{case}: operation: {}",
                 operation_out.body
             );
+            if operation == Operation::Rename {
+                assert_eq!(
+                    operation_out.body["passkey"]["label"], RENAMED_RACE_LABEL,
+                    "{case}: rename response must return updated label"
+                );
+                if let Some(ref persisted_label) = label_after {
+                    assert_eq!(
+                        persisted_label, RENAMED_RACE_LABEL,
+                        "{case}: rename must persist before invalidation runs"
+                    );
+                }
+            }
             if operation.records_usage() {
                 if let Some((sign_count, last_used_at)) = usage_after {
                     assert_eq!(
@@ -733,6 +770,12 @@ async fn db_passkey_step_up_finish_races_credential_and_session_invalidations_in
 #[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
 async fn db_passkey_password_change_races_credential_and_session_invalidations_in_both_orders() {
     run_operation_matrix(Operation::ChangePassword).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_rename_races_credential_and_session_invalidations_in_both_orders() {
+    run_operation_matrix(Operation::Rename).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1349,4 +1392,193 @@ async fn db_passkey_step_up_races_deleting_its_key_from_a_session_on_another_key
         assert!(passkey_usage(&h.app_state, acct.passkey_id).is_none());
         let _ = h.app_state.db.delete_user(acct.user());
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_rename_races_deleting_target_key_from_another_key_session() {
+    let Some(h) = Harness::new().await else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+    for order in [CommitOrder::InvalidationFirst, CommitOrder::OperationFirst] {
+        let mut acct = RaceAccount::new(&h, "pk-rename-two-key-race").await;
+        let user_id = acct.user().uuid;
+        let mut backup =
+            SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+        enroll_additional_passkey(
+            &h.app,
+            &acct.caller_token,
+            acct.account.password,
+            "Backup",
+            fresh_transport(),
+            user_id,
+            &mut acct.account.authenticator,
+            &backup,
+        )
+        .await;
+
+        let caller_transport = fresh_transport();
+        let caller = login_with_passkey(
+            &h.app,
+            &acct.account.email,
+            acct.account.password,
+            h.project.client_id,
+            caller_transport,
+            user_id,
+            &mut backup,
+        )
+        .await["access_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let caller_sid = durable_session_id(&h.app_state, &caller);
+
+        let deleter_transport = fresh_transport();
+        let deleter = login_with_passkey(
+            &h.app,
+            &acct.account.email,
+            acct.account.password,
+            h.project.client_id,
+            deleter_transport,
+            user_id,
+            &mut backup,
+        )
+        .await["access_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let grant = complete_passkey_step_up(
+            &h.app,
+            &deleter,
+            acct.account.password,
+            "delete_passkey",
+            deleter_transport,
+            user_id,
+            &mut backup,
+        )
+        .await["step_up_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let delete = Job::Route(v2_request(
+            "DELETE",
+            &format!("/protected/passkeys/{}", acct.passkey_id),
+            json!({ "step_up_token": grant }),
+            deleter_transport,
+            Some(&deleter),
+        ));
+        let rename = Job::Route(v2_request(
+            "PATCH",
+            &format!("/protected/passkeys/{}", acct.passkey_id),
+            json!({ "label": RENAMED_RACE_LABEL }),
+            caller_transport,
+            Some(&caller),
+        ));
+
+        let barrier = open_user_lock_barrier(&h.database_url, user_id).0;
+        let (rename_out, delete_out) = match order {
+            CommitOrder::InvalidationFirst => {
+                let (delete, rename) =
+                    run_in_lock_order(&h.app, &h.database_url, barrier, delete, rename).await;
+                (rename, delete)
+            }
+            CommitOrder::OperationFirst => {
+                run_in_lock_order(&h.app, &h.database_url, barrier, rename, delete).await
+            }
+        };
+        assert_eq!(
+            delete_out.status,
+            StatusCode::OK,
+            "{order:?}: {}",
+            delete_out.body
+        );
+        assert!(
+            active_user_session_ids(&h.app_state, acct.user()).contains(&caller_sid),
+            "{order:?}: deleting another key keeps the caller signed in"
+        );
+        match order {
+            CommitOrder::InvalidationFirst => {
+                assert_eq!(
+                    rename_out.status,
+                    StatusCode::NOT_FOUND,
+                    "renaming a passkey deleted first while caller stays active returns 404: {}",
+                    rename_out.body
+                );
+            }
+            CommitOrder::OperationFirst => {
+                assert_eq!(
+                    rename_out.status,
+                    StatusCode::OK,
+                    "rename: {}",
+                    rename_out.body
+                );
+                assert_eq!(rename_out.body["passkey"]["label"], RENAMED_RACE_LABEL);
+            }
+        }
+        assert!(passkey_label(&h.app_state, acct.passkey_id).is_none());
+        let _ = h.app_state.db.delete_user(acct.user());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_rename_rejects_concurrent_inventory_corruption_with_conflict() {
+    let Some(h) = Harness::new().await else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let acct = RaceAccount::new(&h, "pk-rename-corrupt-race").await;
+    let user_id = acct.user().uuid;
+    let label_before = passkey_label(&h.app_state, acct.passkey_id);
+
+    // Queue a DB write that introduces a mixed standalone password wrap under
+    // the user lock while the caller session stays active, proving the in-tx
+    // bijection recheck fails with 409 even after the route precheck passed.
+    let app_state = h.app_state.clone();
+    let corrupt_inventory = Job::Db(Box::new(move || {
+        let conn = &mut app_state.db.get_pool().get().unwrap();
+        conn.transaction::<_, DBError, _>(|conn| {
+            crate::models::schema::users::table
+                .filter(crate::models::schema::users::uuid.eq(user_id))
+                .select(crate::models::schema::users::id)
+                .for_update()
+                .first::<i32>(conn)?;
+            let mixed_wrap = crate::models::user_seed_wrappings::NewUserSeedWrapping {
+                user_id,
+                credential_kind: CredentialKind::Password.as_str().to_owned(),
+                credential_lookup_hash: vec![0x42; 32],
+                seed_enc: vec![0x24; 64],
+                wrapping_version: 1,
+            };
+            mixed_wrap.insert(conn)?;
+            Ok(())
+        })
+    }));
+    let rename = Job::Route(v2_request(
+        "PATCH",
+        &format!("/protected/passkeys/{}", acct.passkey_id),
+        json!({ "label": RENAMED_RACE_LABEL }),
+        fresh_transport(),
+        Some(&acct.caller_token),
+    ));
+
+    let barrier = open_user_lock_barrier(&h.database_url, user_id).0;
+    let (corrupt_out, rename_out) =
+        run_in_lock_order(&h.app, &h.database_url, barrier, corrupt_inventory, rename).await;
+    assert_eq!(corrupt_out.status, StatusCode::OK, "{}", corrupt_out.body);
+    assert_eq!(
+        rename_out.status,
+        StatusCode::CONFLICT,
+        "corrupted inventory under lock must fail closed with 409: {}",
+        rename_out.body
+    );
+    assert_eq!(passkey_label(&h.app_state, acct.passkey_id), label_before);
+    assert!(
+        active_user_session_ids(&h.app_state, acct.user()).contains(&acct.caller_sid),
+        "caller session stays active so only the in-tx inventory check rejects"
+    );
+
+    let _ = h.app_state.db.delete_user(acct.user());
 }

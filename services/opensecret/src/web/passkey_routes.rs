@@ -2,10 +2,11 @@ use std::fmt;
 use std::sync::Arc;
 
 use axum::{
+    body::Body,
     extract::{Path, State},
-    http::HeaderMap,
-    middleware::from_fn_with_state,
-    response::Response,
+    http::{HeaderMap, Request},
+    middleware::{from_fn, from_fn_with_state, Next},
+    response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
     Extension, Router,
 };
@@ -21,7 +22,10 @@ use zeroize::Zeroizing;
 
 use crate::auth_sessions::{DurableUserSession, PasskeySessionAttribution};
 use crate::client_app::ClientApp;
-use crate::db::{DBError, PasskeyAssertionCommit, PasskeyAssertionPurpose, PasskeyStepUpProof};
+use crate::db::{
+    DBError, PasskeyAssertionCommit, PasskeyAssertionPurpose, PasskeyRenameCommit,
+    PasskeyStepUpProof,
+};
 use crate::email::{notify_passkey_changed, PasskeyEvent};
 use crate::jwt::{prepare_durable_user_session, sign_durable_user_tokens, AuthContext, AuthMethod};
 use crate::models::user_passkeys::{
@@ -45,6 +49,17 @@ use crate::web::encryption_middleware::{
     decrypt_request, encrypt_response, Decrypted, TransportSession,
 };
 use crate::{AccountPasskeyState, ApiError, AppState, Error};
+
+/// Requires a live durable user session on every `/protected/passkeys/*`
+/// route, rejecting sideless legacy user tokens even when
+/// `ALLOW_LEGACY_STATELESS_USER_TOKENS=true` before request decryption or
+/// handler side effects.
+async fn require_durable_user_session(req: Request<Body>, next: Next) -> Response {
+    if req.extensions().get::<DurableUserSession>().is_none() {
+        return ApiError::InvalidJwt.into_response();
+    }
+    next.run(req).await
+}
 
 pub fn router(app_state: Arc<AppState>) -> Router<()> {
     Router::new()
@@ -94,6 +109,7 @@ pub fn router(app_state: Arc<AppState>) -> Router<()> {
                 decrypt_request::<PasskeyDeleteRequest>,
             )),
         )
+        .route_layer(from_fn(require_durable_user_session))
         .with_state(app_state)
 }
 
@@ -427,12 +443,12 @@ pub async fn step_up_start(
     State(data): State<Arc<AppState>>,
     Extension(user): Extension<User>,
     Extension(auth_context): Extension<AuthContext>,
-    durable_session: Option<Extension<DurableUserSession>>,
+    Extension(durable_session): Extension<DurableUserSession>,
     Decrypted(request): Decrypted<PasskeyStepUpStartRequest>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
     let webauthn = data.webauthn().ok_or(ApiError::ServiceUnavailable)?;
-    let caller_session_id = durable_session.ok_or(ApiError::InvalidJwt)?.0.session_id;
+    let caller_session_id = durable_session.session_id;
     if auth_context.method != AuthMethod::PasswordPasskey {
         return Err(ApiError::BadRequest);
     }
@@ -522,12 +538,12 @@ pub async fn step_up_finish(
     State(data): State<Arc<AppState>>,
     Extension(user): Extension<User>,
     Extension(auth_context): Extension<AuthContext>,
-    durable_session: Option<Extension<DurableUserSession>>,
+    Extension(durable_session): Extension<DurableUserSession>,
     Decrypted(request): Decrypted<PasskeyStepUpFinishRequest>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
     let webauthn = data.webauthn().ok_or(ApiError::ServiceUnavailable)?;
-    let caller_session_id = durable_session.ok_or(ApiError::InvalidJwt)?.0.session_id;
+    let caller_session_id = durable_session.session_id;
     if auth_context.method != AuthMethod::PasswordPasskey {
         return Err(ApiError::BadRequest);
     }
@@ -705,12 +721,12 @@ pub async fn register_start(
     State(data): State<Arc<AppState>>,
     Extension(user): Extension<User>,
     Extension(auth_context): Extension<AuthContext>,
-    durable_session: Option<Extension<DurableUserSession>>,
+    Extension(durable_session): Extension<DurableUserSession>,
     Decrypted(request): Decrypted<PasskeyRegisterStartRequest>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
     let webauthn = data.webauthn().ok_or(ApiError::ServiceUnavailable)?;
-    let caller_session_id = durable_session.ok_or(ApiError::InvalidJwt)?.0.session_id;
+    let caller_session_id = durable_session.session_id;
     let validated_label =
         validate_passkey_label(&request.label).map_err(|_| ApiError::BadRequest)?;
 
@@ -920,13 +936,20 @@ pub async fn register_finish(
     State(data): State<Arc<AppState>>,
     Extension(user): Extension<User>,
     Extension(auth_context): Extension<AuthContext>,
-    durable_session: Option<Extension<DurableUserSession>>,
+    Extension(durable_session): Extension<DurableUserSession>,
     headers: HeaderMap,
     Decrypted(request): Decrypted<PasskeyRegisterFinishRequest>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
     let webauthn = data.webauthn().ok_or(ApiError::ServiceUnavailable)?;
-    let caller_session_id = durable_session.ok_or(ApiError::InvalidJwt)?.0.session_id;
+    let caller_session_id = durable_session.session_id;
+    let is_password_session = matches!(
+        auth_context.method,
+        AuthMethod::Password | AuthMethod::PasswordPasskey
+    );
+    if !is_password_session || user.is_guest() {
+        return Err(ApiError::BadRequest);
+    }
 
     // Reserve before consuming so a throttled attempt keeps its challenge.
     let reservation = data.rate_limits.passkey_auth_assertion.reserve(user.uuid)?;
@@ -1228,26 +1251,61 @@ fn map_enroll_db_error(err: DBError) -> ApiError {
 pub async fn rename_passkey(
     State(data): State<Arc<AppState>>,
     Extension(user): Extension<User>,
+    Extension(auth_context): Extension<AuthContext>,
+    Extension(durable_session): Extension<DurableUserSession>,
     Path(passkey_id): Path<Uuid>,
     Decrypted(request): Decrypted<PasskeyRenameRequest>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
+    let _webauthn = data.webauthn().ok_or(ApiError::ServiceUnavailable)?;
     data.rate_limits.storage_crud.check(user.uuid)?;
+
+    if auth_context.method != AuthMethod::PasswordPasskey {
+        return Err(ApiError::BadRequest);
+    }
+
     let validated_label =
         validate_passkey_label(&request.label).map_err(|_| ApiError::BadRequest)?;
     let fresh_user = load_fresh_user_for_passkeys(&data, &user)?;
+    if fresh_user.is_guest() || fresh_user.password_enc.is_none() {
+        return Err(ApiError::BadRequest);
+    }
 
+    let has_oauth = data
+        .user_has_any_oauth_state(fresh_user.uuid)
+        .map_err(|_| ApiError::InternalServerError)?;
+    if has_oauth {
+        return Err(ApiError::BadRequest);
+    }
+
+    let passkeys = match data.inspect_account_passkey_state(&fresh_user) {
+        Ok(AccountPasskeyState::Enabled { passkeys }) => passkeys,
+        Ok(AccountPasskeyState::Disabled) => return Err(ApiError::NotFound),
+        Err(e) => {
+            error!("Passkey state integrity error on rename: {:?}", e);
+            return Err(ApiError::InternalServerError);
+        }
+    };
+    if !passkeys.iter().any(|pk| pk.id == passkey_id) {
+        return Err(ApiError::NotFound);
+    }
+
+    let deployment = data.app_mode.to_string();
     let updated = data
         .db
-        .update_user_passkey_label(fresh_user.uuid, passkey_id, &validated_label)
-        .map_err(|err| match err {
-            DBError::UserPasskeyError(UserPasskeyError::NotFound) => ApiError::NotFound,
-            DBError::UserPasskeyError(UserPasskeyError::InvalidLabel) => ApiError::BadRequest,
-            other => {
-                error!("Failed to rename passkey: {:?}", other);
-                ApiError::InternalServerError
-            }
-        })?;
+        .rename_passkey_atomic(
+            PasskeyRenameCommit {
+                user_id: fresh_user.uuid,
+                project_id: fresh_user.project_id,
+                caller_session_id: durable_session.session_id,
+                passkey_id,
+                new_label: &validated_label,
+            },
+            &deployment,
+            &data.enclave_key,
+            Utc::now().timestamp(),
+        )
+        .map_err(map_rename_db_error)?;
 
     let response = PasskeyRenameResponse {
         passkey: PasskeyMetadata::from(&updated),
@@ -1255,19 +1313,35 @@ pub async fn rename_passkey(
     encrypt_response(&data, &session_id, &response).await
 }
 
+fn map_rename_db_error(err: DBError) -> ApiError {
+    if err.is_retryable_conflict() {
+        return ApiError::Conflict;
+    }
+    match err {
+        DBError::InvalidSessionState | DBError::UserNotFound => ApiError::InvalidJwt,
+        DBError::StaleCredentialState => ApiError::Conflict,
+        DBError::UserPasskeyError(UserPasskeyError::NotFound) => ApiError::NotFound,
+        DBError::UserPasskeyError(UserPasskeyError::InvalidLabel) => ApiError::BadRequest,
+        other => {
+            error!("Failed to rename passkey: {:?}", other);
+            ApiError::InternalServerError
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn delete_passkey(
     State(data): State<Arc<AppState>>,
     Extension(user): Extension<User>,
     Extension(auth_context): Extension<AuthContext>,
-    durable_session: Option<Extension<DurableUserSession>>,
+    Extension(durable_session): Extension<DurableUserSession>,
     headers: HeaderMap,
     Path(passkey_id): Path<Uuid>,
     Decrypted(request): Decrypted<PasskeyDeleteRequest>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
     let _webauthn = data.webauthn().ok_or(ApiError::ServiceUnavailable)?;
-    let caller_session_id = durable_session.ok_or(ApiError::InvalidJwt)?.0.session_id;
+    let caller_session_id = durable_session.session_id;
     data.rate_limits.storage_crud.check(user.uuid)?;
 
     if auth_context.method != AuthMethod::PasswordPasskey {
@@ -1462,6 +1536,44 @@ fn map_delete_db_error(err: DBError) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passkey_rename_maps_caller_session_contention_and_inventory_errors() {
+        use diesel::result::{DatabaseErrorKind, Error as DieselError};
+        let deadlock = DBError::QueryError(DieselError::DatabaseError(
+            DatabaseErrorKind::Unknown,
+            Box::new("deadlock detected".to_owned()),
+        ));
+        let serialization = DBError::QueryError(DieselError::DatabaseError(
+            DatabaseErrorKind::SerializationFailure,
+            Box::new("could not serialize access".to_owned()),
+        ));
+        assert!(matches!(map_rename_db_error(deadlock), ApiError::Conflict));
+        assert!(matches!(
+            map_rename_db_error(serialization),
+            ApiError::Conflict
+        ));
+        assert!(matches!(
+            map_rename_db_error(DBError::StaleCredentialState),
+            ApiError::Conflict
+        ));
+        assert!(matches!(
+            map_rename_db_error(DBError::InvalidSessionState),
+            ApiError::InvalidJwt
+        ));
+        assert!(matches!(
+            map_rename_db_error(DBError::UserNotFound),
+            ApiError::InvalidJwt
+        ));
+        assert!(matches!(
+            map_rename_db_error(DBError::UserPasskeyError(UserPasskeyError::NotFound)),
+            ApiError::NotFound
+        ));
+        assert!(matches!(
+            map_rename_db_error(DBError::UserPasskeyError(UserPasskeyError::InvalidLabel)),
+            ApiError::BadRequest
+        ));
+    }
 
     #[test]
     fn passkey_delete_reports_contention_as_a_retryable_conflict() {

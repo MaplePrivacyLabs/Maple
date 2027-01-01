@@ -2431,8 +2431,9 @@ async fn password_reset_v2_preserving_reset_races_safely_with_password_change() 
     );
     match change_res {
         Ok(_) => {}
-        // The password change lost its expected-verifier CAS to the reset's
-        // user-row lock; that is the defined loser outcome.
+        // The password change read state after the reset committed, so the old credential no longer verifies.
+        Err(crate::Error::AuthenticationError) => {}
+        // The password change lost the expected-verifier check under the user row lock.
         Err(crate::Error::DatabaseError(crate::DBError::StaleCredentialState)) => {}
         Err(e) => panic!("password change failed unexpectedly: {e:?}"),
     }
