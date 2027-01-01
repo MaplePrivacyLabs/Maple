@@ -1308,9 +1308,9 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     }
 
     // 7. Password change revokes active managed hosts + relay leases (preserving
-    // 90-day audit history with RevocationReason::PasswordChanged and leaving
-    // personal-device admissions intact) AND blocks redemption of previously
-    // minted 5-minute handoff grants (managed-host and native-handoff usid).
+    // 90-day audit history with RevocationReason::PasswordChanged and leaving no
+    // device/window/admission records for the user) AND blocks redemption of
+    // previously minted 5-minute handoff grants (managed-host and native-handoff usid).
     let (pw_host_sid, pw_host_access, _) =
         mint_and_redeem(user2_access_latest.clone(), next_rid()).await;
     let (status, _) = gateway_json_request(
@@ -1326,8 +1326,9 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     assert_eq!(status, 200);
     assert!(relay::registered_owner(&app_state, &host_pubkey).is_some());
 
-    // Register a personal non-managed execution device + pending admission so we
-    // verify non-destructive password change preserves personal-device admissions.
+    // Register a personal non-managed execution device + pending admission;
+    // a non-destructive password change (account-wide revocation) must leave
+    // zero device/window/admission records behind for the user.
     let personal_exec_signing = unique_test_signing_key(marker, "personal-exec");
     let personal_exec_pubkey = hex::encode(personal_exec_signing.verifying_key().to_bytes());
     let personal_window_id = Uuid::new_v4();
@@ -1454,7 +1455,7 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     let fresh_user_access = pw_changed["access_token"].as_str().unwrap().to_string();
 
     // Existing managed host is revoked (audit row preserved with PasswordChanged)
-    // and its relay lease is gone, while personal-device admission survived.
+    // and all of the user's device/window/admission leases are gone.
     assert!(relay::registered_owner(&app_state, &host_pubkey).is_none());
     let (status, _) = gateway_json_request(
         &gateway,
@@ -1501,7 +1502,7 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(personal_check["valid"], true);
+    assert_eq!(personal_check["valid"], false);
 
     // Pending grant minted by the pre-password-change user session MUST fail redemption!
     let pending_msg = managed_host_redeem_pop_message(

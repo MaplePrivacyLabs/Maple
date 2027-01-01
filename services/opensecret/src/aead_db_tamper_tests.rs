@@ -49,6 +49,7 @@ mod hosted_auth;
 mod hosted_platform;
 mod passkeys;
 mod remote_access;
+mod session_revocation;
 
 fn test_credential(label: &str) -> &'static str {
     Box::leak(format!("aead-test-credential-{label}").into_boxed_str())

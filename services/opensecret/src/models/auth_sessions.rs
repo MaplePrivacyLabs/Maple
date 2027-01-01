@@ -127,8 +127,12 @@ pub enum PasswordResetRevocationMode<'a> {
         enclave_key: &'a [u8],
     },
     /// Destructive password reset: deletes all durable auth sessions and all
-    /// remote enrollment records for the user.
-    Destructive,
+    /// remote enrollment records for the user. Carries the deployment and
+    /// enclave key so unreadable rows can be counted before they disappear.
+    Destructive {
+        deployment: &'a str,
+        enclave_key: &'a [u8],
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +160,10 @@ pub struct HostKeyGrantSummary {
     pub any_managed_host_record: bool,
     pub active_owner_user_ids: HashSet<Uuid>,
     pub all_owner_user_ids: HashSet<Uuid>,
+    /// Set when at least one row whose plaintext `host_public_key` matches the
+    /// queried key cannot be opened. Callers must treat this as an explicit
+    /// denial for the key; an unreadable row never establishes ownership.
+    pub has_unreadable_record: bool,
 }
 
 impl HostKeyGrantSummary {
@@ -176,6 +184,13 @@ impl HostKeyGrantSummary {
                 category: SessionCategory::ManagedWorkHost,
             };
             let Ok(record) = binding.open(enclave_key, &row.ciphertext) else {
+                // Any unreadable row still claiming the queried key (per its
+                // untrusted plaintext hint) forces an explicit denial. The
+                // row's owner id is never trusted or recorded.
+                if row.host_public_key.as_deref() == Some(host_public_key) {
+                    summary.has_unreadable_record = true;
+                    crate::unreadable_sessions::record_unreadable_skipped();
+                }
                 continue;
             };
             if record.host_public_key.as_deref() != Some(host_public_key) {
@@ -367,6 +382,84 @@ fn delete_host_relay_leases_if_no_other_active_grant(
     }
 
     Ok(())
+}
+
+/// Delete every relay enrollment record (device, window, admission) owned by
+/// `user_id`. Used when an account-wide revocation leaves the user with no
+/// active managed-host grant (or deletes an unreadable managed-host row), so
+/// no relay lease can outlive the grants that authorized it.
+fn wipe_remote_enrollment_records_in_tx(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+) -> Result<(), DBError> {
+    diesel::delete(
+        remote_enrollment_records::table
+            .filter(remote_enrollment_records::user_id.eq(user_id))
+            .filter(remote_enrollment_records::kind.eq_any(["device", "window", "admission"])),
+    )
+    .execute(conn)?;
+    Ok(())
+}
+
+/// True when at least one readable, still-active managed-host grant remains
+/// for `(user_id, project_id)`. Unreadable rows are treated as non-grants;
+/// bulk revocation paths delete those in the same transaction first.
+fn has_active_managed_host_grant_in_tx(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    project_id: i32,
+    deployment: &str,
+    enclave_key: &[u8],
+    now: i64,
+) -> Result<bool, DBError> {
+    let rows = auth_sessions::table
+        .filter(auth_sessions::user_id.eq(user_id))
+        .filter(auth_sessions::project_id.eq(project_id))
+        .filter(auth_sessions::category.eq(SessionCategory::ManagedWorkHost.as_str()))
+        .load::<AuthSessionRow>(conn)?;
+    for row in rows {
+        let binding = SessionBinding {
+            session_id: row.session_id,
+            user_id,
+            project_id,
+            deployment,
+            category: SessionCategory::ManagedWorkHost,
+        };
+        if let Ok(record) = binding.open(enclave_key, &row.ciphertext) {
+            if record.is_active(now) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Count rows that fail to open for the destructive wipe. In-scope means
+/// every row of the user; the destructive reset is not selective.
+fn count_unreadable_rows_in_tx(
+    rows: &[AuthSessionRow],
+    user_id: Uuid,
+    deployment: &str,
+    enclave_key: &[u8],
+) -> u64 {
+    let mut unreadable = 0u64;
+    for row in rows {
+        let Some(category) = SessionCategory::from_str_strict(&row.category) else {
+            unreadable += 1;
+            continue;
+        };
+        let binding = SessionBinding {
+            session_id: row.session_id,
+            user_id,
+            project_id: row.project_id,
+            deployment,
+            category,
+        };
+        if binding.open(enclave_key, &row.ciphertext).is_err() {
+            unreadable += 1;
+        }
+    }
+    unreadable
 }
 
 impl AuthSessionRow {
@@ -1244,7 +1337,10 @@ impl AuthSessionRow {
 
     /// Atomically revokes all active `user` sessions except `preserve_session_id`,
     /// and when `include_managed_hosts` is `true`, also revokes all active
-    /// `managed_work_host` sessions and removes their relay leases.
+    /// `managed_work_host` sessions and, when no active managed-host grant
+    /// remains for `(user_id, project_id)` (or an unreadable managed-host row
+    /// was deleted), removes all of the user's device/window/admission relay
+    /// records. Unreadable in-scope rows are deleted in the same transaction.
     #[allow(clippy::too_many_arguments)]
     pub fn revoke_other_sessions_atomic(
         conn: &mut PgConnection,
@@ -1280,8 +1376,8 @@ impl AuthSessionRow {
 
             let mut revoked_user_count = 0u64;
             let mut revoked_managed_host_count = 0u64;
-            let mut revoked_hosts: Vec<(Uuid, String)> = Vec::new();
-            let mut seen_host_keys = std::collections::HashSet::new();
+            let mut unreadable_deleted = 0u64;
+            let mut unreadable_managed_host_deleted = false;
 
             for row in rows {
                 if preserve_session_id == Some(row.session_id) || row.project_id != project_id {
@@ -1302,6 +1398,11 @@ impl AuthSessionRow {
                     category,
                 };
                 let Ok(mut record) = binding.open(enclave_key, &row.ciphertext) else {
+                    diesel::delete(auth_sessions::table.find(row.session_id)).execute(conn)?;
+                    unreadable_deleted += 1;
+                    if category == SessionCategory::ManagedWorkHost {
+                        unreadable_managed_host_deleted = true;
+                    }
                     continue;
                 };
                 if !record.is_active(now) {
@@ -1337,26 +1438,23 @@ impl AuthSessionRow {
                     SessionCategory::User => revoked_user_count += 1,
                     SessionCategory::ManagedWorkHost => {
                         revoked_managed_host_count += 1;
-                        if let Some(host_public_key) = record.host_public_key {
-                            if seen_host_keys.insert(host_public_key.clone()) {
-                                revoked_hosts.push((row.session_id, host_public_key));
-                            }
-                        }
                     }
                 }
             }
+            crate::unreadable_sessions::record_unreadable_deleted(unreadable_deleted);
 
-            for (revoked_sid, host_public_key) in revoked_hosts {
-                delete_host_relay_leases_if_no_other_active_grant(
-                    conn,
-                    user_id,
-                    project_id,
-                    deployment,
-                    enclave_key,
-                    revoked_sid,
-                    &host_public_key,
-                    now,
-                )?;
+            if include_managed_hosts
+                && (unreadable_managed_host_deleted
+                    || !has_active_managed_host_grant_in_tx(
+                        conn,
+                        user_id,
+                        project_id,
+                        deployment,
+                        enclave_key,
+                        now,
+                    )?)
+            {
+                wipe_remote_enrollment_records_in_tx(conn, user_id)?;
             }
 
             Ok(RevokeOtherSessionsOutcome {
@@ -1438,6 +1536,7 @@ impl AuthSessionRow {
             .load::<Self>(conn)?;
 
         let mut revoked_count = 0u64;
+        let mut unreadable_deleted = 0u64;
         for row in rows {
             if row.project_id != project_id {
                 continue;
@@ -1450,6 +1549,8 @@ impl AuthSessionRow {
                 category: SessionCategory::User,
             };
             let Ok(mut record) = binding.open(enclave_key, &row.ciphertext) else {
+                diesel::delete(auth_sessions::table.find(row.session_id)).execute(conn)?;
+                unreadable_deleted += 1;
                 continue;
             };
             if !record.is_active(now) {
@@ -1489,13 +1590,16 @@ impl AuthSessionRow {
                 .execute(conn)?;
             revoked_count += 1;
         }
+        crate::unreadable_sessions::record_unreadable_deleted(unreadable_deleted);
         Ok(revoked_count)
     }
 
     /// Marks all active `user` and `managed_work_host` sessions for `user_id`
     /// revoked with `reason` (preserving 90-day audit history), bumps
-    /// `users.legacy_tokens_revoked_before`, and deletes managed-host relay
-    /// leases and admissions for every revoked host. Caller must hold the
+    /// `users.legacy_tokens_revoked_before`, deletes unreadable in-scope rows,
+    /// and — whenever an unreadable managed-host row was deleted or no active
+    /// managed-host grant remains for `(user_id, project_id)` — deletes every
+    /// device/window/admission relay record for the user. Caller must hold the
     /// `users` row lock inside an open transaction.
     #[allow(clippy::too_many_arguments)]
     pub fn revoke_all_active_sessions_with_reason_in_tx(
@@ -1513,7 +1617,8 @@ impl AuthSessionRow {
             .filter(auth_sessions::user_id.eq(user_id))
             .for_update()
             .load::<Self>(conn)?;
-        let mut host_keys = HashSet::new();
+        let mut unreadable_deleted = 0u64;
+        let mut unreadable_managed_host_deleted = false;
 
         for row in rows {
             if row.project_id != project_id {
@@ -1530,13 +1635,13 @@ impl AuthSessionRow {
                 category,
             };
             let Ok(mut record) = binding.open(enclave_key, &row.ciphertext) else {
+                diesel::delete(auth_sessions::table.find(row.session_id)).execute(conn)?;
+                unreadable_deleted += 1;
+                if category == SessionCategory::ManagedWorkHost {
+                    unreadable_managed_host_deleted = true;
+                }
                 continue;
             };
-            if category == SessionCategory::ManagedWorkHost {
-                if let Some(ref host_public_key) = record.host_public_key {
-                    host_keys.insert(host_public_key.clone());
-                }
-            }
             if !record.is_active(now) {
                 continue;
             }
@@ -1564,41 +1669,19 @@ impl AuthSessionRow {
                 .execute(conn)?;
         }
 
-        if !host_keys.is_empty() {
-            let host_key_list: Vec<String> = host_keys.iter().cloned().collect();
-            diesel::delete(
-                remote_enrollment_records::table
-                    .filter(remote_enrollment_records::user_id.eq(user_id))
-                    .filter(remote_enrollment_records::kind.eq_any(["device", "window"]))
-                    .filter(remote_enrollment_records::record_id.eq_any(&host_key_list)),
-            )
-            .execute(conn)?;
+        crate::unreadable_sessions::record_unreadable_deleted(unreadable_deleted);
 
-            let admissions = remote_enrollment_records::table
-                .filter(remote_enrollment_records::user_id.eq(user_id))
-                .filter(remote_enrollment_records::kind.eq("admission"))
-                .load::<crate::models::remote_enrollment::Record>(conn)?;
-            for row in admissions {
-                let binding = RemoteEnrollmentBinding {
-                    account: user_id,
-                    project: project_id,
-                    deployment,
-                    kind: "admission",
-                    id: &row.record_id,
-                };
-                if let Ok(admission) = binding.open::<AdmissionRecord>(enclave_key, &row.ciphertext)
-                {
-                    if host_keys.contains(&admission.execution) {
-                        diesel::delete(
-                            remote_enrollment_records::table
-                                .find((row.user_id, &row.kind, &row.record_id))
-                                .filter(remote_enrollment_records::nonce.eq(row.nonce))
-                                .filter(remote_enrollment_records::ciphertext.eq(&row.ciphertext)),
-                        )
-                        .execute(conn)?;
-                    }
-                }
-            }
+        if unreadable_managed_host_deleted
+            || !has_active_managed_host_grant_in_tx(
+                conn,
+                user_id,
+                project_id,
+                deployment,
+                enclave_key,
+                now,
+            )?
+        {
+            wipe_remote_enrollment_records_in_tx(conn, user_id)?;
         }
 
         Ok(())
@@ -1610,9 +1693,12 @@ impl AuthSessionRow {
     ///
     /// On non-destructive password change / preserving reset, marks active
     /// `auth_sessions` revoked with `RevocationReason::PasswordChanged`
-    /// (preserving 90-day audit history) and removes only relay enrollment
-    /// records belonging to managed hosts. On destructive reset, deletes all
-    /// `auth_sessions` and all `remote_enrollment_records` for the user.
+    /// (preserving 90-day audit history); unreadable in-scope rows are deleted
+    /// and, when no active managed-host grant remains for the project (or an
+    /// unreadable managed-host row was deleted), all of the user's
+    /// device/window/admission relay records are deleted too. On destructive
+    /// reset, deletes all `auth_sessions` and all `remote_enrollment_records`
+    /// for the user.
     pub fn revoke_all_for_user_in_tx(
         conn: &mut PgConnection,
         user_id: Uuid,
@@ -1620,8 +1706,17 @@ impl AuthSessionRow {
         now: i64,
     ) -> Result<(), DBError> {
         match mode {
-            PasswordResetRevocationMode::Destructive => {
+            PasswordResetRevocationMode::Destructive {
+                deployment,
+                enclave_key,
+            } => {
                 User::bump_legacy_tokens_revoked_before_in_tx(conn, user_id, now)?;
+                let rows = auth_sessions::table
+                    .filter(auth_sessions::user_id.eq(user_id))
+                    .for_update()
+                    .load::<Self>(conn)?;
+                let unreadable =
+                    count_unreadable_rows_in_tx(&rows, user_id, deployment, enclave_key);
                 diesel::delete(auth_sessions::table.filter(auth_sessions::user_id.eq(user_id)))
                     .execute(conn)?;
                 diesel::delete(
@@ -1629,6 +1724,7 @@ impl AuthSessionRow {
                         .filter(remote_enrollment_records::user_id.eq(user_id)),
                 )
                 .execute(conn)?;
+                crate::unreadable_sessions::record_unreadable_deleted(unreadable);
                 Ok(())
             }
             PasswordResetRevocationMode::PreserveAudit {

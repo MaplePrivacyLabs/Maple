@@ -133,6 +133,11 @@ pub(crate) fn registered_owner(state: &AppState, endpoint: &str) -> Option<(User
         &state.enclave_key,
         now,
     );
+    // An unreadable row claiming this key denies relay access outright; it
+    // must never fall through to lease-based authorization.
+    if grants.has_unreadable_record {
+        return None;
+    }
 
     let rows = state.db.remote_relay_candidates(endpoint).ok()?;
     let mut leases = rows.iter().filter_map(|row| {

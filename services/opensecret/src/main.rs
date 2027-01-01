@@ -140,6 +140,7 @@ mod sqs;
 mod tokens;
 #[allow(dead_code)] // Includes client-side vector helpers shared with the SDK implementation.
 mod transport_v2;
+mod unreadable_sessions;
 mod web;
 
 #[cfg(test)]
@@ -2685,11 +2686,14 @@ impl AppState {
 
         let new_auth_context = self.password_auth_context_for_user(&user, &password_hash)?;
 
+        let deployment = self.app_mode.to_string();
         self.db.complete_destructive_password_reset(
             &user,
             &reset_request,
             encrypted_password,
             new_wrapping,
+            &deployment,
+            &self.enclave_key,
         )?;
 
         // Send confirmation email in the background

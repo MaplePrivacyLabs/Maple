@@ -119,8 +119,9 @@ pub struct AuthSessionRecord {
     pub client_app: Option<String>,
     /// The `user_passkeys.id` this durable session authenticated with. Only
     /// set for `AuthMethod::PasswordPasskey` sessions; `None` on every
-    /// pre-passkey record.
-    #[serde(default)]
+    /// pre-passkey record. Omitted from the wire format entirely when unset
+    /// so ordinary records stay byte-compatible with pre-passkey servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passkey_id: Option<Uuid>,
 }
 
@@ -743,5 +744,238 @@ mod tests {
             serde_json::to_string(&RevocationReason::PasskeyRecovered).unwrap(),
             "\"passkey_recovered\""
         );
+    }
+}
+
+/// Golden tests against a fixture produced by the real `origin/master`
+/// (`36cfc232a9ccb33b942ad3bf5e8bd79595383c84`) implementation of
+/// `AuthSessionRecord` and `SessionBinding`. The fixture lives at
+/// `tests/fixtures/auth_session_record_master.json` and must be regenerated
+/// only from that master revision; do not hand-edit it. These tests pin the
+/// wire key-set and variant-set of ordinary (non-passkey) records so a
+/// silent serialization drift breaks CI before it breaks a rolling upgrade.
+#[cfg(test)]
+mod master_fixture_tests {
+    use super::*;
+    use serde_json::Value;
+
+    const MASTER_REVISION: &str = "36cfc232a9ccb33b942ad3bf5e8bd79595383c84";
+    const FIXTURE_JSON: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/auth_session_record_master.json"
+    ));
+
+    /// Key set of an ordinary record on master. `passkey_id` must never
+    /// appear for records that do not use a passkey.
+    const MASTER_USER_KEYS: &[&str] = &[
+        "version",
+        "session_id",
+        "user_id",
+        "project_id",
+        "deployment",
+        "category",
+        "host_public_key",
+        "proof_algorithm",
+        "revision",
+        "active_refresh_jti",
+        "previous_refresh_jti",
+        "previous_refresh_grace_until",
+        "approved_at",
+        "last_refreshed_at",
+        "inactivity_expires_at",
+        "absolute_expires_at",
+        "revoked_at",
+        "revocation_reason",
+        "device_name",
+        "client_app",
+    ];
+
+    /// Master's full RevocationReason vocabulary. Candidate adds
+    /// passkey_enrolled/passkey_removed/passkey_recovered, which are only
+    /// emitted for passkey sessions and are rejected by master readers by
+    /// design; ordinary records never serialize them.
+    const MASTER_REVOCATION_REASONS: &[&str] = &[
+        "logout",
+        "user_revoked_session",
+        "user_revoked_host",
+        "password_changed",
+        "refresh_reuse_detected",
+        "session_limit_evicted",
+    ];
+
+    struct FixtureRecord {
+        name: String,
+        category: String,
+        deployment: String,
+        record_json: String,
+        sealed_hex: String,
+    }
+
+    fn fixture() -> (String, [u8; 32], Vec<FixtureRecord>) {
+        let root: Value = serde_json::from_str(FIXTURE_JSON).expect("fixture must be valid JSON");
+        assert_eq!(
+            root["master_revision"].as_str().unwrap(),
+            MASTER_REVISION,
+            "fixture must be produced by the pinned origin/master revision"
+        );
+        let key_bytes = hex::decode(root["enclave_key_hex"].as_str().unwrap())
+            .expect("fixture enclave_key_hex must be hex");
+        let enclave_key: [u8; 32] = key_bytes.try_into().expect("fixture key must be 32 bytes");
+        let records = root["records"]
+            .as_array()
+            .expect("fixture records must be an array")
+            .iter()
+            .map(|entry| FixtureRecord {
+                name: entry["name"].as_str().unwrap().to_owned(),
+                category: entry["category"].as_str().unwrap().to_owned(),
+                deployment: entry["deployment"].as_str().unwrap().to_owned(),
+                record_json: entry["record_json"].as_str().unwrap().to_owned(),
+                sealed_hex: entry["sealed_hex"].as_str().unwrap().to_owned(),
+            })
+            .collect();
+        (
+            root["enclave_key_hex"].as_str().unwrap().to_owned(),
+            enclave_key,
+            records,
+        )
+    }
+
+    #[test]
+    fn master_records_round_trip_byte_identically() {
+        let (_, _enclave_key, records) = fixture();
+        assert!(!records.is_empty());
+        for fixture_record in &records {
+            let parsed: AuthSessionRecord = serde_json::from_str(&fixture_record.record_json)
+                .expect("candidate must parse master's exact bytes");
+            let serialized = serde_json::to_string(&parsed).unwrap();
+            assert_eq!(
+                serialized, fixture_record.record_json,
+                "candidate serialization must be byte-identical to master for `{}`",
+                fixture_record.name
+            );
+        }
+    }
+
+    #[test]
+    fn master_records_have_exact_key_and_variant_sets() {
+        let (_, _, records) = fixture();
+        for fixture_record in &records {
+            let value: Value = serde_json::from_str(&fixture_record.record_json).unwrap();
+            let object = value.as_object().unwrap();
+            let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            let mut expected = MASTER_USER_KEYS.to_vec();
+            expected.sort_unstable();
+            assert_eq!(
+                keys, expected,
+                "ordinary record `{}` must serialize exactly the master key set",
+                fixture_record.name
+            );
+            assert!(
+                !object.contains_key("passkey_id"),
+                "ordinary record `{}` must omit passkey_id entirely",
+                fixture_record.name
+            );
+            if let Some(reason) = object.get("revocation_reason").and_then(Value::as_str) {
+                assert!(
+                    MASTER_REVOCATION_REASONS.contains(&reason),
+                    "ordinary record `{}` must only carry master revocation reasons",
+                    fixture_record.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn candidate_opens_master_sealed_records() {
+        let (key_hex, enclave_key, records) = fixture();
+        assert_eq!(key_hex.len(), 64);
+        for fixture_record in &records {
+            let category = match fixture_record.category.as_str() {
+                "user" => SessionCategory::User,
+                "managed_work_host" => SessionCategory::ManagedWorkHost,
+                other => panic!("unexpected category in fixture: {other}"),
+            };
+            let expected: AuthSessionRecord =
+                serde_json::from_str(&fixture_record.record_json).unwrap();
+            let binding = SessionBinding {
+                session_id: expected.session_id,
+                user_id: expected.user_id,
+                project_id: expected.project_id,
+                deployment: &fixture_record.deployment,
+                category,
+            };
+            let ciphertext = hex::decode(&fixture_record.sealed_hex).unwrap();
+            let opened = binding.open(&enclave_key, &ciphertext).unwrap_or_else(|_| {
+                panic!(
+                    "candidate must open master-sealed `{}`",
+                    fixture_record.name
+                )
+            });
+            assert_eq!(opened, expected);
+        }
+    }
+
+    #[test]
+    fn candidate_sealed_records_match_master_plaintext_bytes() {
+        let (_, enclave_key, records) = fixture();
+        for fixture_record in &records {
+            let expected: AuthSessionRecord =
+                serde_json::from_str(&fixture_record.record_json).unwrap();
+            let category = match fixture_record.category.as_str() {
+                "user" => SessionCategory::User,
+                "managed_work_host" => SessionCategory::ManagedWorkHost,
+                other => panic!("unexpected category in fixture: {other}"),
+            };
+            let binding = SessionBinding {
+                session_id: expected.session_id,
+                user_id: expected.user_id,
+                project_id: expected.project_id,
+                deployment: &fixture_record.deployment,
+                category,
+            };
+            // The AAD and record bytes are identical across versions, so a
+            // master node can open what the candidate seals (and vice versa).
+            let sealed = binding.seal(&enclave_key, &expected).unwrap();
+            let opened = binding.open(&enclave_key, &sealed).unwrap();
+            assert_eq!(
+                serde_json::to_string(&opened).unwrap(),
+                fixture_record.record_json
+            );
+        }
+    }
+
+    /// The old-reader boundary: candidates may emit `passkey_id` and the new
+    /// `RevocationReason` variants for passkey sessions, which master nodes
+    /// reject by design. This test pins that boundary so the rollout gate
+    /// keeps first enrollment closed until old readers have drained.
+    #[test]
+    fn passkey_records_extend_but_do_not_replace_master_vocabulary() {
+        let base: AuthSessionRecord = serde_json::from_str(&fixture().2[0].record_json).unwrap();
+        let mut passkey_record = base.clone();
+        passkey_record.passkey_id =
+            Some(Uuid::from_u128(0x9999_9999_9999_9999_9999_9999_9999_9999));
+        passkey_record.revocation_reason = Some(RevocationReason::PasskeyEnrolled);
+        let serialized = serde_json::to_string(&passkey_record).unwrap();
+        assert!(serialized.contains("\"passkey_id\":\"99999999-9999-9999-9999-999999999999\""));
+        assert!(serialized.contains("\"revocation_reason\":\"passkey_enrolled\""));
+
+        let master_reasons = serde_json::to_value(MASTER_REVOCATION_REASONS).unwrap();
+        for reason in [
+            RevocationReason::PasskeyEnrolled,
+            RevocationReason::PasskeyRemoved,
+            RevocationReason::PasskeyRecovered,
+        ] {
+            let serialized_reason = serde_json::to_value(reason).unwrap();
+            assert!(
+                !master_reasons
+                    .as_array()
+                    .unwrap()
+                    .contains(&serialized_reason),
+                "passkey revocation reasons must stay outside the master vocabulary"
+            );
+        }
+        let ordinary = serde_json::to_string(&base).unwrap();
+        assert!(!ordinary.contains("passkey_id"));
     }
 }

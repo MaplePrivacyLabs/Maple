@@ -814,6 +814,8 @@ pub trait DBConnection {
         reset_request: &PasswordResetRequest,
         new_password_enc: Vec<u8>,
         new_wrapping: NewUserSeedWrapping,
+        deployment: &str,
+        enclave_key: &[u8],
     ) -> Result<(), DBError>;
     /// Consumes exactly one active, unexpired reset request for the user with
     /// the guarded row predicate (unused, unexpired, unchanged secret hash).
@@ -2395,6 +2397,8 @@ impl DBConnection for PostgresConnection {
         reset_request: &PasswordResetRequest,
         new_password_enc: Vec<u8>,
         new_wrapping: NewUserSeedWrapping,
+        deployment: &str,
+        enclave_key: &[u8],
     ) -> Result<(), DBError> {
         use crate::models::schema::{
             agent_schedule_runs, agent_schedules, agents, conversation_projects,
@@ -2509,7 +2513,10 @@ impl DBConnection for PostgresConnection {
             AuthSessionRow::revoke_all_for_user_in_tx(
                 conn,
                 user_id,
-                PasswordResetRevocationMode::Destructive,
+                PasswordResetRevocationMode::Destructive {
+                    deployment,
+                    enclave_key,
+                },
                 Utc::now().timestamp(),
             )?;
 

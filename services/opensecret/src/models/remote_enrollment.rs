@@ -123,12 +123,13 @@ impl Record {
                     enclave_key,
                     now,
                 )?;
-                if grants.any_managed_host_record
-                    && (grants
-                        .all_owner_user_ids
-                        .iter()
-                        .any(|owner| *owner != self.user_id)
-                        || !grants.active_owner_user_ids.contains(&self.user_id))
+                if grants.has_unreadable_record
+                    || (grants.any_managed_host_record
+                        && (grants
+                            .all_owner_user_ids
+                            .iter()
+                            .any(|owner| *owner != self.user_id)
+                            || !grants.active_owner_user_ids.contains(&self.user_id)))
                 {
                     return Err(DBError::RemoteEnrollmentForbidden);
                 }

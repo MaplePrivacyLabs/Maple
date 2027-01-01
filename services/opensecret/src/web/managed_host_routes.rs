@@ -37,6 +37,7 @@ use crate::{
         crypto::SessionId,
         envelope::{Credential, CredentialKind, RequestId},
     },
+    unreadable_sessions,
     web::encryption_middleware::{decrypt_request, encrypt_response, Decrypted, TransportSession},
     ApiError, AppState,
 };
@@ -737,6 +738,8 @@ async fn list_managed_hosts(
                             revoked_at: record.revoked_at,
                         });
                     }
+                } else {
+                    unreadable_sessions::record_unreadable_skipped();
                 }
             }
             Ok(summaries)
@@ -820,6 +823,7 @@ async fn list_sessions(
                 category,
             };
             let Ok(record) = binding.open(&worker.enclave_key, &row.ciphertext) else {
+                unreadable_sessions::record_unreadable_skipped();
                 continue;
             };
             if record.effective_expiry() <= retention_cutoff
