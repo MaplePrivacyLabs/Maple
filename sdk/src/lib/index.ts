@@ -244,7 +244,7 @@ export { useOpenSecret } from "./context";
 export { useOpenSecretDeveloper } from "./developerContext";
 
 // Export types needed by consumers
-export type { OpenSecretAuthState, OpenSecretContextType } from "./main";
+export type { OpenSecretAuthState, OpenSecretContextType, PasswordResetOutcome } from "./main";
 export type {
   OpenSecretDeveloperAuthState,
   OpenSecretDeveloperContextType,
@@ -285,4 +285,8 @@ export {
   stripRecoveryCodeSeparators
 } from "./recoveryCode";
 
-export { getAuthenticatedUserId, ACCOUNT_CREDENTIAL_MISMATCH_CODE } from "./credentialIdentity";
+export {
+  getAuthenticatedUserId,
+  ACCOUNT_CREDENTIAL_MISMATCH_CODE,
+  PasswordResetSignInChangedError
+} from "./credentialIdentity";

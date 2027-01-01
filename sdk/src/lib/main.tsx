@@ -1,4 +1,7 @@
-import { clearUserCredentialsForSignOut } from "./credentialIdentity";
+import {
+  clearUserCredentialsForSignOut,
+  PasswordResetSignInChangedError
+} from "./credentialIdentity";
 import React, { createContext, useState, useEffect, useRef } from "react";
 import * as api from "./api";
 import { createCustomFetch } from "./ai";
@@ -15,6 +18,7 @@ import {
 import type { Attestation, AttestationDocument } from "./attestation";
 import type { LoginResponse, ThirdPartyTokenResponse, DocumentResponse } from "./api";
 import { PcrConfig } from "./pcr";
+import type { PasskeyAssertionCredentialJSON } from "./webauthn";
 import {
   readTransportV2Credentials,
   snapshotTransportV2Auth,
@@ -33,6 +37,21 @@ export type OpenSecretAuthState = {
   loading: boolean;
   user?: api.UserResponse;
 };
+
+/** How a password reset through the provider ended. The password changed in every case. */
+export type PasswordResetOutcome =
+  /** The reset account is signed in with the new password. */
+  | { status: "signed_in" }
+  /** The account kept its passkeys: sign in with the new password and a passkey. */
+  | { status: "passkey_login_required" }
+  /** The reset removed the account's passkeys: sign in with the new password. */
+  | { status: "sign_in_required" }
+  /**
+   * The sign-in changed while the reset was in flight, so the session it
+   * issued was discarded and the current sign-in kept: sign in to `userId`
+   * with the new password.
+   */
+  | { status: "sign_in_changed"; userId: string };
 
 export type OpenSecretContextType = {
   auth: OpenSecretAuthState;
@@ -72,6 +91,22 @@ export type OpenSecretContextType = {
    * @throws {Error} If login fails
    */
   signIn: (email: string, password: string) => Promise<void>;
+
+  /**
+   * Password step of the two-step sign-in, with this provider's client ID.
+   * An account without passkeys is signed in and loaded into `auth`; an
+   * account with passkeys gets a challenge for `finishPasskeyLogin`.
+   */
+  loginV2: (email: string, password: string) => Promise<api.LoginV2Response>;
+
+  /**
+   * Finishes the two-step sign-in with the authenticator's assertion and loads
+   * the signed-in user into `auth`.
+   */
+  finishPasskeyLogin: (
+    challenge: api.PasskeyLoginChallenge,
+    credential: PasskeyAssertionCredentialJSON
+  ) => Promise<LoginResponse>;
 
   /**
    * Creates a new user account
@@ -169,20 +204,26 @@ export type OpenSecretContextType = {
    * @param plaintextSecret - The plaintext secret hashed in requestPasswordReset
    * @param newPassword - The new password
    * @param completion - Preserve data with the recovery code, discard enrolled passkeys with `recover_passkeys`, or acknowledge data loss
+   * @param options - The `getPasswordResetOptions` result, so a passkey account's reset goes out in one request
+   * @returns Whether the reset account is now signed in, or how the user signs in next
    * @throws {Error} With the same generic message for every rejection
    *
    * A well-formed but wrong recovery code consumes the reset request; the
-   * user must request a new reset email before trying again. Resetting a
-   * passkey-protected account signs no one in; the user must sign in again
-   * afterwards.
+   * user must request a new reset email before trying again. A destructive
+   * reset, or preserving the data of an account without passkeys, signs the
+   * user in. Preserving the data of a passkey account, or removing its
+   * passkeys with `recover_passkeys`, signs the user out; they sign in again
+   * with the new password. A different account signed in meanwhile stays
+   * signed in.
    */
   completePasswordReset: (
     email: string,
     alphanumericCode: string,
     plaintextSecret: string,
     newPassword: string,
-    completion: api.PasswordResetCompletion
-  ) => Promise<void>;
+    completion: api.PasswordResetCompletion,
+    options?: Pick<api.PasswordResetOptions, "passkeys_enrolled">
+  ) => Promise<PasswordResetOutcome>;
   /**
    * Fetches whether the signed-in user has an enrolled recovery code
    */
@@ -190,7 +231,8 @@ export type OpenSecretContextType = {
   /**
    * Enrolls a recovery code for the signed-in email-and-password user
    * @param currentPassword - The user's current password; pass `undefined` together with `stepUpToken` for a passkey two-factor account
-   * @param stepUpToken - Single-use token from `finishPasskeyStepUp("recovery_enroll", ...)`
+   * @param stepUpToken - Single-use token from `finishPasskeyStepUp(start.challenge_id, ...)`,
+   * where `start` is `await startPasskeyStepUp("recovery_enroll", ...)`
    * @returns The recovery code; the server never returns it again
    * @throws {Error} With status 409 when a recovery code is already enrolled
    */
@@ -201,7 +243,8 @@ export type OpenSecretContextType = {
   /**
    * Replaces the enrolled recovery code; the previous code stops working
    * @param currentPassword - The user's current password; pass `undefined` together with `stepUpToken` for a passkey two-factor account
-   * @param stepUpToken - Single-use token from `finishPasskeyStepUp("recovery_rotate", ...)`
+   * @param stepUpToken - Single-use token from `finishPasskeyStepUp(start.challenge_id, ...)`,
+   * where `start` is `await startPasskeyStepUp("recovery_rotate", ...)`
    * @returns The replacement code; the server never returns it again
    */
   rotateRecoveryCode: (
@@ -211,7 +254,8 @@ export type OpenSecretContextType = {
   /**
    * Removes the enrolled recovery code, so later password resets are destructive
    * @param currentPassword - The user's current password; pass `undefined` together with `stepUpToken` for a passkey two-factor account
-   * @param stepUpToken - Single-use token from `finishPasskeyStepUp("recovery_disable", ...)`
+   * @param stepUpToken - Single-use token from `finishPasskeyStepUp(start.challenge_id, ...)`,
+   * where `start` is `await startPasskeyStepUp("recovery_disable", ...)`
    */
   disableRecoveryCode: (currentPassword: string | undefined, stepUpToken?: string) => Promise<void>;
   /**
@@ -793,6 +837,12 @@ export const OpenSecretContext = createContext<OpenSecretContextType>({
   apiKey: undefined,
   setApiKey: () => {},
   signIn: async () => {},
+  loginV2: async (): Promise<api.LoginV2Response> => {
+    throw new Error("loginV2 requires an OpenSecretProvider");
+  },
+  finishPasskeyLogin: async (): Promise<LoginResponse> => {
+    throw new Error("finishPasskeyLogin requires an OpenSecretProvider");
+  },
   signUp: async () => {},
   signInGuest: async () => {},
   signUpGuest: async (): Promise<LoginResponse> => ({
@@ -815,7 +865,7 @@ export const OpenSecretContext = createContext<OpenSecretContextType>({
     passkeys_enrolled: false,
     destructive_reset_available: false
   }),
-  completePasswordReset: async () => {},
+  completePasswordReset: async () => ({ status: "sign_in_required" }),
   getRecoveryCodeStatus: async () => ({
     enrolled: false,
     issued_at: null,
@@ -945,6 +995,9 @@ export function OpenSecretProvider({
   });
   const authenticatedUserId = auth.user?.user.id;
   const authLoadGeneration = useRef(0);
+  const credentialChangeLoad = useRef<{ generation: number; done: Promise<void> } | undefined>(
+    undefined
+  );
   const authorityScope = snapshotTransportV2AuthorityScope(apiUrl, pcrConfig, "user");
   const authorityScopeKey = JSON.stringify([authorityScope.key, clientId]);
   const currentAuthorityScopeKey = useRef(authorityScopeKey);
@@ -1076,9 +1129,19 @@ export function OpenSecretProvider({
   useEffect(() => {
     setAuth({ loading: true, user: undefined });
     void fetchUser();
+    // The signed-in account changed: a sign-in or sign-out here, a direct SDK
+    // call, or a session the server revoked. The API key was scoped to the
+    // previous account.
     const unsubscribe = subscribeTransportV2AuthInvalidation(authorityScope.apiUrl, "user", () => {
       authLoadGeneration.current += 1;
-      setAuth({ loading: false, user: undefined });
+      setApiKeyState(undefined);
+      if (readTransportV2Credentials(authorityScope.apiUrl, "user")) {
+        setAuth({ loading: true, user: undefined });
+        const done = fetchUser();
+        credentialChangeLoad.current = { generation: authLoadGeneration.current, done };
+      } else {
+        setAuth({ loading: false, user: undefined });
+      }
     });
     return () => {
       authLoadGeneration.current += 1;
@@ -1086,53 +1149,102 @@ export function OpenSecretProvider({
     };
   }, [authorityScopeKey]);
 
+  /**
+   * Loads the account a sign-in installed. When installing it changed the
+   * signed-in account, the credential subscription already started that load;
+   * wait for it rather than fetching the profile twice.
+   */
+  async function loadSignedInUser(generationBeforeSignIn: number): Promise<void> {
+    const load = credentialChangeLoad.current;
+    const startedDuringSignIn =
+      load !== undefined &&
+      load.generation > generationBeforeSignIn &&
+      load.generation === authLoadGeneration.current;
+    await (startedDuringSignIn ? load.done : fetchUser());
+  }
+
   async function signIn(email: string, password: string) {
     console.log("Signing in");
     try {
+      const generationBefore = authLoadGeneration.current;
       await api.fetchLogin(email, password, clientId);
       // Clear API key on new sign-in to ensure user-scoped keys
       setApiKey(undefined);
-      await fetchUser();
+      await loadSignedInUser(generationBefore);
     } catch (error) {
       console.error(error);
       throw error;
     }
   }
 
+  async function loginV2(email: string, password: string) {
+    const generationBefore = authLoadGeneration.current;
+    const response = await api.loginV2(email, password, clientId);
+    if (response.status === "authenticated") {
+      // Clear API key on new sign-in to ensure user-scoped keys
+      setApiKey(undefined);
+      await loadSignedInUser(generationBefore);
+    }
+    return response;
+  }
+
+  async function finishPasskeyLogin(
+    challenge: api.PasskeyLoginChallenge,
+    credential: PasskeyAssertionCredentialJSON
+  ) {
+    const generationBefore = authLoadGeneration.current;
+    const response = await api.finishPasskeyLogin(challenge, credential);
+    // Clear API key on new sign-in to ensure user-scoped keys
+    setApiKey(undefined);
+    await loadSignedInUser(generationBefore);
+    return response;
+  }
+
+  // The SDK decides which credentials a reset may install or clear; this only
+  // reports the outcome. Clearing the signed-in session reaches `auth`
+  // through the invalidation subscription.
   async function completePasswordReset(
     email: string,
     alphanumericCode: string,
     plaintextSecret: string,
     newPassword: string,
-    completion: api.PasswordResetCompletion
-  ) {
-    const reset = await api.completePasswordReset(
-      email,
-      alphanumericCode,
-      plaintextSecret,
-      newPassword,
-      clientId,
-      completion
-    );
-    // Clear API key on the new sign-in to ensure user-scoped keys
-    setApiKey(undefined);
-    if (reset.access_token) {
-      await fetchUser();
-      return;
+    completion: api.PasswordResetCompletion,
+    options?: Pick<api.PasswordResetOptions, "passkeys_enrolled">
+  ): Promise<PasswordResetOutcome> {
+    const generationBefore = authLoadGeneration.current;
+    let reset: api.CompletePasswordResetResponse;
+    try {
+      reset = await api.completePasswordReset(
+        email,
+        alphanumericCode,
+        plaintextSecret,
+        newPassword,
+        clientId,
+        completion,
+        options
+      );
+    } catch (error) {
+      if (error instanceof PasswordResetSignInChangedError) {
+        return { status: "sign_in_changed", userId: error.userId };
+      }
+      throw error;
     }
-    // A reset of a passkey-protected account issues no new session and the
-    // server revoked every existing session, so the local credentials are
-    // dead; drop them and return to the signed-out state.
-    clearUserCredentialsForSignOut(apiUrl, authenticatedUserId);
-    setAuth({ loading: false, user: undefined });
+    if (reset.access_token) {
+      // Clear API key on the new sign-in to ensure user-scoped keys
+      setApiKey(undefined);
+      await loadSignedInUser(generationBefore);
+      return { status: "signed_in" };
+    }
+    return { status: reset.passkey_login_required ? "passkey_login_required" : "sign_in_required" };
   }
 
   async function signUp(email: string, password: string, inviteCode: string, name?: string) {
     try {
+      const generationBefore = authLoadGeneration.current;
       await api.fetchSignUp(email, password, inviteCode, clientId, name || null);
       // Clear API key on new sign-up to ensure user-scoped keys
       setApiKey(undefined);
-      await fetchUser();
+      await loadSignedInUser(generationBefore);
     } catch (error) {
       console.error(error);
       throw error;
@@ -1142,10 +1254,11 @@ export function OpenSecretProvider({
   async function signInGuest(id: string, password: string) {
     console.log("Signing in Guest");
     try {
+      const generationBefore = authLoadGeneration.current;
       await api.fetchGuestLogin(id, password, clientId);
       // Clear API key on guest sign-in to ensure user-scoped keys
       setApiKey(undefined);
-      await fetchUser();
+      await loadSignedInUser(generationBefore);
     } catch (error) {
       console.error(error);
       throw error;
@@ -1154,6 +1267,7 @@ export function OpenSecretProvider({
 
   async function signUpGuest(password: string, inviteCode: string) {
     try {
+      const generationBefore = authLoadGeneration.current;
       const { access_token, refresh_token, id } = await api.fetchGuestSignUp(
         password,
         inviteCode,
@@ -1161,7 +1275,7 @@ export function OpenSecretProvider({
       );
       // Clear API key on guest sign-up to ensure user-scoped keys
       setApiKey(undefined);
-      await fetchUser();
+      await loadSignedInUser(generationBefore);
       return { access_token, refresh_token, id };
     } catch (error) {
       console.error(error);
@@ -1193,10 +1307,11 @@ export function OpenSecretProvider({
 
   const handleGitHubCallback = async (code: string, state: string, inviteCode: string) => {
     try {
+      const generationBefore = authLoadGeneration.current;
       await api.handleGitHubCallback(code, state, inviteCode);
       // Clear API key on OAuth sign-in to ensure user-scoped keys
       setApiKey(undefined);
-      await fetchUser();
+      await loadSignedInUser(generationBefore);
     } catch (error) {
       console.error("GitHub callback error:", error);
       throw error;
@@ -1214,10 +1329,11 @@ export function OpenSecretProvider({
 
   const handleGoogleCallback = async (code: string, state: string, inviteCode: string) => {
     try {
+      const generationBefore = authLoadGeneration.current;
       await api.handleGoogleCallback(code, state, inviteCode);
       // Clear API key on OAuth sign-in to ensure user-scoped keys
       setApiKey(undefined);
-      await fetchUser();
+      await loadSignedInUser(generationBefore);
     } catch (error) {
       console.error("Google callback error:", error);
       throw error;
@@ -1235,10 +1351,11 @@ export function OpenSecretProvider({
 
   const handleAppleCallback = async (code: string, state: string, inviteCode: string) => {
     try {
+      const generationBefore = authLoadGeneration.current;
       await api.handleAppleCallback(code, state, inviteCode);
       // Clear API key on OAuth sign-in to ensure user-scoped keys
       setApiKey(undefined);
-      await fetchUser();
+      await loadSignedInUser(generationBefore);
     } catch (error) {
       console.error("Apple callback error:", error);
       throw error;
@@ -1247,10 +1364,11 @@ export function OpenSecretProvider({
 
   const handleAppleNativeSignIn = async (appleUser: api.AppleUser, inviteCode?: string) => {
     try {
+      const generationBefore = authLoadGeneration.current;
       await api.handleAppleNativeSignIn(appleUser, clientId, inviteCode);
       // Clear API key on OAuth sign-in to ensure user-scoped keys
       setApiKey(undefined);
-      await fetchUser();
+      await loadSignedInUser(generationBefore);
     } catch (error) {
       console.error("Apple native sign-in error:", error);
       throw error;
@@ -1280,6 +1398,8 @@ export function OpenSecretProvider({
     apiKey,
     setApiKey,
     signIn,
+    loginV2,
+    finishPasskeyLogin,
     signInGuest,
     signOut,
     signUp,

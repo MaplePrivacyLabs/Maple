@@ -24,6 +24,7 @@ import {
 } from "../transportV2/auth";
 import { transportV2Runtime, type TransportV2RuntimeRequest } from "../transportV2/runtime";
 import { RecoveryCodeFormatError } from "../recoveryCode";
+import { PasswordResetSignInChangedError } from "../credentialIdentity";
 
 const API_URL = "https://recovery.example.test/backend";
 const CLIENT_ID = "00000000-0000-4000-8000-000000000001";
@@ -532,7 +533,7 @@ describe("recovery code management", () => {
         mode: "preserve",
         recoveryCode: RECOVERY_CODE
       })
-    ).rejects.toMatchObject({ code: "chat_account_credential_mismatch" });
+    ).rejects.toThrow("The server reported a different account than its credentials name.");
     expect(readTransportV2Credentials(API_URL, "user")?.principalId).toBe("user-1");
   });
 
@@ -848,7 +849,12 @@ describe("password reset negotiation and sign-in ownership", () => {
       const invalidations = countInvalidations();
       respond = () => response("user-1", "reset");
 
-      await expect(reset()).rejects.toMatchObject({ code: "chat_account_credential_mismatch" });
+      const rejection = reset();
+      await expect(rejection).rejects.toBeInstanceOf(PasswordResetSignInChangedError);
+      await expect(rejection).rejects.toMatchObject({
+        code: "chat_account_credential_mismatch",
+        userId: "user-1"
+      });
 
       expect(readTransportV2Credentials(API_URL, "user")).toEqual(before);
       expect(invalidations()).toBe(0);

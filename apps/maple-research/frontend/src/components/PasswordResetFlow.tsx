@@ -20,7 +20,7 @@ type ResetApi = {
     secret: string,
     password: string,
     completion: PasswordResetCompletion
-  ) => Promise<void>;
+  ) => Promise<unknown>;
 };
 
 // The backend is the validator: it looks the code up by a MAC of the exact

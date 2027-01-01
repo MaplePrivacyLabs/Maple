@@ -20,7 +20,11 @@ import {
   TransportV2AuthorityChangedError,
   type TransportV2AuthSnapshot
 } from "./transportV2/auth";
-import { accountCredentialMismatchError } from "./credentialIdentity";
+import {
+  accountCredentialMismatchError,
+  isAccountCredentialMismatchError,
+  PasswordResetSignInChangedError
+} from "./credentialIdentity";
 import { transportV2AuthRuntime } from "./transportV2/authRuntime";
 import { snapshotClientApp, type ClientApp } from "./clientApp";
 import {
@@ -236,7 +240,7 @@ function installCredentialUpdate(
     response.refresh_token
   );
   if (serverUserId !== undefined && serverUserId !== targetUserId) {
-    throw accountCredentialMismatchError();
+    throw new Error("The server reported a different account than its credentials name.");
   }
   if (startedWith.principalId !== null && startedWith.principalId !== targetUserId) {
     throw accountCredentialMismatchError();
@@ -584,9 +588,13 @@ export async function fetchPasswordResetOptions(
  * tokens and the user must sign in again afterwards.
  *
  * The server revokes every session for the reset account. When no tokens are
- * returned, this function clears the local credentials for the previously
- * signed-in account so the caller returns to a signed-out state. Password-only
- * resets install fresh tokens instead.
+ * returned, this function clears the local credentials if they still belong
+ * to the sign-in this reset started from, so the caller returns to a
+ * signed-out state. Password-only resets install fresh tokens instead. Another
+ * account, or a newer sign-in, is never touched: when the sign-in changed
+ * while a password-only reset was in flight, the password is still reset but
+ * this throws {@link PasswordResetSignInChangedError} naming the reset
+ * account, and its session is discarded.
  *
  * A preserving completion with a wrong recovery code consumes the reset
  * request, so the user must request a new reset email before trying again.
@@ -665,8 +673,18 @@ export async function completePasswordReset(
     response = await send(true, assertSignInUnchanged);
   }
 
-  if (response.access_token || response.refresh_token) {
-    installCredentialUpdate(response, expected, targetApiUrl, response.user_id);
+  const { access_token: accessToken, refresh_token: refreshToken } = response;
+  if (accessToken || refreshToken) {
+    try {
+      installCredentialUpdate(response, expected, targetApiUrl, response.user_id);
+    } catch (error) {
+      // The password already changed on the server; only the new session was
+      // refused, because this client's sign-in moved on while the reset ran.
+      if (!accessToken || !refreshToken || !isAccountCredentialMismatchError(error)) throw error;
+      throw new PasswordResetSignInChangedError(
+        transportV2CredentialPrincipalHint("user", accessToken, refreshToken)
+      );
+    }
   } else if (response.user_id !== undefined) {
     // A tokenless reset revoked every session of the reset account. Clear the
     // local one if it is still the session this reset started from, even
@@ -739,7 +757,8 @@ function credentialChangeBody(
  *
  * @param currentPassword - The user's current password; pass `undefined` together with `stepUpToken` for a passkey two-factor account.
  * @param expectedUserId - Fail before sending when the signed-in account changed
- * @param stepUpToken - Single-use token from `finishPasskeyStepUp("recovery_enroll", ...)`
+ * @param stepUpToken - Single-use token from `finishPasskeyStepUp(start.challenge_id, ...)`,
+ * where `start` is `await startPasskeyStepUp("recovery_enroll", ...)`
  * @returns The new recovery code, which the server returns only once
  * @throws An error with status 409 when a recovery code is already enrolled
  */
@@ -763,7 +782,8 @@ export async function enrollRecoveryCode(
  *
  * @param currentPassword - The user's current password; pass `undefined` together with `stepUpToken` for a passkey two-factor account.
  * @param expectedUserId - Fail before sending when the signed-in account changed
- * @param stepUpToken - Single-use token from `finishPasskeyStepUp("recovery_rotate", ...)`
+ * @param stepUpToken - Single-use token from `finishPasskeyStepUp(start.challenge_id, ...)`,
+ * where `start` is `await startPasskeyStepUp("recovery_rotate", ...)`
  * @returns The replacement recovery code, which the server returns only once
  */
 export async function rotateRecoveryCode(
@@ -787,7 +807,8 @@ export async function rotateRecoveryCode(
  *
  * @param currentPassword - The user's current password; pass `undefined` together with `stepUpToken` for a passkey two-factor account.
  * @param expectedUserId - Fail before sending when the signed-in account changed
- * @param stepUpToken - Single-use token from `finishPasskeyStepUp("recovery_disable", ...)`
+ * @param stepUpToken - Single-use token from `finishPasskeyStepUp(start.challenge_id, ...)`,
+ * where `start` is `await startPasskeyStepUp("recovery_disable", ...)`
  */
 export async function disableRecoveryCode(
   currentPassword: string | undefined,
@@ -808,7 +829,8 @@ export async function disableRecoveryCode(
  * Changes the signed-in account's password.
  *
  * Pass `undefined` for `currentPassword` together with a single-use
- * `stepUpToken` from `finishPasskeyStepUp("change_password", ...)` for a
+ * `stepUpToken` from `finishPasskeyStepUp(start.challenge_id, ...)`,
+ * where `start` is `await startPasskeyStepUp("change_password", ...)` for a
  * passkey two-factor account; the password is then not required.
  *
  * @param expectedUserId - Fail before sending when the signed-in account changed
@@ -979,7 +1001,10 @@ type PasskeyRegistrationResponse = PasskeyRegistrationResult & {
 
 /** Options for enrolling an additional passkey on a passkey two-factor account. */
 export type PasskeyRegistrationStepUp = {
-  /** Single-use token from `finishPasskeyStepUp("register_passkey", ...)`. */
+  /**
+   * Single-use token from `finishPasskeyStepUp(start.challenge_id, ...)`,
+   * where `start` is `await startPasskeyStepUp("register_passkey", ...)`.
+   */
   step_up_token: string;
   label: string;
 };
@@ -1187,7 +1212,8 @@ type PasskeyDeleteResponse = PasskeyDeleteResult & {
  * Deletes a passkey. Deleting the last passkey turns the account back into a
  * password-only account; the server re-issues credentials for the calling
  * session, which this function installs. Requires a step-up token from
- * `finishPasskeyStepUp("delete_passkey", ...)`.
+ * `finishPasskeyStepUp(start.challenge_id, ...)`,
+ * where `start` is `await startPasskeyStepUp("delete_passkey", ...)`.
  */
 export async function deletePasskey(
   passkeyId: string,

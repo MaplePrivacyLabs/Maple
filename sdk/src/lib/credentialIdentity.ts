@@ -19,6 +19,26 @@ export function accountCredentialMismatchError(): Error & { code: string } {
   );
 }
 
+/**
+ * The server reset the password of `userId`, but this client's sign-in
+ * changed while the reset was in flight, so the session the reset issued was
+ * discarded. The new password works: the user signs in to `userId` again.
+ *
+ * It is also an account-mismatch error, so callers that already treat
+ * {@link isAccountCredentialMismatchError} as "stop, the account changed"
+ * keep working.
+ */
+export class PasswordResetSignInChangedError extends TransportV2AuthorityChangedError {
+  readonly code = ACCOUNT_CREDENTIAL_MISMATCH_CODE;
+
+  constructor(readonly userId: string) {
+    super();
+    this.name = "PasswordResetSignInChangedError";
+    this.message =
+      "The password was reset, but the sign-in changed before the new session could be used.";
+  }
+}
+
 export function assertExpectedAccountPrincipal(expected: string, current: string | null): void {
   if (current !== expected) throw accountCredentialMismatchError();
 }
