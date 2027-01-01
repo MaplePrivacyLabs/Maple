@@ -2167,6 +2167,7 @@ async fn db_passkey_additional_enrollment_excludes_existing_keeps_sessions_and_c
             grant: &slot_grant,
             enclave_key: &app_state.enclave_key,
             seed: &original_seed,
+            deployment: &app_state.app_mode.to_string(),
         };
         app_state
             .db
@@ -6949,6 +6950,7 @@ async fn db_enroll_additional_passkey_atomic_rejects_swapped_uuids_at_commit() {
         grant: &f.grant,
         enclave_key: &f.app_state.enclave_key,
         seed: &f.original_seed,
+        deployment: &f.app_state.app_mode.to_string(),
     };
     let enroll_err = f
         .app_state
@@ -7066,3 +7068,5 @@ async fn db_delete_passkey_atomic_rejects_swapped_uuids_at_commit() {
 
     let _ = f.app_state.db.delete_user(&f.user);
 }
+
+mod commit_races;

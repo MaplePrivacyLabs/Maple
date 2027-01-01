@@ -3038,19 +3038,14 @@ impl AppState {
         let new_auth_context = self.password_auth_context_for_user(user, &password_hash)?;
 
         let deployment = self.app_mode.to_string();
-        self.db
-            .update_user_password_and_seed_wrap(
-                user,
-                expected_password_enc,
-                encrypted_password,
-                new_wrapping,
-                &deployment,
-                &self.enclave_key,
-            )
-            .map_err(|err| match err {
-                DBError::StaleCredentialState => Error::AuthenticationError,
-                err => Error::from(err),
-            })?;
+        self.db.update_user_password_and_seed_wrap(
+            user,
+            expected_password_enc,
+            encrypted_password,
+            new_wrapping,
+            &deployment,
+            &self.enclave_key,
+        )?;
         self.verify_seed_wrap_for_auth_context(user, &new_auth_context)?;
 
         Ok(new_auth_context)

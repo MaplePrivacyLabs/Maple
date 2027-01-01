@@ -17,11 +17,11 @@ use crate::web::encryption_middleware::TransportSession;
 use crate::web::password_policy::validate_password;
 use crate::web::rate_limit::Key;
 use crate::{
-    db::DBError,
+    db::{DBError, PasskeyAssertionCommit, PasskeyAssertionPurpose},
     email::{send_hello_email, send_verification_email},
     jwt::{
-        issue_durable_user_tokens, issue_durable_user_tokens_with_passkey, AuthContext, AuthMethod,
-        NewToken, TokenType, TRANSPORT_V2_USER_REFRESH,
+        issue_durable_user_tokens, prepare_durable_user_session, sign_durable_user_tokens,
+        AuthContext, AuthMethod, NewToken, TokenType, TRANSPORT_V2_USER_REFRESH,
     },
     models::email_verification::NewEmailVerification,
 };
@@ -813,46 +813,48 @@ async fn complete_passkey_login(
         .map_err(|_| ApiError::Unauthorized)?,
     );
 
-    if let Err(err) = data.db.record_user_passkey_authentication(
-        user.uuid,
-        matched_passkey.id,
-        auth_result.counter(),
-        auth_result.backup_eligible(),
-        auth_result.backup_state(),
-    ) {
-        return Err(match err {
-            DBError::UserPasskeyError(
-                UserPasskeyError::SignCountNotMonotonic
-                | UserPasskeyError::BackupEligibleChanged
-                | UserPasskeyError::NotFound,
-            ) => ApiError::Unauthorized,
-            other => {
-                error!(
-                    "Failed to record passkey authentication metadata: {:?}",
-                    other
-                );
-                ApiError::InternalServerError
-            }
-        });
-    }
-
     let auth_context = AuthContext::new(
         AuthMethod::PasswordPasskey,
         user.project_id,
         *auth_binding.as_bytes(),
     );
     let client_app = ClientApp::from_headers(headers).map(|app| app.as_str().to_owned());
-    let (_sid, access_token, refresh_token) = issue_durable_user_tokens_with_passkey(
+    let session = prepare_durable_user_session(
         &user,
         &auth_context,
         data,
         client_app,
-        UserSessionIssuanceGuard::None,
         Some(PasskeySessionAttribution::new(
             matched_passkey.id,
             *lookup_hash.as_bytes(),
         )),
     )?;
+
+    // Usage metadata and the new session commit together under the user lock,
+    // so a password change, key deletion, or reset that commits first rejects
+    // the login without leaving a session or an advanced counter behind.
+    data.db
+        .commit_passkey_assertion_atomic(
+            PasskeyAssertionCommit {
+                user_id: user.uuid,
+                project_id: user.project_id,
+                expected_password_enc: &pending.expected_password_enc,
+                passkey_id: matched_passkey.id,
+                credential_lookup_hash: lookup_hash.as_bytes(),
+                sign_count: auth_result.counter(),
+                asserted_backup_eligible: auth_result.backup_eligible(),
+                backup_state: auth_result.backup_state(),
+            },
+            PasskeyAssertionPurpose::Login {
+                new_session: &session.row,
+            },
+            &data.app_mode.to_string(),
+            &data.enclave_key,
+            session.approved_at,
+        )
+        .map_err(map_passkey_login_commit_error)?;
+    let (_sid, access_token, refresh_token) =
+        sign_durable_user_tokens(&user, &auth_context, data, &session)?;
 
     let auth_response = AuthResponse {
         id: user.get_id(),
@@ -861,6 +863,27 @@ async fn complete_passkey_login(
         refresh_token: refresh_token.token,
     };
     Ok((user, auth_response))
+}
+
+fn map_passkey_login_commit_error(err: DBError) -> ApiError {
+    if err.is_retryable_conflict() {
+        return ApiError::Conflict;
+    }
+    match err {
+        DBError::StaleCredentialState
+        | DBError::InvalidSessionState
+        | DBError::UserNotFound
+        | DBError::UserPasskeyError(
+            UserPasskeyError::SignCountNotMonotonic
+            | UserPasskeyError::BackupEligibleChanged
+            | UserPasskeyError::NotFound,
+        ) => ApiError::Unauthorized,
+        DBError::AuthSessionCapacity => ApiError::TooManyRequests,
+        other => {
+            error!("Failed to commit passkey login: {:?}", other);
+            ApiError::InternalServerError
+        }
+    }
 }
 
 pub async fn logout(
@@ -1338,18 +1361,7 @@ pub async fn password_reset_confirm(
         project.id,
     )
     .await
-    .map_err(|e| match e {
-        crate::Error::PasswordResetExpired => ApiError::BadRequest,
-        crate::Error::InvalidPasswordResetSecret => ApiError::BadRequest,
-        crate::Error::InvalidPasswordResetRequest => ApiError::BadRequest,
-        crate::Error::RateLimited(error) => error,
-        crate::Error::PasswordHashBusy => ApiError::ServiceUnavailable,
-        // A concurrent reset consumed the request or changed the credential
-        // first; this is the same rejection as an already-used request.
-        crate::Error::DatabaseError(DBError::PasswordResetRequestNotFound)
-        | crate::Error::DatabaseError(DBError::StaleCredentialState) => ApiError::BadRequest,
-        _ => ApiError::InternalServerError,
-    })?;
+    .map_err(map_legacy_reset_confirm_error)?;
 
     let response = json!({
         "message": "Password reset successful. You can now log in with your new password."
@@ -1358,12 +1370,29 @@ pub async fn password_reset_confirm(
     result
 }
 
+fn map_legacy_reset_confirm_error(e: Error) -> ApiError {
+    match e {
+        Error::DatabaseError(ref err) if err.is_retryable_conflict() => ApiError::Conflict,
+        Error::PasswordResetExpired
+        | Error::InvalidPasswordResetSecret
+        | Error::InvalidPasswordResetRequest => ApiError::BadRequest,
+        Error::RateLimited(error) => error,
+        Error::PasswordHashBusy => ApiError::ServiceUnavailable,
+        // A concurrent reset consumed the request or changed the credential
+        // first; this is the same rejection as an already-used request.
+        Error::DatabaseError(DBError::PasswordResetRequestNotFound)
+        | Error::DatabaseError(DBError::StaleCredentialState) => ApiError::BadRequest,
+        _ => ApiError::InternalServerError,
+    }
+}
+
 /// Maps reset-proof rejections to one sanitized status so the options route
 /// cannot distinguish unknown accounts from wrong codes or wrong secrets.
 /// Only proof rejections stay generic: infrastructure failures remain
 /// internal-server errors and never leak into a successful response.
 fn map_reset_proof_error(e: Error) -> ApiError {
     match e {
+        Error::DatabaseError(ref err) if err.is_retryable_conflict() => ApiError::Conflict,
         Error::RateLimited(error) => error,
         Error::PasswordHashBusy => ApiError::ServiceUnavailable,
         Error::UserNotFound
@@ -1428,6 +1457,7 @@ pub async fn password_reset_v2_options(
 /// failures stay internal-server errors and never leak into a response.
 fn map_preserving_completion_error(e: Error) -> ApiError {
     match e {
+        Error::DatabaseError(ref err) if err.is_retryable_conflict() => ApiError::Conflict,
         Error::PasswordHashBusy => ApiError::ServiceUnavailable,
         Error::InvalidRecoveryCode
         | Error::AuthenticationError
@@ -1549,6 +1579,39 @@ pub async fn password_reset_v2_complete(
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn reset_completion_reports_database_contention_as_a_retryable_conflict() {
+        use crate::models::users::UserError;
+        use diesel::result::{DatabaseErrorKind, Error as DieselError};
+        let contention = || {
+            Error::DatabaseError(DBError::UserError(UserError::DatabaseError(
+                DieselError::DatabaseError(
+                    DatabaseErrorKind::Unknown,
+                    Box::new("deadlock detected".to_owned()),
+                ),
+            )))
+        };
+        type Mapper = fn(Error) -> ApiError;
+        let mappers: [(&str, Mapper); 3] = [
+            ("reset proof", map_reset_proof_error),
+            ("preserving completion", map_preserving_completion_error),
+            ("legacy confirm", map_legacy_reset_confirm_error),
+        ];
+        for (name, map) in mappers {
+            assert!(
+                matches!(map(contention()), ApiError::Conflict),
+                "{name} must map contention to 409"
+            );
+            assert!(
+                matches!(
+                    map(Error::DatabaseError(DBError::StaleCredentialState)),
+                    ApiError::BadRequest
+                ),
+                "{name} keeps a lost reset race generic"
+            );
+        }
+    }
 
     fn legacy_confirm_body() -> Value {
         json!({

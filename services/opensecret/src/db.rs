@@ -178,6 +178,32 @@ pub enum DBError {
     InvalidSessionState,
 }
 
+impl DBError {
+    /// True for PostgreSQL serialization failures (`40001`) and deadlocks
+    /// (`40P01`). These say nothing about the caller's credentials, so routes
+    /// report them as a retryable conflict rather than an auth failure.
+    pub fn is_retryable_conflict(&self) -> bool {
+        let diesel_err = match self {
+            DBError::QueryError(e) => e,
+            DBError::UserPasskeyError(UserPasskeyError::DatabaseError(e)) => e,
+            DBError::UserSeedWrappingError(UserSeedWrappingError::DatabaseError(e)) => e,
+            DBError::UserError(UserError::DatabaseError(e)) => e,
+            DBError::PasswordResetError(PasswordResetError::DatabaseError(e)) => e,
+            _ => return false,
+        };
+        match diesel_err {
+            diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::SerializationFailure,
+                _,
+            ) => true,
+            diesel::result::Error::DatabaseError(_, info) => {
+                info.message().contains("deadlock detected")
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeletePasskeyOutcome {
     pub remaining_passkeys: usize,
@@ -189,6 +215,35 @@ pub struct PasskeyStepUpProof<'a> {
     pub(crate) grant: &'a StepUpGrant,
     pub(crate) enclave_key: &'a [u8],
     pub(crate) seed: &'a [u8],
+    /// Deployment the grant's caller session is bound to.
+    pub(crate) deployment: &'a str,
+}
+
+/// A verified WebAuthn assertion whose usage metadata and resulting
+/// authorization commit in one transaction with the credential snapshot the
+/// ceremony authenticated against.
+pub struct PasskeyAssertionCommit<'a> {
+    pub user_id: Uuid,
+    pub project_id: i32,
+    pub expected_password_enc: &'a [u8],
+    pub passkey_id: Uuid,
+    pub credential_lookup_hash: &'a [u8; 32],
+    pub sign_count: u32,
+    pub asserted_backup_eligible: bool,
+    pub backup_state: bool,
+}
+
+/// What a committed passkey assertion authorizes.
+pub enum PasskeyAssertionPurpose<'a> {
+    /// `/login/v2`: insert the new durable session in the same transaction.
+    Login { new_session: &'a NewAuthSessionRow },
+    /// Step-up: the caller's durable session must still be active and the
+    /// locked `email` unchanged. The grant itself lives in enclave memory and
+    /// is only minted after this commit succeeds.
+    StepUp {
+        caller_session_id: Uuid,
+        expected_email: Option<&'a str>,
+    },
 }
 
 pub enum RecoveryResetWrapping<'a> {
@@ -309,6 +364,31 @@ fn lock_user_for_passkey_change_in_tx(
         return Err(DBError::StaleCredentialState);
     }
 
+    Ok(locked_user)
+}
+
+/// Locks the owning `users` row `FOR UPDATE` for a passkey login and
+/// re-checks the password snapshot the login challenge verified. Login has no
+/// caller session and maps every mismatch to `StaleCredentialState`.
+fn lock_user_for_passkey_login_in_tx(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    project_id: i32,
+    expected_password_enc: &[u8],
+) -> Result<User, DBError> {
+    use diesel::OptionalExtension;
+
+    let locked_user = users::table
+        .filter(users::uuid.eq(user_id))
+        .for_update()
+        .first::<User>(conn)
+        .optional()?
+        .ok_or(DBError::StaleCredentialState)?;
+    if locked_user.project_id != project_id
+        || locked_user.password_enc.as_deref() != Some(expected_password_enc)
+    {
+        return Err(DBError::StaleCredentialState);
+    }
     Ok(locked_user)
 }
 
@@ -846,6 +926,20 @@ pub trait DBConnection {
         passkey_id: Uuid,
         new_label: &str,
     ) -> Result<UserPasskey, DBError>;
+    /// Commits a verified passkey assertion in one transaction: locks `users`
+    /// `FOR UPDATE`, verifies the caller session for step-up, re-checks the
+    /// credential snapshot and that the asserted passkey is still enrolled
+    /// with the same authenticated identity, records `sign_count`,
+    /// `backup_state`, and `last_used_at`, and for login inserts the new
+    /// durable session. Any failure leaves usage metadata untouched.
+    fn commit_passkey_assertion_atomic(
+        &self,
+        assertion: PasskeyAssertionCommit<'_>,
+        purpose: PasskeyAssertionPurpose<'_>,
+        deployment: &str,
+        enclave_key: &[u8],
+        now: i64,
+    ) -> Result<(), DBError>;
     fn record_user_passkey_authentication(
         &self,
         user_id: Uuid,
@@ -2282,6 +2376,78 @@ impl DBConnection for PostgresConnection {
             .map_err(DBError::from)
     }
 
+    fn commit_passkey_assertion_atomic(
+        &self,
+        assertion: PasskeyAssertionCommit<'_>,
+        purpose: PasskeyAssertionPurpose<'_>,
+        deployment: &str,
+        enclave_key: &[u8],
+        now: i64,
+    ) -> Result<(), DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        conn.transaction::<_, DBError, _>(|conn| {
+            match purpose {
+                PasskeyAssertionPurpose::Login { .. } => {
+                    lock_user_for_passkey_login_in_tx(
+                        conn,
+                        assertion.user_id,
+                        assertion.project_id,
+                        assertion.expected_password_enc,
+                    )?;
+                }
+                PasskeyAssertionPurpose::StepUp {
+                    caller_session_id,
+                    expected_email,
+                } => {
+                    lock_user_and_verify_caller_for_passkey_change_in_tx(
+                        conn,
+                        assertion.user_id,
+                        assertion.project_id,
+                        caller_session_id,
+                        expected_email,
+                        assertion.expected_password_enc,
+                        deployment,
+                        enclave_key,
+                        now,
+                    )?;
+                }
+            }
+
+            let passkeys = UserPasskey::get_for_user(conn, assertion.user_id)?;
+            find_matching_passkey(
+                &passkeys,
+                assertion.user_id,
+                assertion.project_id,
+                enclave_key,
+                assertion.passkey_id,
+                assertion.credential_lookup_hash,
+            )
+            .map_err(|_| DBError::StaleCredentialState)?
+            .ok_or(DBError::StaleCredentialState)?;
+
+            UserPasskey::record_successful_authentication(
+                conn,
+                assertion.user_id,
+                assertion.passkey_id,
+                assertion.sign_count,
+                assertion.asserted_backup_eligible,
+                assertion.backup_state,
+            )?;
+
+            if let PasskeyAssertionPurpose::Login { new_session } = purpose {
+                AuthSessionRow::insert_user_session_in_tx(
+                    conn,
+                    deployment,
+                    enclave_key,
+                    new_session,
+                    UserSessionIssuanceGuard::None,
+                    now,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     fn record_user_passkey_authentication(
         &self,
         user_id: Uuid,
@@ -2519,12 +2685,18 @@ impl DBConnection for PostgresConnection {
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
         let now = Utc::now().timestamp();
         conn.transaction::<_, DBError, _>(|conn| {
-            let current = lock_user_for_passkey_change_in_tx(
+            // The caller is verified before the self-revocation below, and
+            // that proof authorizes the replacement session.
+            let (current, verified_caller) = lock_user_and_verify_caller_for_passkey_change_in_tx(
                 conn,
                 user.uuid,
                 user.project_id,
+                proof.grant.caller_session_id,
                 user.email.as_deref(),
                 &proof.grant.expected_password_enc,
+                deployment,
+                proof.enclave_key,
+                now,
             )?;
             let verified = verify_passkey_step_up_in_tx(conn, &current, &proof)?;
             let passkey = &verified.grant_passkey;
@@ -2569,7 +2741,7 @@ impl DBConnection for PostgresConnection {
                 deployment,
                 proof.enclave_key,
                 new_session,
-                UserSessionIssuanceGuard::None,
+                UserSessionIssuanceGuard::VerifiedCallerSession(verified_caller),
                 now,
             )?;
             Ok(())
@@ -5145,30 +5317,49 @@ impl DBConnection for PostgresConnection {
     // Maintenance
 }
 
-/// Credential writes serialize on the user before touching wraps. Recheck the
-/// password snapshot verified by step-up, so an in-flight management request
-/// cannot install an old seed or disable recovery after a reset/password change.
+/// Credential writes serialize on the user before touching wraps. For a
+/// passkey account, the step-up caller's session must still be active before
+/// anything else is checked. Then recheck the password snapshot verified by
+/// step-up, so an in-flight management request cannot install an old seed or
+/// disable recovery after a reset, password change, or sign-out.
 fn lock_recovery_management_user(
     conn: &mut PgConnection,
     expected: &User,
     proof: Option<&PasskeyStepUpProof<'_>>,
 ) -> Result<(), DBError> {
-    let current = users::table
-        .filter(users::uuid.eq(expected.uuid))
-        .for_update()
-        .first::<User>(conn)?;
-    if current.password_enc != expected.password_enc
-        || current.project_id != expected.project_id
-        || current.email != expected.email
-    {
-        return Err(DBError::StaleCredentialState);
-    }
-    match proof {
-        Some(proof) => {
-            verify_passkey_step_up_in_tx(conn, &current, proof)?;
+    // Password-only accounts keep accepting the caller they always have: they
+    // have no passkey to bind a grant to, and requiring a durable session here
+    // would change legacy-token behavior outside passkey management.
+    let Some(proof) = proof else {
+        let current = users::table
+            .filter(users::uuid.eq(expected.uuid))
+            .for_update()
+            .first::<User>(conn)?;
+        if current.password_enc != expected.password_enc
+            || current.project_id != expected.project_id
+            || current.email != expected.email
+        {
+            return Err(DBError::StaleCredentialState);
         }
-        None => require_no_passkey_state_in_tx(conn, current.uuid)?,
-    }
+        return require_no_passkey_state_in_tx(conn, current.uuid);
+    };
+
+    let expected_password_enc = expected
+        .password_enc
+        .as_deref()
+        .ok_or(DBError::StaleCredentialState)?;
+    let (current, _verified_caller) = lock_user_and_verify_caller_for_passkey_change_in_tx(
+        conn,
+        expected.uuid,
+        expected.project_id,
+        proof.grant.caller_session_id,
+        expected.email.as_deref(),
+        expected_password_enc,
+        proof.deployment,
+        proof.enclave_key,
+        Utc::now().timestamp(),
+    )?;
+    verify_passkey_step_up_in_tx(conn, &current, proof)?;
     Ok(())
 }
 
@@ -5506,5 +5697,57 @@ mod tests {
                 Some(vec!["com.example.latest".to_string()])
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod retryable_conflict_tests {
+    use super::*;
+    use diesel::result::{DatabaseErrorKind, Error as DieselError};
+
+    fn deadlock() -> DieselError {
+        DieselError::DatabaseError(
+            DatabaseErrorKind::Unknown,
+            Box::new("deadlock detected".to_owned()),
+        )
+    }
+
+    fn serialization_failure() -> DieselError {
+        DieselError::DatabaseError(
+            DatabaseErrorKind::SerializationFailure,
+            Box::new("could not serialize access due to concurrent update".to_owned()),
+        )
+    }
+
+    fn unique_violation() -> DieselError {
+        DieselError::DatabaseError(
+            DatabaseErrorKind::UniqueViolation,
+            Box::new("duplicate key value".to_owned()),
+        )
+    }
+
+    /// Every wrapper a credential writer can surface a Diesel error through.
+    fn wrapped(make: fn() -> DieselError) -> [DBError; 5] {
+        [
+            DBError::QueryError(make()),
+            DBError::UserPasskeyError(UserPasskeyError::DatabaseError(make())),
+            DBError::UserSeedWrappingError(UserSeedWrappingError::DatabaseError(make())),
+            DBError::UserError(UserError::DatabaseError(make())),
+            DBError::PasswordResetError(PasswordResetError::DatabaseError(make())),
+        ]
+    }
+
+    #[test]
+    fn deadlocks_and_serialization_failures_are_retryable_through_every_wrapper() {
+        for err in wrapped(deadlock)
+            .into_iter()
+            .chain(wrapped(serialization_failure))
+        {
+            assert!(err.is_retryable_conflict(), "{err:?}");
+        }
+        for err in wrapped(unique_violation) {
+            assert!(!err.is_retryable_conflict(), "{err:?}");
+        }
+        assert!(!DBError::StaleCredentialState.is_retryable_conflict());
     }
 }

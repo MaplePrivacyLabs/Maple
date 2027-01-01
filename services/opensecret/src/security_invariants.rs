@@ -1117,7 +1117,6 @@ fn password_credential_lifecycle_rewraps_seed_and_reissues_tokens() {
         "expected_password_enc",
         "encrypted_password",
         "new_wrapping",
-        "DBError::StaleCredentialState => Error::AuthenticationError",
         "verify_seed_wrap_for_auth_context(user, &new_auth_context)",
     ] {
         assert!(
@@ -1125,6 +1124,10 @@ fn password_credential_lifecycle_rewraps_seed_and_reissues_tokens() {
             "password update helper must contain `{required_pattern}`"
         );
     }
+    assert!(
+        !password_update_helper.contains("StaleCredentialState => Error::AuthenticationError"),
+        "a lost credential CAS after the current password verified is a conflict, not a bad password"
+    );
 
     let password_update_start = db_contents
         .rfind("fn update_user_password_and_seed_wrap")

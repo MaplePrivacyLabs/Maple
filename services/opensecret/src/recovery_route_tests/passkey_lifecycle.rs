@@ -1053,3 +1053,110 @@ async fn wrong_password_rejections_match_across_account_states_and_rate_limit_to
     let _ = app_state.db.delete_user(&oauth_user);
     f.cleanup();
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable migrated recovery test database"]
+async fn passkey_password_change_rolls_back_when_the_replacement_session_insert_fails() {
+    let f = PasskeyFixture::new("pk-change-rollback").await;
+    let app = &f.account.app_state;
+    let user = &f.account.user;
+    let approving = &f.passkeys[1];
+    let (new_verifier, new_password_enc) = app
+        .encrypt_user_password_verifier(NEW_PASSWORD.to_string())
+        .await
+        .unwrap();
+    let (kind, identifier) = AppState::password_login_identifier_for_user(user);
+    let binding = compute_password_passkey_auth_binding(
+        &TEST_ROOT_KEY,
+        user.project_id,
+        user.uuid,
+        &approving.password_facts(kind, &identifier, &new_verifier),
+    )
+    .unwrap();
+    let lookup_hash = passkey_credential_lookup_hash(
+        &TEST_ROOT_KEY,
+        user.project_id,
+        user.uuid,
+        &approving.rp_id,
+        &approving.credential_id,
+    )
+    .unwrap();
+    let grant = StepUpGrant {
+        user_id: user.uuid,
+        project_id: user.project_id,
+        caller_session_id: f.user_session,
+        action: StepUpAction::ChangePassword,
+        passkey_id: approving.id,
+        credential_lookup_hash: *lookup_hash.as_bytes(),
+        expected_email: user.email.clone(),
+        verified_password_verifier: f.verifier.clone(),
+        expected_password_enc: user.password_enc.clone().unwrap(),
+    };
+    let new_context = AuthContext::new(
+        AuthMethod::PasswordPasskey,
+        user.project_id,
+        *binding.as_bytes(),
+    );
+    let replacement = crate::jwt::prepare_durable_user_session(
+        user,
+        &new_context,
+        app,
+        None,
+        Some(PasskeySessionAttribution::new(
+            approving.id,
+            *lookup_hash.as_bytes(),
+        )),
+    )
+    .unwrap();
+    let deployment = app.app_mode.to_string();
+    let change = |session: &NewAuthSessionRow| {
+        app.db.change_passkey_password(
+            user,
+            crate::db::PasskeyStepUpProof {
+                grant: &grant,
+                enclave_key: &TEST_ROOT_KEY,
+                seed: &f.seed,
+                deployment: &deployment,
+            },
+            new_password_enc.clone(),
+            &new_verifier,
+            &binding,
+            session,
+            &deployment,
+        )
+    };
+
+    // Colliding with the managed host session's key makes the replacement
+    // insert fail after the rewrap, password update, and revocation ran.
+    let mut colliding = replacement.row.clone();
+    colliding.session_id = f.managed_session;
+    assert!(matches!(
+        change(&colliding),
+        Err(crate::DBError::AuthSessionAlreadyExists)
+    ));
+    let reloaded = app.db.get_user_by_uuid(user.uuid).unwrap();
+    assert_eq!(reloaded.password_enc, user.password_enc);
+    for passkey in &f.passkeys {
+        let old_context = passkey_context(user, passkey, &f.verifier);
+        assert!(app
+            .decrypt_seed_for_auth_context(user, &old_context)
+            .is_ok());
+    }
+    for session_id in [f.user_session, f.managed_session] {
+        assert!(f.session_record(session_id).revoked_at.is_none());
+    }
+    assert!(app
+        .db
+        .get_auth_session(replacement.session_id)
+        .unwrap()
+        .is_none());
+
+    change(&replacement.row).expect("the valid replacement commits");
+    assert!(f
+        .session_record(replacement.session_id)
+        .revoked_at
+        .is_none());
+    f.assert_revoked(RevocationReason::PasswordChanged);
+    f.assert_passkeys_rewrapped().await;
+    f.cleanup();
+}

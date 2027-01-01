@@ -931,6 +931,13 @@ impl AuthSessionRow {
     /// an older `jti` — or of `previous_refresh_jti` once the grace window
     /// expires — revokes the entire session with
     /// `RevocationReason::RefreshReuseDetected`.
+    ///
+    /// Lock order: credential writers lock `users` first and `auth_sessions`
+    /// last. Refresh is the one exception and is safe because it locks only
+    /// this session's `auth_sessions` row and never `users`, `user_passkeys`,
+    /// or `user_seed_wrappings`, so it cannot close a wait cycle with them. A
+    /// revocation that commits first makes this refresh fail; a refresh that
+    /// commits first is revoked by the writer that follows.
     #[allow(clippy::too_many_arguments)]
     pub fn refresh_user_session_atomic(
         conn: &mut PgConnection,

@@ -754,6 +754,15 @@ pub async fn change_password(
             .map_err(|err| match err {
                 Error::AuthenticationError => ApiError::InvalidUsernameOrPassword,
                 Error::PasswordHashBusy => ApiError::ServiceUnavailable,
+                // Another credential change (such as a first passkey
+                // enrollment) committed after the current password was
+                // checked. The password was right, so this is a conflict.
+                Error::DatabaseError(err)
+                    if err.is_retryable_conflict()
+                        || matches!(err, DBError::StaleCredentialState) =>
+                {
+                    ApiError::Conflict
+                }
                 _ => {
                     error!("Error changing password: {:?}", err);
                     ApiError::InternalServerError
@@ -817,11 +826,13 @@ fn passkey_step_up_proof<'a>(
     grant: Option<&'a StepUpGrant>,
     enclave_key: &'a [u8],
     seed: &'a [u8],
+    deployment: &'a str,
 ) -> Option<PasskeyStepUpProof<'a>> {
     grant.map(|grant| PasskeyStepUpProof {
         grant,
         enclave_key,
         seed,
+        deployment,
     })
 }
 
@@ -884,12 +895,12 @@ async fn change_passkey_password(
             grant.credential_lookup_hash,
         )),
     )?;
-    let (_, access_token, refresh_token) =
-        sign_durable_user_tokens(user, &new_auth_context, data, &session)?;
+    let deployment = data.app_mode.to_string();
     let proof = PasskeyStepUpProof {
         grant,
         enclave_key: &data.enclave_key,
         seed: &seed,
+        deployment: &deployment,
     };
     data.db
         .change_passkey_password(
@@ -899,13 +910,30 @@ async fn change_passkey_password(
             &new_verifier,
             &binding,
             &session.row,
-            &data.app_mode.to_string(),
+            &deployment,
         )
-        .map_err(|err| match err {
-            DBError::StaleCredentialState => ApiError::Conflict,
-            _ => ApiError::InternalServerError,
-        })?;
+        .map_err(map_credential_change_db_error)?;
+    let (_, access_token, refresh_token) =
+        sign_durable_user_tokens(user, &new_auth_context, data, &session)?;
     Ok((access_token, refresh_token))
+}
+
+/// Maps a credential-change transaction failure. A caller session revoked
+/// before the commit is an auth failure; stale credential state and
+/// PostgreSQL deadlocks or serialization failures are retryable conflicts.
+fn map_credential_change_db_error(err: DBError) -> ApiError {
+    if err.is_retryable_conflict() {
+        return ApiError::Conflict;
+    }
+    match err {
+        DBError::InvalidSessionState | DBError::UserNotFound => ApiError::InvalidJwt,
+        DBError::StaleCredentialState => ApiError::Conflict,
+        DBError::AuthSessionCapacity => ApiError::TooManyRequests,
+        other => {
+            error!("Credential change commit failed: {:?}", other);
+            ApiError::InternalServerError
+        }
+    }
 }
 
 pub async fn get_private_key(
@@ -1649,7 +1677,13 @@ pub async fn enroll_recovery(
     data.rate_limits.recovery_management.check(user.uuid)?;
 
     let plaintext_seed = seed_for_recovery_management(&data, &user, &auth_context).await?;
-    let proof = passkey_step_up_proof(grant.as_ref(), &data.enclave_key, &plaintext_seed);
+    let deployment = data.app_mode.to_string();
+    let proof = passkey_step_up_proof(
+        grant.as_ref(),
+        &data.enclave_key,
+        &plaintext_seed,
+        &deployment,
+    );
 
     if data
         .db
@@ -1686,10 +1720,7 @@ pub async fn enroll_recovery(
                 stale_credential = matches!(e, DBError::StaleCredentialState),
                 "Recovery enrollment insert rejected"
             );
-            match e {
-                DBError::StaleCredentialState => ApiError::Conflict,
-                _ => ApiError::InternalServerError,
-            }
+            map_credential_change_db_error(e)
         })?;
 
     notify_recovery_code_changed(&data, &user, RecoveryCodeEvent::Enrolled);
@@ -1731,7 +1762,13 @@ pub async fn rotate_recovery(
     data.rate_limits.recovery_management.check(user.uuid)?;
 
     let plaintext_seed = seed_for_recovery_management(&data, &user, &auth_context).await?;
-    let proof = passkey_step_up_proof(grant.as_ref(), &data.enclave_key, &plaintext_seed);
+    let deployment = data.app_mode.to_string();
+    let proof = passkey_step_up_proof(
+        grant.as_ref(),
+        &data.enclave_key,
+        &plaintext_seed,
+        &deployment,
+    );
 
     let old_wrap = data
         .db
@@ -1767,10 +1804,7 @@ pub async fn rotate_recovery(
                 stale_credential = matches!(e, DBError::StaleCredentialState),
                 "Recovery rotation CAS rejected"
             );
-            match e {
-                DBError::StaleCredentialState => ApiError::Conflict,
-                _ => ApiError::InternalServerError,
-            }
+            map_credential_change_db_error(e)
         })?;
 
     notify_recovery_code_changed(&data, &user, RecoveryCodeEvent::Rotated);
@@ -1810,20 +1844,20 @@ pub async fn disable_recovery(
 
     // Disablement still requires an active seed credential.
     let plaintext_seed = seed_for_recovery_management(&data, &user, &auth_context).await?;
-    let proof = passkey_step_up_proof(grant.as_ref(), &data.enclave_key, &plaintext_seed);
+    let deployment = data.app_mode.to_string();
+    let proof = passkey_step_up_proof(
+        grant.as_ref(),
+        &data.enclave_key,
+        &plaintext_seed,
+        &deployment,
+    );
 
     // Idempotent at the API boundary: deleting an absent wrap is a no-op, so
     // a concurrent rotation or disabling race cannot make this fail.
     let deleted = data
         .db
         .delete_recovery_wrap_for_user(&user, proof)
-        .map_err(|e| {
-            error!("Failed to delete recovery wrap: {:?}", e);
-            match e {
-                DBError::StaleCredentialState => ApiError::Conflict,
-                _ => ApiError::InternalServerError,
-            }
-        })?;
+        .map_err(map_credential_change_db_error)?;
 
     if deleted > 0 {
         notify_recovery_code_changed(&data, &user, RecoveryCodeEvent::Disabled);
@@ -2341,5 +2375,50 @@ mod recovery_guard_tests {
     fn email_password_users_can_manage_recovery() {
         let password_user = user_fixture(Some("user@example.com"), Some(vec![1, 2, 3]));
         assert!(require_email_password_user(&password_user).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod credential_change_error_tests {
+    use super::*;
+    use diesel::result::{DatabaseErrorKind, Error as DieselError};
+
+    fn pg_error(kind: DatabaseErrorKind, message: &str) -> DBError {
+        DBError::QueryError(DieselError::DatabaseError(
+            kind,
+            Box::new(message.to_owned()),
+        ))
+    }
+
+    #[test]
+    fn contention_and_stale_state_are_conflicts_and_revoked_callers_are_unauthorized() {
+        let cases = [
+            (
+                pg_error(
+                    DatabaseErrorKind::SerializationFailure,
+                    "could not serialize access due to concurrent update",
+                ),
+                ApiError::Conflict,
+            ),
+            (
+                pg_error(DatabaseErrorKind::Unknown, "deadlock detected"),
+                ApiError::Conflict,
+            ),
+            (DBError::StaleCredentialState, ApiError::Conflict),
+            (DBError::InvalidSessionState, ApiError::InvalidJwt),
+            (DBError::AuthSessionCapacity, ApiError::TooManyRequests),
+            (
+                pg_error(DatabaseErrorKind::UniqueViolation, "duplicate key"),
+                ApiError::InternalServerError,
+            ),
+        ];
+        for (err, expected) in cases {
+            let label = format!("{err:?}");
+            assert_eq!(
+                format!("{:?}", map_credential_change_db_error(err)),
+                format!("{expected:?}"),
+                "mapping for {label}"
+            );
+        }
     }
 }

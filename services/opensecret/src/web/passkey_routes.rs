@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 
 use crate::auth_sessions::{DurableUserSession, PasskeySessionAttribution};
 use crate::client_app::ClientApp;
-use crate::db::{DBError, PasskeyStepUpProof};
+use crate::db::{DBError, PasskeyAssertionCommit, PasskeyAssertionPurpose, PasskeyStepUpProof};
 use crate::email::{notify_passkey_changed, PasskeyEvent};
 use crate::jwt::{prepare_durable_user_session, sign_durable_user_tokens, AuthContext, AuthMethod};
 use crate::models::user_passkeys::{
@@ -635,29 +635,6 @@ async fn verify_step_up_assertion(
         PasskeyWrapUnwrapError::Internal => ApiError::InternalServerError,
     })?;
 
-    if let Err(err) = data.db.record_user_passkey_authentication(
-        fresh_user.uuid,
-        matched_passkey.id,
-        auth_result.counter(),
-        auth_result.backup_eligible(),
-        auth_result.backup_state(),
-    ) {
-        return Err(match err {
-            DBError::UserPasskeyError(
-                UserPasskeyError::SignCountNotMonotonic
-                | UserPasskeyError::BackupEligibleChanged
-                | UserPasskeyError::NotFound,
-            ) => ApiError::Unauthorized,
-            other => {
-                error!(
-                    "Failed to record passkey step-up authentication metadata: {:?}",
-                    other
-                );
-                ApiError::InternalServerError
-            }
-        });
-    }
-
     let matched_lookup_hash = passkey_credential_lookup_hash(
         &data.enclave_key,
         fresh_user.project_id,
@@ -666,6 +643,31 @@ async fn verify_step_up_assertion(
         &matched_passkey.credential_id,
     )
     .map_err(|_| ApiError::InternalServerError)?;
+
+    // Recheck the caller session, credential snapshot, and matched key under
+    // the user lock while recording usage, so an invalidation that commits
+    // first leaves no advanced counter and no grant.
+    data.db
+        .commit_passkey_assertion_atomic(
+            PasskeyAssertionCommit {
+                user_id: fresh_user.uuid,
+                project_id: fresh_user.project_id,
+                expected_password_enc: &pending.expected_password_enc,
+                passkey_id: matched_passkey.id,
+                credential_lookup_hash: matched_lookup_hash.as_bytes(),
+                sign_count: auth_result.counter(),
+                asserted_backup_eligible: auth_result.backup_eligible(),
+                backup_state: auth_result.backup_state(),
+            },
+            PasskeyAssertionPurpose::StepUp {
+                caller_session_id,
+                expected_email: pending.expected_email.as_deref(),
+            },
+            &data.app_mode.to_string(),
+            &data.enclave_key,
+            Utc::now().timestamp(),
+        )
+        .map_err(map_step_up_commit_error)?;
 
     let step_up_token = data
         .passkey_step_up_grants()
@@ -1147,10 +1149,12 @@ async fn complete_registration(
         }
         RegistrationMode::Additional { step_up_grant } => {
             let now = Utc::now().timestamp();
+            let deployment = data.app_mode.to_string();
             let proof = PasskeyStepUpProof {
                 grant: &step_up_grant,
                 enclave_key: &data.enclave_key,
                 seed: &plaintext_seed,
+                deployment: &deployment,
             };
             let enrolled = data
                 .db
@@ -1181,30 +1185,30 @@ async fn complete_registration(
     encrypt_response(data, session_id, &response).await
 }
 
-fn is_retryable_pg_conflict(err: &DBError) -> bool {
-    let diesel_err = match err {
-        DBError::QueryError(e) => e,
-        DBError::UserPasskeyError(UserPasskeyError::DatabaseError(e)) => e,
-        DBError::UserSeedWrappingError(
-            crate::models::user_seed_wrappings::UserSeedWrappingError::DatabaseError(e),
-        ) => e,
-        _ => return false,
-    };
-    matches!(
-        diesel_err,
-        diesel::result::Error::DatabaseError(
-            diesel::result::DatabaseErrorKind::SerializationFailure,
-            _,
-        )
-    ) || matches!(
-        diesel_err,
-        diesel::result::Error::DatabaseError(_, info)
-            if info.message().contains("deadlock detected")
-    )
+fn map_step_up_commit_error(err: DBError) -> ApiError {
+    if err.is_retryable_conflict() {
+        return ApiError::Conflict;
+    }
+    match err {
+        DBError::InvalidSessionState | DBError::UserNotFound => ApiError::InvalidJwt,
+        DBError::StaleCredentialState => ApiError::Conflict,
+        DBError::UserPasskeyError(
+            UserPasskeyError::SignCountNotMonotonic
+            | UserPasskeyError::BackupEligibleChanged
+            | UserPasskeyError::NotFound,
+        ) => ApiError::Unauthorized,
+        other => {
+            error!(
+                "Failed to commit passkey step-up authentication: {:?}",
+                other
+            );
+            ApiError::InternalServerError
+        }
+    }
 }
 
 fn map_enroll_db_error(err: DBError) -> ApiError {
-    if is_retryable_pg_conflict(&err) {
+    if err.is_retryable_conflict() {
         return ApiError::Conflict;
     }
     match err {
@@ -1441,6 +1445,9 @@ pub async fn delete_passkey(
 }
 
 fn map_delete_db_error(err: DBError) -> ApiError {
+    if err.is_retryable_conflict() {
+        return ApiError::Conflict;
+    }
     match err {
         DBError::UserPasskeyError(UserPasskeyError::NotFound) => ApiError::NotFound,
         DBError::StaleCredentialState => ApiError::Conflict,
@@ -1455,6 +1462,50 @@ fn map_delete_db_error(err: DBError) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passkey_delete_reports_contention_as_a_retryable_conflict() {
+        use crate::models::users::UserError;
+        use diesel::result::{DatabaseErrorKind, Error as DieselError};
+        let deadlock = DBError::UserError(UserError::DatabaseError(DieselError::DatabaseError(
+            DatabaseErrorKind::Unknown,
+            Box::new("deadlock detected".to_owned()),
+        )));
+        assert!(matches!(map_delete_db_error(deadlock), ApiError::Conflict));
+        assert!(matches!(
+            map_delete_db_error(DBError::StaleCredentialState),
+            ApiError::Conflict
+        ));
+    }
+
+    #[test]
+    fn step_up_commit_never_reports_contention_as_an_auth_failure() {
+        use diesel::result::{DatabaseErrorKind, Error as DieselError};
+        let deadlock = DBError::QueryError(DieselError::DatabaseError(
+            DatabaseErrorKind::Unknown,
+            Box::new("deadlock detected".to_owned()),
+        ));
+        let serialization = DBError::QueryError(DieselError::DatabaseError(
+            DatabaseErrorKind::SerializationFailure,
+            Box::new("could not serialize access".to_owned()),
+        ));
+        assert!(matches!(
+            map_step_up_commit_error(deadlock),
+            ApiError::Conflict
+        ));
+        assert!(matches!(
+            map_step_up_commit_error(serialization),
+            ApiError::Conflict
+        ));
+        assert!(matches!(
+            map_step_up_commit_error(DBError::StaleCredentialState),
+            ApiError::Conflict
+        ));
+        assert!(matches!(
+            map_step_up_commit_error(DBError::InvalidSessionState),
+            ApiError::InvalidJwt
+        ));
+    }
 
     fn sample_metadata(label: &str) -> PasskeyMetadata {
         let timestamp = DateTime::parse_from_rfc3339("2026-12-21T12:00:00Z")

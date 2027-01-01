@@ -2433,7 +2433,7 @@ async fn password_reset_v2_preserving_reset_races_safely_with_password_change() 
         Ok(_) => {}
         // The password change lost its expected-verifier CAS to the reset's
         // user-row lock; that is the defined loser outcome.
-        Err(crate::Error::AuthenticationError) => {}
+        Err(crate::Error::DatabaseError(crate::DBError::StaleCredentialState)) => {}
         Err(e) => panic!("password change failed unexpectedly: {e:?}"),
     }
 
