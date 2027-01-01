@@ -197,6 +197,15 @@ impl StdioAcpClient {
 
     async fn shutdown(mut self) {
         self.write.shutdown().await.unwrap();
+        // EOF signals a graceful disconnect. Keep reading until the server
+        // closes stdout so in-flight session updates can finish writing.
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            tokio::io::copy(&mut self.read, &mut tokio::io::sink()),
+        )
+        .await
+        .expect("the agent closes stdout after the client's EOF")
+        .expect("draining the agent's stdout should not fail");
     }
 }
 
