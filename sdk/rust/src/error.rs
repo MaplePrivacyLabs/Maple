@@ -69,14 +69,17 @@ impl Error {
     }
 
     /// The backend's machine-readable code when an [`Error::Api`] body carries
-    /// one as `{"error":{"code":"..."}}`: `system_one_*` validation codes,
-    /// `usage_limit_reached`, `model_not_available_on_plan` and the like.
+    /// one as `{"error":{"code":"..."}}` or `{"error":"..."}`.
     pub fn api_error_code(&self) -> Option<String> {
         let Self::Api { message, .. } = self else {
             return None;
         };
         let body: serde_json::Value = serde_json::from_str(message).ok()?;
-        body.get("error")?.get("code")?.as_str().map(str::to_owned)
+        let error = body.get("error")?;
+        error
+            .as_str()
+            .or_else(|| error.get("code")?.as_str())
+            .map(str::to_owned)
     }
 }
 

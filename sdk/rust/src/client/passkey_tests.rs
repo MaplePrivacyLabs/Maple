@@ -55,6 +55,32 @@ fn passkey_challenge_body() -> Value {
     })
 }
 
+async fn issue_grant(
+    client: &OpenSecretClient,
+    state: &TestV2ServerState,
+    action: PasskeyStepUpAction,
+    token: &str,
+) {
+    state.queue_json_response(200, passkey_challenge_body());
+    let challenge = client
+        .start_passkey_step_up(action, "current-password".into())
+        .await
+        .unwrap();
+    state.queue_json_response(
+        200,
+        json!({
+            "step_up_token": token,
+            "action": action,
+            "passkey_id": Uuid::from_u128(0xaa),
+            "expires_in_seconds": 120
+        }),
+    );
+    client
+        .finish_passkey_step_up(challenge.challenge_id, assertion_credential())
+        .await
+        .unwrap();
+}
+
 fn assertion_credential() -> Value {
     json!({
         "id": "BAUG",
@@ -211,22 +237,19 @@ async fn mount_recovery_hint_server(
 
 #[test]
 fn passkey_finish_targets_never_recover_a_replacement_session() {
+    let can_recover = |target: &str| permits_session_recovery(target, CredentialSource::Anonymous);
     for target in [
         "/login/v2/passkey/finish",
         "/protected/passkeys/register/finish",
         "/protected/passkeys/step-up/finish",
     ] {
-        assert!(!permits_session_recovery(target));
-        assert!(!permits_session_recovery(&format!("{target}?retry=1")));
+        assert!(!can_recover(target));
+        assert!(!can_recover(&format!("{target}?retry=1")));
     }
-    assert!(permits_session_recovery("/login/v2"));
-    assert!(permits_session_recovery(
-        "/protected/passkeys/register/start"
-    ));
-    assert!(permits_session_recovery(
-        "/protected/passkeys/step-up/start"
-    ));
-    assert!(permits_session_recovery("/protected/change_password"));
+    assert!(can_recover("/login/v2"));
+    assert!(can_recover("/protected/passkeys/register/start"));
+    assert!(can_recover("/protected/passkeys/step-up/start"));
+    assert!(can_recover("/protected/change_password"));
 }
 
 #[test]
@@ -810,6 +833,7 @@ async fn race_rejected_refresh(operation: Replacement, first: FirstReply, status
             "/protected/passkeys/register/finish".to_owned()
         }
         Replacement::LastKeyDeletion => {
+            issue_grant(&client, &state, PasskeyStepUpAction::DeletePasskey, "grant").await;
             response["deleted_id"] = json!(key);
             response["remaining_passkeys"] = json!(0);
             response["revoked_sessions"] = json!(1);
@@ -955,6 +979,7 @@ async fn clearing_a_different_session_for_the_same_user_never_revives_the_old_re
     let client = OpenSecretClient::new(server.uri()).unwrap();
     sign_in(&client);
     let updates = record_updates(&client);
+    issue_grant(&client, &state, PasskeyStepUpAction::DeletePasskey, "grant").await;
     state.queue_json_response(
         200,
         json!({
@@ -1096,6 +1121,13 @@ async fn either_missing_half_of_a_credential_update_preserves_both_tokens_and_si
         json!({"access_token": "partial"}),
         json!({"refresh_token": "partial"}),
     ] {
+        issue_grant(
+            &client,
+            &state,
+            PasskeyStepUpAction::ChangePassword,
+            "grant",
+        )
+        .await;
         state.queue_json_response(200, partial);
         let error = client
             .change_password_with_step_up("grant".into(), "new".into())
@@ -1174,6 +1206,59 @@ async fn login_v2_signs_in_password_accounts_and_challenges_passkey_accounts() {
         request_body(&state, 1),
         json!({"email": "user@example.test", "password": "password", "client_id": Uuid::nil()})
     );
+}
+
+#[tokio::test]
+async fn password_routes_recognize_both_passkey_refusal_shapes_only_on_forbidden() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    for (status, body) in [
+        (403, json!({"error":{"code":"passkey_2fa_required"}})),
+        (
+            403,
+            json!({"status":403,"error":"passkey_2fa_required","message":"second factor required"}),
+        ),
+        (403, json!({"error":"forbidden"})),
+        (401, json!({"error":"passkey_2fa_required"})),
+    ] {
+        for _ in 0..6 {
+            state.queue_json_response(status, body.clone());
+        }
+        let refusals = [
+            client
+                .login("user@example.test".into(), "password".into(), Uuid::nil())
+                .await
+                .unwrap_err(),
+            client
+                .login_with_id(Uuid::nil(), "password".into(), Uuid::nil())
+                .await
+                .unwrap_err(),
+            client
+                .change_password("current".into(), "new".into())
+                .await
+                .unwrap_err(),
+            client
+                .enroll_recovery_code("current".into())
+                .await
+                .unwrap_err(),
+            client
+                .rotate_recovery_code("current".into())
+                .await
+                .unwrap_err(),
+            client
+                .disable_recovery_code("current".into())
+                .await
+                .unwrap_err(),
+        ];
+        for error in refusals {
+            if status == 403 && body["error"] != "forbidden" {
+                assert!(matches!(error, Error::Passkey2faRequired));
+            } else {
+                assert_eq!(error.api_status(), Some(status));
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -1433,6 +1518,13 @@ async fn passkey_registration_covers_the_password_and_step_up_forms() {
         Some(replacement_access().as_str())
     );
 
+    issue_grant(
+        &client,
+        &state,
+        PasskeyStepUpAction::RegisterPasskey,
+        "grant-1",
+    )
+    .await;
     state.queue_json_response(200, passkey_challenge_body());
     client
         .start_passkey_registration(
@@ -1442,7 +1534,7 @@ async fn passkey_registration_covers_the_password_and_step_up_forms() {
         .await
         .unwrap();
     assert_eq!(
-        request_body(&state, 2),
+        request_body(&state, 4),
         json!({"step_up_token": "grant-1", "label": "iPhone"})
     );
 
@@ -1471,6 +1563,13 @@ async fn deleting_the_last_passkey_installs_the_fresh_password_only_session() {
     let client = OpenSecretClient::new(server.uri()).unwrap();
     sign_in(&client);
 
+    issue_grant(
+        &client,
+        &state,
+        PasskeyStepUpAction::DeletePasskey,
+        "grant-1",
+    )
+    .await;
     state.queue_json_response(
         200,
         json!({
@@ -1501,24 +1600,52 @@ async fn step_up_tokens_authorize_password_and_recovery_changes_without_password
     let client = OpenSecretClient::new(server.uri()).unwrap();
     sign_in(&client);
 
+    issue_grant(
+        &client,
+        &state,
+        PasskeyStepUpAction::ChangePassword,
+        "grant-1",
+    )
+    .await;
     state.queue_json_response(200, json!({"message": "ok"}));
     client
         .change_password_with_step_up("grant-1".to_string(), "new-password".to_string())
         .await
         .unwrap();
 
+    issue_grant(
+        &client,
+        &state,
+        PasskeyStepUpAction::RecoveryEnroll,
+        "grant-2",
+    )
+    .await;
     state.queue_json_response(200, json!({"recovery_code": "MPLRC1-SECRET"}));
     client
         .enroll_recovery_code_with_step_up("grant-2".to_string())
         .await
         .unwrap();
 
+    issue_grant(
+        &client,
+        &state,
+        PasskeyStepUpAction::RecoveryRotate,
+        "grant-3",
+    )
+    .await;
     state.queue_json_response(200, json!({"recovery_code": "MPLRC2-SECRET"}));
     client
         .rotate_recovery_code_with_step_up("grant-3".to_string())
         .await
         .unwrap();
 
+    issue_grant(
+        &client,
+        &state,
+        PasskeyStepUpAction::RecoveryDisable,
+        "grant-4",
+    )
+    .await;
     state.queue_json_response(200, json!({"message": "ok"}));
     client
         .disable_recovery_code_with_step_up("grant-4".to_string())
@@ -1533,14 +1660,14 @@ async fn step_up_tokens_authorize_password_and_recovery_changes_without_password
         .unwrap();
 
     assert_eq!(
-        request_body(&state, 0),
+        request_body(&state, 2),
         json!({"step_up_token": "grant-1", "new_password": "new-password"})
     );
-    for (index, token) in [(1, "grant-2"), (2, "grant-3"), (3, "grant-4")] {
+    for (index, token) in [(5, "grant-2"), (8, "grant-3"), (11, "grant-4")] {
         assert_eq!(request_body(&state, index), json!({"step_up_token": token}));
     }
     assert_eq!(
-        request_body(&state, 4),
+        request_body(&state, 12),
         json!({"current_password": "current-password"})
     );
 }
@@ -1664,25 +1791,47 @@ async fn step_up_register_passkey_budgets_fourteen_minutes_up_front() {
 }
 
 #[tokio::test]
-async fn non_register_step_up_uses_the_six_minute_floor() {
-    let (server, state) = mount_passkey_server(1).await;
-    let client = OpenSecretClient::new(server.uri()).unwrap();
-    sign_in(&client);
+async fn non_register_step_up_reserves_eight_minutes_for_challenge_and_grant() {
+    for (remaining, expected) in [(7 * MINUTE, 2), (8 * MINUTE + Duration::from_secs(1), 1)] {
+        let (server, state) = mount_passkey_server(expected).await;
+        let client = OpenSecretClient::new(server.uri()).unwrap();
+        sign_in(&client);
 
-    state.queue_json_response(200, json!({"passkeys": []}));
-    client.list_passkeys().await.unwrap();
-    session_with_remaining(&client, 10 * MINUTE);
+        state.queue_json_response(200, json!({"passkeys": []}));
+        client.list_passkeys().await.unwrap();
+        session_with_remaining(&client, remaining);
 
-    state.queue_json_response(200, passkey_challenge_body());
-    client
-        .start_passkey_step_up(
-            PasskeyStepUpAction::ChangePassword,
-            "current-password".to_string(),
-        )
-        .await
-        .unwrap();
+        state.queue_json_response(200, passkey_challenge_body());
+        let challenge = client
+            .start_passkey_step_up(
+                PasskeyStepUpAction::ChangePassword,
+                "current-password".to_string(),
+            )
+            .await
+            .unwrap();
 
-    assert_eq!(handshakes(&server).await, 1);
+        session_with_remaining(&client, 3 * MINUTE);
+        state.queue_json_response(
+            200,
+            json!({
+                "step_up_token": "grant",
+                "action": "change_password",
+                "passkey_id": Uuid::from_u128(0xaa),
+                "expires_in_seconds": 120
+            }),
+        );
+        let grant = client
+            .finish_passkey_step_up(challenge.challenge_id, assertion_credential())
+            .await
+            .unwrap();
+        session_with_remaining(&client, MINUTE);
+        state.queue_json_response(200, json!({"message":"ok"}));
+        client
+            .change_password_with_step_up(grant.step_up_token, "new".into())
+            .await
+            .unwrap();
+        assert_eq!(handshakes(&server).await, expected as usize);
+    }
 }
 
 #[tokio::test]
@@ -1691,14 +1840,13 @@ async fn registration_start_with_a_step_up_token_never_rotates_the_bound_session
     let client = OpenSecretClient::new(server.uri()).unwrap();
     sign_in(&client);
 
-    state.queue_json_response(200, passkey_challenge_body());
-    client
-        .start_passkey_step_up(
-            PasskeyStepUpAction::RegisterPasskey,
-            "current-password".to_string(),
-        )
-        .await
-        .unwrap();
+    issue_grant(
+        &client,
+        &state,
+        PasskeyStepUpAction::RegisterPasskey,
+        "grant-1",
+    )
+    .await;
     session_with_remaining(&client, MINUTE);
 
     state.queue_json_response(200, passkey_challenge_body());
@@ -1711,6 +1859,124 @@ async fn registration_start_with_a_step_up_token_never_rotates_the_bound_session
         .unwrap();
 
     assert_eq!(handshakes(&server).await, 1);
+}
+
+const GRANT_ACTIONS: [PasskeyStepUpAction; 6] = [
+    PasskeyStepUpAction::RegisterPasskey,
+    PasskeyStepUpAction::DeletePasskey,
+    PasskeyStepUpAction::ChangePassword,
+    PasskeyStepUpAction::RecoveryEnroll,
+    PasskeyStepUpAction::RecoveryRotate,
+    PasskeyStepUpAction::RecoveryDisable,
+];
+
+async fn spend_grant(client: &OpenSecretClient, action: PasskeyStepUpAction) -> Result<()> {
+    let token = "grant".to_owned();
+    match action {
+        PasskeyStepUpAction::RegisterPasskey => client
+            .start_passkey_registration(
+                PasskeyRegistrationAuthorization::StepUpToken(token),
+                "Phone".into(),
+            )
+            .await
+            .map(drop),
+        PasskeyStepUpAction::DeletePasskey => client
+            .delete_passkey(Uuid::from_u128(0xaa), token)
+            .await
+            .map(drop),
+        PasskeyStepUpAction::ChangePassword => {
+            client
+                .change_password_with_step_up(token, "new".into())
+                .await
+        }
+        PasskeyStepUpAction::RecoveryEnroll => client
+            .enroll_recovery_code_with_step_up(token)
+            .await
+            .map(drop),
+        PasskeyStepUpAction::RecoveryRotate => client
+            .rotate_recovery_code_with_step_up(token)
+            .await
+            .map(drop),
+        PasskeyStepUpAction::RecoveryDisable => {
+            client.disable_recovery_code_with_step_up(token).await
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_transport_blocks_every_grant_before_send() {
+    for action in GRANT_ACTIONS {
+        let (server, state) = mount_passkey_server(2).await;
+        let client = OpenSecretClient::new(server.uri()).unwrap();
+        sign_in(&client);
+        issue_grant(&client, &state, action, "grant").await;
+        clear_transport_session(&client);
+        state.queue_json_response(200, json!({"passkeys": []}));
+        client.list_passkeys().await.unwrap();
+        assert!(matches!(
+            spend_grant(&client, action).await,
+            Err(Error::PasskeyRestartRequired)
+        ));
+        assert_eq!(state.captured_requests().len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn rotating_credentials_invalidates_every_grant_before_send() {
+    for action in GRANT_ACTIONS {
+        let (server, state) = mount_passkey_server(1).await;
+        let client = OpenSecretClient::new(server.uri()).unwrap();
+        sign_in(&client);
+        issue_grant(&client, &state, action, "grant").await;
+        sign_in(&client);
+        assert!(matches!(
+            spend_grant(&client, action).await,
+            Err(Error::PasskeyRestartRequired)
+        ));
+        assert_eq!(state.captured_requests().len(), 2);
+        assert_eq!(client.get_access_token().unwrap(), Some(initial_access()));
+    }
+}
+
+#[tokio::test]
+async fn losing_the_spend_response_never_replays_a_grant() {
+    for action in GRANT_ACTIONS {
+        let (server, state) = mount_recovery_hint_server(1, 2).await;
+        let client = OpenSecretClient::new(server.uri()).unwrap();
+        sign_in(&client);
+        issue_grant(&client, &state, action, "grant").await;
+        state.queue_json_response(200, json!({}));
+        assert!(matches!(
+            spend_grant(&client, action).await,
+            Err(Error::PasskeyRestartRequired)
+        ));
+        assert!(matches!(
+            spend_grant(&client, action).await,
+            Err(Error::PasskeyRestartRequired)
+        ));
+        assert_eq!(state.captured_requests().len(), 3);
+        assert_eq!(request_body(&state, 2)["step_up_token"], "grant");
+        assert_eq!(client.get_access_token().unwrap(), Some(initial_access()));
+    }
+}
+
+#[tokio::test]
+async fn an_expired_grant_never_reaches_the_wire() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    let action = PasskeyStepUpAction::RecoveryDisable;
+    issue_grant(&client, &state, action, "grant").await;
+    {
+        let mut ceremonies = client.ceremonies().unwrap();
+        let grant = ceremonies.grants.front_mut().unwrap();
+        grant.issued_at -= grant.lifetime;
+    }
+    assert!(matches!(
+        spend_grant(&client, action).await,
+        Err(Error::PasskeyRestartRequired)
+    ));
+    assert_eq!(state.captured_requests().len(), 2);
 }
 
 #[tokio::test]

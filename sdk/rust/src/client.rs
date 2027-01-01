@@ -35,6 +35,7 @@ use futures_util::{stream, StreamExt};
 use http::{header, HeaderMap as HttpHeaderMap, Request as HttpRequest, Response as HttpResponse};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
     fmt,
@@ -43,7 +44,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex as StdMutex, RwLock,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -340,16 +341,35 @@ enum CredentialSource {
     Anonymous,
     Login(CredentialVersion),
     CredentialUpdate(CredentialVersion),
-    StoredAccessToken { generation: u64 },
-    StoredApiKey { generation: u64 },
-    StoredRefreshToken { generation: u64 },
+    StepUp {
+        version: CredentialVersion,
+        session_id: Uuid,
+    },
+    StoredAccessToken {
+        generation: u64,
+    },
+    StoredApiKey {
+        generation: u64,
+    },
+    StoredRefreshToken {
+        generation: u64,
+    },
     ExplicitApiKey,
 }
 
 impl CredentialSource {
+    fn transport_failure(self, error: Error) -> Error {
+        match self {
+            Self::StepUp { .. } => Error::PasskeyRestartRequired,
+            _ => error,
+        }
+    }
+
     fn version(self) -> Option<CredentialVersion> {
         match self {
-            Self::Login(version) | Self::CredentialUpdate(version) => Some(version),
+            Self::Login(version)
+            | Self::CredentialUpdate(version)
+            | Self::StepUp { version, .. } => Some(version),
             _ => None,
         }
     }
@@ -367,9 +387,9 @@ impl ResolvedAuth {
     fn credential_kind(&self) -> Option<CredentialKind> {
         match self.source {
             CredentialSource::Anonymous | CredentialSource::Login(_) => None,
-            CredentialSource::StoredAccessToken { .. } | CredentialSource::CredentialUpdate(_) => {
-                Some(CredentialKind::Bearer)
-            }
+            CredentialSource::StoredAccessToken { .. }
+            | CredentialSource::CredentialUpdate(_)
+            | CredentialSource::StepUp { .. } => Some(CredentialKind::Bearer),
             CredentialSource::StoredApiKey { .. } | CredentialSource::ExplicitApiKey => {
                 Some(CredentialKind::ApiKey)
             }
@@ -379,9 +399,9 @@ impl ResolvedAuth {
 
     fn fence(&self) -> Option<CredentialFence<'_>> {
         match self.source {
-            CredentialSource::Login(version) | CredentialSource::CredentialUpdate(version) => {
-                Some(CredentialFence::Version(version))
-            }
+            CredentialSource::Login(version)
+            | CredentialSource::CredentialUpdate(version)
+            | CredentialSource::StepUp { version, .. } => Some(CredentialFence::Version(version)),
             CredentialSource::Anonymous | CredentialSource::ExplicitApiKey => None,
             CredentialSource::StoredAccessToken { generation } => {
                 Some(CredentialFence::AccessToken {
@@ -658,6 +678,8 @@ fn sanitize_inference_response_headers(headers: &HttpHeaderMap) -> HttpHeaderMap
 /// follow-up authenticator prompt: refresh the Transport V2 session first
 /// when less than this much remains.
 const PASSKEY_START_MIN_SESSION_REMAINING: Duration = Duration::from_secs(6 * 60);
+/// Reserve five minutes for the challenge, two for spending the grant, and margin.
+const STEP_UP_MIN_SESSION_REMAINING: Duration = Duration::from_secs(8 * 60);
 /// Adding a second passkey chains two prompts on one transport: a 5-minute
 /// step-up ceremony, a 2-minute grant, a 5-minute registration, and margin.
 /// The step-up start therefore budgets both up front, because the grant it
@@ -672,6 +694,15 @@ struct PasskeyCeremony {
     owner: CredentialSource,
 }
 
+struct StepUpGrant {
+    token_hash: [u8; 32],
+    action: PasskeyStepUpAction,
+    version: CredentialVersion,
+    session_id: Uuid,
+    issued_at: Instant,
+    lifetime: Duration,
+}
+
 /// In-progress passkey ceremonies. Each challenge is bound to the Transport V2
 /// session that issued it, mirroring the enclave's own `SessionId` binding:
 /// a finish request is only ever sent on the session that started it.
@@ -679,9 +710,35 @@ struct PasskeyCeremony {
 struct PasskeyCeremonyRegistry {
     challenge_order: VecDeque<String>,
     sessions: HashMap<String, PasskeyCeremony>,
+    grants: VecDeque<StepUpGrant>,
 }
 
 impl PasskeyCeremonyRegistry {
+    fn remember_grant(&mut self, grant: StepUpGrant) {
+        if self.grants.len() == MAX_TRACKED_PASSKEY_CEREMONIES {
+            self.grants.pop_front();
+        }
+        self.grants.push_back(grant);
+    }
+
+    // Consume before sending. A lost response leaves the server outcome unknown.
+    fn take_grant(&mut self, token: &str, action: PasskeyStepUpAction) -> Result<StepUpGrant> {
+        let token_hash: [u8; 32] = Sha256::digest(token).into();
+        let index = self
+            .grants
+            .iter()
+            .position(|grant| grant.token_hash == token_hash && grant.action == action)
+            .ok_or(Error::PasskeyRestartRequired)?;
+        let grant = self
+            .grants
+            .remove(index)
+            .ok_or(Error::PasskeyRestartRequired)?;
+        if grant.issued_at.elapsed() >= grant.lifetime {
+            return Err(Error::PasskeyRestartRequired);
+        }
+        Ok(grant)
+    }
+
     fn remember(&mut self, challenge_id: String, ceremony: PasskeyCeremony) {
         if self
             .sessions
@@ -751,8 +808,6 @@ struct PasskeyRequestHints<'a> {
     #[serde(borrow, default)]
     action: Option<&'a str>,
     #[serde(borrow, default)]
-    step_up_token: Option<&'a str>,
-    #[serde(borrow, default)]
     challenge_id: Option<&'a str>,
 }
 
@@ -817,9 +872,7 @@ struct PasskeyDeleteResponse {
 }
 
 /// The minimum transport-session lifetime a passkey Step 1 call requires
-/// before it is sent. The step-up token returned by a `register_passkey`
-/// step-up is bound to the issuing transport session, so the follow-on
-/// registration start must not rotate it; its budget was reserved up front.
+/// before it is sent. Grant spends bypass proactive rotation entirely.
 fn passkey_session_floor(target: &str, body: Option<&[u8]>) -> Duration {
     if !is_passkey_start_target(target) {
         return Duration::ZERO;
@@ -833,13 +886,7 @@ fn passkey_session_floor(target: &str, body: Option<&[u8]>) -> Duration {
         {
             PASSKEY_STEP_UP_REGISTER_MIN_SESSION_REMAINING
         }
-        "/protected/passkeys/register/start"
-            if hints
-                .as_ref()
-                .is_some_and(|hints| hints.step_up_token.is_some()) =>
-        {
-            Duration::ZERO
-        }
+        "/protected/passkeys/step-up/start" => STEP_UP_MIN_SESSION_REMAINING,
         _ => PASSKEY_START_MIN_SESSION_REMAINING,
     }
 }
@@ -883,7 +930,11 @@ fn passkey_started_challenge_id(target: &str, body: &[u8]) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn permits_session_recovery(target: &str) -> bool {
+fn permits_session_recovery(target: &str, source: CredentialSource) -> bool {
+    // Password and step-up requests share routes. Only the latter spend a grant.
+    if matches!(source, CredentialSource::StepUp { .. }) {
+        return false;
+    }
     !matches!(
         logical_target_path(target),
         "/auth/github/callback"
@@ -899,26 +950,10 @@ fn permits_session_recovery(target: &str) -> bool {
     )
 }
 
-#[derive(Deserialize)]
-struct LegacyLoginRefusal {
-    error: String,
-}
-
-/// Maps the structured `403 passkey_2fa_required` refusal of legacy `/login`
-/// on a passkey two-factor account to [`Error::Passkey2faRequired`]. The
-/// password was correct; the caller must sign in with `login_v2` instead.
-/// Every other failure, including an ordinary `403`, passes through intact.
 fn map_passkey_2fa_required(error: Error) -> Error {
-    let Error::Api {
-        status: 403,
-        message,
-    } = &error
-    else {
-        return error;
-    };
-    let is_passkey_refusal = serde_json::from_str::<LegacyLoginRefusal>(message)
-        .is_ok_and(|refusal| refusal.error == "passkey_2fa_required");
-    if is_passkey_refusal {
+    if error.api_status() == Some(403)
+        && error.api_error_code().as_deref() == Some("passkey_2fa_required")
+    {
         Error::Passkey2faRequired
     } else {
         error
@@ -2026,7 +2061,9 @@ impl OpenSecretClient {
             )
             .await?;
         let status = response.status();
-        let body = collect_response_body(response.into_body()).await?;
+        let body = collect_response_body(response.into_body())
+            .await
+            .map_err(|error| owner.transport_failure(error))?;
         if !status.is_success() {
             return Err(Error::Api {
                 status: status.as_u16(),
@@ -2040,7 +2077,8 @@ impl OpenSecretClient {
             };
             let fence = match owner {
                 CredentialSource::Login(version) => Some(CredentialFence::Version(version)),
-                CredentialSource::CredentialUpdate(version) => {
+                CredentialSource::CredentialUpdate(version)
+                | CredentialSource::StepUp { version, .. } => {
                     Some(CredentialFence::Registration(version))
                 }
                 _ => None,
@@ -2117,7 +2155,9 @@ impl OpenSecretClient {
                 .map_err(transport_error)?,
             );
         }
-        let permits_recovery = permits_session_recovery(&target);
+        let source = auth.source;
+        let step_up = matches!(source, CredentialSource::StepUp { .. });
+        let permits_recovery = permits_session_recovery(&target, source);
         let passkey_finish = is_passkey_finish_target(&target);
         let login_finish = passkey_finish && matches!(auth.source, CredentialSource::Login(_));
         let finish_challenge_id = passkey_finish_challenge_id(&target, body.as_deref());
@@ -2148,9 +2188,12 @@ impl OpenSecretClient {
 
         let mut recovery_used = false;
         loop {
-            // A passkey finish only ever runs on the transport session that
-            // issued its challenge; it never handshakes or refreshes one.
-            let session = if passkey_finish {
+            // A challenge or grant can only be consumed on its issuing session.
+            let session = if let CredentialSource::StepUp { session_id, .. } = auth.source {
+                self.current_transport_session()?
+                    .filter(|session| Uuid::from_bytes(session.id_bytes()) == session_id)
+                    .ok_or(Error::PasskeyRestartRequired)?
+            } else if passkey_finish {
                 self.require_passkey_ceremony_session(finish_challenge_id.as_deref())?
             } else {
                 self.ensure_transport_session_with_floor(session_floor)
@@ -2159,33 +2202,43 @@ impl OpenSecretClient {
             // Fence each admission after session/attestation awaits, then seal
             // under the same credential read lock. Explicit per-request API
             // keys are immutable and independent of managed defaults.
-            let sealed = self.session_manager.admit_if_credential_is_current(
-                auth.fence().or_else(|| {
-                    anonymous_generation
-                        .map(|generation| CredentialFence::Generation { generation })
-                }),
-                || {
-                    // Login verification consumes the challenge even on a 401
-                    // or lost response. Only one caller can admit this finish.
-                    if login_finish {
-                        let id = finish_challenge_id
-                            .as_deref()
-                            .ok_or(Error::PasskeyRestartRequired)?;
-                        let mut ceremonies = self.ceremonies()?;
-                        if ceremonies
-                            .get(id)
-                            .is_none_or(|bound| bound.owner != auth.source)
-                        {
-                            return Err(Error::PasskeyRestartRequired);
+            let seal = || {
+                self.session_manager.admit_if_credential_is_current(
+                    auth.fence().or_else(|| {
+                        anonymous_generation
+                            .map(|generation| CredentialFence::Generation { generation })
+                    }),
+                    || {
+                        // Login verification consumes the challenge even on a 401
+                        // or lost response. Only one caller can admit this finish.
+                        if login_finish {
+                            let id = finish_challenge_id
+                                .as_deref()
+                                .ok_or(Error::PasskeyRestartRequired)?;
+                            let mut ceremonies = self.ceremonies()?;
+                            if ceremonies
+                                .get(id)
+                                .is_none_or(|bound| bound.owner != auth.source)
+                            {
+                                return Err(Error::PasskeyRestartRequired);
+                            }
+                            ceremonies.forget(id);
                         }
-                        ceremonies.forget(id);
-                    }
-                    self.transport_v2
-                        .seal_request(&session, &request)
-                        .map_err(transport_error)
-                },
-            );
+                        self.transport_v2
+                            .seal_request(&session, &request)
+                            .map_err(transport_error)
+                    },
+                )
+            };
+            let sealed = if step_up {
+                self.with_current_transport(&session, seal)
+            } else {
+                seal()
+            };
             let sealed = match sealed {
+                Err(Error::Authentication(_) | Error::Session(_)) if step_up => {
+                    return Err(Error::PasskeyRestartRequired)
+                }
                 Err(Error::Authentication(_)) if login_finish => {
                     if let Some(id) = finish_challenge_id.as_deref() {
                         self.forget_passkey_ceremony(id)?;
@@ -2213,7 +2266,8 @@ impl OpenSecretClient {
                         events,
                         Some((Arc::clone(&self.transport_session), Arc::clone(&session))),
                     )
-                    .await?;
+                    .await
+                    .map_err(|error| source.transport_failure(error))?;
                     // Only protected finishes can retry after an authentication 401.
                     if passkey_finish && !login_finish && response.status().as_u16() != 401 {
                         if let Some(challenge_id) = finish_challenge_id.as_deref() {
@@ -2225,6 +2279,9 @@ impl OpenSecretClient {
                 Err(error) => {
                     if should_retire_transport_session(&error) {
                         self.clear_transport_session_if(&session)?;
+                    }
+                    if step_up {
+                        return Err(Error::PasskeyRestartRequired);
                     }
                     if passkey_finish && matches!(error, TransportV2Error::SessionRecoveryHint(_)) {
                         // The enclave no longer knows the session that issued
@@ -2329,6 +2386,26 @@ impl OpenSecretClient {
             },
             version,
         ))
+    }
+
+    fn step_up_auth(
+        &self,
+        token: &str,
+        action: PasskeyStepUpAction,
+    ) -> Result<(ResolvedAuth, CredentialVersion)> {
+        let grant = self.ceremonies()?.take_grant(token, action)?;
+        let snapshot = self.session_manager.get_credential_snapshot()?;
+        if snapshot.version() != grant.version {
+            return Err(Error::PasskeyRestartRequired);
+        }
+        let auth = ResolvedAuth {
+            token: snapshot.tokens.map(|tokens| tokens.access_token),
+            source: CredentialSource::StepUp {
+                version: grant.version,
+                session_id: grant.session_id,
+            },
+        };
+        Ok((auth, grant.version))
     }
 
     async fn resolve_auth_after_preflight(
@@ -3527,7 +3604,8 @@ impl OpenSecretClient {
             current_password,
             new_password,
         };
-        self.update_password(request).await
+        let (auth, expected) = self.credential_update_auth(None).await?;
+        self.update_password(request, auth, expected).await
     }
 
     /// Changes the password using a single-use step-up token from
@@ -3544,14 +3622,22 @@ impl OpenSecretClient {
             step_up_token: &step_up_token,
             new_password: &new_password,
         };
-        self.update_password(request).await
+        let (auth, expected) =
+            self.step_up_auth(&step_up_token, PasskeyStepUpAction::ChangePassword)?;
+        self.update_password(request, auth, expected).await
     }
 
-    async fn update_password(&self, request: impl Serialize) -> Result<()> {
-        let (auth, expected) = self.credential_update_auth(None).await?;
+    async fn update_password(
+        &self,
+        request: impl Serialize,
+        auth: ResolvedAuth,
+        expected: CredentialVersion,
+    ) -> Result<()> {
+        let step_up = matches!(auth.source, CredentialSource::StepUp { .. });
         let (update, session): (CredentialUpdate<CredentialUpdateResponse>, _) = self
             .json_request_with_session("/protected/change_password", "POST", Some(request), auth)
-            .await?;
+            .await
+            .map_err(map_passkey_2fa_required)?;
         let response = update.response;
         self.install_credential_update(
             UserTokenCondition::Replacement {
@@ -3563,7 +3649,7 @@ impl OpenSecretClient {
             response.refresh_token,
         )
         .map_err(|error| match error {
-            Error::PasskeyRestartRequired => {
+            Error::PasskeyRestartRequired if !step_up => {
                 Error::Session("Transport changed during password change".into())
             }
             other => other,
@@ -3734,6 +3820,7 @@ impl OpenSecretClient {
         let request = RecoveryCodePasswordRequest { current_password };
         self.authenticated_api_call("/protected/recovery-code/enroll", "POST", Some(request))
             .await
+            .map_err(map_passkey_2fa_required)
     }
 
     /// Enrolls a recovery code using a single-use step-up token from
@@ -3744,11 +3831,13 @@ impl OpenSecretClient {
         &self,
         step_up_token: String,
     ) -> Result<RecoveryCodeResponse> {
-        let request = PasskeyStepUpTokenRequest {
-            step_up_token: &step_up_token,
-        };
-        self.authenticated_api_call("/protected/recovery-code/enroll", "POST", Some(request))
-            .await
+        self.recovery_code_step_up(
+            "/protected/recovery-code/enroll",
+            "POST",
+            PasskeyStepUpAction::RecoveryEnroll,
+            &step_up_token,
+        )
+        .await
     }
 
     /// Replaces the enrolled recovery code; the previous code stops working.
@@ -3760,6 +3849,7 @@ impl OpenSecretClient {
         let request = RecoveryCodePasswordRequest { current_password };
         self.authenticated_api_call("/protected/recovery-code/rotate", "POST", Some(request))
             .await
+            .map_err(map_passkey_2fa_required)
     }
 
     /// Replaces the enrolled recovery code using a single-use step-up token
@@ -3770,11 +3860,13 @@ impl OpenSecretClient {
         &self,
         step_up_token: String,
     ) -> Result<RecoveryCodeResponse> {
-        let request = PasskeyStepUpTokenRequest {
-            step_up_token: &step_up_token,
-        };
-        self.authenticated_api_call("/protected/recovery-code/rotate", "POST", Some(request))
-            .await
+        self.recovery_code_step_up(
+            "/protected/recovery-code/rotate",
+            "POST",
+            PasskeyStepUpAction::RecoveryRotate,
+            &step_up_token,
+        )
+        .await
     }
 
     /// Removes the enrolled recovery code, so later password resets are
@@ -3783,7 +3875,8 @@ impl OpenSecretClient {
         let request = RecoveryCodePasswordRequest { current_password };
         let _: serde_json::Value = self
             .authenticated_api_call("/protected/recovery-code", "DELETE", Some(request))
-            .await?;
+            .await
+            .map_err(map_passkey_2fa_required)?;
         Ok(())
     }
 
@@ -3792,13 +3885,29 @@ impl OpenSecretClient {
     /// action instead of the current password, as required on a passkey
     /// two-factor account.
     pub async fn disable_recovery_code_with_step_up(&self, step_up_token: String) -> Result<()> {
-        let request = PasskeyStepUpTokenRequest {
-            step_up_token: &step_up_token,
-        };
         let _: serde_json::Value = self
-            .authenticated_api_call("/protected/recovery-code", "DELETE", Some(request))
+            .recovery_code_step_up(
+                "/protected/recovery-code",
+                "DELETE",
+                PasskeyStepUpAction::RecoveryDisable,
+                &step_up_token,
+            )
             .await?;
         Ok(())
+    }
+
+    async fn recovery_code_step_up<T: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        method: &str,
+        action: PasskeyStepUpAction,
+        step_up_token: &str,
+    ) -> Result<T> {
+        let (auth, _) = self.step_up_auth(step_up_token, action)?;
+        let request = PasskeyStepUpTokenRequest { step_up_token };
+        self.json_request(endpoint, method, Some(request), auth)
+            .await
+            .map_err(map_passkey_2fa_required)
     }
 
     // Passkey Two-Factor APIs
@@ -3833,7 +3942,9 @@ impl OpenSecretClient {
 
     /// Finishes a step-up ceremony with the WebAuthn assertion the
     /// authenticator produced (`POST /protected/passkeys/step-up/finish`),
-    /// yielding a single-use grant scoped to the ceremony's action.
+    /// yielding a single-use grant scoped to the ceremony's action. Spend it
+    /// on this client before its credentials or transport session change.
+    /// A failed spend requires a fresh approval even if the response was lost.
     ///
     /// The challenge only resolves on the transport session that issued it;
     /// if that session ended, this returns [`Error::PasskeyRestartRequired`]
@@ -3848,8 +3959,35 @@ impl OpenSecretClient {
             challenge_id: &challenge_id,
             credential: &credential,
         };
-        self.authenticated_api_call("/protected/passkeys/step-up/finish", "POST", Some(request))
-            .await
+        let (auth, version) = self.credential_update_auth(None).await?;
+        // Start the local lifetime before sending so response delays count against it.
+        let issued_at = Instant::now();
+        let (result, session): (PasskeyStepUpResult, _) = self
+            .json_request_with_session(
+                "/protected/passkeys/step-up/finish",
+                "POST",
+                Some(request),
+                auth,
+            )
+            .await?;
+        let grant = StepUpGrant {
+            token_hash: Sha256::digest(&result.step_up_token).into(),
+            action: result.action,
+            version,
+            session_id: Uuid::from_bytes(session.id_bytes()),
+            issued_at,
+            lifetime: Duration::from_secs(result.expires_in_seconds),
+        };
+        self.with_current_transport(&session, || {
+            self.session_manager.admit_if_credential_is_current(
+                Some(CredentialFence::Version(version)),
+                || {
+                    self.ceremonies()?.remember_grant(grant);
+                    Ok(())
+                },
+            )
+        })?;
+        Ok(result)
     }
 
     /// Starts enrolling a passkey (`POST /protected/passkeys/register/start`).
@@ -3877,7 +4015,10 @@ impl OpenSecretClient {
             step_up_token: step_up_token.as_deref(),
             label: &label,
         };
-        let (auth, _) = self.credential_update_auth(None).await?;
+        let (auth, _) = match step_up_token.as_deref() {
+            Some(token) => self.step_up_auth(token, PasskeyStepUpAction::RegisterPasskey)?,
+            None => self.credential_update_auth(None).await?,
+        };
         self.json_request(
             "/protected/passkeys/register/start",
             "POST",
@@ -3959,7 +4100,8 @@ impl OpenSecretClient {
         let request = PasskeyStepUpTokenRequest {
             step_up_token: &step_up_token,
         };
-        let (auth, expected) = self.credential_update_auth(None).await?;
+        let (auth, expected) =
+            self.step_up_auth(&step_up_token, PasskeyStepUpAction::DeletePasskey)?;
         let (update, session): (CredentialUpdate<PasskeyDeleteResponse>, _) = self
             .json_request_with_session(
                 &format!("/protected/passkeys/{passkey_id}"),
