@@ -30,6 +30,14 @@ export interface TransportV2AuthSnapshot {
   principalId: string | null;
   apiOrigin: string;
   revision: number;
+  /**
+   * Monotonic marker for the auth authority of this slot. It is bumped only
+   * by explicit transitions (sign-out, login, account switch, API origin or
+   * policy change) and never by an automatic 401/403 refresh rejection, so a
+   * replacement credential may install when it supersedes a predecessor that
+   * an automatic refresh rejection removed (see `isAutoClearedPredecessor`).
+   */
+  authorityEpoch: number;
 }
 
 export type TransportV2ProfilePublicationDecision = "publish" | "reload" | "discard";
@@ -62,6 +70,49 @@ interface PersistedState {
 interface TokenHints {
   principalId: string;
   expiresAtUnixSeconds: number;
+}
+
+// Authority epochs are process-local and per credential kind. An explicit
+// sign-out, a login, an account switch, or an API origin/policy change bumps
+// the epoch for its kind; refreshes and automatic 401/403 refresh rejections
+// never do. Comparing epochs distinguishes "the predecessor is gone because a
+// background refresh failed" from "the user signed out".
+const authorityEpochs: Record<TransportV2AuthKind, number> = { user: 0, platform: 0 };
+// The exact predecessor most recently removed by an automatic 401/403 refresh
+// rejection, per kind. Authenticated replacements may install over it.
+const lastAutoCleared: Partial<
+  Record<TransportV2AuthKind, { apiOrigin: string; revision: number }>
+> = {};
+
+/** Bumps the authority epoch for a kind, or for both kinds when omitted. */
+export function bumpTransportV2AuthorityEpoch(kind?: TransportV2AuthKind): void {
+  if (kind === undefined) {
+    authorityEpochs.user += 1;
+    authorityEpochs.platform += 1;
+    return;
+  }
+  authorityEpochs[kind] += 1;
+}
+
+/** The current authority epoch for a credential kind. */
+export function currentAuthorityEpoch(kind: TransportV2AuthKind): number {
+  return authorityEpochs[kind];
+}
+
+/**
+ * True when `expected` describes exactly the predecessor a most recent
+ * automatic 401/403 refresh rejection cleared, and nothing explicit has
+ * happened since (any explicit transition bumps the epoch).
+ */
+export function isAutoClearedPredecessor(expected: TransportV2AuthSnapshot): boolean {
+  if (expected.principalId === null) return false;
+  if (authorityEpochs[expected.kind] !== expected.authorityEpoch) return false;
+  const cleared = lastAutoCleared[expected.kind];
+  return (
+    cleared !== undefined &&
+    cleared.apiOrigin === expected.apiOrigin &&
+    cleared.revision === expected.revision
+  );
 }
 
 const memoryBlobs = new Map<string, string>();
@@ -506,6 +557,50 @@ function snapshotMatchesState(snapshot: TransportV2AuthSnapshot, state: Persiste
   }
 }
 
+function slotPrincipalId(state: PersistedState, kind: TransportV2AuthKind): string | null {
+  try {
+    return credentialsFromSlot(state.api_origin, kind, state[kind])?.principalId ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether installing credentials may proceed even though `snapshotMatchesState`
+ * is false. In every case the authority epoch must be unchanged, so an
+ * explicit sign-out, login, account switch, or API origin change always wins.
+ * Within an unchanged authority:
+ *
+ * - The slot still holds the expected principal (a same-account refresh may
+ *   have rotated the revision) when `allowPrincipalMatch` is set.
+ * - The attempt started signed out and the slot is still signed out.
+ * - A predecessor removed by an automatic 401/403 refresh rejection leaves
+ *   the slot empty; its exact predecessor may be replaced even though the
+ *   revision moved without a user action.
+ */
+function replacementInstallAllowed(
+  expected: TransportV2AuthSnapshot,
+  state: PersistedState,
+  policy?: { allowPrincipalMatch?: boolean }
+): boolean {
+  if (authorityEpochs[expected.kind] !== expected.authorityEpoch) return false;
+  const currentPrincipal = slotPrincipalId(state, expected.kind);
+  if (expected.principalId === null) return currentPrincipal === null;
+  if (currentPrincipal === expected.principalId) {
+    return policy?.allowPrincipalMatch === true || clearedPredecessor(expected);
+  }
+  return currentPrincipal === null && clearedPredecessor(expected);
+}
+
+function clearedPredecessor(expected: TransportV2AuthSnapshot): boolean {
+  const cleared = lastAutoCleared[expected.kind];
+  return (
+    cleared !== undefined &&
+    cleared.apiOrigin === expected.apiOrigin &&
+    cleared.revision === expected.revision
+  );
+}
+
 export function readTransportV2Credentials(
   apiUrl: string,
   kind: TransportV2AuthKind
@@ -526,7 +621,8 @@ export function snapshotTransportV2Auth(
     kind,
     principalId: credentials?.principalId ?? null,
     apiOrigin,
-    revision: credentials?.revision ?? state[kind].revision
+    revision: credentials?.revision ?? state[kind].revision,
+    authorityEpoch: authorityEpochs[kind]
   };
 }
 
@@ -567,9 +663,10 @@ export function installTransportV2Credentials(
   kind: TransportV2AuthKind,
   accessToken: string,
   refreshToken: string,
-  expected?: TransportV2AuthSnapshot
+  expected?: TransportV2AuthSnapshot,
+  options?: { bumpAuthorityEpoch?: boolean; allowPrincipalMatch?: boolean }
 ): StoredTransportV2Credentials {
-  return installCredentials(apiUrl, kind, accessToken, refreshToken, expected);
+  return installCredentials(apiUrl, kind, accessToken, refreshToken, expected, undefined, options);
 }
 
 /** @internal Native handoffs must persist credentials together with their validated root. */
@@ -583,13 +680,15 @@ export function installPersistedTransportV2Credentials(
 ): StoredTransportV2Credentials {
   const root = decodeCanonicalBase64(cacheNamespaceRootBase64, CACHE_ROOT_BYTES);
   root.fill(0);
+  // A native handoff completes a sign-in, so it counts as a newer authority.
   return installCredentials(
     apiUrl,
     kind,
     accessToken,
     refreshToken,
     expected,
-    cacheNamespaceRootBase64
+    cacheNamespaceRootBase64,
+    { bumpAuthorityEpoch: true, allowPrincipalMatch: true }
   );
 }
 
@@ -599,12 +698,17 @@ function installCredentials(
   accessToken: string,
   refreshToken: string,
   expected?: TransportV2AuthSnapshot,
-  persistentCacheRoot?: string
+  persistentCacheRoot?: string,
+  options?: { bumpAuthorityEpoch?: boolean; allowPrincipalMatch?: boolean }
 ): StoredTransportV2Credentials {
   const apiOrigin = canonicalizeTransportV2ApiOrigin(apiUrl);
   const hints = validatedCredentials(kind, accessToken, refreshToken);
   const state = readState(apiOrigin);
-  if (expected && !snapshotMatchesState(expected, state)) {
+  if (
+    expected &&
+    !snapshotMatchesState(expected, state) &&
+    !replacementInstallAllowed(expected, state, options)
+  ) {
     throw new TransportV2AuthorityChangedError();
   }
   if (persistentCacheRoot !== undefined && state.cache_namespace_root !== persistentCacheRoot) {
@@ -618,6 +722,7 @@ function installCredentials(
   };
   commitState(state, persistentCacheRoot === undefined ? "best-effort" : "native");
   clearLegacyCredentials();
+  if (options?.bumpAuthorityEpoch) bumpTransportV2AuthorityEpoch(kind);
   if (previousPrincipal !== hints.access.principalId) notifyInvalidated(apiOrigin, kind);
   return {
     kind,
@@ -631,7 +736,17 @@ function installCredentials(
   };
 }
 
-export function clearTransportV2CredentialsIfCurrent(expected: TransportV2AuthSnapshot): boolean {
+/**
+ * Clears the credential slot when it still matches `expected`. When triggered
+ * by an automatic 401/403 refresh rejection (the default), the predecessor is
+ * remembered so an in-flight replacement for the same account may still
+ * install; an `explicit` clear (a user-initiated sign-out) instead bumps the
+ * authority epoch and permanently invalidates every pending replacement.
+ */
+export function clearTransportV2CredentialsIfCurrent(
+  expected: TransportV2AuthSnapshot,
+  options?: { explicit?: boolean }
+): boolean {
   const apiOrigin = canonicalizeTransportV2ApiOrigin(expected.apiOrigin);
   let state: PersistedState;
   try {
@@ -647,6 +762,11 @@ export function clearTransportV2CredentialsIfCurrent(expected: TransportV2AuthSn
   };
   commitState(state, "cleanup");
   clearLegacyCredentials();
+  if (options?.explicit) {
+    bumpTransportV2AuthorityEpoch(expected.kind);
+  } else if (hadCredentials) {
+    lastAutoCleared[expected.kind] = { apiOrigin, revision: expected.revision };
+  }
   if (hadCredentials) notifyInvalidated(apiOrigin, expected.kind);
   return true;
 }
@@ -672,6 +792,7 @@ export function clearTransportV2Credentials(apiUrl: string, kind?: TransportV2Au
       revision: nextRevision(state[selected].revision),
       credentials: null
     };
+    bumpTransportV2AuthorityEpoch(selected);
   }
   commitState(state, "cleanup");
   clearLegacyCredentials();

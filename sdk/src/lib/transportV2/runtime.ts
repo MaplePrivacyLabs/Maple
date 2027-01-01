@@ -634,10 +634,13 @@ export class TransportV2Runtime {
         this.#retain(client);
         try {
           logical = await client.request(request, signal, beforeSend);
-          // A 401 means the session itself was rejected, so the caller may
-          // still retry the finish on a repaired session; any other outcome
-          // settles the ceremony and releases its binding.
-          if (passkeyFinish && passkeyChallengeId !== undefined && logical.status !== 401) {
+          // A response settles the ceremony: the enclave consumes the one-time
+          // challenge, so the binding is released. A 401 on the anonymous login
+          // finish means the challenge is spent as well, so that path requires
+          // a fresh sign-in start; authenticated finishes keep the binding on
+          // 401 so a repaired session may retry.
+          const mayRetryAfter401 = logical.status === 401 && path !== "/login/v2/passkey/finish";
+          if (passkeyFinish && passkeyChallengeId !== undefined && !mayRetryAfter401) {
             this.#passkeyCeremonies.delete(this.#ceremonyKey(identity.scope, passkeyChallengeId));
           }
           break;

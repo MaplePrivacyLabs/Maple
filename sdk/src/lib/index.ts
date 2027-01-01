@@ -117,6 +117,7 @@ export {
 } from "./api";
 export type {
   LoginV2Response,
+  PasskeyLoginChallenge,
   PasskeyRegistrationStart,
   PasskeyRegistrationStepUp,
   PasskeyRegistrationResult,

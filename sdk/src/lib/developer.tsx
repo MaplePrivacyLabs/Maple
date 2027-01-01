@@ -711,7 +711,7 @@ export function OpenSecretDeveloper({
     signOut: async () => {
       const credentials = readTransportV2Credentials(apiUrl, "platform");
       const snapshot = snapshotTransportV2Auth(apiUrl, "platform");
-      clearTransportV2CredentialsIfCurrent(snapshot);
+      clearTransportV2CredentialsIfCurrent(snapshot, { explicit: true });
       setAuth({ loading: false, developer: undefined });
       const refresh_token = credentials?.refreshToken;
       if (refresh_token) {

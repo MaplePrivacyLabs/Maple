@@ -46,7 +46,7 @@ export function clearUserCredentialsForSignOut(
   if (
     snapshot.principalId !== (credentials?.principalId ?? null) ||
     (credentials && snapshot.revision !== credentials.revision) ||
-    !clearTransportV2CredentialsIfCurrent(snapshot)
+    !clearTransportV2CredentialsIfCurrent(snapshot, { explicit: true })
   ) {
     throw accountCredentialMismatchError();
   }

@@ -178,7 +178,8 @@ function installPlatformLoginResponse(
     "platform",
     response.access_token,
     response.refresh_token,
-    expected
+    expected,
+    { bumpAuthorityEpoch: true, allowPrincipalMatch: true }
   );
   return response;
 }
@@ -197,7 +198,8 @@ function installPlatformCredentialUpdate(
     "platform",
     response.access_token,
     response.refresh_token,
-    startedWith
+    startedWith,
+    { allowPrincipalMatch: true }
   );
 }
 

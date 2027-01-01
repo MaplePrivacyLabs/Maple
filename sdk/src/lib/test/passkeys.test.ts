@@ -23,7 +23,16 @@ import {
 import type { PcrConfig } from "../pcr";
 import { TransportV2Client } from "../transportV2/client";
 import type { TransportV2Request } from "../transportV2/protocol";
-import { installTransportV2Credentials, readTransportV2Credentials } from "../transportV2/auth";
+import {
+  clearTransportV2Credentials,
+  clearTransportV2CredentialsIfCurrent,
+  installTransportV2Credentials,
+  readTransportV2Credentials,
+  snapshotTransportV2Auth,
+  subscribeTransportV2AuthInvalidation,
+  TransportV2AuthorityChangedError
+} from "../transportV2/auth";
+import { isAccountCredentialMismatchError } from "../credentialIdentity";
 import {
   TransportV2PasskeyRestartRequired,
   TransportV2Runtime,
@@ -104,12 +113,28 @@ function userToken(
   ].join(".");
 }
 
+function deferred<T>(): {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+} {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 function signIn(principalId: string): void {
   installTransportV2Credentials(
     API_URL,
     "user",
     userToken("access", principalId),
-    userToken("refresh", principalId)
+    userToken("refresh", principalId),
+    undefined,
+    { bumpAuthorityEpoch: true }
   );
 }
 
@@ -139,7 +164,7 @@ describe("passkey SDK calls", () => {
   type SeenRequest = { request: TransportV2RuntimeRequest["request"]; body: unknown };
 
   let seen: SeenRequest[];
-  let respond: () => Response;
+  let respond: () => Response | Promise<Response>;
   let restoreRequest: () => void;
   let previousApiUrl: string;
   let previousPcrConfig: PcrConfig;
@@ -158,7 +183,7 @@ describe("passkey SDK calls", () => {
         request: { ...input.request, body },
         body: body ? JSON.parse(new TextDecoder().decode(body)) : undefined
       });
-      return { response: respond(), rememberOAuthContinuation() {} };
+      return { response: await respond(), rememberOAuthContinuation() {} };
     });
     const assertFinish = spyOn(transportV2Runtime, "assertPasskeyFinishSession").mockImplementation(
       () => {}
@@ -210,11 +235,10 @@ describe("passkey SDK calls", () => {
 
       const result = await loginV2(EMAIL, "password", CLIENT_ID);
 
-      expect(result).toEqual({
-        status: "passkey_required",
-        challenge_id: CHALLENGE_ID,
-        public_key_options: REQUEST_OPTIONS
-      });
+      expect(result.status).toBe("passkey_required");
+      if (result.status !== "passkey_required") throw new Error("expected a challenge");
+      expect(result.challenge_id).toBe(CHALLENGE_ID);
+      expect(result.public_key_options).toEqual(REQUEST_OPTIONS);
       expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
     });
 
@@ -234,10 +258,46 @@ describe("passkey SDK calls", () => {
   });
 
   describe("finishPasskeyLogin", () => {
+    async function issueLoginChallenge(challengeId = CHALLENGE_ID) {
+      respond = () =>
+        jsonResponse({
+          status: "passkey_required",
+          challenge_id: challengeId,
+          public_key_options: REQUEST_OPTIONS
+        });
+      const challenge = await loginV2(EMAIL, "password", CLIENT_ID);
+      if (challenge.status !== "passkey_required") {
+        throw new Error("expected the login to start a passkey ceremony");
+      }
+      return challenge;
+    }
+
+    function respondWithLogin(userId: string): void {
+      respond = () =>
+        jsonResponse({
+          status: "authenticated",
+          id: userId,
+          email: `${userId}@example.test`,
+          access_token: userToken("access", userId),
+          refresh_token: userToken("refresh", userId)
+        });
+    }
+
+    function respondWithFinish(userId: string): void {
+      respond = () =>
+        jsonResponse({
+          id: userId,
+          email: `${userId}@example.test`,
+          access_token: userToken("access", userId),
+          refresh_token: userToken("refresh", userId)
+        });
+    }
+
     test("posts the assertion anonymously and installs the passkey session", async () => {
       signIn("user-0");
       const accessToken = userToken("access", "user-1");
       const refreshToken = userToken("refresh", "user-1");
+      const challenge = await issueLoginChallenge();
       respond = () =>
         jsonResponse({
           id: "user-1",
@@ -246,14 +306,13 @@ describe("passkey SDK calls", () => {
           refresh_token: refreshToken
         });
 
-      await finishPasskeyLogin(CHALLENGE_ID, ASSERTION);
+      await finishPasskeyLogin(challenge, ASSERTION);
 
-      expect(seen[0].request).toMatchObject({
-        method: "POST",
-        target: "/login/v2/passkey/finish"
-      });
-      expect(seen[0].request.credential).toBeUndefined();
-      expect(seen[0].body).toEqual({ challenge_id: CHALLENGE_ID, credential: ASSERTION });
+      const finish = seen.find((entry) => entry.request.target === "/login/v2/passkey/finish");
+      if (!finish) throw new Error("expected a finish request");
+      expect(finish.request).toMatchObject({ method: "POST" });
+      expect(finish.request.credential).toBeUndefined();
+      expect(finish.body).toEqual({ challenge_id: CHALLENGE_ID, credential: ASSERTION });
       expect(readTransportV2Credentials(API_URL, "user")).toMatchObject({
         principalId: "user-1",
         accessToken
@@ -261,15 +320,312 @@ describe("passkey SDK calls", () => {
     });
 
     test("a lost transport session surfaces as a typed restart error", async () => {
+      const challenge = await issueLoginChallenge();
       restoreRequest();
       const request = spyOn(transportV2Runtime, "request").mockImplementation(async () => {
         throw new TransportV2PasskeyRestartRequired("session_not_found");
       });
       restoreRequest = () => request.mockRestore();
 
-      await expect(finishPasskeyLogin(CHALLENGE_ID, ASSERTION)).rejects.toBeInstanceOf(
+      await expect(finishPasskeyLogin(challenge, ASSERTION)).rejects.toBeInstanceOf(
         TransportV2PasskeyRestartRequired
       );
+    });
+
+    test("the finish request carries a send-time fence that trips once the attempt is superseded", async () => {
+      const challenge = await issueLoginChallenge();
+      let fence: (() => void) | undefined;
+      let fenceOutcome: string | unknown = "fence not called";
+      restoreRequest();
+      const assertFinish = spyOn(
+        transportV2Runtime,
+        "assertPasskeyFinishSession"
+      ).mockImplementation(() => {});
+      const request = spyOn(transportV2Runtime, "request").mockImplementation(async (input) => {
+        const body = input.request.body ? new Uint8Array(input.request.body) : undefined;
+        if (input.request.target === "/login/v2/passkey/finish") {
+          fence = input.beforeSend;
+          try {
+            input.beforeSend?.();
+            fenceOutcome = "ok";
+          } catch (error) {
+            fenceOutcome = error;
+          }
+        }
+        seen.push({
+          request: { ...input.request, body },
+          body: body ? JSON.parse(new TextDecoder().decode(body)) : undefined
+        });
+        return { response: await respond(), rememberOAuthContinuation() {} };
+      });
+      restoreRequest = () => {
+        request.mockRestore();
+        assertFinish.mockRestore();
+      };
+      respond = () =>
+        jsonResponse({
+          id: "user-1",
+          email: EMAIL,
+          access_token: userToken("access", "user-1"),
+          refresh_token: userToken("refresh", "user-1")
+        });
+
+      await finishPasskeyLogin(challenge, ASSERTION);
+
+      // The runtime was offered a fence for the send; it held at send time.
+      expect(typeof fence).toBe("function");
+      expect(fenceOutcome).toBe("ok");
+
+      // Once a newer anonymous sign-in starts, the same fence must refuse to send.
+      respond = () =>
+        jsonResponse({
+          status: "passkey_required",
+          challenge_id: "challenge-newer",
+          public_key_options: REQUEST_OPTIONS
+        });
+      await loginV2(EMAIL, "password", CLIENT_ID);
+      expect(() => fence?.()).toThrow(TransportV2AuthorityChangedError);
+    });
+
+    test("a sign-out before the send blocks the request and keeps storage untouched", async () => {
+      signIn("user-0");
+      const challenge = await issueLoginChallenge();
+      const finishCount = () =>
+        seen.filter((entry) => entry.request.target === "/login/v2/passkey/finish").length;
+      let invalidated = 0;
+      const unsubscribe = subscribeTransportV2AuthInvalidation(API_URL, "user", () => {
+        invalidated += 1;
+      });
+
+      clearTransportV2Credentials(API_URL, "user");
+
+      await expect(finishPasskeyLogin(challenge, ASSERTION)).rejects.toBeInstanceOf(
+        TransportV2AuthorityChangedError
+      );
+      unsubscribe();
+      expect(finishCount()).toBe(0);
+      expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
+      expect(invalidated).toBe(1); // the sign-out itself; nothing from the stale attempt
+    });
+
+    test("completing another sign-in before the send blocks the stale finish", async () => {
+      const challenge = await issueLoginChallenge("challenge-a");
+      respondWithLogin("user-2");
+      const newer = await loginV2(EMAIL, "password", CLIENT_ID);
+      expect(newer.status).toBe("authenticated");
+
+      await expect(finishPasskeyLogin(challenge, ASSERTION)).rejects.toBeInstanceOf(
+        TransportV2AuthorityChangedError
+      );
+
+      expect(
+        seen.filter((entry) => entry.request.target === "/login/v2/passkey/finish")
+      ).toHaveLength(0);
+      expect(readTransportV2Credentials(API_URL, "user")?.principalId).toBe("user-2");
+    });
+
+    test("switching the API origin before the send blocks the stale finish", async () => {
+      const challenge = await issueLoginChallenge();
+      const otherUrl = "https://passkeys-other.example.test/backend";
+      setApiUrl(otherUrl, { environment: "development" });
+      try {
+        await expect(finishPasskeyLogin(challenge, ASSERTION)).rejects.toBeInstanceOf(
+          TransportV2AuthorityChangedError
+        );
+        expect(
+          seen.filter((entry) => entry.request.target === "/login/v2/passkey/finish")
+        ).toHaveLength(0);
+        expect(readTransportV2Credentials(otherUrl, "user")).toBeNull();
+      } finally {
+        setApiUrl(API_URL, { environment: "development" });
+      }
+      expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
+    });
+
+    test("a sign-out that lands while the finish is in flight blocks the install", async () => {
+      const challenge = await issueLoginChallenge();
+      const gate = deferred<Response>();
+      let releaseRequest!: () => void;
+      const requested = new Promise<void>((resolve) => {
+        releaseRequest = resolve;
+      });
+      respond = () => {
+        releaseRequest();
+        return gate.promise;
+      };
+
+      let invalidated = 0;
+      const unsubscribe = subscribeTransportV2AuthInvalidation(API_URL, "user", () => {
+        invalidated += 1;
+      });
+      const pending = finishPasskeyLogin(challenge, ASSERTION);
+      await requested;
+      clearTransportV2Credentials(API_URL, "user");
+      gate.resolve(
+        jsonResponse({
+          id: "user-1",
+          email: EMAIL,
+          access_token: userToken("access", "user-1"),
+          refresh_token: userToken("refresh", "user-1")
+        })
+      );
+      await expect(pending).rejects.toBeInstanceOf(TransportV2AuthorityChangedError);
+      unsubscribe();
+      expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
+      // No credentials existed to clear, and the stale install fired no callback.
+      expect(invalidated).toBe(0);
+    });
+
+    test("an API origin switch that lands while the finish is in flight blocks the install", async () => {
+      const challenge = await issueLoginChallenge();
+      const otherUrl = "https://passkeys-other.example.test/backend";
+      const gate = deferred<Response>();
+      let sawFinish = false;
+      respond = () => {
+        sawFinish = true;
+        return gate.promise;
+      };
+
+      const pending = finishPasskeyLogin(challenge, ASSERTION);
+      while (!sawFinish) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      setApiUrl(otherUrl, { environment: "development" });
+      try {
+        gate.resolve(
+          jsonResponse({
+            id: "user-1",
+            email: EMAIL,
+            access_token: userToken("access", "user-1"),
+            refresh_token: userToken("refresh", "user-1")
+          })
+        );
+        await expect(pending).rejects.toBeInstanceOf(TransportV2AuthorityChangedError);
+        expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
+        expect(readTransportV2Credentials(otherUrl, "user")).toBeNull();
+      } finally {
+        setApiUrl(API_URL, { environment: "development" });
+      }
+    });
+
+    test("a sign-in B completing while A's finish is in flight blocks A's install", async () => {
+      const challenge = await issueLoginChallenge();
+      const gate = deferred<Response>();
+      let sawFinish = false;
+      respond = () => {
+        if (!sawFinish) {
+          sawFinish = true;
+          return gate.promise;
+        }
+        return jsonResponse({
+          status: "authenticated",
+          id: "user-2",
+          email: "user-2@example.test",
+          access_token: userToken("access", "user-2"),
+          refresh_token: userToken("refresh", "user-2")
+        });
+      };
+
+      const pending = finishPasskeyLogin(challenge, ASSERTION);
+      // Wait until the finish request reaches the (mocked) transport.
+      while (!sawFinish) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      const signedIn = await loginV2(EMAIL, "password", CLIENT_ID);
+      expect(signedIn.status).toBe("authenticated");
+
+      gate.resolve(
+        jsonResponse({
+          id: "user-1",
+          email: EMAIL,
+          access_token: userToken("access", "user-1"),
+          refresh_token: userToken("refresh", "user-1")
+        })
+      );
+      await expect(pending).rejects.toBeInstanceOf(TransportV2AuthorityChangedError);
+      expect(readTransportV2Credentials(API_URL, "user")?.principalId).toBe("user-2");
+    });
+
+    test("two overlapping anonymous attempts honor only the newer one", async () => {
+      const first = await issueLoginChallenge("challenge-old");
+      const second = await issueLoginChallenge("challenge-new");
+
+      // The older attempt cannot install even though the newer one is just as incomplete.
+      await expect(finishPasskeyLogin(first, ASSERTION)).rejects.toBeInstanceOf(
+        TransportV2AuthorityChangedError
+      );
+      expect(
+        seen.filter((entry) => entry.request.target === "/login/v2/passkey/finish")
+      ).toHaveLength(0);
+
+      respondWithFinish("user-2");
+      await finishPasskeyLogin(second, ASSERTION);
+      expect(readTransportV2Credentials(API_URL, "user")?.principalId).toBe("user-2");
+    });
+
+    test("an older overlapping authenticated attempt loses to the newer one at install time", async () => {
+      const gate = deferred<Response>();
+      let first = true;
+      respond = () => {
+        if (first) {
+          first = false;
+          return gate.promise;
+        }
+        return jsonResponse({
+          status: "authenticated",
+          id: "user-2",
+          email: "user-2@example.test",
+          access_token: userToken("access", "user-2"),
+          refresh_token: userToken("refresh", "user-2")
+        });
+      };
+      const oldAttempt = loginV2(EMAIL, "password", CLIENT_ID);
+      const newer = await loginV2(EMAIL, "password", CLIENT_ID);
+      expect(newer.status).toBe("authenticated");
+      gate.resolve(
+        jsonResponse({
+          status: "authenticated",
+          id: "user-1",
+          email: EMAIL,
+          access_token: userToken("access", "user-1"),
+          refresh_token: userToken("refresh", "user-1")
+        })
+      );
+      await expect(oldAttempt).rejects.toBeInstanceOf(TransportV2AuthorityChangedError);
+      expect(readTransportV2Credentials(API_URL, "user")?.principalId).toBe("user-2");
+    });
+
+    test("an empty challenge_id fails before any request is sent", async () => {
+      const empty = {
+        status: "passkey_required" as const,
+        challenge_id: "",
+        public_key_options: REQUEST_OPTIONS
+      };
+      await expect(finishPasskeyLogin(empty, ASSERTION)).rejects.toThrow(/non-empty challenge_id/);
+      expect(seen).toHaveLength(0);
+    });
+
+    test("a challenge that this process did not issue is rejected before any request", async () => {
+      const forged = {
+        status: "passkey_required" as const,
+        challenge_id: CHALLENGE_ID,
+        public_key_options: REQUEST_OPTIONS
+      };
+      await expect(finishPasskeyLogin(forged, ASSERTION)).rejects.toBeInstanceOf(
+        TransportV2AuthorityChangedError
+      );
+      expect(seen).toHaveLength(0);
+    });
+
+    test("a server that answers passkey_required without a challenge_id fails closed", async () => {
+      respond = () =>
+        jsonResponse({
+          status: "passkey_required",
+          challenge_id: "",
+          public_key_options: REQUEST_OPTIONS
+        });
+      await expect(loginV2(EMAIL, "password", CLIENT_ID)).rejects.toThrow(/challenge/);
+      expect(seen).toHaveLength(1);
     });
   });
 
@@ -318,6 +674,7 @@ describe("passkey SDK calls", () => {
 
       expect(result.passkey).toEqual(passkey);
       expect(result.user_verified).toBe(true);
+      expect(Object.keys(result).sort()).toEqual(["passkey", "user_verified"]);
       expect(seen[0].request).toMatchObject({
         method: "POST",
         target: "/protected/passkeys/register/finish",
@@ -544,6 +901,14 @@ describe("WebAuthn JSON encoding", () => {
     expect(options.userVerification).toBe("preferred");
   });
 
+  test("request options without allowCredentials decode without a list", () => {
+    const { allowCredentials: _omitted, ...withoutCredentials } = REQUEST_OPTIONS;
+    const options = decodePasskeyRequestOptions(withoutCredentials);
+
+    expect(options.allowCredentials).toBeUndefined();
+    expect(new Uint8Array(options.challenge as ArrayBuffer)).toEqual(new Uint8Array([1, 2, 3]));
+  });
+
   test("creation options decode the challenge, user ID, and excluded credentials", () => {
     const options = decodePasskeyCreationOptions(CREATION_OPTIONS);
 
@@ -601,6 +966,42 @@ describe("WebAuthn JSON encoding", () => {
       response: { authenticatorData: "AQID", clientDataJSON: "BAUG", signature: "BwgJ" }
     });
   });
+
+  test("a zero-length user handle is omitted from the assertion JSON", () => {
+    const credential = {
+      id: "BAUG",
+      rawId: bytes(4, 5, 6),
+      type: "public-key",
+      response: {
+        authenticatorData: bytes(1, 2, 3),
+        clientDataJSON: bytes(4, 5, 6),
+        signature: bytes(7, 8, 9),
+        userHandle: new ArrayBuffer(0)
+      }
+    } as unknown as PublicKeyCredential;
+
+    const encoded = JSON.parse(JSON.stringify(encodePasskeyAssertion(credential)));
+
+    expect(encoded.response).not.toHaveProperty("userHandle");
+  });
+
+  test("a non-empty user handle is kept in the assertion JSON", () => {
+    const credential = {
+      id: "BAUG",
+      rawId: bytes(4, 5, 6),
+      type: "public-key",
+      response: {
+        authenticatorData: bytes(1, 2, 3),
+        clientDataJSON: bytes(4, 5, 6),
+        signature: bytes(7, 8, 9),
+        userHandle: bytes(9, 9)
+      }
+    } as unknown as PublicKeyCredential;
+
+    const encoded = JSON.parse(JSON.stringify(encodePasskeyAssertion(credential)));
+
+    expect(encoded.response.userHandle).toBe("CQk");
+  });
 });
 
 describe("passkey management SDK calls", () => {
@@ -618,7 +1019,7 @@ describe("passkey management SDK calls", () => {
   type SeenRequest = { request: TransportV2RuntimeRequest["request"]; body: unknown };
 
   let seen: SeenRequest[];
-  let respond: () => Response;
+  let respond: () => Response | Promise<Response>;
   let restoreRequest: () => void;
   let previousApiUrl: string;
   let previousPcrConfig: PcrConfig;
@@ -638,7 +1039,7 @@ describe("passkey management SDK calls", () => {
         request: { ...input.request, body },
         body: body ? JSON.parse(new TextDecoder().decode(body)) : undefined
       });
-      return { response: respond(), rememberOAuthContinuation() {} };
+      return { response: await respond(), rememberOAuthContinuation() {} };
     });
     const assertFinish = spyOn(transportV2Runtime, "assertPasskeyFinishSession").mockImplementation(
       () => {}
@@ -865,6 +1266,283 @@ describe("passkey management SDK calls", () => {
       "A current password or a passkey step-up token is required"
     );
     expect(seen).toHaveLength(0);
+  });
+
+  describe("replacement tokens vs concurrent session changes", () => {
+    const replacementBody = (principalId: string) => ({
+      access_token: userToken("access", principalId),
+      refresh_token: userToken("refresh", principalId)
+    });
+
+    test("changePassword installs after the predecessor is auto-cleared mid-flight", async () => {
+      const predecessor = snapshotTransportV2Auth(API_URL, "user");
+      const gate = deferred<Response>();
+      let sawRequest = false;
+      respond = () => {
+        sawRequest = true;
+        return gate.promise;
+      };
+      const pending = changePassword("current-password", "new-password");
+      while (!sawRequest) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+
+      expect(clearTransportV2CredentialsIfCurrent(predecessor)).toBe(true);
+      expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
+
+      const replacement = replacementBody("user-1");
+      gate.resolve(jsonResponse({ message: "Password changed successfully", ...replacement }));
+      await expect(pending).resolves.toBeUndefined();
+      expect(readTransportV2Credentials(API_URL, "user")).toMatchObject({
+        principalId: "user-1",
+        accessToken: replacement.access_token,
+        refreshToken: replacement.refresh_token
+      });
+    });
+
+    test("first-passkey enrollment installs after the predecessor is auto-cleared mid-flight", async () => {
+      const predecessor = snapshotTransportV2Auth(API_URL, "user");
+      const gate = deferred<Response>();
+      let sawRequest = false;
+      respond = () => {
+        sawRequest = true;
+        return gate.promise;
+      };
+      const passkey = {
+        id: "8f0e7c55-0000-4000-8000-000000000001",
+        label: "Laptop",
+        cose_alg: "es256",
+        created_at: "2026-12-22T00:00:00Z",
+        last_used_at: null,
+        backup_eligible: true,
+        backup_state: true,
+        transports: ["internal"]
+      };
+      const pending = finishPasskeyRegistration(CHALLENGE_ID, ATTESTATION);
+      while (!sawRequest) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+
+      expect(clearTransportV2CredentialsIfCurrent(predecessor)).toBe(true);
+
+      const replacement = replacementBody("user-1");
+      gate.resolve(jsonResponse({ passkey, user_verified: true, ...replacement }));
+      await expect(pending).resolves.toMatchObject({ passkey, user_verified: true });
+      expect(readTransportV2Credentials(API_URL, "user")).toMatchObject({
+        principalId: "user-1",
+        accessToken: replacement.access_token
+      });
+    });
+
+    test("last-key deletion installs after the predecessor is auto-cleared mid-flight", async () => {
+      const predecessor = snapshotTransportV2Auth(API_URL, "user");
+      const gate = deferred<Response>();
+      let sawRequest = false;
+      respond = () => {
+        sawRequest = true;
+        return gate.promise;
+      };
+      const pending = deletePasskey(PASSKEY.id, "step-up-token");
+      while (!sawRequest) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+
+      expect(clearTransportV2CredentialsIfCurrent(predecessor)).toBe(true);
+
+      const replacement = replacementBody("user-1");
+      gate.resolve(
+        jsonResponse({
+          deleted_id: PASSKEY.id,
+          remaining_passkeys: 0,
+          revoked_sessions: 2,
+          ...replacement
+        })
+      );
+      await expect(pending).resolves.toMatchObject({ deleted_id: PASSKEY.id });
+      expect(readTransportV2Credentials(API_URL, "user")).toMatchObject({
+        principalId: "user-1",
+        accessToken: replacement.access_token
+      });
+    });
+
+    test("an explicit sign-out mid-flight discards the replacement", async () => {
+      const gate = deferred<Response>();
+      let sawRequest = false;
+      respond = () => {
+        sawRequest = true;
+        return gate.promise;
+      };
+      const pending = changePassword("current-password", "new-password");
+      while (!sawRequest) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+
+      clearTransportV2Credentials(API_URL, "user");
+
+      gate.resolve(
+        jsonResponse({ message: "Password changed successfully", ...replacementBody("user-1") })
+      );
+      const error = await pending.catch((caught) => caught);
+      expect(isAccountCredentialMismatchError(error)).toBe(true);
+      expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
+    });
+
+    test("a completed replacement is never clobbered by a late refresh rejection for the old predecessor", async () => {
+      const predecessor = snapshotTransportV2Auth(API_URL, "user");
+      respond = () =>
+        jsonResponse({
+          message: "Password changed successfully",
+          ...replacementBody("user-1")
+        });
+
+      await changePassword("current-password", "new-password");
+      const installed = readTransportV2Credentials(API_URL, "user");
+      expect(installed?.accessToken).not.toBe(undefined);
+
+      // The old predecessor's refresh now fails with 401: the SDK clears only
+      // when the stored credentials still match it, which they no longer do.
+      expect(clearTransportV2CredentialsIfCurrent(predecessor)).toBe(false);
+      expect(readTransportV2Credentials(API_URL, "user")?.accessToken).toBe(installed?.accessToken);
+    });
+
+    test("a refresh in flight on the same session does not block the replacement", async () => {
+      const predecessor = snapshotTransportV2Auth(API_URL, "user");
+      const gate = deferred<Response>();
+      let sawRequest = false;
+      respond = () => {
+        sawRequest = true;
+        return gate.promise;
+      };
+      const pending = changePassword("current-password", "new-password");
+      while (!sawRequest) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+
+      // The same session refreshes while the password change is in flight.
+      installTransportV2Credentials(
+        API_URL,
+        "user",
+        userToken("access", "user-1"),
+        userToken("refresh", "user-1"),
+        predecessor
+      );
+
+      const replacement = replacementBody("user-1");
+      gate.resolve(jsonResponse({ message: "Password changed successfully", ...replacement }));
+      await expect(pending).resolves.toBeUndefined();
+      expect(readTransportV2Credentials(API_URL, "user")).toMatchObject({
+        principalId: "user-1",
+        accessToken: replacement.access_token
+      });
+    });
+
+    test("a cross-account refresh rejection cannot smuggle another account into the replacement", async () => {
+      const gate = deferred<Response>();
+      let sawRequest = false;
+      respond = () => {
+        sawRequest = true;
+        return gate.promise;
+      };
+      const pending = changePassword("current-password", "new-password");
+      while (!sawRequest) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+
+      // Another account signs in, and a 401 takes that session down mid-flight.
+      signIn("user-2");
+      const otherPredecessor = snapshotTransportV2Auth(API_URL, "user");
+      expect(clearTransportV2CredentialsIfCurrent(otherPredecessor)).toBe(true);
+
+      const replacement = replacementBody("user-1");
+      gate.resolve(jsonResponse({ message: "Password changed successfully", ...replacement }));
+      const error = await pending.catch((caught) => caught);
+      expect(isAccountCredentialMismatchError(error)).toBe(true);
+      expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
+    });
+
+    test("a different account's replacement tokens are rejected even when nothing else changed", async () => {
+      respond = () =>
+        jsonResponse({
+          message: "Password changed successfully",
+          ...replacementBody("user-2")
+        });
+
+      await expect(changePassword("current-password", "new-password")).rejects.toMatchObject({
+        code: "chat_account_credential_mismatch"
+      });
+      expect(readTransportV2Credentials(API_URL, "user")?.principalId).toBe("user-1");
+    });
+  });
+
+  describe("expectedUserId fencing", () => {
+    // Every mutating passkey call must fail before anything is sent when the
+    // signed-in account is not the one the caller expects.
+    const mismatched = "user-not-signed-in";
+
+    async function expectFenced(call: () => Promise<unknown>): Promise<void> {
+      const error = await call().then(
+        () => {
+          throw new Error("expected the call to be fenced");
+        },
+        (caught) => caught
+      );
+      expect(isAccountCredentialMismatchError(error)).toBe(true);
+      expect(seen).toHaveLength(0);
+    }
+
+    test("startPasskeyRegistration (password form) is fenced", async () => {
+      await expectFenced(() => startPasskeyRegistration("pw", "Laptop", mismatched));
+    });
+
+    test("startPasskeyRegistration (step-up form) is fenced", async () => {
+      await expectFenced(() =>
+        startPasskeyRegistration({ step_up_token: "grant", label: "Laptop" }, mismatched)
+      );
+    });
+
+    test("finishPasskeyRegistration is fenced", async () => {
+      await expectFenced(() => finishPasskeyRegistration(CHALLENGE_ID, ATTESTATION, mismatched));
+    });
+
+    test("startPasskeyStepUp is fenced", async () => {
+      await expectFenced(() => startPasskeyStepUp("delete_passkey", "pw", mismatched));
+    });
+
+    test("finishPasskeyStepUp is fenced", async () => {
+      await expectFenced(() => finishPasskeyStepUp(CHALLENGE_ID, ASSERTION, mismatched));
+    });
+
+    test("renamePasskey is fenced", async () => {
+      await expectFenced(() => renamePasskey(PASSKEY.id, "Desk", mismatched));
+    });
+
+    test("deletePasskey is fenced", async () => {
+      await expectFenced(() => deletePasskey(PASSKEY.id, "step-up-token", mismatched));
+    });
+
+    test("changePassword is fenced", async () => {
+      await expectFenced(() =>
+        changePassword("current-password", "new-password", undefined, mismatched)
+      );
+    });
+
+    test("passkey finish calls fail closed on an empty challenge_id", async () => {
+      await expect(finishPasskeyRegistration("", ATTESTATION)).rejects.toThrow(
+        /non-empty challenge_id/
+      );
+      await expect(finishPasskeyStepUp("", ASSERTION)).rejects.toThrow(/non-empty challenge_id/);
+      expect(seen).toHaveLength(0);
+    });
+
+    test("matching expectedUserId proceeds to the wire", async () => {
+      respond = () =>
+        jsonResponse({ challenge_id: CHALLENGE_ID, public_key_options: CREATION_OPTIONS });
+
+      await startPasskeyRegistration("current-password", "Laptop", "user-1");
+
+      expect(seen).toHaveLength(1);
+      expect(seen[0].request.target).toBe("/protected/passkeys/register/start");
+    });
   });
 });
 
@@ -1266,7 +1944,7 @@ describe("passkey ceremony transport stickiness", () => {
 
       await fetchUser();
 
-      await expect(finishPasskeyLogin(start.challenge_id, ASSERTION)).rejects.toBeInstanceOf(
+      await expect(finishPasskeyLogin(start, ASSERTION)).rejects.toBeInstanceOf(
         TransportV2PasskeyRestartRequired
       );
       expect(establish).toHaveBeenCalledTimes(2);
@@ -1436,6 +2114,39 @@ describe("passkey ceremony transport stickiness", () => {
       );
       expect(establish).toHaveBeenCalledTimes(2);
       expect(repaired.targets).toEqual(["/refresh"]);
+    } finally {
+      establish.mockRestore();
+    }
+  });
+
+  test("a 401 on the anonymous passkey finish expires the challenge; a fresh start is required", async () => {
+    const transport = stubTransport(60 * MINUTE_MS, async (request) => {
+      if (request.target === "/login/v2") {
+        return logicalJson({
+          status: "passkey_required",
+          challenge_id: "login-ch-401",
+          public_key_options: REQUEST_OPTIONS
+        });
+      }
+      if (request.target === "/login/v2/passkey/finish") {
+        return logicalJson({ error: "Challenge expired or already used" }, 401);
+      }
+      throw new Error(`unexpected target ${request.target}`);
+    });
+    const establish = stubEstablish(transport);
+
+    try {
+      const start = await loginV2(EMAIL, "password", CLIENT_ID);
+      if (start.status !== "passkey_required") throw new Error("expected passkey_required");
+
+      await expect(finishPasskeyLogin(start, ASSERTION)).rejects.toMatchObject({ status: 401 });
+
+      // The one-time challenge is spent: retrying must fail before any bytes
+      // go out, and the caller must start a fresh sign-in.
+      await expect(finishPasskeyLogin(start, ASSERTION)).rejects.toBeInstanceOf(
+        TransportV2PasskeyRestartRequired
+      );
+      expect(transport.targets).toEqual(["/login/v2", "/login/v2/passkey/finish"]);
     } finally {
       establish.mockRestore();
     }

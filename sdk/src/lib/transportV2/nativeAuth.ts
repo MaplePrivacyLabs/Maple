@@ -2,6 +2,7 @@ import { encodeCanonicalBase64 } from "./protocol";
 import {
   TransportV2AuthorityChangedError,
   canonicalizeTransportV2ApiOrigin,
+  currentAuthorityEpoch,
   getOrCreatePersistedTransportV2CacheRoot,
   installPersistedTransportV2Credentials,
   readTransportV2Credentials,
@@ -83,7 +84,8 @@ function anonymousSnapshot(fence: NativeOAuthHandoffAuthFence): TransportV2AuthS
     kind: "user",
     principalId: null,
     apiOrigin: fence.apiOrigin,
-    revision: fence.userRevision
+    revision: fence.userRevision,
+    authorityEpoch: currentAuthorityEpoch("user")
   };
 }
 

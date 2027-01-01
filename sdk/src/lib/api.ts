@@ -6,16 +6,21 @@ import {
   encryptedApiCall,
   openAiAuthenticatedApiCall
 } from "./encryptedApi";
-import { Pcr0ValidationError, snapshotPcrConfig, type PcrConfig } from "./pcr";
+import { Pcr0ValidationError, snapshotPcrConfig, serializePcrConfig, type PcrConfig } from "./pcr";
 import { AttestationClockSkewError } from "./attestationClock";
 import {
+  bumpTransportV2AuthorityEpoch,
   clearLegacyTransportV1Credentials,
   clearTransportV2CredentialsIfCurrent,
   installTransportV2Credentials,
+  isTransportV2AuthSnapshotCurrent,
   readTransportV2Credentials,
   snapshotTransportV2Auth,
+  transportV2CredentialPrincipalHint,
+  TransportV2AuthorityChangedError,
   type TransportV2AuthSnapshot
 } from "./transportV2/auth";
+import { accountCredentialMismatchError } from "./credentialIdentity";
 import { transportV2AuthRuntime } from "./transportV2/authRuntime";
 import { snapshotClientApp, type ClientApp } from "./clientApp";
 import {
@@ -48,10 +53,14 @@ export function setApiUrl(
   const configuredClientPlatform = snapshotClientPlatform(clientPlatform);
   const configuredPcrConfig = snapshotPcrConfig(pcrConfig);
   const reportedPlatform = resolveReportedPlatform(configuredClientPlatform, currentUserAgent());
+  const authorityChanged =
+    url !== apiUrl || serializePcrConfig(configuredPcrConfig) !== serializePcrConfig(apiPcrConfig);
   apiUrl = url;
   apiPcrConfig = configuredPcrConfig;
   apiClientApp = configuredClientApp;
   setReportedPlatform(reportedPlatform);
+  // An API origin or policy switch permanently invalidates pending installs.
+  if (authorityChanged) bumpTransportV2AuthorityEpoch();
   clearLegacyTransportV1Credentials();
 }
 
@@ -97,35 +106,137 @@ type CredentialUpdateResponse = {
   refresh_token?: string;
 };
 
-function installLoginResponse(
-  response: LoginResponse,
-  expected: TransportV2AuthSnapshot
-): LoginResponse {
-  installTransportV2Credentials(
-    apiUrl,
-    "user",
-    response.access_token,
-    response.refresh_token,
-    expected
-  );
-  return response;
+/**
+ * Captured when an anonymous login attempt starts. The `finishPasskeyLogin`
+ * ceremony and the authenticated-install path both refuse to proceed once any
+ * part of this snapshot stops being current, so a stale attempt can never
+ * install credentials after a sign-out, a newer login, or an API origin
+ * switch.
+ */
+interface LoginAttempt {
+  /** Full API URL the attempt started against; never re-read from module state afterwards. */
+  targetApiUrl: string;
+  /** Transport policy snapshot; the ceremony is bound to this transport, not to whatever is configured later. */
+  pcrConfig: PcrConfig;
+  /** Credential revision and principal at capture time (the `credential_revision` fence). */
+  expected: TransportV2AuthSnapshot;
+  /** Monotonic marker; only the newest anonymous login attempt may install. */
+  loginIntent: number;
+  /** Echo of the challenge id, so a tampered or copied challenge object fails closed. */
+  challengeId: string;
 }
 
-function installCredentialUpdate(
-  response: CredentialUpdateResponse,
-  startedWith: TransportV2AuthSnapshot,
-  targetApiUrl: string
-): void {
-  if (!response.access_token && !response.refresh_token) return;
-  if (!response.access_token || !response.refresh_token) {
-    throw new Error("Transport v2 credential update returned an incomplete token pair.");
+// Module-local monotonic counter for anonymous login attempts. Bumped on every
+// `loginV2` call; an attempt whose marker is no longer the latest is stale.
+let latestLoginIntent = 0;
+
+function nextLoginIntent(): number {
+  latestLoginIntent += 1;
+  return latestLoginIntent;
+}
+
+// Binds a `PasskeyLoginChallenge` back to the attempt that produced it. The
+// property is non-enumerable so spreading or serializing the challenge cannot
+// smuggle a forged binding or leak internals.
+const loginAttemptKey = Symbol("maple.loginAttempt");
+
+function attachLoginAttempt(challenge: PasskeyLoginChallenge, attempt: LoginAttempt): void {
+  Object.defineProperty(challenge, loginAttemptKey, {
+    value: attempt,
+    enumerable: false,
+    writable: false,
+    configurable: false
+  });
+}
+
+function readLoginAttempt(challenge: PasskeyLoginChallenge): LoginAttempt {
+  const challengeId =
+    typeof challenge === "object" && challenge !== null ? challenge.challenge_id : undefined;
+  if (typeof challengeId !== "string" || challengeId.length === 0) {
+    throw new Error("A passkey challenge with a non-empty challenge_id is required.");
+  }
+  const attempt = (challenge as unknown as Record<symbol, unknown>)[loginAttemptKey] as
+    LoginAttempt | undefined;
+  if (!attempt || attempt.challengeId !== challengeId) {
+    // Not a challenge this module issued (or it was copied/tampered with).
+    throw new TransportV2AuthorityChangedError();
+  }
+  return attempt;
+}
+
+function assertLoginAttemptCurrent(attempt: LoginAttempt): void {
+  if (
+    apiUrl !== attempt.targetApiUrl ||
+    serializePcrConfig(apiPcrConfig) !== serializePcrConfig(attempt.pcrConfig) ||
+    attempt.loginIntent !== latestLoginIntent ||
+    !isTransportV2AuthSnapshotCurrent(attempt.expected)
+  ) {
+    throw new TransportV2AuthorityChangedError();
+  }
+}
+
+function installLoginResponse<T extends LoginResponse>(
+  response: T,
+  expected: TransportV2AuthSnapshot,
+  targetApiUrl: string,
+  loginIntent?: number
+): T {
+  if (loginIntent !== undefined && loginIntent !== latestLoginIntent) {
+    // A newer anonymous login attempt started while this one was in flight.
+    throw new TransportV2AuthorityChangedError();
+  }
+  if (apiUrl !== targetApiUrl) {
+    // The origin switched mid-flight; never install into a superseded one.
+    throw new TransportV2AuthorityChangedError();
   }
   installTransportV2Credentials(
     targetApiUrl,
     "user",
     response.access_token,
     response.refresh_token,
-    startedWith
+    expected,
+    { bumpAuthorityEpoch: true, allowPrincipalMatch: true }
+  );
+  return response;
+}
+
+/** Fail closed before any request goes out when a ceremony id is unusable. */
+function assertNonEmptyChallengeId(challengeId: string, operation: string): void {
+  if (typeof challengeId !== "string" || challengeId.length === 0) {
+    throw new Error(`${operation} requires a non-empty challenge_id.`);
+  }
+}
+
+function installCredentialUpdate(
+  response: CredentialUpdateResponse,
+  startedWith: TransportV2AuthSnapshot,
+  targetApiUrl: string,
+  serverUserId?: string
+): void {
+  if (!response.access_token && !response.refresh_token) return;
+  if (!response.access_token || !response.refresh_token) {
+    throw new Error("Transport v2 credential update returned an incomplete token pair.");
+  }
+  // The replacement pair must belong to the account the operation started on;
+  // the subject of the freshly issued access token is authoritative for that.
+  const targetUserId = transportV2CredentialPrincipalHint(
+    "user",
+    response.access_token,
+    response.refresh_token
+  );
+  if (serverUserId !== undefined && serverUserId !== targetUserId) {
+    throw accountCredentialMismatchError();
+  }
+  if (startedWith.principalId !== null && startedWith.principalId !== targetUserId) {
+    throw accountCredentialMismatchError();
+  }
+  installTransportV2Credentials(
+    targetApiUrl,
+    "user",
+    response.access_token,
+    response.refresh_token,
+    startedWith,
+    { allowPrincipalMatch: true }
   );
 }
 
@@ -134,12 +245,13 @@ export async function fetchLogin(
   password: string,
   client_id: string
 ): Promise<LoginResponse> {
-  const expected = snapshotTransportV2Auth(apiUrl, "user");
+  const targetApiUrl = apiUrl;
+  const expected = snapshotTransportV2Auth(targetApiUrl, "user");
   const response = await encryptedApiCall<
     { email: string; password: string; client_id: string },
     LoginResponse
-  >(`${apiUrl}/login`, "POST", { email, password, client_id });
-  return installLoginResponse(response, expected);
+  >(`${targetApiUrl}/login`, "POST", { email, password, client_id });
+  return installLoginResponse(response, expected, targetApiUrl);
 }
 
 export async function fetchGuestLogin(
@@ -147,12 +259,13 @@ export async function fetchGuestLogin(
   password: string,
   client_id: string
 ): Promise<LoginResponse> {
-  const expected = snapshotTransportV2Auth(apiUrl, "user");
+  const targetApiUrl = apiUrl;
+  const expected = snapshotTransportV2Auth(targetApiUrl, "user");
   const response = await encryptedApiCall<
     { id: string; password: string; client_id: string },
     LoginResponse
-  >(`${apiUrl}/login`, "POST", { id, password, client_id });
-  return installLoginResponse(response, expected);
+  >(`${targetApiUrl}/login`, "POST", { id, password, client_id });
+  return installLoginResponse(response, expected, targetApiUrl);
 }
 
 export async function fetchSignUp(
@@ -162,7 +275,8 @@ export async function fetchSignUp(
   client_id: string,
   name?: string | null
 ): Promise<LoginResponse> {
-  const expected = snapshotTransportV2Auth(apiUrl, "user");
+  const targetApiUrl = apiUrl;
+  const expected = snapshotTransportV2Auth(targetApiUrl, "user");
   const response = await encryptedApiCall<
     {
       email: string;
@@ -172,14 +286,14 @@ export async function fetchSignUp(
       client_id: string;
     },
     LoginResponse
-  >(`${apiUrl}/register`, "POST", {
+  >(`${targetApiUrl}/register`, "POST", {
     email,
     password,
     inviteCode: inviteCode.toLowerCase(),
     client_id,
     name
   });
-  return installLoginResponse(response, expected);
+  return installLoginResponse(response, expected, targetApiUrl);
 }
 
 export async function fetchGuestSignUp(
@@ -187,16 +301,17 @@ export async function fetchGuestSignUp(
   inviteCode: string,
   client_id: string
 ): Promise<LoginResponse> {
-  const expected = snapshotTransportV2Auth(apiUrl, "user");
+  const targetApiUrl = apiUrl;
+  const expected = snapshotTransportV2Auth(targetApiUrl, "user");
   const response = await encryptedApiCall<
     { password: string; inviteCode: string; client_id: string },
     LoginResponse
-  >(`${apiUrl}/register`, "POST", {
+  >(`${targetApiUrl}/register`, "POST", {
     password,
     inviteCode: inviteCode.toLowerCase(),
     client_id
   });
-  return installLoginResponse(response, expected);
+  return installLoginResponse(response, expected, targetApiUrl);
 }
 
 export async function refreshToken(): Promise<RefreshResponse> {
@@ -366,6 +481,8 @@ export type CompletePasswordResetResponse = {
   refresh_token?: string;
   /** True when the account kept its passkeys and must sign in with one again. */
   passkey_login_required?: boolean;
+  /** Account the new tokens belong to; cross-checked against the token subject when present. */
+  user_id?: string;
 };
 
 type PasswordResetProof = {
@@ -486,14 +603,14 @@ export async function completePasswordReset(
     "Failed to complete password reset"
   );
   if (response.access_token || response.refresh_token) {
-    installCredentialUpdate(response, expected, targetApiUrl);
+    installCredentialUpdate(response, expected, targetApiUrl, response.user_id);
   } else if (expected.principalId !== null) {
     // A tokenless reset revoked every session on the server; clear the local
     // session if the same account is still stored, without clobbering a
     // concurrent sign-in by another user.
     const current = snapshotTransportV2Auth(targetApiUrl, "user");
     if (current.principalId === expected.principalId) {
-      clearTransportV2CredentialsIfCurrent(current);
+      clearTransportV2CredentialsIfCurrent(current, { explicit: true });
     }
   }
   return response;
@@ -622,11 +739,14 @@ export async function disableRecoveryCode(
  * Pass `undefined` for `currentPassword` together with a single-use
  * `stepUpToken` from `finishPasskeyStepUp("change_password", ...)` for a
  * passkey two-factor account; the password is then not required.
+ *
+ * @param expectedUserId - Fail before sending when the signed-in account changed
  */
 export async function changePassword(
   currentPassword: string | undefined,
   newPassword: string,
-  stepUpToken?: string
+  stepUpToken?: string,
+  expectedUserId?: string
 ): Promise<void> {
   const targetApiUrl = apiUrl;
   const pcrConfig = snapshotPcrConfig(apiPcrConfig);
@@ -642,7 +762,8 @@ export async function changePassword(
     "POST",
     changePasswordData,
     "Failed to change password",
-    { apiUrl: targetApiUrl, pcrConfig, kind: "user" }
+    { apiUrl: targetApiUrl, pcrConfig, kind: "user" },
+    expectedUserId
   );
   installCredentialUpdate(result.data, result.authority.snapshot, result.apiUrl);
 }
@@ -662,13 +783,18 @@ export function isPasskey2faRequiredError(error: unknown): boolean {
   return isForbidden && headers?.get(ERROR_CODE_HEADER) === PASSKEY_2FA_REQUIRED_CODE;
 }
 
-export type LoginV2Response =
-  | ({ status: "authenticated" } & LoginResponse)
-  | {
-      status: "passkey_required";
-      challenge_id: string;
-      public_key_options: PasskeyRequestOptionsJSON;
-    };
+/**
+ * The challenge step of sign-in for accounts with a passkey. Pass the whole
+ * object to `finishPasskeyLogin`; it binds the challenge to the sign-in
+ * attempt that received it.
+ */
+export type PasskeyLoginChallenge = {
+  status: "passkey_required";
+  challenge_id: string;
+  public_key_options: PasskeyRequestOptionsJSON;
+};
+
+export type LoginV2Response = ({ status: "authenticated" } & LoginResponse) | PasskeyLoginChallenge;
 
 /**
  * Password step of the two-step sign-in. Accounts without passkeys are signed
@@ -680,29 +806,71 @@ export async function loginV2(
   password: string,
   client_id: string
 ): Promise<LoginV2Response> {
-  const expected = snapshotTransportV2Auth(apiUrl, "user");
+  const targetApiUrl = apiUrl;
+  const pcrConfig = snapshotPcrConfig(apiPcrConfig);
+  const expected = snapshotTransportV2Auth(targetApiUrl, "user");
+  const loginIntent = nextLoginIntent();
   const response = await encryptedApiCall<
     { email: string; password: string; client_id: string },
     LoginV2Response
-  >(`${apiUrl}/login/v2`, "POST", { email, password, client_id });
-  if (response.status === "authenticated") installLoginResponse(response, expected);
-  return response;
+  >(`${targetApiUrl}/login/v2`, "POST", { email, password, client_id });
+  if (response.status === "authenticated") {
+    return installLoginResponse(response, expected, targetApiUrl, loginIntent);
+  }
+  if (typeof response.challenge_id !== "string" || response.challenge_id.length === 0) {
+    // Fail closed: a challenge that cannot be finished is worse than no login.
+    throw new Error("The passkey sign-in challenge from the server is missing its identifier.");
+  }
+  const challenge: PasskeyLoginChallenge = {
+    status: "passkey_required",
+    challenge_id: response.challenge_id,
+    public_key_options: response.public_key_options
+  };
+  attachLoginAttempt(challenge, {
+    targetApiUrl,
+    pcrConfig,
+    expected,
+    loginIntent,
+    challengeId: challenge.challenge_id
+  });
+  return challenge;
 }
 
 /**
  * Finishes the two-step sign-in with the assertion the authenticator produced;
- * the challenge only resolves on the transport session that issued it.
+ * the challenge only resolves on the transport session that issued it. The
+ * challenge object from `loginV2` carries the sign-in attempt it belongs to;
+ * if the user signed out, switched accounts or servers, or started a newer
+ * sign-in since the challenge was issued, this fails before sending anything.
  */
 export async function finishPasskeyLogin(
-  challengeId: string,
+  challenge: PasskeyLoginChallenge,
   credential: PasskeyAssertionCredentialJSON
 ): Promise<LoginResponse> {
-  const expected = snapshotTransportV2Auth(apiUrl, "user");
+  const attempt = readLoginAttempt(challenge);
+  assertLoginAttemptCurrent(attempt);
   const response = await encryptedApiCall<
     { challenge_id: string; credential: PasskeyAssertionCredentialJSON },
     LoginResponse
-  >(`${apiUrl}/login/v2/passkey/finish`, "POST", { challenge_id: challengeId, credential });
-  return installLoginResponse(response, expected);
+  >(
+    `${attempt.targetApiUrl}/login/v2/passkey/finish`,
+    "POST",
+    {
+      challenge_id: attempt.challengeId,
+      credential
+    },
+    undefined,
+    "Failed to finish passkey sign-in",
+    // Hard send boundary: re-checked synchronously right before the bytes
+    // leave, after any session establishment or encryption awaits.
+    () => assertLoginAttemptCurrent(attempt)
+  );
+  return installLoginResponse(
+    response,
+    attempt.expected,
+    attempt.targetApiUrl,
+    attempt.loginIntent
+  );
 }
 
 export type PasskeyRegistrationStart = {
@@ -722,10 +890,18 @@ export type PasskeyMetadata = {
   transports: string[];
 };
 
+/**
+ * Public result of `finishPasskeyRegistration`. Raw replacement tokens are
+ * installed internally and never exposed here; callers that need the fresh
+ * session read it through the transport the SDK installs.
+ */
 export type PasskeyRegistrationResult = {
   passkey: PasskeyMetadata;
   user_verified: boolean;
-  /** Present only when enrolling the first passkey, which rotates every session. */
+};
+
+/** Wire shape: replacement tokens exist on the first-enrollment response only. */
+type PasskeyRegistrationResponse = PasskeyRegistrationResult & {
   access_token?: string;
   refresh_token?: string;
 };
@@ -745,62 +921,82 @@ export type PasskeyRegistrationStepUp = {
  * - Additional passkeys on a two-factor account:
  *   `startPasskeyRegistration({ step_up_token, label })`; the enrollment is
  *   authorized by a completed step-up ceremony instead of the password.
+ *
+ * Pass `expectedUserId` to fail before sending when the signed-in account
+ * changed since the caller rendered (single-argument overload: third parameter;
+ * options overload: second parameter).
  */
 export function startPasskeyRegistration(
   currentPassword: string,
-  label: string
+  label: string,
+  expectedUserId?: string
 ): Promise<PasskeyRegistrationStart>;
 export function startPasskeyRegistration(
-  options: PasskeyRegistrationStepUp
+  options: PasskeyRegistrationStepUp,
+  expectedUserId?: string
 ): Promise<PasskeyRegistrationStart>;
 export async function startPasskeyRegistration(
   currentPasswordOrOptions: string | PasskeyRegistrationStepUp,
-  label?: string
+  labelOrExpectedUserId?: string,
+  expectedUserId?: string
 ): Promise<PasskeyRegistrationStart> {
-  let body: { current_password: string; label: string } | PasskeyRegistrationStepUp;
   if (typeof currentPasswordOrOptions === "string") {
-    if (label === undefined) {
+    if (labelOrExpectedUserId === undefined) {
       throw new Error("A passkey label is required");
     }
-    body = { current_password: currentPasswordOrOptions, label };
-  } else {
-    body = {
-      step_up_token: currentPasswordOrOptions.step_up_token,
-      label: currentPasswordOrOptions.label
-    };
+    const body = { current_password: currentPasswordOrOptions, label: labelOrExpectedUserId };
+    return authenticatedApiCall<typeof body, PasskeyRegistrationStart>(
+      `${apiUrl}/protected/passkeys/register/start`,
+      "POST",
+      body,
+      "Failed to start passkey registration",
+      expectedUserId
+    );
   }
+  const body = {
+    step_up_token: currentPasswordOrOptions.step_up_token,
+    label: currentPasswordOrOptions.label
+  };
+  // The single-argument call shape puts expectedUserId in the second parameter.
   return authenticatedApiCall<typeof body, PasskeyRegistrationStart>(
     `${apiUrl}/protected/passkeys/register/start`,
     "POST",
     body,
-    "Failed to start passkey registration"
+    "Failed to start passkey registration",
+    labelOrExpectedUserId
   );
 }
 
 /**
  * Finishes enrollment and installs the fresh session OpenSecret issues for it;
  * enrolling the first passkey signs out every other session.
+ *
+ * @param expectedUserId - Fail before sending when the signed-in account changed
  */
 export async function finishPasskeyRegistration(
   challengeId: string,
-  credential: PasskeyRegistrationCredentialJSON
+  credential: PasskeyRegistrationCredentialJSON,
+  expectedUserId?: string
 ): Promise<PasskeyRegistrationResult> {
+  assertNonEmptyChallengeId(challengeId, "finishPasskeyRegistration");
   const targetApiUrl = apiUrl;
   const pcrConfig = snapshotPcrConfig(apiPcrConfig);
   const result = await authenticatedApiCallWithAuthority<
     { challenge_id: string; credential: PasskeyRegistrationCredentialJSON },
-    PasskeyRegistrationResult
+    PasskeyRegistrationResponse
   >(
     `${targetApiUrl}/protected/passkeys/register/finish`,
     "POST",
     { challenge_id: challengeId, credential },
     "Failed to finish passkey registration",
-    { apiUrl: targetApiUrl, pcrConfig, kind: "user" }
+    { apiUrl: targetApiUrl, pcrConfig, kind: "user" },
+    expectedUserId
   );
   // The first enrollment returns fresh credentials (all other sessions are
   // revoked); additional enrollments keep the current session.
   installCredentialUpdate(result.data, result.authority.snapshot, result.apiUrl);
-  return result.data;
+  const { passkey, user_verified } = result.data;
+  return { passkey, user_verified };
 }
 
 export type PasskeyStepUpAction =
@@ -834,7 +1030,8 @@ export type PasskeyStepUpResult = {
  */
 export async function startPasskeyStepUp(
   action: PasskeyStepUpAction,
-  currentPassword: string
+  currentPassword: string,
+  expectedUserId?: string
 ): Promise<PasskeyStepUpStart> {
   return authenticatedApiCall<
     { action: PasskeyStepUpAction; current_password: string },
@@ -843,7 +1040,8 @@ export async function startPasskeyStepUp(
     `${apiUrl}/protected/passkeys/step-up/start`,
     "POST",
     { action, current_password: currentPassword },
-    "Failed to start passkey step-up"
+    "Failed to start passkey step-up",
+    expectedUserId
   );
 }
 
@@ -854,8 +1052,10 @@ export async function startPasskeyStepUp(
  */
 export async function finishPasskeyStepUp(
   challengeId: string,
-  credential: PasskeyAssertionCredentialJSON
+  credential: PasskeyAssertionCredentialJSON,
+  expectedUserId?: string
 ): Promise<PasskeyStepUpResult> {
+  assertNonEmptyChallengeId(challengeId, "finishPasskeyStepUp");
   return authenticatedApiCall<
     { challenge_id: string; credential: PasskeyAssertionCredentialJSON },
     PasskeyStepUpResult
@@ -863,7 +1063,8 @@ export async function finishPasskeyStepUp(
     `${apiUrl}/protected/passkeys/step-up/finish`,
     "POST",
     { challenge_id: challengeId, credential },
-    "Failed to finish passkey step-up"
+    "Failed to finish passkey step-up",
+    expectedUserId
   );
 }
 
@@ -918,7 +1119,8 @@ type PasskeyDeleteResponse = PasskeyDeleteResult & {
  */
 export async function deletePasskey(
   passkeyId: string,
-  stepUpToken: string
+  stepUpToken: string,
+  expectedUserId?: string
 ): Promise<PasskeyDeleteResult> {
   const targetApiUrl = apiUrl;
   const pcrConfig = snapshotPcrConfig(apiPcrConfig);
@@ -930,7 +1132,8 @@ export async function deletePasskey(
     "DELETE",
     { step_up_token: stepUpToken },
     "Failed to delete passkey",
-    { apiUrl: targetApiUrl, pcrConfig, kind: "user" }
+    { apiUrl: targetApiUrl, pcrConfig, kind: "user" },
+    expectedUserId
   );
   // Removing the last passkey revokes passkey sessions and hands out fresh
   // password-only credentials; keep them. Otherwise nothing is issued.
@@ -972,17 +1175,18 @@ export async function handleGitHubCallback(
   state: string,
   inviteCode: string
 ): Promise<LoginResponse> {
-  const expected = snapshotTransportV2Auth(apiUrl, "user");
+  const targetApiUrl = apiUrl;
+  const expected = snapshotTransportV2Auth(targetApiUrl, "user");
   const callbackData = { code, state, invite_code: inviteCode };
   try {
     const response = await encryptedApiCall<typeof callbackData, LoginResponse>(
-      `${apiUrl}/auth/github/callback`,
+      `${targetApiUrl}/auth/github/callback`,
       "POST",
       callbackData,
       undefined,
       "GitHub callback failed"
     );
-    return installLoginResponse(response, expected);
+    return installLoginResponse(response, expected, targetApiUrl);
   } catch (error) {
     console.error("Detailed GitHub callback error:", error);
     if (isAttestationPolicyError(error)) {
@@ -1157,17 +1361,18 @@ export async function handleGoogleCallback(
   state: string,
   inviteCode: string
 ): Promise<LoginResponse> {
-  const expected = snapshotTransportV2Auth(apiUrl, "user");
+  const targetApiUrl = apiUrl;
+  const expected = snapshotTransportV2Auth(targetApiUrl, "user");
   const callbackData = { code, state, invite_code: inviteCode };
   try {
     const response = await encryptedApiCall<typeof callbackData, LoginResponse>(
-      `${apiUrl}/auth/google/callback`,
+      `${targetApiUrl}/auth/google/callback`,
       "POST",
       callbackData,
       undefined,
       "Google callback failed"
     );
-    return installLoginResponse(response, expected);
+    return installLoginResponse(response, expected, targetApiUrl);
   } catch (error) {
     console.error("Detailed Google callback error:", error);
     if (isAttestationPolicyError(error)) {
@@ -1258,17 +1463,18 @@ export async function handleAppleCallback(
   state: string,
   inviteCode: string
 ): Promise<LoginResponse> {
-  const expected = snapshotTransportV2Auth(apiUrl, "user");
+  const targetApiUrl = apiUrl;
+  const expected = snapshotTransportV2Auth(targetApiUrl, "user");
   const callbackData = { code, state, invite_code: inviteCode };
   try {
     const response = await encryptedApiCall<typeof callbackData, LoginResponse>(
-      `${apiUrl}/auth/apple/callback`,
+      `${targetApiUrl}/auth/apple/callback`,
       "POST",
       callbackData,
       undefined,
       "Apple callback failed"
     );
-    return installLoginResponse(response, expected);
+    return installLoginResponse(response, expected, targetApiUrl);
   } catch (error) {
     console.error("Detailed Apple callback error:", error);
     if (isAttestationPolicyError(error)) {
@@ -1342,7 +1548,8 @@ export async function handleAppleNativeSignIn(
   client_id: string,
   inviteCode?: string
 ): Promise<LoginResponse> {
-  const expected = snapshotTransportV2Auth(apiUrl, "user");
+  const targetApiUrl = apiUrl;
+  const expected = snapshotTransportV2Auth(targetApiUrl, "user");
   // Combine the Apple user data with our app's client ID
   const signInData = {
     ...appleUser,
@@ -1352,13 +1559,13 @@ export async function handleAppleNativeSignIn(
 
   try {
     const response = await encryptedApiCall<typeof signInData, LoginResponse>(
-      `${apiUrl}/auth/apple/native`,
+      `${targetApiUrl}/auth/apple/native`,
       "POST",
       signInData,
       undefined,
       "Apple Sign-In failed"
     );
-    return installLoginResponse(response, expected);
+    return installLoginResponse(response, expected, targetApiUrl);
   } catch (error) {
     console.error("Detailed Apple Sign-In error:", error);
     if (isAttestationPolicyError(error)) {

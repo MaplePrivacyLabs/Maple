@@ -216,7 +216,8 @@ describe("Transport V2 authentication storage", () => {
         kind: "user",
         principalId: "user-123",
         apiOrigin: "https://api.example.test",
-        revision: 1
+        revision: 1,
+        authorityEpoch: 0
       })
     ).toBe(false);
 

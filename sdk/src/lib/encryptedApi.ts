@@ -7,7 +7,13 @@ import { getApiClientApp, getApiPcrConfig, getApiUrl } from "./api";
 import { snapshotClientApp, withClientAppHeader, type ClientApp } from "./clientApp";
 import { getPlatformApiUrl, getPlatformPcrConfig } from "./platformApi";
 import { snapshotPcrConfig, type PcrConfig } from "./pcr";
-import { getOrCreateTransportV2CacheRoot, readTransportV2Credentials } from "./transportV2/auth";
+import {
+  currentAuthorityEpoch,
+  getOrCreateTransportV2CacheRoot,
+  isAutoClearedPredecessor,
+  readTransportV2Credentials,
+  type TransportV2AuthSnapshot
+} from "./transportV2/auth";
 import {
   transportV2AuthRuntime,
   type TransportV2AuthRuntime,
@@ -171,6 +177,18 @@ function passkeyFinishChallengeId(target: string, data: unknown): string | undef
   return typeof challengeId === "string" && challengeId.length > 0 ? challengeId : undefined;
 }
 
+/**
+ * A passkey finish request without a usable challenge can never succeed;
+ * fail before anything reaches the network.
+ */
+function requirePasskeyFinishChallengeId(target: string, data: unknown): string {
+  const challengeId = passkeyFinishChallengeId(target, data);
+  if (challengeId === undefined) {
+    throw new Error("Passkey finish requests require a non-empty challenge_id.");
+  }
+  return challengeId;
+}
+
 function passkeyStartChallengeId(target: string, value: unknown): string | undefined {
   const path = target.split("?", 1)[0];
   if (!isPasskeyStartTarget(path)) return undefined;
@@ -272,14 +290,22 @@ async function performTransportV2Call<T, U>(
   authority: TransportV2Authority | undefined,
   cacheNamespaceRoot: Uint8Array | undefined,
   errorFallback: string | undefined,
-  dependencies: EncryptedApiDependencies
+  dependencies: EncryptedApiDependencies,
+  extraBeforeSend?: () => void
 ): Promise<ApiResponse<U>> {
   const body = data === undefined ? undefined : utf8(JSON.stringify(data));
+  const beforeSend =
+    authority || extraBeforeSend
+      ? () => {
+          authority?.assertCurrent();
+          extraBeforeSend?.();
+        }
+      : undefined;
   try {
     const exchange = await dependencies.runtime.request({
       apiUrl: resolved.apiUrl,
       pcrConfig: resolved.pcrConfig,
-      beforeSend: authority ? () => authority.assertCurrent() : undefined,
+      beforeSend,
       minSessionRemainingMs: passkeyMinSessionRemainingMs(resolved.target, data),
       passkeyChallengeId: passkeyFinishChallengeId(resolved.target, data),
       oauthCallback: oauthCallback(resolved.target, data),
@@ -294,10 +320,14 @@ async function performTransportV2Call<T, U>(
     });
     const assertAccount = () => {
       if (authority) {
-        assertExpectedAccountPrincipal(
-          authority.credentials.principalId,
-          dependencies.readCredentials(resolved.apiUrl, resolved.kind)?.principalId ?? null
-        );
+        const current =
+          dependencies.readCredentials(resolved.apiUrl, resolved.kind)?.principalId ?? null;
+        if (current === authority.credentials.principalId) return;
+        // The exact predecessor was removed by an automatic 401/403 refresh
+        // rejection while this request was in flight; the response is the
+        // account's own replacement session, not a different account's.
+        if (current === null && isAutoClearedPredecessor(authority.snapshot)) return;
+        assertExpectedAccountPrincipal(authority.credentials.principalId, current);
       }
     };
     const response = authority
@@ -433,14 +463,25 @@ async function performAuthenticatedApiCall<T, U>(
   dependencies: EncryptedApiDependencies,
   expectedUserId?: string
 ): Promise<TransportV2AuthenticatedCallResult<U>> {
-  const expectedPrincipal =
-    expectedUserId ?? dependencies.readCredentials(resolved.apiUrl, resolved.kind)?.principalId;
+  // Snapshot of the predecessor at call time, so the mid-flight fence can
+  // recognize an exact auto-clear of it later. Built from the same reader the
+  // guard itself uses so mocked-storage tests stay honest.
+  const startedCredentials = dependencies.readCredentials(resolved.apiUrl, resolved.kind);
+  const startedSnapshot: TransportV2AuthSnapshot | null = startedCredentials
+    ? { ...startedCredentials, authorityEpoch: currentAuthorityEpoch(resolved.kind) }
+    : null;
+  const expectedPrincipal = expectedUserId ?? startedCredentials?.principalId;
   const assertAccount = () => {
     if (expectedPrincipal !== undefined) {
-      assertExpectedAccountPrincipal(
-        expectedPrincipal,
-        dependencies.readCredentials(resolved.apiUrl, resolved.kind)?.principalId ?? null
-      );
+      const current =
+        dependencies.readCredentials(resolved.apiUrl, resolved.kind)?.principalId ?? null;
+      if (current === expectedPrincipal) return;
+      // An automatic 401/403 refresh rejection removed the exact predecessor
+      // while this request was in flight; the replacement may still land.
+      if (current === null && startedSnapshot && isAutoClearedPredecessor(startedSnapshot)) {
+        return;
+      }
+      assertExpectedAccountPrincipal(expectedPrincipal, current);
     }
   };
   assertAccount();
@@ -450,7 +491,7 @@ async function performAuthenticatedApiCall<T, U>(
     dependencies.runtime.assertPasskeyFinishSession(
       resolved.apiUrl,
       resolved.pcrConfig,
-      passkeyFinishChallengeId(resolved.target, data)
+      requirePasskeyFinishChallengeId(resolved.target, data)
     );
   }
   const authority =
@@ -491,7 +532,8 @@ export async function authenticatedApiCallWithAuthority<T, U>(
   method: string,
   data: T,
   errorFallback: string | undefined,
-  scope: { apiUrl: string; pcrConfig?: PcrConfig; kind: "user" | "platform" }
+  scope: { apiUrl: string; pcrConfig?: PcrConfig; kind: "user" | "platform" },
+  expectedUserId?: string
 ): Promise<TransportV2AuthenticatedCallResult<U>> {
   return performAuthenticatedApiCall(
     url,
@@ -499,7 +541,8 @@ export async function authenticatedApiCallWithAuthority<T, U>(
     method,
     data,
     errorFallback,
-    defaultDependencies
+    defaultDependencies,
+    expectedUserId
   );
 }
 
@@ -510,7 +553,8 @@ export async function authenticatedApiCallWithAuthorityAndDependencies<T, U>(
   data: T,
   errorFallback: string | undefined,
   scope: { apiUrl: string; pcrConfig?: PcrConfig; kind: "user" | "platform" },
-  dependencies: EncryptedApiDependencies
+  dependencies: EncryptedApiDependencies,
+  expectedUserId?: string
 ): Promise<TransportV2AuthenticatedCallResult<U>> {
   return performAuthenticatedApiCall(
     url,
@@ -518,7 +562,8 @@ export async function authenticatedApiCallWithAuthorityAndDependencies<T, U>(
     method,
     data,
     errorFallback,
-    dependencies
+    dependencies,
+    expectedUserId
   );
 }
 
@@ -643,7 +688,8 @@ export async function encryptedApiCall<T, U>(
   method: string,
   data: T,
   accessToken?: string,
-  errorMessage?: string
+  errorMessage?: string,
+  beforeSend?: () => void
 ): Promise<U> {
   return encryptedApiCallWithDependencies(
     url,
@@ -651,7 +697,8 @@ export async function encryptedApiCall<T, U>(
     data,
     accessToken,
     errorMessage,
-    defaultDependencies
+    defaultDependencies,
+    beforeSend
   );
 }
 
@@ -662,14 +709,15 @@ export async function encryptedApiCallWithDependencies<T, U>(
   data: T,
   accessToken: string | undefined,
   errorFallback: string | undefined,
-  dependencies: EncryptedApiDependencies
+  dependencies: EncryptedApiDependencies,
+  beforeSend?: () => void
 ): Promise<U> {
   const resolved = endpoint(url, dependencies);
   if (isPasskeyFinishTarget(resolved.target)) {
     dependencies.runtime.assertPasskeyFinishSession(
       resolved.apiUrl,
       resolved.pcrConfig,
-      passkeyFinishChallengeId(resolved.target, data)
+      requirePasskeyFinishChallengeId(resolved.target, data)
     );
   }
   let credential: TransportV2Credential | undefined;
@@ -701,7 +749,8 @@ export async function encryptedApiCallWithDependencies<T, U>(
     authority,
     undefined,
     errorFallback,
-    dependencies
+    dependencies,
+    beforeSend
   );
   return unwrapApiResponse(response, "No data received from the server");
 }

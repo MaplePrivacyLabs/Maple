@@ -12,7 +12,12 @@ import {
   setApiUrl
 } from "../api";
 import type { PcrConfig } from "../pcr";
-import { installTransportV2Credentials, readTransportV2Credentials } from "../transportV2/auth";
+import {
+  clearTransportV2CredentialsIfCurrent,
+  installTransportV2Credentials,
+  readTransportV2Credentials,
+  snapshotTransportV2Auth
+} from "../transportV2/auth";
 import { transportV2Runtime, type TransportV2RuntimeRequest } from "../transportV2/runtime";
 import { RecoveryCodeFormatError } from "../recoveryCode";
 
@@ -36,7 +41,7 @@ type SeenRequest = {
 };
 
 let seen: SeenRequest[];
-let respond: () => Response;
+let respond: () => Response | Promise<Response>;
 let restoreRequest: () => void;
 let previousApiUrl: string;
 let previousPcrConfig: PcrConfig;
@@ -55,6 +60,31 @@ function userToken(purpose: "access" | "refresh", principalId: string): string {
     base64Url(JSON.stringify({ aud: audience, sub: principalId, exp: 2_000_000_000, tf: 2 })),
     base64Url(new Uint8Array(64).fill(0x5a))
   ].join(".");
+}
+
+function deferred<T>(): {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+} {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function signIn(principalId: string): void {
+  installTransportV2Credentials(
+    API_URL,
+    "user",
+    userToken("access", principalId),
+    userToken("refresh", principalId),
+    undefined,
+    { bumpAuthorityEpoch: true }
+  );
 }
 
 function jsonResponse(value: unknown, init?: ResponseInit): Response {
@@ -78,7 +108,7 @@ beforeEach(() => {
       request: { ...input.request, body },
       body: body ? JSON.parse(new TextDecoder().decode(body)) : undefined
     });
-    return { response: respond(), rememberOAuthContinuation() {} };
+    return { response: await respond(), rememberOAuthContinuation() {} };
   });
   restoreRequest = () => request.mockRestore();
 });
@@ -424,5 +454,109 @@ describe("recovery code management", () => {
   test("a different signed-in account is rejected before sending", async () => {
     await expect(enrollRecoveryCode("current-password", "user-2")).rejects.toThrow();
     expect(seen).toHaveLength(0);
+  });
+
+  test("a token-bearing reset installs when its predecessor was auto-cleared mid-flight", async () => {
+    signIn("user-1");
+    const predecessor = snapshotTransportV2Auth(API_URL, "user");
+    const gate = deferred<Response>();
+    let sawRequest = false;
+    respond = () => {
+      sawRequest = true;
+      return gate.promise;
+    };
+    const pending = completePasswordReset(
+      EMAIL,
+      RESET_CODE,
+      RESET_SECRET,
+      "new-password",
+      CLIENT_ID,
+      { mode: "preserve", recoveryCode: RECOVERY_CODE }
+    );
+    while (!sawRequest) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+
+    expect(clearTransportV2CredentialsIfCurrent(predecessor)).toBe(true);
+    expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
+
+    const accessToken = userToken("access", "user-1");
+    const refreshToken = userToken("refresh", "user-1");
+    gate.resolve(
+      jsonResponse({
+        message: "Password reset successful.",
+        access_token: accessToken,
+        refresh_token: refreshToken,
+        user_id: "user-1"
+      })
+    );
+    await expect(pending).resolves.toMatchObject({ message: "Password reset successful." });
+    expect(readTransportV2Credentials(API_URL, "user")).toMatchObject({
+      principalId: "user-1",
+      accessToken
+    });
+  });
+
+  test("a reset rejects a replacement pair minted for a different account", async () => {
+    signIn("user-1");
+    respond = () =>
+      jsonResponse({
+        message: "Password reset successful.",
+        access_token: userToken("access", "user-2"),
+        refresh_token: userToken("refresh", "user-2")
+      });
+
+    await expect(
+      completePasswordReset(EMAIL, RESET_CODE, RESET_SECRET, "new-password", CLIENT_ID, {
+        mode: "preserve",
+        recoveryCode: RECOVERY_CODE
+      })
+    ).rejects.toMatchObject({ code: "chat_account_credential_mismatch" });
+    expect(readTransportV2Credentials(API_URL, "user")?.principalId).toBe("user-1");
+  });
+
+  test("a reset response whose user_id disagrees with the token subject is rejected", async () => {
+    signIn("user-1");
+    respond = () =>
+      jsonResponse({
+        message: "Password reset successful.",
+        access_token: userToken("access", "user-1"),
+        refresh_token: userToken("refresh", "user-1"),
+        user_id: "user-2"
+      });
+
+    await expect(
+      completePasswordReset(EMAIL, RESET_CODE, RESET_SECRET, "new-password", CLIENT_ID, {
+        mode: "preserve",
+        recoveryCode: RECOVERY_CODE
+      })
+    ).rejects.toMatchObject({ code: "chat_account_credential_mismatch" });
+    expect(readTransportV2Credentials(API_URL, "user")?.principalId).toBe("user-1");
+  });
+
+  test("a late refresh rejection for the pre-reset predecessor leaves the reset session intact", async () => {
+    signIn("user-1");
+    const predecessor = snapshotTransportV2Auth(API_URL, "user");
+    const accessToken = userToken("access", "user-1");
+    const refreshToken = userToken("refresh", "user-1");
+    respond = () =>
+      jsonResponse({
+        message: "Password reset successful.",
+        access_token: accessToken,
+        refresh_token: refreshToken
+      });
+
+    await completePasswordReset(EMAIL, RESET_CODE, RESET_SECRET, "new-password", CLIENT_ID, {
+      mode: "preserve",
+      recoveryCode: RECOVERY_CODE
+    });
+
+    // A refresh that was already in flight against the predecessor now fails
+    // with 401/403; it must not disturb the freshly installed reset session.
+    expect(clearTransportV2CredentialsIfCurrent(predecessor)).toBe(false);
+    expect(readTransportV2Credentials(API_URL, "user")).toMatchObject({
+      principalId: "user-1",
+      accessToken
+    });
   });
 });

@@ -28,7 +28,8 @@ export type PasskeyRequestOptionsJSON = {
   challenge: string;
   timeout?: number;
   rpId: string;
-  allowCredentials: PasskeyCredentialDescriptorJSON[];
+  /** Absent when the server does not restrict which credentials may be used. */
+  allowCredentials?: PasskeyCredentialDescriptorJSON[];
   userVerification: UserVerificationRequirement;
   extensions?: AuthenticationExtensionsClientInputs;
 };
@@ -92,7 +93,7 @@ export function decodePasskeyRequestOptions(
   return {
     ...options,
     challenge: decodeBase64Url(options.challenge),
-    allowCredentials: options.allowCredentials.map(decodeDescriptor)
+    allowCredentials: options.allowCredentials?.map(decodeDescriptor)
   };
 }
 
@@ -120,7 +121,10 @@ export function encodePasskeyAssertion(
   credential: PublicKeyCredential
 ): PasskeyAssertionCredentialJSON {
   const response = credential.response as AuthenticatorAssertionResponse;
-  const userHandle = response.userHandle ? encodeBase64Url(response.userHandle) : undefined;
+  const userHandle =
+    response.userHandle && response.userHandle.byteLength > 0
+      ? encodeBase64Url(response.userHandle)
+      : undefined;
   return {
     id: credential.id,
     rawId: encodeBase64Url(credential.rawId),

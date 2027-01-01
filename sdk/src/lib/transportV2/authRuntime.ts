@@ -3,6 +3,7 @@ import { serializePcrConfig, snapshotPcrConfig, type PcrConfig } from "../pcr";
 import {
   TransportV2AuthorityChangedError,
   clearTransportV2CredentialsIfCurrent,
+  currentAuthorityEpoch,
   installTransportV2Credentials,
   isTransportV2AuthSnapshotCurrent,
   readTransportV2Credentials,
@@ -108,7 +109,8 @@ export class TransportV2AuthRuntime {
       apiOrigin: credentials.apiOrigin,
       kind,
       principalId: credentials.principalId,
-      revision: credentials.revision
+      revision: credentials.revision,
+      authorityEpoch: currentAuthorityEpoch(kind)
     };
     if (!isTransportV2AuthSnapshotCurrent(snapshot)) {
       throw new Error("Transport v2 authentication state changed before refresh.");
@@ -199,7 +201,8 @@ export class TransportV2AuthRuntime {
       apiOrigin: credentials.apiOrigin,
       kind,
       principalId: credentials.principalId,
-      revision: credentials.revision
+      revision: credentials.revision,
+      authorityEpoch: currentAuthorityEpoch(kind)
     };
     return {
       credential: { kind: "bearer", value: credentials.accessToken },
