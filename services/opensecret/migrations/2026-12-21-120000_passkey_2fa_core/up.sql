@@ -8,7 +8,8 @@ CREATE TABLE user_passkeys (
     project_id INTEGER NOT NULL,
     user_id UUID NOT NULL REFERENCES users(uuid) ON DELETE CASCADE,
     rp_id TEXT NOT NULL,
-    credential_id BYTEA NOT NULL,
+    credential_id BYTEA NOT NULL
+        CHECK (octet_length(credential_id) BETWEEN 1 AND 1023),
     cose_alg TEXT NOT NULL,
     public_key_data BYTEA NOT NULL,
     sign_count BIGINT NOT NULL DEFAULT 0 CHECK (sign_count >= 0),

@@ -68,8 +68,14 @@ pulldown-cmark-to-cmark = "22.0.0"
 tinfoil = { git = "https://github.com/tinfoilsh/tinfoil-rs", tag = "v0.3.0", default-features = false }
 rustls = { version = "0.23.27", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 webauthn-rs-core = "=0.6.2"
+# EC2 on-curve validation and RSA parameter validation for verified passkey
+# public keys; same minor versions webauthn-rs-core pulls in via crypto-glue.
+p256 = { version = "0.14.0", default-features = false, features = ["arithmetic"] }
+p384 = { version = "0.14.0", default-features = false, features = ["arithmetic"] }
+rsa = { version = "0.10.0", features = ["pkcs1v15"] }
 
 [dev-dependencies]
 ml-kem = { version = "0.3.4", default-features = false }
 syn = { version = "2", features = ["full", "visit"] }
 proptest = { version = "=1.6.0", default-features = false, features = ["std"] }
+rand = "0.10"

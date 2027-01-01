@@ -15,6 +15,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use p256::elliptic_curve::sec1::{FromSec1Point, ModulusSize, ToSec1Point};
+use p256::elliptic_curve::{
+    AffinePoint, CurveArithmetic, FieldBytesSize, PublicKey as CurvePublicKey,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
@@ -61,6 +65,22 @@ pub const ADVERTISED_COSE_ALGORITHMS: [COSEAlgorithm; 3] = [
     COSEAlgorithm::RS256,
 ];
 
+/// WebAuthn credential IDs are opaque authenticator-chosen byte strings,
+/// bounded to 1..=1023 bytes (the WebAuthn level 3 maximum) so a single
+/// enrolled key can never pin unbounded storage. The pinned
+/// `webauthn-rs-core` attestation parser accepts IDs up to 4096 bytes and
+/// does not reject an empty one, so the bound is enforced on every verified
+/// credential before it can reach storage.
+pub const MAX_CREDENTIAL_ID_BYTES: usize = 1023;
+
+/// RSA moduli accepted for RS256 credentials, in bits.
+const RSA_MODULUS_MIN_BITS: usize = 2048;
+const RSA_MODULUS_MAX_BITS: usize = 4096;
+
+/// Coordinate width in bytes for the two advertised EC2 curves.
+const P256_COORDINATE_BYTES: usize = 32;
+const P384_COORDINATE_BYTES: usize = 48;
+
 const PROD_RP_ID: &str = "maple.ai";
 const PROD_RP_NAME: &str = "Maple";
 const PROD_ALLOWED_ORIGINS: &[&str] = &["https://app.maple.ai", "https://auth.maple.ai"];
@@ -85,6 +105,12 @@ pub enum PasskeyError {
     UnsupportedPublicKeyAlgorithm,
     #[error("invalid canonical passkey public key encoding")]
     InvalidCanonicalPublicKey,
+    #[error("passkey public key failed cryptographic validation")]
+    InvalidPublicKey,
+    #[error("passkey credential id must be between 1 and 1023 bytes")]
+    InvalidCredentialId,
+    #[error("WebAuthn client data must come from a top-level context")]
+    NonTopLevelClientData,
     #[error("stored passkey credential metadata is invalid")]
     InvalidStoredCredential,
     #[error("WebAuthn ceremony failed")]
@@ -224,9 +250,13 @@ impl WebAuthnConfig {
         response: &RegisterPublicKeyCredential,
         state: &RegistrationState,
     ) -> Result<Credential, PasskeyError> {
-        self.core
+        require_top_level_client_data(&response.response.client_data_json)?;
+        let credential = self
+            .core
             .register_credential(response, state, None)
-            .map_err(PasskeyError::from)
+            .map_err(PasskeyError::from)?;
+        validate_credential_id_bounds(&credential.cred_id)?;
+        Ok(credential)
     }
 
     pub fn start_authentication(
@@ -250,6 +280,7 @@ impl WebAuthnConfig {
         response: &PublicKeyCredential,
         state: &AuthenticationState,
     ) -> Result<AuthenticationResult, PasskeyError> {
+        require_top_level_client_data(&response.response.client_data_json)?;
         self.core
             .authenticate_credential(response, state)
             .map_err(PasskeyError::from)
@@ -303,10 +334,18 @@ pub fn cose_algorithm_name(algorithm: COSEAlgorithm) -> Result<&'static str, Pas
 
 /// Canonicalizes a verified WebAuthn public key into stable bytes for the
 /// composite `password_passkey` auth binding and the
-/// `user_passkeys.public_key_data` column. Encodes the
-/// algorithm name plus the parsed COSE coordinates — never re-serialized
-/// CBOR — so the binding cannot drift across `webauthn-rs-core` versions.
-/// Rejects every algorithm outside the advertised
+/// `user_passkeys.public_key_data` column. Encodes the algorithm name plus
+/// normalized, cryptographically validated key parameters — never
+/// re-serialized CBOR — so the binding cannot drift across
+/// `webauthn-rs-core` versions and every accepted credential reloads.
+///
+/// EC2 coordinates are normalized to exact unsigned big-endian field width
+/// (32 bytes for P-256, 48 for P-384): excess leading zero bytes are stripped,
+/// short coordinates are left-padded, and values wider than the field are
+/// rejected. The normalized point must be on its curve. RSA moduli are
+/// reduced to minimal unsigned big-endian within a 2048..=4096-bit range,
+/// the exponent must be odd and at least 3, and both are validated with
+/// `rsa::RsaPublicKey::new`. Rejects every algorithm outside the advertised
 /// `[ES384, ES256, RS256]` set and any curve that disagrees with the
 /// algorithm.
 pub fn canonical_public_key_bytes(key: &COSEKey) -> Result<Vec<u8>, PasskeyError> {
@@ -315,28 +354,158 @@ pub fn canonical_public_key_bytes(key: &COSEKey) -> Result<Vec<u8>, PasskeyError
         (COSEAlgorithm::ES384, COSEKeyType::EC_EC2(ec))
             if matches!(ec.curve, ECDSACurve::SECP384R1) =>
         {
-            facts
-                .append_str("es384")
-                .append_bytes(&ec.x)
-                .append_bytes(&ec.y);
+            let (x, y) = normalized_ec2_coordinates(&ec.x, &ec.y, P384_COORDINATE_BYTES)?;
+            validate_ec2_point_on_curve(&ec.curve, &x, &y)?;
+            facts.append_str("es384").append_bytes(&x).append_bytes(&y);
         }
         (COSEAlgorithm::ES256, COSEKeyType::EC_EC2(ec))
             if matches!(ec.curve, ECDSACurve::SECP256R1) =>
         {
-            facts
-                .append_str("es256")
-                .append_bytes(&ec.x)
-                .append_bytes(&ec.y);
+            let (x, y) = normalized_ec2_coordinates(&ec.x, &ec.y, P256_COORDINATE_BYTES)?;
+            validate_ec2_point_on_curve(&ec.curve, &x, &y)?;
+            facts.append_str("es256").append_bytes(&x).append_bytes(&y);
         }
-        (COSEAlgorithm::RS256, COSEKeyType::RSA(rsa)) => {
+        (COSEAlgorithm::RS256, COSEKeyType::RSA(rsa_key)) => {
+            let modulus = canonical_rsa_modulus(&rsa_key.n)?;
+            validate_rsa_exponent(&rsa_key.e)?;
+            validate_rsa_public_key(&modulus, &rsa_key.e)?;
             facts
                 .append_str("rs256")
-                .append_bytes(&rsa.n)
-                .append_bytes(&rsa.e);
+                .append_bytes(&modulus)
+                .append_bytes(&rsa_key.e);
         }
         _ => return Err(PasskeyError::UnsupportedPublicKeyAlgorithm),
     }
     Ok(facts.into_bytes())
+}
+
+/// Normalizes both EC2 coordinates to exact `width`-byte unsigned
+/// big-endian values.
+fn normalized_ec2_coordinates(
+    x: &[u8],
+    y: &[u8],
+    width: usize,
+) -> Result<(Vec<u8>, Vec<u8>), PasskeyError> {
+    Ok((
+        normalized_big_endian_integer(x, width)?,
+        normalized_big_endian_integer(y, width)?,
+    ))
+}
+
+/// Normalizes an unsigned big-endian integer to exactly `width` bytes:
+/// excess leading zeros are stripped and a short value is left-padded, so
+/// the encoding depends only on the integer value. Integers wider than
+/// `width` bytes are rejected.
+fn normalized_big_endian_integer(value: &[u8], width: usize) -> Result<Vec<u8>, PasskeyError> {
+    let stripped = strip_leading_zero_bytes(value);
+    if stripped.len() > width {
+        return Err(PasskeyError::InvalidPublicKey);
+    }
+    let mut normalized = vec![0u8; width];
+    normalized[width - stripped.len()..].copy_from_slice(stripped);
+    Ok(normalized)
+}
+
+fn strip_leading_zero_bytes(value: &[u8]) -> &[u8] {
+    let first_nonzero = value
+        .iter()
+        .position(|byte| *byte != 0)
+        .unwrap_or(value.len());
+    &value[first_nonzero..]
+}
+
+/// Confirms normalized coordinates describe a point on the named curve,
+/// using the same SEC1 constructors the pinned verifier relies on.
+fn validate_ec2_point_on_curve(curve: &ECDSACurve, x: &[u8], y: &[u8]) -> Result<(), PasskeyError> {
+    let on_curve = match curve {
+        ECDSACurve::SECP256R1 => sec1_point_is_on_curve::<p256::NistP256>(x, y),
+        ECDSACurve::SECP384R1 => sec1_point_is_on_curve::<p384::NistP384>(x, y),
+        ECDSACurve::SECP521R1 => return Err(PasskeyError::UnsupportedPublicKeyAlgorithm),
+    };
+    if !on_curve {
+        return Err(PasskeyError::InvalidPublicKey);
+    }
+    Ok(())
+}
+
+/// Decodes `0x04 || x || y` as a point on curve `C`, rejecting points that
+/// are not on the curve.
+fn sec1_point_is_on_curve<C>(x: &[u8], y: &[u8]) -> bool
+where
+    C: CurveArithmetic,
+    AffinePoint<C>: FromSec1Point<C> + ToSec1Point<C>,
+    FieldBytesSize<C>: ModulusSize,
+{
+    CurvePublicKey::<C>::from_sec1_bytes(&uncompressed_sec1_bytes(x, y)).is_ok()
+}
+
+/// Uncompressed SEC1 point encoding: `0x04 || x || y`.
+fn uncompressed_sec1_bytes(x: &[u8], y: &[u8]) -> Vec<u8> {
+    let mut sec1 = Vec::with_capacity(1 + x.len() + y.len());
+    sec1.push(0x04);
+    sec1.extend_from_slice(x);
+    sec1.extend_from_slice(y);
+    sec1
+}
+
+/// Reduces an RSA modulus to minimal unsigned big-endian and enforces the
+/// 2048..=4096-bit policy range, so a zero-padded weak modulus cannot pass
+/// as its nominal size.
+fn canonical_rsa_modulus(modulus: &[u8]) -> Result<Vec<u8>, PasskeyError> {
+    let stripped = strip_leading_zero_bytes(modulus);
+    let Some(&most_significant) = stripped.first() else {
+        return Err(PasskeyError::InvalidPublicKey);
+    };
+    let significant_bits = 8 * stripped.len() - most_significant.leading_zeros() as usize;
+    if !(RSA_MODULUS_MIN_BITS..=RSA_MODULUS_MAX_BITS).contains(&significant_bits) {
+        return Err(PasskeyError::InvalidPublicKey);
+    }
+    Ok(stripped.to_vec())
+}
+
+/// The public exponent must be odd and at least 3. `rsa::PublicKey::new`
+/// re-validates both and additionally rejects even moduli.
+fn validate_rsa_exponent(exponent: &[u8; 3]) -> Result<(), PasskeyError> {
+    let value = u32::from_be_bytes([0, exponent[0], exponent[1], exponent[2]]);
+    if value < 3 || value.is_multiple_of(2) {
+        return Err(PasskeyError::InvalidPublicKey);
+    }
+    Ok(())
+}
+
+fn validate_rsa_public_key(modulus: &[u8], exponent: &[u8; 3]) -> Result<(), PasskeyError> {
+    let n = rsa::BoxedUint::from_be_slice_vartime(modulus);
+    let e = rsa::BoxedUint::from_be_slice_vartime(exponent);
+    rsa::PublicKey::new(n, e).map_err(|_| PasskeyError::InvalidPublicKey)?;
+    Ok(())
+}
+
+/// Rejects WebAuthn client data that was not produced in a top-level
+/// browsing context: `crossOrigin` must not be `true` and no `topOrigin`
+/// field may appear. The pinned `webauthn-rs-core` ignores `crossOrigin`
+/// during assertion verification and never parses `topOrigin`, so this
+/// inspects the signed `clientDataJSON` bytes directly — without rebuilding
+/// them, which would change the signature input. Client data that is not a
+/// JSON object is left to the verifier, which rejects it.
+pub fn require_top_level_client_data(client_data_json: &[u8]) -> Result<(), PasskeyError> {
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_slice(client_data_json) else {
+        return Ok(());
+    };
+
+    let cross_origin_true = fields.get("crossOrigin") == Some(&serde_json::Value::Bool(true));
+    if cross_origin_true || fields.contains_key("topOrigin") {
+        return Err(PasskeyError::NonTopLevelClientData);
+    }
+    Ok(())
+}
+
+/// Enforces the 1..=1023-byte credential ID bound on a verified credential
+/// before it can reach storage.
+fn validate_credential_id_bounds(credential_id: &[u8]) -> Result<(), PasskeyError> {
+    if credential_id.is_empty() || credential_id.len() > MAX_CREDENTIAL_ID_BYTES {
+        return Err(PasskeyError::InvalidCredentialId);
+    }
+    Ok(())
 }
 
 /// Decodes a `COSEKey` from canonical bytes previously produced by
@@ -492,7 +661,10 @@ pub fn credential_from_stored_passkey(
     passkey: &UserPasskey,
     expected_rp_id: &str,
 ) -> Result<Credential, PasskeyError> {
-    if passkey.rp_id != expected_rp_id || passkey.credential_id.is_empty() {
+    if passkey.rp_id != expected_rp_id
+        || passkey.credential_id.is_empty()
+        || passkey.credential_id.len() > MAX_CREDENTIAL_ID_BYTES
+    {
         return Err(PasskeyError::InvalidStoredCredential);
     }
     let cose_key = cose_key_from_canonical_public_key(&passkey.public_key_data)?;
@@ -1126,6 +1298,8 @@ pub(crate) mod test_authenticator {
     use aws_lc_rs::signature::{
         EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P384_SHA384_ASN1_SIGNING,
     };
+    use rsa::signature::{SignatureEncoding as _, Signer as _};
+    use rsa::traits::PublicKeyParts;
     use serde_cbor::Value as CborValue;
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
@@ -1142,12 +1316,24 @@ pub(crate) mod test_authenticator {
         P384,
     }
 
+    /// Signing key material behind the software authenticator.
+    enum SoftwareKey {
+        Ecdsa {
+            curve: SoftwareCurve,
+            key_pair: EcdsaKeyPair,
+        },
+        Rsa {
+            private_key: Box<rsa::PrivateKey>,
+            signer: Box<rsa::pkcs1v15::SigningKey<rsa::sha2::Sha256>>,
+        },
+    }
+
     /// Real software WebAuthn authenticator backed by `aws-lc-rs` ECDSA keys
-    /// (P-256 / P-384) and CBOR attestation encoding. Produces standard
-    /// browser JSON payloads verified through `webauthn-rs-core`.
+    /// (P-256 / P-384) or RustCrypto RSA keys, plus CBOR attestation
+    /// encoding. Produces standard browser JSON payloads verified through
+    /// `webauthn-rs-core`.
     pub(crate) struct SoftwareAuthenticator {
-        curve: SoftwareCurve,
-        key_pair: EcdsaKeyPair,
+        key: SoftwareKey,
         pub(crate) credential_id: Vec<u8>,
         pub(crate) rp_id: String,
         pub(crate) origin: String,
@@ -1157,6 +1343,10 @@ pub(crate) mod test_authenticator {
         pub(crate) backup_state: bool,
         pub(crate) sign_count: u32,
         pub(crate) transports: Vec<&'static str>,
+        /// Mirrors the `crossOrigin` client-data field.
+        pub(crate) cross_origin: bool,
+        /// When set, mirrored as the `topOrigin` client-data field.
+        pub(crate) top_origin: Option<&'static str>,
     }
 
     impl SoftwareAuthenticator {
@@ -1170,9 +1360,57 @@ pub(crate) mod test_authenticator {
                 .expect("software authenticator keypair should generate");
             let key_pair = EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref())
                 .expect("software authenticator pkcs8 should parse");
+            Self::from_key(SoftwareKey::Ecdsa { curve, key_pair }, rp_id, origin)
+        }
+
+        /// Builds an RS256 authenticator. The pinned `webauthn-rs-core`
+        /// registration parser only accepts 256-byte moduli, so only a
+        /// 2048-bit key can complete a full registration ceremony; larger
+        /// keys still exercise canonicalization, storage round-trip, and
+        /// assertion verification.
+        pub(crate) fn new_rsa(modulus_bits: usize, rp_id: &str, origin: &str) -> Self {
+            let mut rng = rand::rng();
+            let private_key =
+                rsa::PrivateKey::new(&mut rng, modulus_bits).expect("RSA keypair should generate");
+            let signer = rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(private_key.clone());
+            Self::from_key(
+                SoftwareKey::Rsa {
+                    private_key: Box::new(private_key),
+                    signer: Box::new(signer),
+                },
+                rp_id,
+                origin,
+            )
+        }
+
+        /// Builds an authenticator around a fixed P-256 scalar and its
+        /// public point (`0x04 || x || y`), so tests can exercise keys whose
+        /// coordinates have a specific encoding, such as a leading zero byte.
+        pub(crate) fn new_fixed_p256(
+            private_scalar: &[u8; 32],
+            public_point: &[u8; 65],
+            rp_id: &str,
+            origin: &str,
+        ) -> Self {
+            let key_pair = EcdsaKeyPair::from_private_key_and_public_key(
+                &ECDSA_P256_SHA256_ASN1_SIGNING,
+                private_scalar,
+                public_point,
+            )
+            .expect("fixed P-256 test key must be consistent");
+            Self::from_key(
+                SoftwareKey::Ecdsa {
+                    curve: SoftwareCurve::P256,
+                    key_pair,
+                },
+                rp_id,
+                origin,
+            )
+        }
+
+        fn from_key(key: SoftwareKey, rp_id: &str, origin: &str) -> Self {
             Self {
-                curve,
-                key_pair,
+                key,
                 credential_id: generate_random::<32>().to_vec(),
                 rp_id: rp_id.to_owned(),
                 origin: origin.to_owned(),
@@ -1182,39 +1420,80 @@ pub(crate) mod test_authenticator {
                 backup_state: false,
                 sign_count: 0,
                 transports: vec!["internal"],
+                cross_origin: false,
+                top_origin: None,
             }
         }
 
         pub(crate) fn expected_cose_key(&self) -> COSEKey {
-            let uncompressed = self.key_pair.public_key().as_ref();
-            let (coord_len, alg, curve) = match self.curve {
-                SoftwareCurve::P256 => (32, COSEAlgorithm::ES256, ECDSACurve::SECP256R1),
-                SoftwareCurve::P384 => (48, COSEAlgorithm::ES384, ECDSACurve::SECP384R1),
-            };
-            assert_eq!(uncompressed[0], 0x04, "expected uncompressed SEC1 EC point");
-            assert_eq!(uncompressed.len(), 1 + 2 * coord_len);
-            let x = uncompressed[1..1 + coord_len].to_vec();
-            let y = uncompressed[1 + coord_len..].to_vec();
-            COSEKey {
-                type_: alg,
-                key: COSEKeyType::EC_EC2(COSEEC2Key { curve, x, y }),
+            match &self.key {
+                SoftwareKey::Ecdsa { curve, key_pair } => {
+                    let uncompressed = key_pair.public_key().as_ref();
+                    let (coord_len, alg, curve) = match curve {
+                        SoftwareCurve::P256 => (32, COSEAlgorithm::ES256, ECDSACurve::SECP256R1),
+                        SoftwareCurve::P384 => (48, COSEAlgorithm::ES384, ECDSACurve::SECP384R1),
+                    };
+                    assert_eq!(uncompressed[0], 0x04, "expected uncompressed SEC1 EC point");
+                    assert_eq!(uncompressed.len(), 1 + 2 * coord_len);
+                    let x = uncompressed[1..1 + coord_len].to_vec();
+                    let y = uncompressed[1 + coord_len..].to_vec();
+                    COSEKey {
+                        type_: alg,
+                        key: COSEKeyType::EC_EC2(COSEEC2Key { curve, x, y }),
+                    }
+                }
+                SoftwareKey::Rsa { private_key, .. } => {
+                    let public = private_key.to_public_key();
+                    let n = public.n().to_be_bytes_trimmed_vartime();
+                    let e = public.e().to_be_bytes_trimmed_vartime();
+                    COSEKey {
+                        type_: COSEAlgorithm::RS256,
+                        key: COSEKeyType::RSA(COSERSAKey {
+                            n: n.into_vec(),
+                            e: Self::left_pad_to_three(&e),
+                        }),
+                    }
+                }
             }
         }
 
+        /// Left-pads the exponent to the fixed 3-byte COSE encoding.
+        fn left_pad_to_three(exponent: &[u8]) -> [u8; 3] {
+            assert!(
+                exponent.len() <= 3,
+                "RSA test exponent must fit the COSE 3-byte field"
+            );
+            let mut bytes = [0u8; 3];
+            bytes[3 - exponent.len()..].copy_from_slice(exponent);
+            bytes
+        }
+
         fn cose_public_key_cbor(&self) -> Vec<u8> {
-            let COSEKey {
-                type_: alg,
-                key: COSEKeyType::EC_EC2(ec),
-            } = self.expected_cose_key()
-            else {
-                unreachable!("software authenticator only generates EC2 keys");
-            };
             let mut map = BTreeMap::new();
-            map.insert(CborValue::Integer(1), CborValue::Integer(2)); // kty: EC2
-            map.insert(CborValue::Integer(3), CborValue::Integer(alg as i128));
-            map.insert(CborValue::Integer(-1), CborValue::Integer(ec.curve as i128));
-            map.insert(CborValue::Integer(-2), CborValue::Bytes(ec.x));
-            map.insert(CborValue::Integer(-3), CborValue::Bytes(ec.y));
+            match self.expected_cose_key() {
+                COSEKey {
+                    type_: alg,
+                    key: COSEKeyType::EC_EC2(ec),
+                } => {
+                    map.insert(CborValue::Integer(1), CborValue::Integer(2)); // kty: EC2
+                    map.insert(CborValue::Integer(3), CborValue::Integer(alg as i128));
+                    map.insert(CborValue::Integer(-1), CborValue::Integer(ec.curve as i128));
+                    map.insert(CborValue::Integer(-2), CborValue::Bytes(ec.x));
+                    map.insert(CborValue::Integer(-3), CborValue::Bytes(ec.y));
+                }
+                COSEKey {
+                    type_: alg,
+                    key: COSEKeyType::RSA(rsa_key),
+                } => {
+                    map.insert(CborValue::Integer(1), CborValue::Integer(3)); // kty: RSA
+                    map.insert(CborValue::Integer(3), CborValue::Integer(alg as i128));
+                    map.insert(CborValue::Integer(-1), CborValue::Bytes(rsa_key.n));
+                    map.insert(CborValue::Integer(-2), CborValue::Bytes(rsa_key.e.to_vec()));
+                }
+                COSEKey { .. } => {
+                    unreachable!("software authenticator only generates EC2 and RSA keys")
+                }
+            }
             serde_cbor::to_vec(&CborValue::Map(map)).expect("COSE key CBOR should encode")
         }
 
@@ -1238,14 +1517,23 @@ pub(crate) mod test_authenticator {
             flags
         }
 
-        pub(crate) fn registration_response_json(&self, challenge_b64: &str) -> serde_json::Value {
-            let client_data_json = serde_json::json!({
-                "type": "webauthn.create",
+        /// The signed `clientDataJSON` bytes, honoring the `crossOrigin` and
+        /// `topOrigin` framing knobs.
+        fn client_data_json(&self, ceremony_type: &str, challenge_b64: &str) -> Vec<u8> {
+            let mut client_data = serde_json::json!({
+                "type": ceremony_type,
                 "challenge": challenge_b64,
                 "origin": self.origin,
-                "crossOrigin": false,
-            })
-            .to_string();
+                "crossOrigin": self.cross_origin,
+            });
+            if let Some(top_origin) = self.top_origin {
+                client_data["topOrigin"] = serde_json::Value::String(top_origin.to_owned());
+            }
+            client_data.to_string().into_bytes()
+        }
+
+        pub(crate) fn registration_response_json(&self, challenge_b64: &str) -> serde_json::Value {
+            let client_data_json = self.client_data_json("webauthn.create", challenge_b64);
 
             let rp_id_hash = Sha256::digest(self.rp_id.as_bytes());
             let cose_key_bytes = self.cose_public_key_cbor();
@@ -1283,7 +1571,7 @@ pub(crate) mod test_authenticator {
                 "type": "public-key",
                 "response": {
                     "attestationObject": URL_SAFE_NO_PAD.encode(&attestation_object),
-                    "clientDataJSON": URL_SAFE_NO_PAD.encode(client_data_json.as_bytes()),
+                    "clientDataJSON": URL_SAFE_NO_PAD.encode(&client_data_json),
                     "transports": self.transports,
                 },
                 "extensions": {},
@@ -1304,13 +1592,7 @@ pub(crate) mod test_authenticator {
             challenge_b64: &str,
             user_handle: Option<&[u8]>,
         ) -> serde_json::Value {
-            let client_data_json = serde_json::json!({
-                "type": "webauthn.get",
-                "challenge": challenge_b64,
-                "origin": self.origin,
-                "crossOrigin": false,
-            })
-            .to_string();
+            let client_data_json = self.client_data_json("webauthn.get", challenge_b64);
 
             let rp_id_hash = Sha256::digest(self.rp_id.as_bytes());
             let mut auth_data = Vec::with_capacity(37);
@@ -1318,22 +1600,18 @@ pub(crate) mod test_authenticator {
             auth_data.push(self.flags(false));
             auth_data.extend_from_slice(&self.sign_count.to_be_bytes());
 
-            let client_data_hash = Sha256::digest(client_data_json.as_bytes());
+            let client_data_hash = Sha256::digest(&client_data_json);
             let mut signed_payload = Vec::with_capacity(auth_data.len() + client_data_hash.len());
             signed_payload.extend_from_slice(&auth_data);
             signed_payload.extend_from_slice(&client_data_hash);
 
-            let rng = SystemRandom::new();
-            let signature = self
-                .key_pair
-                .sign(&rng, &signed_payload)
-                .expect("software authenticator should sign assertion");
+            let signature = self.sign_assertion(&signed_payload);
 
             let cred_id_b64 = URL_SAFE_NO_PAD.encode(&self.credential_id);
             let mut response = serde_json::json!({
                 "authenticatorData": URL_SAFE_NO_PAD.encode(&auth_data),
-                "clientDataJSON": URL_SAFE_NO_PAD.encode(client_data_json.as_bytes()),
-                "signature": URL_SAFE_NO_PAD.encode(signature.as_ref()),
+                "clientDataJSON": URL_SAFE_NO_PAD.encode(&client_data_json),
+                "signature": URL_SAFE_NO_PAD.encode(&signature),
             });
             if let Some(handle) = user_handle {
                 response["userHandle"] = serde_json::Value::String(URL_SAFE_NO_PAD.encode(handle));
@@ -1345,6 +1623,22 @@ pub(crate) mod test_authenticator {
                 "response": response,
                 "extensions": {},
             })
+        }
+
+        /// Signs the concatenated `authenticatorData || SHA-256(clientDataJSON)`
+        /// payload with the authenticator's key.
+        fn sign_assertion(&self, signed_payload: &[u8]) -> Vec<u8> {
+            match &self.key {
+                SoftwareKey::Ecdsa { key_pair, .. } => {
+                    let rng = SystemRandom::new();
+                    key_pair
+                        .sign(&rng, signed_payload)
+                        .expect("software authenticator should sign assertion")
+                        .as_ref()
+                        .to_vec()
+                }
+                SoftwareKey::Rsa { signer, .. } => signer.sign(signed_payload).to_vec(),
+            }
         }
 
         pub(crate) fn assertion_response(
@@ -1482,21 +1776,81 @@ mod tests {
         }
     }
 
+    /// A real on-curve key from the software authenticator, for tests that
+    /// canonicalize or round-trip valid key material.
+    fn real_ec2_key(curve: SoftwareCurve) -> COSEKey {
+        SoftwareAuthenticator::new(curve, "localhost", "http://localhost:5173").expected_cose_key()
+    }
+
+    fn real_rsa_key(modulus_bits: usize) -> COSEKey {
+        SoftwareAuthenticator::new_rsa(modulus_bits, "localhost", "http://localhost:5173")
+            .expected_cose_key()
+    }
+
+    fn ec2_coordinates(key: &COSEKey) -> (Vec<u8>, Vec<u8>) {
+        match &key.key {
+            COSEKeyType::EC_EC2(ec2) => (ec2.x.clone(), ec2.y.clone()),
+            _ => panic!("expected an EC2 key"),
+        }
+    }
+
+    fn with_ec2_coordinates(key: &COSEKey, x: Vec<u8>, y: Vec<u8>) -> COSEKey {
+        match &key.key {
+            COSEKeyType::EC_EC2(ec2) => COSEKey {
+                type_: key.type_,
+                key: COSEKeyType::EC_EC2(COSEEC2Key {
+                    curve: ec2.curve.clone(),
+                    x,
+                    y,
+                }),
+            },
+            _ => panic!("expected an EC2 key"),
+        }
+    }
+
+    fn with_rsa_parameters(key: &COSEKey, n: Vec<u8>, e: [u8; 3]) -> COSEKey {
+        match &key.key {
+            COSEKeyType::RSA(_) => COSEKey {
+                type_: key.type_,
+                key: COSEKeyType::RSA(COSERSAKey { n, e }),
+            },
+            _ => panic!("expected an RSA key"),
+        }
+    }
+
+    /// The `user_passkeys` row a verified credential would be stored as.
+    fn stored_row_for_credential(
+        user_id: Uuid,
+        rp_id: &str,
+        credential: &Credential,
+        canonical_public_key: Vec<u8>,
+    ) -> UserPasskey {
+        UserPasskey {
+            id: Uuid::new_v4(),
+            project_id: 1,
+            user_id,
+            rp_id: rp_id.to_owned(),
+            credential_id: credential.cred_id.clone(),
+            cose_alg: cose_algorithm_name(credential.cred.type_)
+                .unwrap()
+                .to_owned(),
+            public_key_data: canonical_public_key,
+            sign_count: i64::from(credential.counter),
+            transports: transports_for_storage(credential.transports.as_deref()),
+            backup_eligible: credential.backup_eligible,
+            backup_state: credential.backup_state,
+            label: "Test key".to_owned(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            last_used_at: None,
+        }
+    }
+
     #[test]
     fn canonical_public_key_accepts_the_advertised_algorithms() {
-        let es384 = canonical_public_key_bytes(&cose_ec2_key(
-            COSEAlgorithm::ES384,
-            ECDSACurve::SECP384R1,
-            0x11,
-        ))
-        .unwrap();
-        let es256 = canonical_public_key_bytes(&cose_ec2_key(
-            COSEAlgorithm::ES256,
-            ECDSACurve::SECP256R1,
-            0x22,
-        ))
-        .unwrap();
-        let rs256 = canonical_public_key_bytes(&cose_rsa_key(COSEAlgorithm::RS256)).unwrap();
+        let es384 = canonical_public_key_bytes(&real_ec2_key(SoftwareCurve::P384)).unwrap();
+        let es256 = canonical_public_key_bytes(&real_ec2_key(SoftwareCurve::P256)).unwrap();
+        let rs256 = canonical_public_key_bytes(&real_rsa_key(2048)).unwrap();
 
         // Each encoding is non-empty and keyed by its algorithm tag, so the
         // three advertised algorithms never collide.
@@ -1507,28 +1861,14 @@ mod tests {
     }
 
     #[test]
-    fn canonical_public_key_is_deterministic_and_keyed_by_coordinates() {
-        let base = canonical_public_key_bytes(&cose_ec2_key(
-            COSEAlgorithm::ES256,
-            ECDSACurve::SECP256R1,
-            0x22,
-        ))
-        .unwrap();
-        let same = canonical_public_key_bytes(&cose_ec2_key(
-            COSEAlgorithm::ES256,
-            ECDSACurve::SECP256R1,
-            0x22,
-        ))
-        .unwrap();
-        let changed_x = canonical_public_key_bytes(&cose_ec2_key(
-            COSEAlgorithm::ES256,
-            ECDSACurve::SECP256R1,
-            0x33,
-        ))
-        .unwrap();
+    fn canonical_public_key_is_deterministic_and_keyed_by_key_material() {
+        let key = real_ec2_key(SoftwareCurve::P256);
+        let base = canonical_public_key_bytes(&key).unwrap();
+        let same = canonical_public_key_bytes(&key).unwrap();
+        let other = canonical_public_key_bytes(&real_ec2_key(SoftwareCurve::P256)).unwrap();
 
         assert_eq!(base, same);
-        assert_ne!(base, changed_x);
+        assert_ne!(base, other);
     }
 
     #[test]
@@ -1606,9 +1946,9 @@ mod tests {
     #[test]
     fn canonical_public_key_round_trips_for_all_advertised_algorithms() {
         for key in [
-            cose_ec2_key(COSEAlgorithm::ES384, ECDSACurve::SECP384R1, 0x11),
-            cose_ec2_key(COSEAlgorithm::ES256, ECDSACurve::SECP256R1, 0x22),
-            cose_rsa_key(COSEAlgorithm::RS256),
+            real_ec2_key(SoftwareCurve::P384),
+            real_ec2_key(SoftwareCurve::P256),
+            real_rsa_key(2048),
         ] {
             let encoded = canonical_public_key_bytes(&key).unwrap();
             let decoded = cose_key_from_canonical_public_key(&encoded).unwrap();
@@ -1618,12 +1958,7 @@ mod tests {
 
     #[test]
     fn canonical_public_key_decoder_rejects_malformed_or_trailing_bytes() {
-        let valid = canonical_public_key_bytes(&cose_ec2_key(
-            COSEAlgorithm::ES256,
-            ECDSACurve::SECP256R1,
-            0x22,
-        ))
-        .unwrap();
+        let valid = canonical_public_key_bytes(&real_ec2_key(SoftwareCurve::P256)).unwrap();
 
         let mut with_trailing = valid.clone();
         with_trailing.push(0x00);
@@ -1700,23 +2035,9 @@ mod tests {
             );
 
             // Reconstruct the Credential from stored DB columns and verify login.
-            let stored = UserPasskey {
-                id: Uuid::new_v4(),
-                project_id: 1,
-                user_id,
-                rp_id: config.rp_id().to_owned(),
-                credential_id: credential.cred_id.clone(),
-                cose_alg: expected_alg.to_owned(),
-                public_key_data: verified_canonical,
-                sign_count: i64::from(credential.counter),
-                transports: transports_for_storage(credential.transports.as_deref()),
-                backup_eligible: credential.backup_eligible,
-                backup_state: credential.backup_state,
-                label: "Test key".to_owned(),
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
-                last_used_at: None,
-            };
+            // Reconstruct the Credential from stored DB columns and verify login.
+            let stored =
+                stored_row_for_credential(user_id, config.rp_id(), &credential, verified_canonical);
             let reconstructed = credential_from_stored_passkey(&stored, config.rp_id()).unwrap();
             let (auth_opts, auth_state) = config.start_authentication(vec![reconstructed]).unwrap();
 
@@ -1883,6 +2204,519 @@ mod tests {
                 &auth_state
             )
             .is_ok());
+    }
+
+    #[test]
+    fn rs256_registration_reload_and_assertion_round_trip() {
+        let config = WebAuthnConfig::from_app_mode(&AppMode::Local, None).unwrap();
+        let user_id = Uuid::new_v4();
+
+        let (creation_opts, reg_state) = config
+            .start_registration(user_id, "alice@example.com", "Alice", Vec::new())
+            .unwrap();
+        let mut authenticator =
+            SoftwareAuthenticator::new_rsa(2048, config.rp_id(), "http://localhost:5173");
+        let credential = config
+            .finish_registration(
+                &authenticator.registration_response(&creation_opts),
+                &reg_state,
+            )
+            .unwrap();
+
+        assert_eq!(cose_algorithm_name(credential.cred.type_).unwrap(), "rs256");
+        let verified_canonical = canonical_public_key_bytes(&credential.cred).unwrap();
+        assert_eq!(
+            verified_canonical,
+            canonical_public_key_bytes(&authenticator.expected_cose_key()).unwrap()
+        );
+
+        // Reconstruct the Credential from stored DB columns and verify an
+        // assertion under the existing UP=1 / UV=preferred policy.
+        let stored =
+            stored_row_for_credential(user_id, config.rp_id(), &credential, verified_canonical);
+        let reconstructed = credential_from_stored_passkey(&stored, config.rp_id()).unwrap();
+        let (auth_opts, auth_state) = config.start_authentication(vec![reconstructed]).unwrap();
+
+        authenticator.user_verified = false;
+        authenticator.sign_count = 1;
+        let assertion = authenticator.assertion_response(&auth_opts, Some(user_id.as_bytes()));
+        let auth_result = config
+            .finish_authentication(&assertion, &auth_state)
+            .unwrap();
+        assert_eq!(auth_result.cred_id(), &credential.cred_id);
+        assert_eq!(auth_result.counter(), 1);
+        assert!(!auth_result.user_verified());
+    }
+
+    #[test]
+    fn rs256_4096_bit_modulus_round_trips_storage_and_assertion() {
+        let config = WebAuthnConfig::from_app_mode(&AppMode::Local, None).unwrap();
+        let user_id = Uuid::new_v4();
+
+        // The pinned verifier's registration parser only accepts 256-byte
+        // moduli, so a 4096-bit key cannot enroll through a ceremony. The
+        // canonicalization envelope, storage round-trip, and assertion
+        // verification must still handle it.
+        let mut authenticator =
+            SoftwareAuthenticator::new_rsa(4096, config.rp_id(), "http://localhost:5173");
+        let (creation_opts, reg_state) = config
+            .start_registration(user_id, "alice@example.com", "Alice", Vec::new())
+            .unwrap();
+        assert!(config
+            .finish_registration(
+                &authenticator.registration_response(&creation_opts),
+                &reg_state,
+            )
+            .is_err());
+
+        let key = authenticator.expected_cose_key();
+        let canonical = canonical_public_key_bytes(&key).unwrap();
+        let now = chrono::Utc::now();
+        let stored = UserPasskey {
+            id: Uuid::new_v4(),
+            project_id: 1,
+            user_id,
+            rp_id: config.rp_id().to_owned(),
+            credential_id: authenticator.credential_id.clone(),
+            cose_alg: "rs256".to_owned(),
+            public_key_data: canonical,
+            sign_count: 0,
+            transports: Vec::new(),
+            backup_eligible: false,
+            backup_state: false,
+            label: "Test key".to_owned(),
+            created_at: now,
+            updated_at: now,
+            last_used_at: None,
+        };
+        let reconstructed = credential_from_stored_passkey(&stored, config.rp_id()).unwrap();
+        let (auth_opts, auth_state) = config.start_authentication(vec![reconstructed]).unwrap();
+
+        authenticator.backup_eligible = false;
+        authenticator.sign_count = 1;
+        let assertion = authenticator.assertion_response(&auth_opts, Some(user_id.as_bytes()));
+        let auth_result = config
+            .finish_authentication(&assertion, &auth_state)
+            .unwrap();
+        assert_eq!(auth_result.cred_id(), &stored.credential_id);
+    }
+
+    #[test]
+    fn short_leading_zero_coordinate_enrolls_reloads_and_asserts() {
+        let config = WebAuthnConfig::from_app_mode(&AppMode::Local, None).unwrap();
+        let user_id = Uuid::new_v4();
+
+        // Fixed P-256 test key (k = 0x17b times the generator) whose x
+        // coordinate is below 2^248, so its minimal big-endian encoding is
+        // 31 bytes. A real authenticator can produce such a key, so the
+        // whole ceremony must keep working with it.
+        let private_scalar: [u8; 32] =
+            hex::decode("000000000000000000000000000000000000000000000000000000000000017b")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let public_point: [u8; 65] = hex::decode(
+            "04\
+             005543894af3d00ed7d740abdbd75c96b06877b787db5f70eea78b90a8d7c00a\
+             bb4c85a3d8ea29efaafa24406912dd84d5b14dc32bf656ef6c6bd58a5d943f92",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let mut authenticator = SoftwareAuthenticator::new_fixed_p256(
+            &private_scalar,
+            &public_point,
+            config.rp_id(),
+            "http://localhost:5173",
+        );
+
+        let (creation_opts, reg_state) = config
+            .start_registration(user_id, "alice@example.com", "Alice", Vec::new())
+            .unwrap();
+        let credential = config
+            .finish_registration(
+                &authenticator.registration_response(&creation_opts),
+                &reg_state,
+            )
+            .unwrap();
+        assert_eq!(credential.cred_id, authenticator.credential_id);
+
+        let verified_canonical = canonical_public_key_bytes(&credential.cred).unwrap();
+        assert_eq!(
+            verified_canonical,
+            canonical_public_key_bytes(&authenticator.expected_cose_key()).unwrap()
+        );
+
+        let stored =
+            stored_row_for_credential(user_id, config.rp_id(), &credential, verified_canonical);
+        let reconstructed = credential_from_stored_passkey(&stored, config.rp_id()).unwrap();
+        let (auth_opts, auth_state) = config.start_authentication(vec![reconstructed]).unwrap();
+
+        authenticator.sign_count = 1;
+        let assertion = authenticator.assertion_response(&auth_opts, Some(user_id.as_bytes()));
+        let auth_result = config
+            .finish_authentication(&assertion, &auth_state)
+            .unwrap();
+        assert_eq!(auth_result.cred_id(), &authenticator.credential_id);
+    }
+
+    #[test]
+    fn canonicalization_normalizes_coordinate_widths() {
+        // Excess leading zero bytes are stripped: prepending one to each
+        // coordinate of a real key leaves the canonical encoding unchanged.
+        let key = real_ec2_key(SoftwareCurve::P256);
+        let base = canonical_public_key_bytes(&key).unwrap();
+        let (x, y) = ec2_coordinates(&key);
+        let with_excess_zeros = with_ec2_coordinates(
+            &key,
+            [vec![0], x.clone()].concat(),
+            [vec![0], y.clone()].concat(),
+        );
+        assert_eq!(
+            canonical_public_key_bytes(&with_excess_zeros).unwrap(),
+            base
+        );
+
+        // A coordinate wider than the field cannot be normalized.
+        let oversized = with_ec2_coordinates(&key, [vec![0x01], x].concat(), y);
+        assert!(matches!(
+            canonical_public_key_bytes(&oversized),
+            Err(PasskeyError::InvalidPublicKey)
+        ));
+
+        // A short coordinate is left-padded: the fixed short-x key encodes
+        // identically whether x arrives as 31 or 32 bytes.
+        let x_short =
+            hex::decode("5543894af3d00ed7d740abdbd75c96b06877b787db5f70eea78b90a8d7c00a").unwrap();
+        let x_full =
+            hex::decode("005543894af3d00ed7d740abdbd75c96b06877b787db5f70eea78b90a8d7c00a")
+                .unwrap();
+        let y = hex::decode("bb4c85a3d8ea29efaafa24406912dd84d5b14dc32bf656ef6c6bd58a5d943f92")
+            .unwrap();
+        let short = COSEKey {
+            type_: COSEAlgorithm::ES256,
+            key: COSEKeyType::EC_EC2(COSEEC2Key {
+                curve: ECDSACurve::SECP256R1,
+                x: x_short,
+                y: y.clone(),
+            }),
+        };
+        let full = COSEKey {
+            type_: COSEAlgorithm::ES256,
+            key: COSEKeyType::EC_EC2(COSEEC2Key {
+                curve: ECDSACurve::SECP256R1,
+                x: x_full,
+                y,
+            }),
+        };
+        assert_eq!(
+            canonical_public_key_bytes(&short).unwrap(),
+            canonical_public_key_bytes(&full).unwrap()
+        );
+    }
+
+    #[test]
+    fn canonicalization_rejects_off_curve_and_malformed_keys() {
+        // A mutated coordinate no longer describes a point on the curve.
+        let key = real_ec2_key(SoftwareCurve::P256);
+        let (x, y) = ec2_coordinates(&key);
+        let mut flipped = y;
+        flipped[0] ^= 0xFF;
+        let off_curve = with_ec2_coordinates(&key, x, flipped);
+        assert!(matches!(
+            canonical_public_key_bytes(&off_curve),
+            Err(PasskeyError::InvalidPublicKey)
+        ));
+
+        // Empty coordinates normalize to zero, which is not on the curve.
+        let empty = COSEKey {
+            type_: COSEAlgorithm::ES256,
+            key: COSEKeyType::EC_EC2(COSEEC2Key {
+                curve: ECDSACurve::SECP256R1,
+                x: Vec::new(),
+                y: Vec::new(),
+            }),
+        };
+        assert!(matches!(
+            canonical_public_key_bytes(&empty),
+            Err(PasskeyError::InvalidPublicKey)
+        ));
+    }
+
+    #[test]
+    fn canonicalization_rejects_weak_oversized_and_malformed_rsa_parameters() {
+        let key = real_rsa_key(2048);
+        let base = canonical_public_key_bytes(&key).unwrap();
+        let (n, e) = match &key.key {
+            COSEKeyType::RSA(rsa) => (rsa.n.clone(), rsa.e),
+            _ => panic!("expected an RSA key"),
+        };
+
+        // A zero-padded modulus canonicalizes to the same minimal bytes.
+        let zero_padded = with_rsa_parameters(&key, [vec![0], n.clone()].concat(), e);
+        assert_eq!(canonical_public_key_bytes(&zero_padded).unwrap(), base);
+
+        // A 256-byte modulus with a leading zero byte is weaker than 2048
+        // bits once the padding is stripped.
+        let weak = with_rsa_parameters(&key, [vec![0], n[..255].to_vec()].concat(), e);
+        assert!(matches!(
+            canonical_public_key_bytes(&weak),
+            Err(PasskeyError::InvalidPublicKey)
+        ));
+
+        // Moduli beyond 4096 bits are outside the storage envelope.
+        let oversized_key = real_rsa_key(4096);
+        let (oversized_n, oversized_e) = match &oversized_key.key {
+            COSEKeyType::RSA(rsa) => (rsa.n.clone(), rsa.e),
+            _ => panic!("expected an RSA key"),
+        };
+        let oversized = with_rsa_parameters(
+            &oversized_key,
+            [vec![0x01], oversized_n].concat(),
+            oversized_e,
+        );
+        assert!(matches!(
+            canonical_public_key_bytes(&oversized),
+            Err(PasskeyError::InvalidPublicKey)
+        ));
+
+        // Even moduli are rejected by `rsa::PublicKey::new`.
+        let mut even_n = n.clone();
+        *even_n.last_mut().unwrap() = 0xFE;
+        let even_modulus = with_rsa_parameters(&key, even_n, e);
+        assert!(matches!(
+            canonical_public_key_bytes(&even_modulus),
+            Err(PasskeyError::InvalidPublicKey)
+        ));
+
+        // Zero, even, and too-small exponents are rejected.
+        for exponent in [[0, 0, 0], [0, 0, 2], [0, 0, 1]] {
+            let bad_exponent = with_rsa_parameters(&key, n.clone(), exponent);
+            assert!(
+                matches!(
+                    canonical_public_key_bytes(&bad_exponent),
+                    Err(PasskeyError::InvalidPublicKey)
+                ),
+                "exponent {exponent:?} must be rejected"
+            );
+        }
+
+        let empty_modulus = with_rsa_parameters(&key, Vec::new(), e);
+        assert!(matches!(
+            canonical_public_key_bytes(&empty_modulus),
+            Err(PasskeyError::InvalidPublicKey)
+        ));
+    }
+
+    #[test]
+    fn registration_rejects_empty_and_oversized_credential_ids() {
+        let config = WebAuthnConfig::from_app_mode(&AppMode::Local, None).unwrap();
+        let user_id = Uuid::new_v4();
+        let (creation_opts, reg_state) = config
+            .start_registration(user_id, "alice@example.com", "Alice", Vec::new())
+            .unwrap();
+
+        // The pinned verifier's attestation parser accepts an empty
+        // credential ID; the persistence bound must reject it.
+        let mut empty_id = SoftwareAuthenticator::new(
+            SoftwareCurve::P256,
+            config.rp_id(),
+            "http://localhost:5173",
+        );
+        empty_id.credential_id = Vec::new();
+        assert!(matches!(
+            config.finish_registration(&empty_id.registration_response(&creation_opts), &reg_state),
+            Err(PasskeyError::InvalidCredentialId)
+        ));
+
+        // ...and accepts IDs up to 4096 bytes; the persistence bound is 1023.
+        let mut oversized_id = SoftwareAuthenticator::new(
+            SoftwareCurve::P256,
+            config.rp_id(),
+            "http://localhost:5173",
+        );
+        oversized_id.credential_id = vec![0x42; MAX_CREDENTIAL_ID_BYTES + 1];
+        assert!(matches!(
+            config.finish_registration(
+                &oversized_id.registration_response(&creation_opts),
+                &reg_state
+            ),
+            Err(PasskeyError::InvalidCredentialId)
+        ));
+
+        // The bound itself enrolls cleanly.
+        let mut maximal_id = SoftwareAuthenticator::new(
+            SoftwareCurve::P256,
+            config.rp_id(),
+            "http://localhost:5173",
+        );
+        maximal_id.credential_id = vec![0x42; MAX_CREDENTIAL_ID_BYTES];
+        assert!(config
+            .finish_registration(
+                &maximal_id.registration_response(&creation_opts),
+                &reg_state
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn reload_rejects_out_of_bounds_credential_ids() {
+        let config = WebAuthnConfig::from_app_mode(&AppMode::Local, None).unwrap();
+        let (_, credential) = enroll_real_credential(&config);
+        let mut stored = stored_row_for_credential(
+            Uuid::new_v4(),
+            config.rp_id(),
+            &credential,
+            canonical_public_key_bytes(&credential.cred).unwrap(),
+        );
+
+        stored.credential_id = vec![0x42; MAX_CREDENTIAL_ID_BYTES + 1];
+        assert!(matches!(
+            credential_from_stored_passkey(&stored, config.rp_id()),
+            Err(PasskeyError::InvalidStoredCredential)
+        ));
+
+        stored.credential_id = Vec::new();
+        assert!(matches!(
+            credential_from_stored_passkey(&stored, config.rp_id()),
+            Err(PasskeyError::InvalidStoredCredential)
+        ));
+    }
+
+    /// Enroll a real P-256 key, returning the authenticator that holds the
+    /// matching private key alongside the verified credential.
+    fn enroll_real_credential(config: &WebAuthnConfig) -> (SoftwareAuthenticator, Credential) {
+        let (creation_opts, reg_state) = config
+            .start_registration(Uuid::new_v4(), "alice@example.com", "Alice", Vec::new())
+            .unwrap();
+        let authenticator = SoftwareAuthenticator::new(
+            SoftwareCurve::P256,
+            config.rp_id(),
+            "http://localhost:5173",
+        );
+        let credential = config
+            .finish_registration(
+                &authenticator.registration_response(&creation_opts),
+                &reg_state,
+            )
+            .unwrap();
+        (authenticator, credential)
+    }
+
+    #[test]
+    fn registration_rejects_cross_origin_and_top_origin_client_data() {
+        let config = WebAuthnConfig::from_app_mode(&AppMode::Local, None).unwrap();
+        let user_id = Uuid::new_v4();
+        let (creation_opts, reg_state) = config
+            .start_registration(user_id, "alice@example.com", "Alice", Vec::new())
+            .unwrap();
+
+        let mut cross_origin = SoftwareAuthenticator::new(
+            SoftwareCurve::P256,
+            config.rp_id(),
+            "http://localhost:5173",
+        );
+        cross_origin.cross_origin = true;
+        assert!(matches!(
+            config.finish_registration(
+                &cross_origin.registration_response(&creation_opts),
+                &reg_state
+            ),
+            Err(PasskeyError::NonTopLevelClientData)
+        ));
+
+        // `topOrigin` is unexpected even for a same-origin top-level call.
+        let mut framed = SoftwareAuthenticator::new(
+            SoftwareCurve::P256,
+            config.rp_id(),
+            "http://localhost:5173",
+        );
+        framed.top_origin = Some("http://localhost:5173");
+        assert!(matches!(
+            config.finish_registration(&framed.registration_response(&creation_opts), &reg_state),
+            Err(PasskeyError::NonTopLevelClientData)
+        ));
+
+        // A same-origin top-level call still enrolls.
+        let top_level = SoftwareAuthenticator::new(
+            SoftwareCurve::P256,
+            config.rp_id(),
+            "http://localhost:5173",
+        );
+        assert!(config
+            .finish_registration(&top_level.registration_response(&creation_opts), &reg_state)
+            .is_ok());
+    }
+
+    #[test]
+    fn assertion_rejects_cross_origin_and_top_origin_client_data() {
+        let config = WebAuthnConfig::from_app_mode(&AppMode::Local, None).unwrap();
+        let (mut authenticator, credential) = enroll_real_credential(&config);
+        let stored = stored_row_for_credential(
+            Uuid::new_v4(),
+            config.rp_id(),
+            &credential,
+            canonical_public_key_bytes(&credential.cred).unwrap(),
+        );
+        let reconstructed = credential_from_stored_passkey(&stored, config.rp_id()).unwrap();
+        let (auth_opts, auth_state) = config.start_authentication(vec![reconstructed]).unwrap();
+
+        authenticator.sign_count = 1;
+        authenticator.cross_origin = true;
+        assert!(matches!(
+            config.finish_authentication(
+                &authenticator.assertion_response(&auth_opts, None),
+                &auth_state
+            ),
+            Err(PasskeyError::NonTopLevelClientData)
+        ));
+
+        authenticator.cross_origin = false;
+        authenticator.top_origin = Some("http://localhost:5173");
+        assert!(matches!(
+            config.finish_authentication(
+                &authenticator.assertion_response(&auth_opts, None),
+                &auth_state
+            ),
+            Err(PasskeyError::NonTopLevelClientData)
+        ));
+
+        // A same-origin top-level assertion still verifies.
+        authenticator.top_origin = None;
+        assert!(config
+            .finish_authentication(
+                &authenticator.assertion_response(&auth_opts, None),
+                &auth_state
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn top_level_client_data_check_only_inspects_framing_fields() {
+        // Cross-origin framing is rejected wherever it appears.
+        assert!(matches!(
+            require_top_level_client_data(br#"{"crossOrigin": true}"#),
+            Err(PasskeyError::NonTopLevelClientData)
+        ));
+        assert!(matches!(
+            require_top_level_client_data(br#"{"topOrigin": "https://parent.example"}"#),
+            Err(PasskeyError::NonTopLevelClientData)
+        ));
+        // A present-but-null `topOrigin` field is still unexpected.
+        assert!(matches!(
+            require_top_level_client_data(br#"{"topOrigin": null}"#),
+            Err(PasskeyError::NonTopLevelClientData)
+        ));
+
+        // Same-origin top-level client data passes.
+        assert!(require_top_level_client_data(br#"{"crossOrigin": false}"#).is_ok());
+        assert!(require_top_level_client_data(br#"{}"#).is_ok());
+
+        // Anything the verifier itself rejects is not this check's job:
+        // malformed JSON, non-object JSON, and mistyped fields pass through.
+        assert!(require_top_level_client_data(b"not json").is_ok());
+        assert!(require_top_level_client_data(br#"[1, 2, 3]"#).is_ok());
+        assert!(require_top_level_client_data(br#"{"crossOrigin": "yes"}"#).is_ok());
     }
 
     fn dummy_registration_challenge(

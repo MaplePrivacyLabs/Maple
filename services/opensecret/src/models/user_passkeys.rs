@@ -235,6 +235,29 @@ pub struct NewUserPasskey {
 }
 
 impl NewUserPasskey {
+    /// The `UserPasskey` row this record will read back as once inserted, so
+    /// callers can verify reload parity before committing anything.
+    pub(crate) fn as_stored_row(&self) -> UserPasskey {
+        let now = Utc::now();
+        UserPasskey {
+            id: self.id,
+            project_id: self.project_id,
+            user_id: self.user_id,
+            rp_id: self.rp_id.clone(),
+            credential_id: self.credential_id.clone(),
+            cose_alg: self.cose_alg.clone(),
+            public_key_data: self.public_key_data.clone(),
+            sign_count: self.sign_count,
+            transports: self.transports.clone(),
+            backup_eligible: self.backup_eligible,
+            backup_state: self.backup_state,
+            label: self.label.clone(),
+            created_at: now,
+            updated_at: now,
+            last_used_at: None,
+        }
+    }
+
     /// Inserts a passkey while enforcing the per-account cap. Locks the
     /// owning `users` row `FOR UPDATE` first so concurrent enrollments for
     /// the same account cannot race past `MAX_PASSKEYS_PER_USER`.

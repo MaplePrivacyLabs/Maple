@@ -29,8 +29,8 @@ use crate::models::user_passkeys::{
 use crate::models::users::User;
 use crate::passkeys::{
     backup_eligible_is_unchanged, canonical_public_key_bytes, cose_algorithm_name,
-    prepare_authentication_credentials, sign_count_is_monotonic, transport_names,
-    transports_for_storage, ChallengeStoreError, PendingPasskeyChallenge,
+    credential_from_stored_passkey, prepare_authentication_credentials, sign_count_is_monotonic,
+    transport_names, transports_for_storage, ChallengeStoreError, PendingPasskeyChallenge,
     PendingRegistrationChallenge, PendingStepUpChallenge, RegistrationMode, StepUpAction,
     StepUpGrant, StepUpGrantError,
 };
@@ -942,6 +942,11 @@ pub async fn register_finish(
         backup_state: credential.backup_state,
         label: pending.label,
     };
+
+    // Reload parity: the row must reconstruct into a verifiable credential
+    // before any of `user_passkeys` or `user_seed_wrappings` is written.
+    credential_from_stored_passkey(&new_passkey.as_stored_row(), webauthn.rp_id())
+        .map_err(|_| ApiError::BadRequest)?;
 
     let response = match pending.mode {
         RegistrationMode::First => {

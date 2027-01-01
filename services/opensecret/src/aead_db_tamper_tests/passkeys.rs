@@ -4130,3 +4130,321 @@ async fn db_passkey_handoff_child_inherits_issuing_passkey_and_drops_with_it() {
 
     let _ = app_state.db.delete_user(&user);
 }
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_rs256_enrollment_reload_and_login_round_trip() {
+    let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+
+    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let project = first_active_project(&app_state);
+    let app = crate::application_routes(app_state.clone());
+
+    let marker = Uuid::new_v4();
+    let email = format!("passkey-rs256-{marker}@example.com");
+    let password = test_credential("passkey-rs256");
+    let user = app_state
+        .register_user(RegisterCredentials {
+            name: Some("RSA Passkey Tester".to_owned()),
+            email: Some(email.clone()),
+            password: password.to_owned(),
+            client_id: project.client_id,
+        })
+        .await
+        .expect("user should register");
+
+    let session = SessionId::from_bytes([0x51; 16]);
+    let (status, _, login_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login/v2",
+            json!({
+                "email": email,
+                "password": password,
+                "client_id": project.client_id,
+            }),
+            session,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "login/v2: {login_body}");
+    assert_eq!(login_body["status"], "authenticated");
+    let access_token = login_body["access_token"].as_str().unwrap().to_owned();
+
+    // Enroll a real 2048-bit RS256 passkey through the route.
+    let mut authenticator =
+        SoftwareAuthenticator::new_rsa(2048, "localhost", "http://localhost:5173");
+    let enrollment = enroll_first_passkey(
+        &app,
+        &access_token,
+        password,
+        "RSA passkey",
+        session,
+        &authenticator,
+    )
+    .await;
+    assert_eq!(enrollment["passkey"]["cose_alg"], "rs256");
+
+    // Reload through the login/v2 passkey flow: the row reconstructed from
+    // the database must verify a fresh RS256 assertion.
+    let login_session = SessionId::from_bytes([0x52; 16]);
+    let login = login_with_passkey(
+        &app,
+        &email,
+        password,
+        project.client_id,
+        login_session,
+        user.uuid,
+        &mut authenticator,
+    )
+    .await;
+    let login_claims = validate_token_with_iat(
+        login["access_token"].as_str().unwrap(),
+        &app_state,
+        TRANSPORT_V2_USER_ACCESS,
+    )
+    .unwrap();
+    assert_eq!(
+        AuthContext::from_claims(&login_claims.0).unwrap().method,
+        AuthMethod::PasswordPasskey
+    );
+
+    let _ = app_state.db.delete_user(&user);
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_registration_rejects_framing_and_credential_id_bounds_without_persisting() {
+    let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+
+    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let project = first_active_project(&app_state);
+    let app = crate::application_routes(app_state.clone());
+
+    let marker = Uuid::new_v4();
+    let email = format!("passkey-framing-{marker}@example.com");
+    let password = test_credential("passkey-framing");
+    let user = app_state
+        .register_user(RegisterCredentials {
+            name: Some("Framing Tester".to_owned()),
+            email: Some(email.clone()),
+            password: password.to_owned(),
+            client_id: project.client_id,
+        })
+        .await
+        .expect("user should register");
+
+    let session = SessionId::from_bytes([0x61; 16]);
+    let (status, _, login_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login/v2",
+            json!({
+                "email": email,
+                "password": password,
+                "client_id": project.client_id,
+            }),
+            session,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "login/v2: {login_body}");
+    let token = login_body["access_token"].as_str().unwrap().to_owned();
+
+    // A finish attempt consumes its challenge even when verification fails,
+    // so every attempt starts a fresh registration.
+    let start_registration = |label: &'static str| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let (st, _, body) = send_json(
+                app,
+                v2_request(
+                    "POST",
+                    "/protected/passkeys/register/start",
+                    json!({ "current_password": password, "label": label }),
+                    session,
+                    Some(&token),
+                ),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "start: {body}");
+            (
+                body["challenge_id"].as_str().unwrap().to_owned(),
+                body["public_key_options"]["challenge"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            )
+        }
+    };
+
+    let finish_registration = |challenge_id: String, credential: Value| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            send_json(
+                app,
+                v2_request(
+                    "POST",
+                    "/protected/passkeys/register/finish",
+                    json!({ "challenge_id": challenge_id, "credential": credential }),
+                    session,
+                    Some(&token),
+                ),
+            )
+            .await
+        }
+    };
+
+    // Cross-origin client data is rejected before any state change.
+    let (challenge_id, challenge_b64) = start_registration("Cross-origin").await;
+    let mut cross_origin =
+        SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+    cross_origin.cross_origin = true;
+    let (st, _, body) = finish_registration(
+        challenge_id,
+        cross_origin.registration_response_json(&challenge_b64),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "crossOrigin: {body}");
+
+    // `topOrigin` is unexpected even for a same-origin top-level call.
+    let (challenge_id, challenge_b64) = start_registration("Top origin").await;
+    let mut framed =
+        SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+    framed.top_origin = Some("http://localhost:5173");
+    let (st, _, body) = finish_registration(
+        challenge_id,
+        framed.registration_response_json(&challenge_b64),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "topOrigin: {body}");
+
+    // A credential ID beyond the 1023-byte persistence bound is rejected.
+    let (challenge_id, challenge_b64) = start_registration("Oversized id").await;
+    let mut oversized_id =
+        SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+    oversized_id.credential_id = vec![0x42; 1024];
+    let (st, _, body) = finish_registration(
+        challenge_id,
+        oversized_id.registration_response_json(&challenge_b64),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "oversized id: {body}");
+
+    // Nothing was persisted by the rejected attempts.
+    let conn = &mut app_state.db.get_pool().get().unwrap();
+    let rows: i64 = user_passkeys::table
+        .filter(user_passkeys::user_id.eq(user.uuid))
+        .count()
+        .get_result(conn)
+        .expect("passkey row count should read");
+    assert_eq!(rows, 0);
+
+    // A top-level same-origin enrollment still succeeds.
+    let (challenge_id, challenge_b64) = start_registration("Clean").await;
+    let mut clean =
+        SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+    let (st, _, body) = finish_registration(
+        challenge_id,
+        clean.registration_response_json(&challenge_b64),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "clean enrollment: {body}");
+    assert_eq!(body["passkey"]["cose_alg"], "es256");
+
+    // Login-side framing: the pinned verifier never checks `crossOrigin` on
+    // assertions, so this rejection is the route's own top-level guard. The
+    // assertions must come from the enrolled key.
+    let login_session = SessionId::from_bytes([0x62; 16]);
+    let start_login = |email: String, client_id: Uuid| {
+        let app = app.clone();
+        async move {
+            let (st, _, body) = send_json(
+                app,
+                v2_request(
+                    "POST",
+                    "/login/v2",
+                    json!({
+                        "email": email,
+                        "password": password,
+                        "client_id": client_id,
+                    }),
+                    login_session,
+                    None,
+                ),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "login/v2: {body}");
+            assert_eq!(body["status"], "passkey_required");
+            (
+                body["challenge_id"].as_str().unwrap().to_owned(),
+                body["public_key_options"]["challenge"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            )
+        }
+    };
+
+    let (challenge_id, challenge_b64) = start_login(email.clone(), project.client_id).await;
+    clean.cross_origin = true;
+    clean.sign_count = 1;
+    let cross_origin_assertion =
+        clean.assertion_response_json(&challenge_b64, Some(user.uuid.as_bytes()));
+    let (st, _, body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login/v2/passkey/finish",
+            json!({
+                "challenge_id": challenge_id,
+                "credential": cross_origin_assertion,
+            }),
+            login_session,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNAUTHORIZED,
+        "cross-origin assertion: {body}"
+    );
+
+    // A same-origin top-level assertion still logs in.
+    let (challenge_id, challenge_b64) = start_login(email.clone(), project.client_id).await;
+    clean.cross_origin = false;
+    clean.sign_count = 2;
+    let top_level_assertion =
+        clean.assertion_response_json(&challenge_b64, Some(user.uuid.as_bytes()));
+    let (st, _, body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login/v2/passkey/finish",
+            json!({
+                "challenge_id": challenge_id,
+                "credential": top_level_assertion,
+            }),
+            login_session,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "top-level assertion: {body}");
+    assert!(body["access_token"].as_str().is_some());
+
+    let _ = app_state.db.delete_user(&user);
+}
