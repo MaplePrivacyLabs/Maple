@@ -686,6 +686,7 @@ diesel::joinable!(user_instructions -> conversation_projects (project_id));
 diesel::joinable!(user_messages -> conversations (conversation_id));
 diesel::joinable!(user_messages -> responses (response_id));
 diesel::joinable!(user_oauth_connections -> oauth_providers (provider_id));
+diesel::joinable!(user_passkeys -> org_projects (project_id));
 diesel::joinable!(users -> org_projects (project_id));
 
 diesel::allow_tables_to_appear_in_same_query!(

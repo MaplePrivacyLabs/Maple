@@ -1,4 +1,5 @@
 use crate::models::schema::user_passkeys;
+use crate::passkeys::{MAX_CANONICAL_PUBLIC_KEY_BYTES, MAX_CREDENTIAL_ID_BYTES};
 use crate::seed_wrapping::{PasswordLoginIdentifierKind, PasswordPasskeyFacts};
 use chrono::{DateTime, Utc};
 use diesel::prelude::*;
@@ -10,6 +11,23 @@ use uuid::Uuid;
 pub const MAX_PASSKEYS_PER_USER: i64 = 16;
 /// Maximum length of a passkey label in UTF-8 characters after trimming.
 pub const MAX_PASSKEY_LABEL_CHARS: usize = 64;
+/// Maximum stored Relying Party ID length. The server only ever stores its
+/// compiled RP ID (a DNS name), and a printable DNS name is at most 253
+/// characters, so anything longer is tampered storage.
+pub const MAX_PASSKEY_RP_ID_CHARS: usize = 253;
+/// Maximum number of stored transport hints. The server stores only the six
+/// known `AuthenticatorTransport` names, deduplicated, so a larger array is
+/// tampered storage.
+pub const MAX_PASSKEY_TRANSPORTS: usize = 6;
+/// The six known `AuthenticatorTransport` names the server stores, in the
+/// same spelling as the `user_passkeys` CHECK constraint. Readers guard
+/// transport arrays with the same predicate the table enforces on write,
+/// so an oversized or unknown element is never transferred.
+pub const KNOWN_PASSKEY_TRANSPORTS: [&str; 6] = ["usb", "nfc", "ble", "internal", "test", "hybrid"];
+/// Maximum length of the stored canonical algorithm name (`es384`, `es256`,
+/// `rs256`); the value itself is cross-checked against the verified key
+/// material when a passkey is used.
+pub const MAX_PASSKEY_COSE_ALG_CHARS: usize = 5;
 
 #[derive(Error, Debug)]
 pub enum UserPasskeyError {
@@ -27,6 +45,8 @@ pub enum UserPasskeyError {
     SignCountNotMonotonic,
     #[error("Passkey backup_eligible flag changed after registration")]
     BackupEligibleChanged,
+    #[error("Stored passkey rows violate storage bounds")]
+    StorageIntegrity,
 }
 
 /// Trims a user-supplied passkey label and enforces the 1-64 UTF-8 character
@@ -66,6 +86,55 @@ pub struct UserPasskey {
     pub last_used_at: Option<DateTime<Utc>>,
 }
 
+/// A `user_passkeys` row as PostgreSQL returns it under the bounded reader:
+/// every column with a storage bound is replaced by NULL when its value is
+/// out of bounds, so the oversized value is never transferred. A NULL in
+/// any guarded column is a storage integrity failure.
+#[derive(Queryable)]
+struct StoredPasskeyRow {
+    id: Uuid,
+    project_id: i32,
+    user_id: Uuid,
+    rp_id: Option<String>,
+    credential_id: Option<Vec<u8>>,
+    cose_alg: Option<String>,
+    public_key_data: Option<Vec<u8>>,
+    sign_count: i64,
+    transports: Option<Vec<Option<String>>>,
+    backup_eligible: bool,
+    backup_state: bool,
+    label: Option<String>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    last_used_at: Option<DateTime<Utc>>,
+}
+
+impl StoredPasskeyRow {
+    fn into_validated(self) -> Result<UserPasskey, UserPasskeyError> {
+        Ok(UserPasskey {
+            rp_id: self.rp_id.ok_or(UserPasskeyError::StorageIntegrity)?,
+            credential_id: self
+                .credential_id
+                .ok_or(UserPasskeyError::StorageIntegrity)?,
+            cose_alg: self.cose_alg.ok_or(UserPasskeyError::StorageIntegrity)?,
+            public_key_data: self
+                .public_key_data
+                .ok_or(UserPasskeyError::StorageIntegrity)?,
+            transports: self.transports.ok_or(UserPasskeyError::StorageIntegrity)?,
+            label: self.label.ok_or(UserPasskeyError::StorageIntegrity)?,
+            id: self.id,
+            project_id: self.project_id,
+            user_id: self.user_id,
+            sign_count: self.sign_count,
+            backup_eligible: self.backup_eligible,
+            backup_state: self.backup_state,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            last_used_at: self.last_used_at,
+        })
+    }
+}
+
 impl UserPasskey {
     pub(crate) fn password_facts<'a>(
         &'a self,
@@ -83,16 +152,73 @@ impl UserPasskey {
         }
     }
 
+    /// Loads every enrolled passkey for an account. Each guarded column is
+    /// checked with `CASE WHEN <bound> THEN <column> END` so PostgreSQL
+    /// substitutes NULL for an oversized value instead of transferring it,
+    /// and the read fails closed instead of silently truncating when the
+    /// account holds more than `MAX_PASSKEYS_PER_USER` rows.
     pub fn get_for_user(
         conn: &mut PgConnection,
         lookup_user_id: Uuid,
     ) -> Result<Vec<Self>, UserPasskeyError> {
-        user_passkeys::table
+        use crate::models::{cardinality, char_length, octet_length};
+        use diesel::dsl::case_when;
+
+        let rows = user_passkeys::table
             .filter(user_passkeys::user_id.eq(lookup_user_id))
+            .select((
+                user_passkeys::id,
+                user_passkeys::project_id,
+                user_passkeys::user_id,
+                case_when(
+                    char_length(user_passkeys::rp_id).between(1, MAX_PASSKEY_RP_ID_CHARS as i32),
+                    user_passkeys::rp_id,
+                ),
+                case_when(
+                    octet_length(user_passkeys::credential_id)
+                        .between(1, MAX_CREDENTIAL_ID_BYTES as i32),
+                    user_passkeys::credential_id,
+                ),
+                case_when(
+                    char_length(user_passkeys::cose_alg)
+                        .between(1, MAX_PASSKEY_COSE_ALG_CHARS as i32),
+                    user_passkeys::cose_alg,
+                ),
+                case_when(
+                    octet_length(user_passkeys::public_key_data)
+                        .between(1, MAX_CANONICAL_PUBLIC_KEY_BYTES as i32),
+                    user_passkeys::public_key_data,
+                ),
+                user_passkeys::sign_count,
+                case_when(
+                    cardinality(user_passkeys::transports)
+                        .le(MAX_PASSKEY_TRANSPORTS as i32)
+                        .and(
+                            user_passkeys::transports
+                                .is_contained_by(&KNOWN_PASSKEY_TRANSPORTS[..]),
+                        ),
+                    user_passkeys::transports,
+                ),
+                user_passkeys::backup_eligible,
+                user_passkeys::backup_state,
+                case_when(
+                    char_length(user_passkeys::label).between(1, MAX_PASSKEY_LABEL_CHARS as i32),
+                    user_passkeys::label,
+                ),
+                user_passkeys::created_at,
+                user_passkeys::updated_at,
+                user_passkeys::last_used_at,
+            ))
             .order(user_passkeys::created_at.asc())
             .then_order_by(user_passkeys::id.asc())
-            .load::<Self>(conn)
-            .map_err(UserPasskeyError::DatabaseError)
+            .limit(MAX_PASSKEYS_PER_USER + 1)
+            .load::<StoredPasskeyRow>(conn)?;
+        if rows.len() > MAX_PASSKEYS_PER_USER as usize {
+            return Err(UserPasskeyError::StorageIntegrity);
+        }
+        rows.into_iter()
+            .map(StoredPasskeyRow::into_validated)
+            .collect()
     }
 
     pub fn get_by_id_for_user(

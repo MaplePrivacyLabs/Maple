@@ -24,3 +24,19 @@ pub mod user_api_keys;
 pub mod user_passkeys;
 pub mod user_seed_wrappings;
 pub mod users;
+
+// PostgreSQL scalar functions shared by the bounded model readers. Readers
+// wrap columns in `CASE WHEN <bound> THEN <column> END` so PostgreSQL
+// substitutes NULL for an oversized value instead of transferring it, and
+// the model fails closed on the NULL.
+diesel::define_sql_function! {
+    fn octet_length(value: diesel::sql_types::Binary) -> diesel::sql_types::Integer;
+}
+diesel::define_sql_function! {
+    fn char_length(value: diesel::sql_types::Text) -> diesel::sql_types::Integer;
+}
+diesel::define_sql_function! {
+    fn cardinality(
+        value: diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
+    ) -> diesel::sql_types::Integer;
+}

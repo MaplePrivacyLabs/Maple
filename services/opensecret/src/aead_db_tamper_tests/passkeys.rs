@@ -8,7 +8,7 @@ use crate::jwt::{
     TRANSPORT_V2_MANAGED_HOST_ACCESS, TRANSPORT_V2_USER_ACCESS,
 };
 use crate::models::auth_sessions::{AuthSessionRow, NewAuthSessionRow, UserSessionIssuanceGuard};
-use crate::models::schema::{user_passkeys, user_seed_wrappings};
+use crate::models::schema::{org_projects, user_passkeys, user_seed_wrappings};
 use crate::passkeys::test_authenticator::{SoftwareAuthenticator, SoftwareCurve};
 use crate::passkeys::{canonical_public_key_bytes, cose_key_from_canonical_public_key};
 use crate::transport_v2::{
@@ -3189,6 +3189,28 @@ async fn db_passkey_delete_verifies_step_up_passkey_is_still_enrolled() {
 
     let _ = app_state.db.delete_user(&user);
 }
+
+/// Row for [`constraint_definition`].
+#[derive(diesel::QueryableByName)]
+struct ConstraintDefinition {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    definition: String,
+}
+
+/// Reads a CHECK constraint's definition from the catalog so a tamper can
+/// drop it and restore the exact migration text afterwards.
+fn constraint_definition(conn: &mut diesel::PgConnection, name: &str) -> String {
+    diesel::sql_query(
+        "SELECT pg_get_constraintdef(oid) AS definition \
+         FROM pg_constraint \
+         WHERE conrelid = 'user_passkeys'::regclass AND conname = $1",
+    )
+    .bind::<diesel::sql_types::Text, _>(name)
+    .get_result::<ConstraintDefinition>(conn)
+    .expect("test constraint should exist")
+    .definition
+}
+
 #[tokio::test]
 #[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
 async fn db_passkey_row_tamper_fails_closed_on_login_without_sign_count_updates() {
@@ -3374,9 +3396,20 @@ async fn db_passkey_row_tamper_fails_closed_on_login_without_sign_count_updates(
             .unwrap();
     };
 
-    {
+    // The enum bound means only an attacker who owns the schema can persist
+    // a non-canonical algorithm now. Lift the definition straight from the
+    // catalog, tamper, and restore it afterwards so this test cannot drift
+    // from the migration.
+    let alg_check = {
         let conn = &mut app_state.db.get_pool().get().unwrap();
         restore_original_row(conn);
+        constraint_definition(conn, "user_passkeys_cose_alg_check")
+    };
+    {
+        let conn = &mut app_state.db.get_pool().get().unwrap();
+        diesel::sql_query("ALTER TABLE user_passkeys DROP CONSTRAINT user_passkeys_cose_alg_check")
+            .execute(conn)
+            .unwrap();
         diesel::update(user_passkeys::table.find(passkey_id))
             .set(user_passkeys::cose_alg.eq("ES256"))
             .execute(conn)
@@ -3388,6 +3421,15 @@ async fn db_passkey_row_tamper_fails_closed_on_login_without_sign_count_updates(
         StatusCode::INTERNAL_SERVER_ERROR,
         "uppercase cose_alg must be rejected by the stored-credential parser: {body}"
     );
+    {
+        let conn = &mut app_state.db.get_pool().get().unwrap();
+        restore_original_row(conn);
+        diesel::sql_query(format!(
+            "ALTER TABLE user_passkeys ADD CONSTRAINT user_passkeys_cose_alg_check {alg_check}"
+        ))
+        .execute(conn)
+        .unwrap();
+    }
 
     {
         let mut tampered_credential_id = original.credential_id.clone();
@@ -3406,20 +3448,49 @@ async fn db_passkey_row_tamper_fails_closed_on_login_without_sign_count_updates(
         "a mutated credential_id must break the wrap bijection: {body}"
     );
 
-    {
+    let neighbor_project_id = {
         let conn = &mut app_state.db.get_pool().get().unwrap();
         restore_original_row(conn);
-        diesel::update(user_passkeys::table.find(passkey_id))
-            .set(user_passkeys::project_id.eq(original.project_id + 1))
+        // The foreign key means "another project" must be a real row now, so
+        // park a neighbor project next to the fixture one and move the
+        // passkey there. The wrap bijection still has to reject the move.
+        let neighbor_id = original.project_id + 1;
+        let inserted = diesel::insert_into(org_projects::table)
+            .values((
+                org_projects::id.eq(neighbor_id),
+                org_projects::uuid.eq(Uuid::new_v4()),
+                org_projects::client_id.eq(Uuid::new_v4()),
+                org_projects::org_id.eq(project.org_id),
+                org_projects::name.eq(format!("tamper-neighbor-{neighbor_id}")),
+                org_projects::status.eq("active"),
+            ))
+            .on_conflict(org_projects::id)
+            .do_nothing()
             .execute(conn)
             .unwrap();
-    }
+        diesel::update(user_passkeys::table.find(passkey_id))
+            .set(user_passkeys::project_id.eq(neighbor_id))
+            .execute(conn)
+            .unwrap();
+        if inserted == 1 {
+            neighbor_id
+        } else {
+            0
+        }
+    };
     let (status, _, body) = start_login(login_session).await;
     assert_eq!(
         status,
         StatusCode::INTERNAL_SERVER_ERROR,
         "a passkey row from another project must break the wrap bijection: {body}"
     );
+    if neighbor_project_id != 0 {
+        let conn = &mut app_state.db.get_pool().get().unwrap();
+        restore_original_row(conn);
+        diesel::delete(org_projects::table.find(neighbor_project_id))
+            .execute(conn)
+            .unwrap();
+    }
 
     {
         let conn = &mut app_state.db.get_pool().get().unwrap();

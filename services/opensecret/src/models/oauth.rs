@@ -176,6 +176,19 @@ impl UserOAuthConnection {
             .map_err(OAuthError::DatabaseError)
     }
 
+    /// Counts the account's OAuth connections without loading any token
+    /// columns.
+    pub fn count_for_user(
+        conn: &mut PgConnection,
+        lookup_user_id: Uuid,
+    ) -> Result<i64, OAuthError> {
+        user_oauth_connections::table
+            .filter(user_oauth_connections::user_id.eq(lookup_user_id))
+            .count()
+            .get_result(conn)
+            .map_err(OAuthError::DatabaseError)
+    }
+
     pub fn update(&self, conn: &mut PgConnection) -> Result<(), OAuthError> {
         diesel::update(user_oauth_connections::table)
             .filter(user_oauth_connections::id.eq(self.id))

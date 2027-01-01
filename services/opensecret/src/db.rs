@@ -54,7 +54,8 @@ use crate::models::token_usage::{NewTokenUsage, TokenUsage, TokenUsageError};
 use crate::models::user_api_keys::{NewUserApiKey, UserApiKey, UserApiKeyError};
 use crate::models::user_passkeys::{NewUserPasskey, UserPasskey, UserPasskeyError};
 use crate::models::user_seed_wrappings::{
-    NewUserSeedWrapping, UserSeedWrapping, UserSeedWrappingError,
+    get_candidates_for_user_and_kind, NewUserSeedWrapping, SeedWrapCandidate, SeedWrapReference,
+    UserSeedWrapping, UserSeedWrappingError,
 };
 use crate::models::users::{NewUser, User, UserError};
 use crate::models::{
@@ -232,7 +233,7 @@ pub(crate) fn verify_passkey_wrap_bijection(
     project_id: i32,
     enclave_key: &[u8],
     passkeys: &[UserPasskey],
-    passkey_wraps: &[UserSeedWrapping],
+    passkey_wraps: &[SeedWrapReference],
     has_password_wrap: bool,
 ) -> Result<(), PasskeyStateDivergence> {
     use std::collections::HashSet;
@@ -324,7 +325,7 @@ fn verify_passkey_bijection_in_tx(
         .count()
         .get_result(conn)?;
     let passkeys = UserPasskey::get_for_user(conn, user_id)?;
-    let passkey_wraps = UserSeedWrapping::get_for_user_and_kind(
+    let passkey_wraps = UserSeedWrapping::get_references_for_user_and_kind(
         conn,
         user_id,
         CredentialKind::PasswordPasskey.as_str(),
@@ -341,14 +342,21 @@ fn verify_passkey_bijection_in_tx(
     Ok(passkeys)
 }
 
-fn require_no_passkey_state_in_tx(conn: &mut PgConnection, user_id: Uuid) -> Result<(), DBError> {
+/// Verifies inside an active transaction (with the owning `users` row locked
+/// `FOR UPDATE`) that the account has zero passkey state: no `user_passkeys`
+/// rows and no `password_passkey` wraps. Counts only, so it never reads
+/// `seed_enc` ciphertext.
+pub(crate) fn require_no_passkey_state_in_tx(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+) -> Result<(), DBError> {
     let passkeys = UserPasskey::count_for_user(conn, user_id)?;
-    let wraps = UserSeedWrapping::get_for_user_and_kind(
+    let passkey_wraps = UserSeedWrapping::count_for_user_and_kind(
         conn,
         user_id,
         CredentialKind::PasswordPasskey.as_str(),
     )?;
-    if passkeys != 0 || !wraps.is_empty() {
+    if passkeys != 0 || passkey_wraps != 0 {
         return Err(DBError::StaleCredentialState);
     }
     Ok(())
@@ -623,11 +631,38 @@ pub trait DBConnection {
         &self,
         new_wrapping: NewUserSeedWrapping,
     ) -> Result<UserSeedWrapping, DBError>;
+    /// Lists the seed envelopes a credential kind could still unwrap, with
+    /// the lookup hash deliberately excluded from the read.
+    fn get_seed_wrap_candidates_for_user_and_kind(
+        &self,
+        user_id: Uuid,
+        credential_kind: &str,
+    ) -> Result<Vec<SeedWrapCandidate>, DBError>;
+    /// Lists full stored wrap rows for one user and kind. Test and
+    /// maintenance inspection only: unwrapping must go through
+    /// [`DBConnection::get_seed_wrap_candidates_for_user_and_kind`], which
+    /// never reads the lookup hash, and existence decisions must go through
+    /// the count queries. Rows violating the storage bounds are excluded
+    /// rather than returned, and the cap fails closed.
+    #[cfg(test)]
     fn get_user_seed_wrappings_for_user_and_kind(
         &self,
         user_id: Uuid,
         credential_kind: &str,
     ) -> Result<Vec<UserSeedWrapping>, DBError>;
+    /// Counts the wraps of one credential kind without reading wrap data.
+    fn count_user_seed_wrappings_for_user_and_kind(
+        &self,
+        user_id: Uuid,
+        credential_kind: &str,
+    ) -> Result<i64, DBError>;
+    /// Loads only each wrap's bijection identity (lookup hash and wrapping
+    /// version); never reads `seed_enc`.
+    fn get_seed_wrap_references_for_user_and_kind(
+        &self,
+        user_id: Uuid,
+        credential_kind: &str,
+    ) -> Result<Vec<SeedWrapReference>, DBError>;
     fn get_user_seed_wrapping_by_credential(
         &self,
         user_id: Uuid,
@@ -905,6 +940,7 @@ pub trait DBConnection {
         &self,
         user_id: Uuid,
     ) -> Result<Vec<UserOAuthConnection>, DBError>;
+    fn count_user_oauth_connections_for_user(&self, user_id: Uuid) -> Result<i64, DBError>;
     fn update_user_oauth_connection(&self, connection: &UserOAuthConnection)
         -> Result<(), DBError>;
     fn delete_user_oauth_connection(&self, connection: &UserOAuthConnection)
@@ -1735,6 +1771,16 @@ impl DBConnection for PostgresConnection {
             .map_err(DBError::from)
     }
 
+    fn get_seed_wrap_candidates_for_user_and_kind(
+        &self,
+        user_id: Uuid,
+        credential_kind: &str,
+    ) -> Result<Vec<SeedWrapCandidate>, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        get_candidates_for_user_and_kind(conn, user_id, credential_kind).map_err(DBError::from)
+    }
+
+    #[cfg(test)]
     fn get_user_seed_wrappings_for_user_and_kind(
         &self,
         user_id: Uuid,
@@ -1742,6 +1788,26 @@ impl DBConnection for PostgresConnection {
     ) -> Result<Vec<UserSeedWrapping>, DBError> {
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
         UserSeedWrapping::get_for_user_and_kind(conn, user_id, credential_kind)
+            .map_err(DBError::from)
+    }
+
+    fn count_user_seed_wrappings_for_user_and_kind(
+        &self,
+        user_id: Uuid,
+        credential_kind: &str,
+    ) -> Result<i64, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        UserSeedWrapping::count_for_user_and_kind(conn, user_id, credential_kind)
+            .map_err(DBError::from)
+    }
+
+    fn get_seed_wrap_references_for_user_and_kind(
+        &self,
+        user_id: Uuid,
+        credential_kind: &str,
+    ) -> Result<Vec<SeedWrapReference>, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        UserSeedWrapping::get_references_for_user_and_kind(conn, user_id, credential_kind)
             .map_err(DBError::from)
     }
 
@@ -2815,6 +2881,11 @@ impl DBConnection for PostgresConnection {
     ) -> Result<Vec<UserOAuthConnection>, DBError> {
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
         UserOAuthConnection::get_all_for_user(conn, user_id).map_err(DBError::from)
+    }
+
+    fn count_user_oauth_connections_for_user(&self, user_id: Uuid) -> Result<i64, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        UserOAuthConnection::count_for_user(conn, user_id).map_err(DBError::from)
     }
 
     fn update_user_oauth_connection(

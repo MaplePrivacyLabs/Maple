@@ -1160,6 +1160,149 @@ fn password_credential_lifecycle_rewraps_seed_and_reissues_tokens() {
 }
 
 #[test]
+fn passkey_state_checks_count_and_bounded_readers_never_load_oversized_rows() {
+    let main_source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
+    let main_contents = fs::read_to_string(&main_source).expect("main source should be readable");
+    let db_source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/db.rs");
+    let db_contents = fs::read_to_string(&db_source).expect("DB source should be readable");
+    let passkey_model_source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/models/user_passkeys.rs");
+    let passkey_model =
+        fs::read_to_string(&passkey_model_source).expect("passkey model should be readable");
+    let wrapping_model_source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/models/user_seed_wrappings.rs");
+    let wrapping_model =
+        fs::read_to_string(&wrapping_model_source).expect("wrapping model should be readable");
+
+    // Presence and passkey-state helpers answer with COUNT queries and the
+    // bijection check compares wrap references, so none of them materializes
+    // `seed_enc` ciphertext.
+    for (source, signature) in [
+        (&main_contents, "fn user_has_any_passkey_state"),
+        (&main_contents, "fn user_has_any_oauth_state"),
+        (&main_contents, "fn inspect_account_passkey_state"),
+        (&db_contents, "fn require_no_passkey_state_in_tx"),
+    ] {
+        let body = extract_function_body(source, signature);
+        assert!(
+            !body.contains("get_user_seed_wrappings_for_user_and_kind"),
+            "{signature} must not load full seed wraps"
+        );
+        assert!(
+            !body.contains("seed_enc"),
+            "{signature} must not read seed_enc"
+        );
+    }
+    for (source, signature, required) in [
+        (
+            &main_contents,
+            "fn user_has_any_passkey_state",
+            "count_user_seed_wrappings_for_user_and_kind",
+        ),
+        (
+            &main_contents,
+            "fn user_has_any_oauth_state",
+            "count_user_oauth_connections_for_user",
+        ),
+        (
+            &main_contents,
+            "fn inspect_account_passkey_state",
+            "get_seed_wrap_references_for_user_and_kind",
+        ),
+        (
+            &db_contents,
+            "fn require_no_passkey_state_in_tx",
+            "count_for_user_and_kind",
+        ),
+    ] {
+        assert!(
+            extract_function_body(source, signature).contains(required),
+            "{signature} must keep counting instead of loading rows"
+        );
+    }
+
+    // The unwrap candidate reader never reads the lookup hash: a corrupt
+    // hash must not disqualify a healthy envelope from unwrapping (password
+    // change heals corrupt-hash wraps), and no oversized hash is ever
+    // transferred. The unwrap loop must enumerate candidates, not rows.
+    let candidates_body =
+        extract_function_body(&wrapping_model, "fn get_candidates_for_user_and_kind");
+    assert!(
+        candidates_body.contains("case_when(")
+            && candidates_body.contains("octet_length(user_seed_wrappings::seed_enc)"),
+        "the candidate reader must guard the envelope bound in SQL"
+    );
+    assert!(
+        !candidates_body.contains("credential_lookup_hash"),
+        "the candidate reader must not read the lookup hash"
+    );
+    assert!(
+        extract_function_body(&main_contents, "fn decrypt_seed_for_auth_context")
+            .contains("get_seed_wrap_candidates_for_user_and_kind"),
+        "the unwrap loop must enumerate candidates, not full wrap rows"
+    );
+
+    // The bounded readers project every variable-length column through a
+    // CASE guard and fail closed on out-of-bounds rows. The three full wrap
+    // readers share one guarded projection.
+    let passkey_reader_body = extract_function_body(&passkey_model, "fn get_for_user");
+    for required in ["case_when(", "octet_length", "char_length", "cardinality"] {
+        assert!(
+            passkey_reader_body.contains(required),
+            "UserPasskey::get_for_user must guard column bounds in the SQL projection ({required})"
+        );
+    }
+    for signature in [
+        "fn get_for_user_and_kind",
+        "fn get_by_credential",
+        "fn get_recovery_for_user",
+    ] {
+        let body = extract_function_body(&wrapping_model, signature);
+        assert!(
+            body.contains("bounded_wrapping_columns!()"),
+            "{signature} must select the bounded wrap projection"
+        );
+    }
+    let references_body =
+        extract_function_body(&wrapping_model, "fn get_references_for_user_and_kind");
+    assert!(
+        references_body.contains("case_when(") && references_body.contains("octet_length"),
+        "wrap reference reader must guard the lookup hash bound in SQL"
+    );
+    assert!(
+        !references_body.contains("seed_enc"),
+        "wrap reference reader must not read seed_enc"
+    );
+    assert!(
+        wrapping_model.contains("case_when(")
+            && wrapping_model.contains("octet_length(user_seed_wrappings::credential_lookup_hash)")
+            && wrapping_model.contains("octet_length(user_seed_wrappings::seed_enc)"),
+        "the shared wrap projection must guard both binary columns"
+    );
+    for required in ["StorageIntegrity", ".limit(MAX_PASSKEYS_PER_USER + 1)"] {
+        for (source, signature) in [
+            (&passkey_model, "fn get_for_user"),
+            (&wrapping_model, "fn get_for_user_and_kind"),
+            (&wrapping_model, "fn get_references_for_user_and_kind"),
+        ] {
+            assert!(
+                extract_function_body(source, signature).contains(required),
+                "{signature} must cap the result set and fail closed ({required})"
+            );
+        }
+    }
+    for (source, signature) in [
+        (&passkey_model, "fn get_for_user"),
+        (&wrapping_model, "fn get_for_user_and_kind"),
+    ] {
+        assert!(
+            extract_function_body(source, signature).contains("rows.len() > MAX_PASSKEYS_PER_USER"),
+            "{signature} must fail closed when the cap is exceeded instead of truncating"
+        );
+    }
+}
+
+#[test]
 fn platform_access_expiry_is_signaled_only_after_user_validation() {
     let jwt_source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/jwt.rs");
     let contents = fs::read_to_string(&jwt_source).expect("JWT source should be readable");

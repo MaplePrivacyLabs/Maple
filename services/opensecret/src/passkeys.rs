@@ -43,6 +43,13 @@ use crate::AppMode;
 /// `password_passkey` auth binding and stored in `user_passkeys.public_key_data`.
 pub const PASSKEY_PUBLIC_KEY_DOMAIN: &str = "os.passkey-public-key.v1";
 
+/// Largest byte length [`canonical_public_key_bytes`] can produce: the
+/// 24-byte domain tag, a 5-byte algorithm name, a 4096-bit (512-byte) RSA
+/// modulus, and a 3-byte exponent, each prefixed by the 5-byte
+/// `CanonicalBytes` field header. EC2 encodings are far smaller. This bounds
+/// the `user_passkeys.public_key_data` column and its reads.
+pub const MAX_CANONICAL_PUBLIC_KEY_BYTES: usize = 24 + 5 + 512 + 3 + 4 * 5;
+
 /// Advertised WebAuthn ceremony timeout and matching enclave challenge TTL.
 const AUTHENTICATOR_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const CHALLENGE_TTL: Duration = AUTHENTICATOR_TIMEOUT;
@@ -2433,6 +2440,9 @@ mod tests {
 
         let key = authenticator.expected_cose_key();
         let canonical = canonical_public_key_bytes(&key).unwrap();
+        // The 4096-bit RSA modulus is the largest key the envelope stores;
+        // its canonical encoding must land exactly on the storage bound.
+        assert_eq!(canonical.len(), MAX_CANONICAL_PUBLIC_KEY_BYTES);
         let now = chrono::Utc::now();
         let stored = UserPasskey {
             id: Uuid::new_v4(),

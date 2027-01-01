@@ -1942,7 +1942,7 @@ impl AppState {
         let auth_binding = AuthBinding::from_bytes(auth_context.auth_binding);
         let candidates = self
             .db
-            .get_user_seed_wrappings_for_user_and_kind(user.uuid, credential_kind.as_str())?;
+            .get_seed_wrap_candidates_for_user_and_kind(user.uuid, credential_kind.as_str())?;
 
         for candidate in candidates {
             if candidate.wrapping_version != SEED_WRAP_VERSION_V1 {
@@ -2329,27 +2329,31 @@ impl AppState {
         }
     }
 
+    /// Whether the account holds any passkey state: `user_passkeys` rows or
+    /// `password_passkey` wraps. Counts only, so it never reads `seed_enc`.
     pub(crate) fn user_has_any_passkey_state(&self, user_id: Uuid) -> Result<bool, Error> {
         let passkey_count = self.db.count_user_passkeys_for_user(user_id)?;
         if passkey_count > 0 {
             return Ok(true);
         }
-        let passkey_wraps = self.db.get_user_seed_wrappings_for_user_and_kind(
+        let passkey_wrap_count = self.db.count_user_seed_wrappings_for_user_and_kind(
             user_id,
             CredentialKind::PasswordPasskey.as_str(),
         )?;
-        Ok(!passkey_wraps.is_empty())
+        Ok(passkey_wrap_count > 0)
     }
 
+    /// Whether the account holds any OAuth state: OAuth connections or
+    /// `oauth` wraps. Counts only, so it never reads `seed_enc`.
     pub(crate) fn user_has_any_oauth_state(&self, user_id: Uuid) -> Result<bool, Error> {
-        let connections = self.db.get_all_user_oauth_connections_for_user(user_id)?;
-        if !connections.is_empty() {
+        let connection_count = self.db.count_user_oauth_connections_for_user(user_id)?;
+        if connection_count > 0 {
             return Ok(true);
         }
-        let oauth_wraps = self
+        let oauth_wrap_count = self
             .db
-            .get_user_seed_wrappings_for_user_and_kind(user_id, CredentialKind::OAuth.as_str())?;
-        Ok(!oauth_wraps.is_empty())
+            .count_user_seed_wrappings_for_user_and_kind(user_id, CredentialKind::OAuth.as_str())?;
+        Ok(oauth_wrap_count > 0)
     }
 
     /// Inspects an account's passkey 2FA state and enforces the strict 1:1
@@ -2364,26 +2368,27 @@ impl AppState {
         user: &User,
     ) -> Result<AccountPasskeyState, Error> {
         let passkeys = self.db.get_user_passkeys_for_user(user.uuid)?;
-        let passkey_wraps = self.db.get_user_seed_wrappings_for_user_and_kind(
+        let passkey_wrap_references = self.db.get_seed_wrap_references_for_user_and_kind(
             user.uuid,
             CredentialKind::PasswordPasskey.as_str(),
         )?;
-        let password_wraps = self.db.get_user_seed_wrappings_for_user_and_kind(
+
+        if passkeys.is_empty() && passkey_wrap_references.is_empty() {
+            return Ok(AccountPasskeyState::Disabled);
+        }
+
+        let password_wrap_count = self.db.count_user_seed_wrappings_for_user_and_kind(
             user.uuid,
             CredentialKind::Password.as_str(),
         )?;
-
-        if passkeys.is_empty() && passkey_wraps.is_empty() {
-            return Ok(AccountPasskeyState::Disabled);
-        }
 
         if let Err(divergence) = crate::db::verify_passkey_wrap_bijection(
             user.uuid,
             user.project_id,
             &self.enclave_key,
             &passkeys,
-            &passkey_wraps,
-            !password_wraps.is_empty(),
+            &passkey_wrap_references,
+            password_wrap_count > 0,
         ) {
             error!("Passkey 2FA storage integrity check failed: {divergence:?}");
             return Err(Error::PasskeyStorageIntegrity);

@@ -45,6 +45,7 @@ use tokio::sync::{mpsc, oneshot, RwLock};
 use uuid::Uuid;
 
 mod api_key_creation;
+mod bounded_reads;
 mod hosted_auth;
 mod hosted_platform;
 mod passkeys;
@@ -276,7 +277,14 @@ async fn db_user_passkeys_enforce_credential_uniqueness_scoping_and_per_account_
         passkey.insert_capped(conn).map_err(DBError::from)
     };
 
-    let first = new_test_passkey(user.uuid, project.id, "alpha");
+    // A backup-eligible authenticator row: the assertion records BE and BS
+    // verbatim (webauthn-rs-core already forbids BS without BE), so the
+    // fixture enrolls a backup-eligible credential and signs in from it.
+    let first = NewUserPasskey {
+        backup_eligible: true,
+        backup_state: true,
+        ..new_test_passkey(user.uuid, project.id, "alpha")
+    };
     let enrolled = insert_passkey(first.clone()).expect("first passkey should enroll");
     assert_eq!(enrolled.transports, vec![Some("internal".to_string())]);
     assert_eq!(enrolled.label, "Test passkey");
@@ -370,7 +378,7 @@ async fn db_user_passkeys_enforce_credential_uniqueness_scoping_and_per_account_
 
     app_state
         .db
-        .record_user_passkey_authentication(user.uuid, enrolled.id, 7, false, true)
+        .record_user_passkey_authentication(user.uuid, enrolled.id, 7, true, true)
         .expect("verified assertion state should record");
     let after_login = app_state
         .db
@@ -379,7 +387,7 @@ async fn db_user_passkeys_enforce_credential_uniqueness_scoping_and_per_account_
         .expect("passkey should still exist");
     assert_eq!(after_login.sign_count, 7);
     assert!(after_login.backup_state);
-    assert!(!after_login.backup_eligible);
+    assert!(after_login.backup_eligible);
     assert!(after_login.last_used_at.is_some());
 
     // Deleting the account cascades every enrolled passkey.
