@@ -4,7 +4,7 @@ use crate::models::auth_sessions::{RevokeSessionOutcome, UserSessionIssuanceGuar
 use crate::models::user_passkeys::UserPasskeyError;
 use crate::passkeys::{
     backup_eligible_is_unchanged, prepare_authentication_credentials, sign_count_is_monotonic,
-    ChallengeStoreError, PendingLoginChallenge, PendingPasskeyChallenge,
+    ChallengeStoreError, PendingLoginChallenge, PendingPasskeyChallenge, WebAuthnConfig,
 };
 use crate::seed_wrapping::{
     compute_password_passkey_auth_binding, decrypt_seed_v1, passkey_credential_lookup_hash,
@@ -14,6 +14,7 @@ use crate::transport_v2::account::{AccountAuth, AccountDiagnostic};
 use crate::transport_v2::envelope::{Credential, CredentialKind};
 use crate::web::encryption_middleware::TransportSession;
 use crate::web::password_policy::validate_password;
+use crate::web::rate_limit::Key;
 use crate::{
     db::DBError,
     email::{send_hello_email, send_verification_email},
@@ -606,6 +607,7 @@ async fn login_v2_internal(
         AccountPasskeyState::Enabled { passkeys } => {
             reservation.release();
             let webauthn = data.webauthn().ok_or(ApiError::ServiceUnavailable)?;
+            data.rate_limits.passkey_login_challenge.check(user.uuid)?;
 
             let prepared = prepare_authentication_credentials(&passkeys, webauthn.rp_id())
                 .map_err(|_| {
@@ -648,29 +650,44 @@ async fn login_v2_internal(
 }
 
 pub async fn login_v2_passkey_finish(
-    account: AccountDiagnostic,
+    diagnostic: AccountDiagnostic,
     State(data): State<Arc<AppState>>,
     headers: HeaderMap,
     Decrypted(request): Decrypted<PasskeyLoginFinishRequest>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
     let webauthn = data.webauthn().ok_or(ApiError::ServiceUnavailable)?;
+    let limiter = &data.rate_limits.passkey_login_assertion;
 
-    data.rate_limits
-        .passkey_assertion
-        .check(crate::web::rate_limit::Key::transport_session(
-            session_id.session_id(),
-        ))?;
+    // Both budgets are charged before the challenge is consumed, so a
+    // throttled attempt leaves the challenge for a retry.
+    limiter.check(Key::transport_session(session_id.session_id()))?;
+    let account = data
+        .passkey_challenges()
+        .login_challenge_account(&request.challenge_id, session_id.session_id())
+        .ok_or(ApiError::Unauthorized)?;
+    let account_reservation = limiter.reserve(Key::account(account))?;
 
+    let outcome = complete_passkey_login(&data, webauthn, &headers, request, &session_id).await;
+    account_reservation.settle(&outcome);
+    let (user, auth_response) = outcome?;
+    diagnostic.authenticated(&user, AccountAuth::PasswordPasskey);
+    encrypt_response(&data, &session_id, &auth_response).await
+}
+
+/// Verifies a login assertion and issues the session. The caller settles the
+/// account's attempt reservation from the result.
+async fn complete_passkey_login(
+    data: &Arc<AppState>,
+    webauthn: &WebAuthnConfig,
+    headers: &HeaderMap,
+    request: PasskeyLoginFinishRequest,
+    session_id: &TransportSession,
+) -> Result<(User, AuthResponse), ApiError> {
     let pending = data
         .passkey_challenges()
         .consume_login(&request.challenge_id, session_id.session_id())
         .ok_or(ApiError::Unauthorized)?;
-
-    let account_reservation = data
-        .rate_limits
-        .passkey_assertion
-        .reserve(crate::web::rate_limit::Key::account(pending.user_id))?;
 
     let auth_result = webauthn
         .finish_authentication(&request.credential, &pending.authentication_state)
@@ -691,7 +708,6 @@ pub async fn login_v2_passkey_finish(
         Ok(user) => user,
         Err(DBError::UserNotFound) => return Err(ApiError::Unauthorized),
         Err(other) => {
-            account_reservation.release();
             error!(
                 "Failed to load account on passkey login finish: {:?}",
                 other
@@ -710,7 +726,6 @@ pub async fn login_v2_passkey_finish(
         Ok(AccountPasskeyState::Enabled { passkeys }) => passkeys,
         Ok(AccountPasskeyState::Disabled) => return Err(ApiError::Unauthorized),
         Err(e) => {
-            account_reservation.release();
             error!(
                 "Passkey state integrity error on passkey login finish: {:?}",
                 e
@@ -778,7 +793,6 @@ pub async fn login_v2_passkey_finish(
         Ok(Some(wrap)) => wrap,
         Ok(None) => return Err(ApiError::Unauthorized),
         Err(e) => {
-            account_reservation.release();
             error!("Failed to load password_passkey wrap: {:?}", e);
             return Err(ApiError::InternalServerError);
         }
@@ -812,7 +826,6 @@ pub async fn login_v2_passkey_finish(
                 | UserPasskeyError::NotFound,
             ) => ApiError::Unauthorized,
             other => {
-                account_reservation.release();
                 error!(
                     "Failed to record passkey authentication metadata: {:?}",
                     other
@@ -827,25 +840,23 @@ pub async fn login_v2_passkey_finish(
         user.project_id,
         *auth_binding.as_bytes(),
     );
-    let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
+    let client_app = ClientApp::from_headers(headers).map(|app| app.as_str().to_owned());
     let (_sid, access_token, refresh_token) = issue_durable_user_tokens_with_passkey(
         &user,
         &auth_context,
-        &data,
+        data,
         client_app,
         UserSessionIssuanceGuard::None,
         Some(matched_passkey.id),
     )?;
 
-    account_reservation.release();
-    account.authenticated(&user, AccountAuth::PasswordPasskey);
     let auth_response = AuthResponse {
         id: user.get_id(),
         email: user.get_email().map(|s| s.to_string()),
         access_token: access_token.token,
         refresh_token: refresh_token.token,
     };
-    encrypt_response(&data, &session_id, &auth_response).await
+    Ok((user, auth_response))
 }
 
 pub async fn logout(

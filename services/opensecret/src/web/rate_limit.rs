@@ -103,7 +103,7 @@ const PASSKEY_CHALLENGE_POLICY: Policy = Policy {
     evict_unblocked_on_full: true,
 };
 
-const PASSKEY_ASSERTION_POLICY: Policy = Policy {
+const PASSKEY_LOGIN_ASSERTION_POLICY: Policy = Policy {
     limit: 20,
     window: Duration::from_secs(15 * 60),
     cooldown: None,
@@ -111,6 +111,14 @@ const PASSKEY_ASSERTION_POLICY: Policy = Policy {
     // LOGIN_ATTEMPT_POLICY), so the table must absorb unauthenticated key
     // sprawl, not just signed-in callers.
     max_keys: PASSWORD_RESET_MAX_KEYS,
+    evict_unblocked_on_full: true,
+};
+
+const PASSKEY_AUTH_ASSERTION_POLICY: Policy = Policy {
+    limit: 20,
+    window: Duration::from_secs(15 * 60),
+    cooldown: None,
+    max_keys: DEFAULT_MAX_KEYS,
     evict_unblocked_on_full: true,
 };
 
@@ -254,6 +262,22 @@ impl AdmissionReservation<'_> {
         if !self.released {
             self.released = true;
             self.limiter.refund(self.key, self.timestamp);
+        }
+    }
+
+    /// Settles the reservation from the gated operation's outcome. Success
+    /// and server-side failures (including capacity refusals after a valid
+    /// proof) refund the slot; every other rejection, such as an invalid
+    /// proof or a stale challenge, keeps it.
+    pub(crate) fn settle<T>(self, outcome: &Result<T, ApiError>) {
+        let is_server_side_failure = matches!(
+            outcome,
+            Err(ApiError::InternalServerError
+                | ApiError::ServiceUnavailable
+                | ApiError::TooManyRequests)
+        );
+        if outcome.is_ok() || is_server_side_failure {
+            self.release();
         }
     }
 }
@@ -504,10 +528,19 @@ pub(crate) struct RateLimits {
     pub(crate) login_attempt: Arc<Limiter>,
     /// Failed current-password step-up attempts (`change_password`, recovery management).
     pub(crate) password_stepup: Arc<Limiter>,
-    /// Passkey ceremony challenge issuance (`/protected/passkeys/register/start`).
-    pub(crate) passkey_challenge: Arc<Limiter>,
-    /// Passkey assertion/registration finish attempts per transport session or account.
-    pub(crate) passkey_assertion: Arc<Limiter>,
+    /// Passkey login challenges issued by `/login/v2` after a valid password,
+    /// per account. Kept apart from `passkey_auth_challenge` so anyone who
+    /// knows the password cannot lock the signed-in owner out of step-up.
+    pub(crate) passkey_login_challenge: Arc<Limiter>,
+    /// Authenticated passkey challenges (`step-up/start`, `register/start`)
+    /// per signed-in account.
+    pub(crate) passkey_auth_challenge: Arc<Limiter>,
+    /// `/login/v2/passkey/finish` attempts per transport session and per
+    /// account.
+    pub(crate) passkey_login_assertion: Arc<Limiter>,
+    /// Authenticated `step-up/finish` and `register/finish` attempts per
+    /// signed-in account, reserved before the challenge is consumed.
+    pub(crate) passkey_auth_assertion: Arc<Limiter>,
     /// Authenticated verification-email resend budget per account.
     pub(crate) verification_email: Arc<Limiter>,
     /// Authenticated account-deletion email request budget per account.
@@ -619,13 +652,21 @@ impl RateLimits {
             register_email: per_hour("register_email", 10, 50_000),
             login_attempt: Arc::new(Limiter::new("login_attempt", LOGIN_ATTEMPT_POLICY)),
             password_stepup: Arc::new(Limiter::new("password_stepup", PASSWORD_STEPUP_POLICY)),
-            passkey_challenge: Arc::new(Limiter::new(
-                "passkey_challenge",
+            passkey_login_challenge: Arc::new(Limiter::new(
+                "passkey_login_challenge",
                 PASSKEY_CHALLENGE_POLICY,
             )),
-            passkey_assertion: Arc::new(Limiter::new(
-                "passkey_assertion",
-                PASSKEY_ASSERTION_POLICY,
+            passkey_auth_challenge: Arc::new(Limiter::new(
+                "passkey_auth_challenge",
+                PASSKEY_CHALLENGE_POLICY,
+            )),
+            passkey_login_assertion: Arc::new(Limiter::new(
+                "passkey_login_assertion",
+                PASSKEY_LOGIN_ASSERTION_POLICY,
+            )),
+            passkey_auth_assertion: Arc::new(Limiter::new(
+                "passkey_auth_assertion",
+                PASSKEY_AUTH_ASSERTION_POLICY,
             )),
             verification_email: per_hour("verification_email", 5, DEFAULT_MAX_KEYS),
             account_deletion_request: per_hour("account_deletion_request", 5, DEFAULT_MAX_KEYS),
@@ -1183,6 +1224,35 @@ mod tests {
         let sid_a = crate::transport_v2::crypto::SessionId::from_bytes([1u8; 16]);
         let sid_b = crate::transport_v2::crypto::SessionId::from_bytes([2u8; 16]);
         assert!(Key::transport_session(sid_a) != Key::transport_session(sid_b));
+    }
+
+    #[test]
+    fn settle_refunds_success_and_server_failures_but_keeps_rejected_proofs() {
+        let limiter = rolling(10, Duration::from_secs(60), 10);
+        let account = Uuid::new_v4();
+        let refunded: [Result<(), ApiError>; 4] = [
+            Ok(()),
+            Err(ApiError::InternalServerError),
+            Err(ApiError::ServiceUnavailable),
+            Err(ApiError::TooManyRequests),
+        ];
+        for outcome in &refunded {
+            limiter.reserve(account).unwrap().settle(outcome);
+        }
+        assert!(limiter.state.lock().unwrap().buckets.is_empty());
+
+        let retained: [Result<(), ApiError>; 3] = [
+            Err(ApiError::Unauthorized),
+            Err(ApiError::BadRequest),
+            Err(ApiError::Conflict),
+        ];
+        for outcome in &retained {
+            limiter.reserve(account).unwrap().settle(outcome);
+        }
+        let live = limiter.state.lock().unwrap().buckets[&Key::account(account)]
+            .admitted
+            .len();
+        assert_eq!(live, retained.len());
     }
 
     #[test]

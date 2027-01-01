@@ -47,6 +47,7 @@ pub const PASSKEY_PUBLIC_KEY_DOMAIN: &str = "os.passkey-public-key.v1";
 const AUTHENTICATOR_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const CHALLENGE_TTL: Duration = AUTHENTICATOR_TIMEOUT;
 const CHALLENGE_ID_BYTES: usize = 32;
+/// Challenge caps, applied separately to each [`ChallengePool`].
 const MAX_CHALLENGES_PER_USER: usize = 8;
 const MAX_CHALLENGES_GLOBAL: usize = 4_096;
 
@@ -867,6 +868,25 @@ enum ChallengeKind {
     StepUp,
 }
 
+/// Capacity pools in [`PasskeyChallengeStore`]. Anyone holding an account's
+/// password can start login ceremonies, so login challenges never share
+/// capacity with the step-up and registration ceremonies a signed-in owner
+/// uses to secure the account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChallengePool {
+    Login,
+    Authenticated,
+}
+
+impl ChallengeKind {
+    fn pool(self) -> ChallengePool {
+        match self {
+            Self::Login => ChallengePool::Login,
+            Self::Registration | Self::StepUp => ChallengePool::Authenticated,
+        }
+    }
+}
+
 struct StoredPasskeyChallenge {
     session_id: SessionId,
     expires_at: Instant,
@@ -899,9 +919,9 @@ type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 ///   purged lazily on every `insert` and `consume`, dropping and zeroizing
 ///   their `Zeroizing<String>` verifiers;
 /// - per-`TransportSession` cap of 1 (inserting a new challenge replaces any
-///   prior pending challenge for the same session);
-/// - per-`user_id` cap of 8;
-/// - global cap of 4,096.
+///   prior pending challenge for the same session once the new one fits);
+/// - per-`user_id` cap of 8 and global cap of 4,096, each counted separately
+///   for login and for authenticated (step-up and registration) challenges.
 #[derive(Clone)]
 pub(crate) struct PasskeyChallengeStore {
     inner: Arc<Mutex<PasskeyChallengeStoreInner>>,
@@ -995,26 +1015,35 @@ impl PasskeyChallengeStore {
         // Purge expired challenges before checking caps.
         inner.entries.retain(|_, entry| entry.expires_at > now);
 
-        // Per-session cap of 1: replacing any prior pending challenge for this
-        // TransportSession happens before checking user/global caps so a user
-        // restarting a prompt on the same session never hits their own slot.
-        inner
-            .entries
-            .retain(|_, entry| entry.session_id != session_id);
-
+        // Per-session cap of 1: the challenge this insert would replace does
+        // not count against the caps, so a user restarting a prompt on the
+        // same session never hits their own slot. It is only evicted once the
+        // new challenge fits, so a refused insert leaves it usable.
         let user_id = payload.user_id();
-        let user_count = inner
-            .entries
-            .values()
-            .filter(|entry| entry.payload.user_id() == user_id)
-            .count();
+        let pool = payload.kind().pool();
+        let mut pool_count = 0;
+        let mut user_count = 0;
+        for entry in inner.entries.values() {
+            let is_replaced = entry.session_id == session_id;
+            let in_pool = entry.payload.kind().pool() == pool;
+            if is_replaced || !in_pool {
+                continue;
+            }
+            pool_count += 1;
+            if entry.payload.user_id() == user_id {
+                user_count += 1;
+            }
+        }
         if user_count >= self.max_per_user {
             return Err(ChallengeStoreError::UserCapacityReached);
         }
-
-        if inner.entries.len() >= self.max_total {
+        if pool_count >= self.max_total {
             return Err(ChallengeStoreError::GlobalCapacityReached);
         }
+
+        inner
+            .entries
+            .retain(|_, entry| entry.session_id != session_id);
 
         let challenge_id = URL_SAFE_NO_PAD.encode(generate_random::<CHALLENGE_ID_BYTES>());
         let expires_at = now
@@ -1060,6 +1089,26 @@ impl PasskeyChallengeStore {
             Some(PendingPasskeyChallenge::Login(pending)) => Some(*pending),
             _ => None,
         }
+    }
+
+    /// Names the account a live login challenge belongs to without consuming
+    /// it, so the caller can charge that account's attempt budget first and a
+    /// refused attempt leaves the challenge for a later retry.
+    pub(crate) fn login_challenge_account(
+        &self,
+        challenge_id: &str,
+        session_id: SessionId,
+    ) -> Option<Uuid> {
+        let inner = self.inner.lock().ok()?;
+        let now = (self.clock)();
+        let entry = inner.entries.get(challenge_id)?;
+        let is_live = entry.expires_at > now;
+        let is_login_on_session =
+            entry.session_id == session_id && entry.payload.kind() == ChallengeKind::Login;
+        if !is_live || !is_login_on_session {
+            return None;
+        }
+        Some(entry.payload.user_id())
     }
 
     pub(crate) fn consume_step_up(
@@ -1191,9 +1240,10 @@ struct StepUpGrantStoreInner {
 ///   purged lazily on every `insert` and `consume`, dropping and zeroizing
 ///   their `Zeroizing<String>` verifiers;
 /// - per-`TransportSession` cap of 1 (issuing a new grant replaces any prior
-///   unconsumed grant on the same session);
+///   unconsumed grant on the same session once the new one fits);
 /// - per-`user_id` cap of 8;
-/// - global cap of 4,096.
+/// - global cap of 4,096. Only authenticated step-up finishes issue grants,
+///   so login traffic never spends this capacity.
 #[derive(Clone)]
 pub(crate) struct StepUpGrantStore {
     inner: Arc<Mutex<StepUpGrantStoreInner>>,
@@ -1293,26 +1343,33 @@ impl StepUpGrantStore {
 
         inner.entries.retain(|_, entry| entry.expires_at > now);
 
-        // Per-session cap of 1: replacing any prior unconsumed grant for this
-        // TransportSession keeps a retry on the same session from exhausting
-        // the user's slot budget.
-        inner
-            .entries
-            .retain(|_, entry| entry.session_id != session_id);
-
+        // Per-session cap of 1: the grant this insert would replace does not
+        // count against the caps, so a retry on the same session cannot
+        // exhaust the user's slot budget. It is only evicted once the new
+        // grant fits, so a refused insert leaves it usable.
         let user_id = grant.user_id;
-        let user_count = inner
-            .entries
-            .values()
-            .filter(|entry| entry.grant.user_id == user_id)
-            .count();
+        let mut total_count = 0;
+        let mut user_count = 0;
+        for entry in inner.entries.values() {
+            let is_replaced = entry.session_id == session_id;
+            if is_replaced {
+                continue;
+            }
+            total_count += 1;
+            if entry.grant.user_id == user_id {
+                user_count += 1;
+            }
+        }
         if user_count >= self.max_per_user {
             return Err(StepUpGrantError::UserCapacityReached);
         }
-
-        if inner.entries.len() >= self.max_total {
+        if total_count >= self.max_total {
             return Err(StepUpGrantError::GlobalCapacityReached);
         }
+
+        inner
+            .entries
+            .retain(|_, entry| entry.session_id != session_id);
 
         let token = URL_SAFE_NO_PAD.encode(generate_random::<STEP_UP_TOKEN_BYTES>());
         let expires_at = now
@@ -3204,6 +3261,259 @@ mod tests {
             authentication_state,
             verified_public_keys: HashMap::new(),
         }))
+    }
+
+    #[test]
+    fn login_challenges_cannot_fill_one_users_authenticated_capacity() {
+        let config = WebAuthnConfig::from_app_mode(&AppMode::Local, None).unwrap();
+        let store = PasskeyChallengeStore::with_limits(Duration::from_secs(300), 2, 100);
+        let now = Instant::now();
+        let alice = Uuid::new_v4();
+
+        for session_byte in [1u8, 2] {
+            let session = SessionId::from_bytes([session_byte; 16]);
+            store
+                .insert_at(session, dummy_login_challenge(&config, alice, "login"), now)
+                .unwrap();
+        }
+        let third_login = store.insert_at(
+            SessionId::from_bytes([3u8; 16]),
+            dummy_login_challenge(&config, alice, "login"),
+            now,
+        );
+        assert_eq!(third_login, Err(ChallengeStoreError::UserCapacityReached));
+
+        let step_up_session = SessionId::from_bytes([4u8; 16]);
+        let step_up_id = store
+            .insert_at(
+                step_up_session,
+                dummy_step_up_challenge(&config, alice, "step-up"),
+                now,
+            )
+            .unwrap();
+        store
+            .insert_at(
+                SessionId::from_bytes([5u8; 16]),
+                dummy_registration_challenge(&config, alice, "register"),
+                now,
+            )
+            .unwrap();
+        assert!(store
+            .consume_at(
+                &step_up_id,
+                step_up_session,
+                Some(alice),
+                ChallengeKind::StepUp,
+                now
+            )
+            .is_some());
+    }
+
+    #[test]
+    fn login_challenges_across_accounts_cannot_fill_global_authenticated_capacity() {
+        let config = WebAuthnConfig::from_app_mode(&AppMode::Local, None).unwrap();
+        let store = PasskeyChallengeStore::with_limits(Duration::from_secs(300), 8, 3);
+        let now = Instant::now();
+
+        for session_byte in [1u8, 2, 3] {
+            let session = SessionId::from_bytes([session_byte; 16]);
+            let synthetic_account = Uuid::new_v4();
+            store
+                .insert_at(
+                    session,
+                    dummy_login_challenge(&config, synthetic_account, "login"),
+                    now,
+                )
+                .unwrap();
+        }
+        let overflow_login = store.insert_at(
+            SessionId::from_bytes([4u8; 16]),
+            dummy_login_challenge(&config, Uuid::new_v4(), "login"),
+            now,
+        );
+        assert_eq!(
+            overflow_login,
+            Err(ChallengeStoreError::GlobalCapacityReached)
+        );
+
+        let owner = Uuid::new_v4();
+        store
+            .insert_at(
+                SessionId::from_bytes([5u8; 16]),
+                dummy_step_up_challenge(&config, owner, "step-up"),
+                now,
+            )
+            .unwrap();
+        store
+            .insert_at(
+                SessionId::from_bytes([6u8; 16]),
+                dummy_registration_challenge(&config, owner, "register"),
+                now,
+            )
+            .unwrap();
+        assert_eq!(store.len_at(now), 5);
+    }
+
+    #[test]
+    fn refused_challenge_insert_keeps_the_sessions_pending_challenge() {
+        let config = WebAuthnConfig::from_app_mode(&AppMode::Local, None).unwrap();
+        let store = PasskeyChallengeStore::with_limits(Duration::from_secs(300), 1, 100);
+        let now = Instant::now();
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let shared_session = SessionId::from_bytes([1u8; 16]);
+
+        let alice_id = store
+            .insert_at(
+                shared_session,
+                dummy_login_challenge(&config, alice, "alice"),
+                now,
+            )
+            .unwrap();
+        store
+            .insert_at(
+                SessionId::from_bytes([2u8; 16]),
+                dummy_login_challenge(&config, bob, "bob"),
+                now,
+            )
+            .unwrap();
+
+        let bob_over_cap = store.insert_at(
+            shared_session,
+            dummy_login_challenge(&config, bob, "bob again"),
+            now,
+        );
+        assert_eq!(bob_over_cap, Err(ChallengeStoreError::UserCapacityReached));
+        assert!(store
+            .consume_at(&alice_id, shared_session, None, ChallengeKind::Login, now)
+            .is_some());
+    }
+
+    #[test]
+    fn refused_challenge_insert_at_global_capacity_keeps_the_sessions_pending_challenge() {
+        let config = WebAuthnConfig::from_app_mode(&AppMode::Local, None).unwrap();
+        let store = PasskeyChallengeStore::with_limits(Duration::from_secs(300), 8, 1);
+        let now = Instant::now();
+        let alice = Uuid::new_v4();
+        let shared_session = SessionId::from_bytes([1u8; 16]);
+
+        let alice_id = store
+            .insert_at(
+                shared_session,
+                dummy_step_up_challenge(&config, alice, "alice"),
+                now,
+            )
+            .unwrap();
+        // The login insert would replace Alice's step-up challenge, but that
+        // frees nothing in the (full) login pool.
+        store
+            .insert_at(
+                SessionId::from_bytes([2u8; 16]),
+                dummy_login_challenge(&config, Uuid::new_v4(), "other"),
+                now,
+            )
+            .unwrap();
+        let over_global_cap = store.insert_at(
+            shared_session,
+            dummy_login_challenge(&config, Uuid::new_v4(), "another"),
+            now,
+        );
+        assert_eq!(
+            over_global_cap,
+            Err(ChallengeStoreError::GlobalCapacityReached)
+        );
+        assert!(store
+            .consume_at(
+                &alice_id,
+                shared_session,
+                Some(alice),
+                ChallengeKind::StepUp,
+                now
+            )
+            .is_some());
+    }
+
+    #[test]
+    fn login_challenge_account_reads_without_consuming() {
+        let config = WebAuthnConfig::from_app_mode(&AppMode::Local, None).unwrap();
+        let ttl = Duration::from_secs(300);
+        let t0 = Instant::now();
+        let clock_now = Arc::new(Mutex::new(t0));
+        let clock = {
+            let clock_now = clock_now.clone();
+            Arc::new(move || *clock_now.lock().unwrap())
+        };
+        let store = PasskeyChallengeStore::with_limits_and_clock(ttl, 8, 100, clock);
+        let alice = Uuid::new_v4();
+        let session = SessionId::from_bytes([1u8; 16]);
+        let other_session = SessionId::from_bytes([2u8; 16]);
+
+        let login_id = store
+            .insert(session, dummy_login_challenge(&config, alice, "login"))
+            .unwrap();
+        let step_up_id = store
+            .insert(
+                other_session,
+                dummy_step_up_challenge(&config, alice, "step-up"),
+            )
+            .unwrap();
+
+        assert_eq!(
+            store.login_challenge_account(&login_id, session),
+            Some(alice)
+        );
+        assert_eq!(
+            store.login_challenge_account(&login_id, other_session),
+            None
+        );
+        assert_eq!(
+            store.login_challenge_account(&step_up_id, other_session),
+            None
+        );
+        assert!(store.consume_login(&login_id, session).is_some());
+        assert_eq!(store.login_challenge_account(&login_id, session), None);
+
+        let expiring_id = store
+            .insert(session, dummy_login_challenge(&config, alice, "login"))
+            .unwrap();
+        *clock_now.lock().unwrap() = t0 + ttl;
+        assert_eq!(store.login_challenge_account(&expiring_id, session), None);
+    }
+
+    #[test]
+    fn refused_step_up_grant_insert_keeps_the_sessions_pending_grant() {
+        let store = StepUpGrantStore::with_limits(Duration::from_secs(120), 1, 100);
+        let now = Instant::now();
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let passkey_id = Uuid::new_v4();
+        let shared_session = SessionId::from_bytes([1u8; 16]);
+        let action = StepUpAction::ChangePassword;
+
+        let alice_token = store
+            .insert_at(
+                shared_session,
+                dummy_step_up_grant(alice, action, passkey_id, "alice"),
+                now,
+            )
+            .unwrap();
+        store
+            .insert_at(
+                SessionId::from_bytes([2u8; 16]),
+                dummy_step_up_grant(bob, action, passkey_id, "bob"),
+                now,
+            )
+            .unwrap();
+
+        let bob_over_cap = store.insert_at(
+            shared_session,
+            dummy_step_up_grant(bob, action, passkey_id, "bob again"),
+            now,
+        );
+        assert_eq!(bob_over_cap, Err(StepUpGrantError::UserCapacityReached));
+        assert!(store
+            .consume_at(&alice_token, shared_session, alice, action, now)
+            .is_some());
     }
 
     #[test]

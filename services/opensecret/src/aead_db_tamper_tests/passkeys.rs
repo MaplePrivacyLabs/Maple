@@ -4448,3 +4448,339 @@ async fn db_passkey_registration_rejects_framing_and_credential_id_bounds_withou
 
     let _ = app_state.db.delete_user(&user);
 }
+
+/// A password account with its first passkey enrolled, signed in through a
+/// durable `PasswordPasskey` session.
+struct EnrolledPasskeyAccount {
+    user: User,
+    email: String,
+    password: &'static str,
+    access_token: String,
+    authenticator: SoftwareAuthenticator,
+}
+
+async fn register_enrolled_passkey_account(
+    app_state: &AppState,
+    app: &axum::Router,
+    client_id: Uuid,
+    label: &str,
+    enrollment_session: SessionId,
+) -> EnrolledPasskeyAccount {
+    let email = format!("{label}-{}@example.com", Uuid::new_v4());
+    let password = test_credential(label);
+    let user = app_state
+        .register_user(RegisterCredentials {
+            name: Some(label.to_owned()),
+            email: Some(email.clone()),
+            password: password.to_owned(),
+            client_id,
+        })
+        .await
+        .expect("user should register");
+
+    let (status, _, login_body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login/v2",
+            json!({ "email": email, "password": password, "client_id": client_id }),
+            enrollment_session,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "password login: {login_body}");
+    let password_token = login_body["access_token"].as_str().unwrap();
+
+    let authenticator =
+        SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+    let enrolled = enroll_first_passkey(
+        app,
+        password_token,
+        password,
+        label,
+        enrollment_session,
+        &authenticator,
+    )
+    .await;
+    EnrolledPasskeyAccount {
+        user,
+        email,
+        password,
+        access_token: enrolled["access_token"].as_str().unwrap().to_owned(),
+        authenticator,
+    }
+}
+
+async fn start_passkey_login(
+    app: &axum::Router,
+    account: &EnrolledPasskeyAccount,
+    client_id: Uuid,
+    session_id: SessionId,
+) -> (StatusCode, Value) {
+    let (status, _, body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login/v2",
+            json!({
+                "email": account.email,
+                "password": account.password,
+                "client_id": client_id,
+            }),
+            session_id,
+            None,
+        ),
+    )
+    .await;
+    (status, body)
+}
+
+async fn finish_passkey_login(
+    app: &axum::Router,
+    challenge_id: &str,
+    credential: Value,
+    session_id: SessionId,
+) -> (StatusCode, Value) {
+    let (status, _, body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/login/v2/passkey/finish",
+            json!({ "challenge_id": challenge_id, "credential": credential }),
+            session_id,
+            None,
+        ),
+    )
+    .await;
+    (status, body)
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_login_floods_leave_signed_in_owner_able_to_secure_the_account() {
+    let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+
+    // Small storage caps so the flood reaches them through the real route:
+    // each pool holds two challenges per account and three overall.
+    const CHALLENGES_PER_USER: usize = 2;
+    const CHALLENGES_GLOBAL: usize = 3;
+    // Both login budgets admit 20 attempts per 15 minutes.
+    const LOGIN_BUDGET: usize = 20;
+
+    let mut state = build_local_test_app_state(database_url).await;
+    state.passkey_challenges = crate::passkeys::PasskeyChallengeStore::with_limits(
+        std::time::Duration::from_secs(300),
+        CHALLENGES_PER_USER,
+        CHALLENGES_GLOBAL,
+    );
+    let app_state = Arc::new(state);
+    let client_id = first_active_project(&app_state).client_id;
+    let app = crate::application_routes(app_state.clone());
+
+    let mut owner = register_enrolled_passkey_account(
+        &app_state,
+        &app,
+        client_id,
+        "flood-owner",
+        SessionId::from_bytes([0x80; 16]),
+    )
+    .await;
+    let first_target = register_enrolled_passkey_account(
+        &app_state,
+        &app,
+        client_id,
+        "flood-target-a",
+        SessionId::from_bytes([0x81; 16]),
+    )
+    .await;
+    let second_target = register_enrolled_passkey_account(
+        &app_state,
+        &app,
+        client_id,
+        "flood-target-b",
+        SessionId::from_bytes([0x82; 16]),
+    )
+    .await;
+    let third_target = register_enrolled_passkey_account(
+        &app_state,
+        &app,
+        client_id,
+        "flood-target-c",
+        SessionId::from_bytes([0x83; 16]),
+    )
+    .await;
+
+    // Someone who knows the owner's password spends both of the account's
+    // login budgets: every start is charged, and every forged assertion keeps
+    // its account reservation.
+    let attacker_session = SessionId::from_bytes([0x90; 16]);
+    for _ in 0..LOGIN_BUDGET {
+        let (status, start) = start_passkey_login(&app, &owner, client_id, attacker_session).await;
+        assert_eq!(status, StatusCode::OK, "flood start: {start}");
+        let forged = owner
+            .authenticator
+            .assertion_response_json("Zm9yZ2VkLWNoYWxsZW5nZQ", Some(owner.user.uuid.as_bytes()));
+        let challenge_id = start["challenge_id"].as_str().unwrap();
+        let (status, body) =
+            finish_passkey_login(&app, challenge_id, forged, attacker_session).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "forged finish: {body}");
+    }
+    let (status, body) = start_passkey_login(&app, &owner, client_id, attacker_session).await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "start limiter: {body}"
+    );
+    let owner_login_assertions = app_state
+        .rate_limits
+        .passkey_login_assertion
+        .check_available(crate::web::rate_limit::Key::account(owner.user.uuid));
+    assert!(
+        owner_login_assertions.is_err(),
+        "the owner's login assertion budget should be spent"
+    );
+
+    // One account fills its per-user login storage.
+    let first_session = SessionId::from_bytes([0x91; 16]);
+    let (status, first_pending) =
+        start_passkey_login(&app, &first_target, client_id, first_session).await;
+    assert_eq!(status, StatusCode::OK, "{first_pending}");
+    let (status, body) = start_passkey_login(
+        &app,
+        &first_target,
+        client_id,
+        SessionId::from_bytes([0x92; 16]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = start_passkey_login(
+        &app,
+        &first_target,
+        client_id,
+        SessionId::from_bytes([0x93; 16]),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "per-user storage: {body}"
+    );
+
+    // Another account takes the last global login slot, and a third is
+    // refused.
+    let (status, body) = start_passkey_login(
+        &app,
+        &second_target,
+        client_id,
+        SessionId::from_bytes([0x94; 16]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = start_passkey_login(
+        &app,
+        &third_target,
+        client_id,
+        SessionId::from_bytes([0x95; 16]),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "global storage: {body}"
+    );
+
+    // A throttled finish leaves the pending login challenge in place.
+    let pending_challenge_id = first_pending["challenge_id"].as_str().unwrap();
+    for _ in 0..LOGIN_BUDGET {
+        let bogus = first_target
+            .authenticator
+            .assertion_response_json("Ym9ndXM", None);
+        let (status, _) =
+            finish_passkey_login(&app, "unknown-challenge", bogus, first_session).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let genuine = first_target.authenticator.assertion_response_json(
+        first_pending["public_key_options"]["challenge"]
+            .as_str()
+            .unwrap(),
+        Some(first_target.user.uuid.as_bytes()),
+    );
+    let (status, body) =
+        finish_passkey_login(&app, pending_challenge_id, genuine, first_session).await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "session limiter: {body}"
+    );
+    let still_pending = app_state
+        .passkey_challenges()
+        .login_challenge_account(pending_challenge_id, first_session);
+    assert_eq!(still_pending, Some(first_target.user.uuid));
+
+    // Before any window resets, the signed-in owner still adds a passkey and
+    // changes the password through step-up.
+    let owner_session = SessionId::from_bytes([0xa0; 16]);
+    let owner_token = owner.access_token.clone();
+    let owner_password = owner.password;
+    let owner_id = owner.user.uuid;
+    let backup_key =
+        SoftwareAuthenticator::new(SoftwareCurve::P384, "localhost", "http://localhost:5173");
+    enroll_additional_passkey(
+        &app,
+        &owner_token,
+        owner_password,
+        "flood-owner-backup",
+        owner_session,
+        owner_id,
+        &mut owner.authenticator,
+        &backup_key,
+    )
+    .await;
+
+    let step_up = complete_passkey_step_up(
+        &app,
+        &owner_token,
+        owner_password,
+        "change_password",
+        owner_session,
+        owner_id,
+        &mut owner.authenticator,
+    )
+    .await;
+    let (status, _, body) = send_json(
+        app.clone(),
+        v2_request(
+            "POST",
+            "/protected/change_password",
+            json!({
+                "new_password": test_credential("flood-owner-new"),
+                "step_up_token": step_up["step_up_token"].as_str().unwrap(),
+            }),
+            owner_session,
+            Some(&owner_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "change_password: {body}");
+
+    // Anonymous login traffic is still throttled afterwards.
+    let (status, body) =
+        start_passkey_login(&app, &third_target, client_id, attacker_session).await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "global storage still full: {body}"
+    );
+    let owner_login_starts = app_state
+        .rate_limits
+        .passkey_login_challenge
+        .check_available(crate::web::rate_limit::Key::account(owner_id));
+    assert!(
+        owner_login_starts.is_err(),
+        "the owner's login start budget should still be spent"
+    );
+}

@@ -32,7 +32,7 @@ use crate::passkeys::{
     credential_from_stored_passkey, prepare_authentication_credentials, sign_count_is_monotonic,
     transport_names, transports_for_storage, ChallengeStoreError, PendingPasskeyChallenge,
     PendingRegistrationChallenge, PendingStepUpChallenge, RegistrationMode, StepUpAction,
-    StepUpGrant, StepUpGrantError,
+    StepUpGrant, StepUpGrantError, WebAuthnConfig,
 };
 use crate::seed_wrapping::{
     compute_password_passkey_auth_binding, decrypt_seed_v1, new_password_passkey_seed_wrapping,
@@ -447,7 +447,9 @@ pub async fn step_up_start(
         }
     };
 
-    data.rate_limits.passkey_challenge.check(fresh_user.uuid)?;
+    data.rate_limits
+        .passkey_auth_challenge
+        .check(fresh_user.uuid)?;
     let pw_reservation = data.rate_limits.password_stepup.reserve(fresh_user.uuid)?;
 
     let snapshot = match data
@@ -522,8 +524,20 @@ pub async fn step_up_finish(
         return Err(ApiError::BadRequest);
     }
 
-    data.rate_limits.passkey_assertion.check(user.uuid)?;
+    // Reserve before consuming so a throttled attempt keeps its challenge.
+    let reservation = data.rate_limits.passkey_auth_assertion.reserve(user.uuid)?;
+    let outcome = verify_step_up_assertion(&data, webauthn, &user, request, &session_id).await;
+    reservation.settle(&outcome);
+    outcome
+}
 
+async fn verify_step_up_assertion(
+    data: &Arc<AppState>,
+    webauthn: &WebAuthnConfig,
+    user: &User,
+    request: PasskeyStepUpFinishRequest,
+    session_id: &TransportSession,
+) -> Result<Response, ApiError> {
     let pending = data
         .passkey_challenges()
         .consume_step_up(&request.challenge_id, session_id.session_id(), user.uuid)
@@ -544,7 +558,7 @@ pub async fn step_up_finish(
         .get(auth_result.cred_id())
         .ok_or(ApiError::Unauthorized)?;
 
-    let fresh_user = load_fresh_user_for_passkeys(&data, &user)?;
+    let fresh_user = load_fresh_user_for_passkeys(data, user)?;
     if fresh_user.project_id != pending.project_id
         || fresh_user.password_enc.as_deref() != Some(pending.expected_password_enc.as_slice())
     {
@@ -586,7 +600,7 @@ pub async fn step_up_finish(
     // Authenticate the composite seed wrap BEFORE mutating passkey usage
     // metadata (sign_count, backup_state, last_used_at).
     let _verified_seed = decrypt_seed_with_passkey(
-        &data,
+        data,
         &fresh_user,
         &pending.verified_password_verifier,
         webauthn.rp_id(),
@@ -647,7 +661,7 @@ pub async fn step_up_finish(
         passkey_id: matched_passkey.id,
         expires_in_seconds: data.passkey_step_up_grants().ttl_secs(),
     };
-    encrypt_response(&data, &session_id, &response).await
+    encrypt_response(data, session_id, &response).await
 }
 
 pub async fn register_start(
@@ -699,7 +713,9 @@ pub async fn register_start(
                     return Err(ApiError::BadRequest);
                 }
 
-                data.rate_limits.passkey_challenge.check(fresh_user.uuid)?;
+                data.rate_limits
+                    .passkey_auth_challenge
+                    .check(fresh_user.uuid)?;
                 let pw_reservation = data.rate_limits.password_stepup.reserve(fresh_user.uuid)?;
 
                 let snapshot = match data
@@ -759,7 +775,9 @@ pub async fn register_start(
                     return Err(ApiError::BadRequest);
                 }
 
-                data.rate_limits.passkey_challenge.check(fresh_user.uuid)?;
+                data.rate_limits
+                    .passkey_auth_challenge
+                    .check(fresh_user.uuid)?;
 
                 let grant = data
                     .passkey_step_up_grants()
@@ -853,8 +871,32 @@ pub async fn register_finish(
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
     let webauthn = data.webauthn().ok_or(ApiError::ServiceUnavailable)?;
-    data.rate_limits.passkey_assertion.check(user.uuid)?;
 
+    // Reserve before consuming so a throttled attempt keeps its challenge.
+    let reservation = data.rate_limits.passkey_auth_assertion.reserve(user.uuid)?;
+    let outcome = complete_registration(
+        &data,
+        webauthn,
+        &user,
+        &auth_context,
+        &headers,
+        request,
+        &session_id,
+    )
+    .await;
+    reservation.settle(&outcome);
+    outcome
+}
+
+async fn complete_registration(
+    data: &Arc<AppState>,
+    webauthn: &WebAuthnConfig,
+    user: &User,
+    auth_context: &AuthContext,
+    headers: &HeaderMap,
+    request: PasskeyRegisterFinishRequest,
+    session_id: &TransportSession,
+) -> Result<Response, ApiError> {
     // Consume atomically before verifying the attestation so a failed or
     // replayed response can never reuse the challenge.
     let pending = data
@@ -871,7 +913,7 @@ pub async fn register_finish(
     let cose_alg = cose_algorithm_name(credential.cred.type_).map_err(|_| ApiError::BadRequest)?;
     let transports = transports_for_storage(credential.transports.as_deref());
 
-    let fresh_user = load_fresh_user_for_passkeys(&data, &user)?;
+    let fresh_user = load_fresh_user_for_passkeys(data, user)?;
     if fresh_user.project_id != pending.project_id
         || fresh_user.password_enc.as_deref() != Some(pending.expected_password_enc.as_slice())
     {
@@ -910,7 +952,7 @@ pub async fn register_finish(
                 .ok_or(ApiError::Conflict)?;
 
             let step_up_seed = decrypt_seed_with_passkey(
-                &data,
+                data,
                 &fresh_user,
                 &pending.verified_password_verifier,
                 &step_up_passkey.rp_id,
@@ -922,7 +964,7 @@ pub async fn register_finish(
                 PasskeyWrapUnwrapError::Internal => ApiError::InternalServerError,
             })?;
             let session_seed = data
-                .decrypt_seed_for_auth_context(&fresh_user, &auth_context)
+                .decrypt_seed_for_auth_context(&fresh_user, auth_context)
                 .map_err(|_| ApiError::Conflict)?;
             if *step_up_seed != *session_seed {
                 error!("Step-up passkey seed wrap disagreed with active session seed wrap");
@@ -983,11 +1025,11 @@ pub async fn register_finish(
                 *auth_binding.as_bytes(),
             );
 
-            let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
+            let client_app = ClientApp::from_headers(headers).map(|app| app.as_str().to_owned());
             let prepared_session = prepare_durable_user_session(
                 &fresh_user,
                 &new_auth_context,
-                &data,
+                data,
                 client_app,
                 Some(passkey_id),
             )?;
@@ -1009,10 +1051,10 @@ pub async fn register_finish(
                 )
                 .map_err(map_enroll_db_error)?;
 
-            notify_passkey_changed(&data, &fresh_user, PasskeyEvent::Enrolled);
+            notify_passkey_changed(data, &fresh_user, PasskeyEvent::Enrolled);
 
             let (_sid, access_token, refresh_token) =
-                sign_durable_user_tokens(&fresh_user, &new_auth_context, &data, &prepared_session)?;
+                sign_durable_user_tokens(&fresh_user, &new_auth_context, data, &prepared_session)?;
 
             PasskeyRegisterFinishResponse {
                 passkey: PasskeyMetadata::from(&enrolled),
@@ -1034,7 +1076,7 @@ pub async fn register_finish(
                 )
                 .map_err(map_enroll_db_error)?;
 
-            notify_passkey_changed(&data, &fresh_user, PasskeyEvent::Enrolled);
+            notify_passkey_changed(data, &fresh_user, PasskeyEvent::Enrolled);
 
             PasskeyRegisterFinishResponse {
                 passkey: PasskeyMetadata::from(&enrolled),
@@ -1045,7 +1087,7 @@ pub async fn register_finish(
         }
     };
 
-    encrypt_response(&data, &session_id, &response).await
+    encrypt_response(data, session_id, &response).await
 }
 
 fn map_enroll_db_error(err: DBError) -> ApiError {
