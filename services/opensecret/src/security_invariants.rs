@@ -46,6 +46,7 @@ const SENSITIVE_LOG_IDENTIFIERS: &[&str] = &[
 const REDACTED_DEBUG_TYPES: &[&str] = &[
     "AppleTokenResponse",
     "AwsCredentials",
+    "CanonicalBytes",
     "ChangePasswordRequest",
     "CompletePasswordResetV2Request",
     "ConfirmAccountDeletionRequest",
@@ -68,10 +69,13 @@ const REDACTED_DEBUG_TYPES: &[&str] = &[
     "PasskeyChallengeStore",
     "PasskeyDeleteRequest",
     "PasskeyDeleteResponse",
+    "PasskeyMetadata",
     "PasskeyRegisterFinishResponse",
     "PasskeyRegisterStartRequest",
+    "PasskeyRenameRequest",
     "PasskeyStepUpFinishResponse",
     "PasskeyStepUpStartRequest",
+    "PasswordPasskeyFacts",
     "PasswordResetConfirmPayload",
     "PasswordResetV2OptionsRequest",
     "PasswordResetV2Proof",
@@ -85,6 +89,7 @@ const REDACTED_DEBUG_TYPES: &[&str] = &[
     "ProxyConfig",
     "RecoveryCode",
     "RecoveryCodeResponse",
+    "RecoveryResetWrapping",
     "RefreshRequest",
     "RotateRecoveryRequest",
     "SharedSecret",
@@ -94,6 +99,11 @@ const REDACTED_DEBUG_TYPES: &[&str] = &[
     "VerifiedPasswordSnapshot",
     "X25519MlKem768ClientState",
 ];
+
+/// Short-lived synchronous view types audited to borrow a password verifier
+/// (`&str`) from a `Zeroizing<String>` owner without crossing an `.await`
+/// boundary and without deriving `Debug`.
+const BORROWED_VERIFIER_TYPES: &[&str] = &["PasswordPasskeyFacts", "RecoveryResetWrapping"];
 
 /// Trace output is disabled in every deployment (the attested entrypoint pins
 /// `RUST_LOG`), so trace macros are dead code that invites accidental leaks.
@@ -338,6 +348,11 @@ pub struct ChangePasswordRequest {
 mod nested {
     #[derive(std::fmt::Debug)]
     struct JwtKeys;
+
+    #[derive(Debug)]
+    enum PendingPasskeyChallenge {
+        Login,
+    }
 }
 
 #[derive(Clone)]
@@ -359,9 +374,10 @@ struct UnlistedType;
 
     let findings = collect_derived_debug_findings("example.rs", source);
 
-    assert_eq!(findings.len(), 2, "unexpected findings: {findings:#?}");
+    assert_eq!(findings.len(), 3, "unexpected findings: {findings:#?}");
     assert!(findings[0].contains("ChangePasswordRequest"));
     assert!(findings[1].contains("JwtKeys"));
+    assert!(findings[2].contains("PendingPasskeyChallenge"));
 }
 
 #[test]
@@ -1256,14 +1272,58 @@ fn password_registration_and_login_issue_tokens_only_after_seed_wrap_verificatio
     let verify_password_body =
         extract_function_body(&main_contents, "async fn verify_user_password");
     for required_pattern in [
+        "let user_password = zeroize::Zeroizing::new(user_password);",
         "decrypt_with_key(&secret_key, password_enc)",
-        "verify_password(user_password, &hash_for_verify)",
+        "verify_password(user_password.as_str(), &decrypted_password_hash)",
     ] {
         assert!(
             verify_password_body.contains(required_pattern),
             "password verifier helper must contain `{required_pattern}`"
         );
     }
+    assert!(
+        !verify_password_body.contains("(*decrypted_password_hash).clone()"),
+        "password verifier helper must not clone the decrypted hash into a plain String"
+    );
+
+    assert!(
+        main_contents.contains(
+            "fn decrypt_seed_for_auth_context(\n        &self,\n        user: &User,\n        auth_context: &AuthContext,\n    ) -> Result<zeroize::Zeroizing<Vec<u8>>, Error>"
+        ),
+        "decrypt_seed_for_auth_context must wrap decrypted seeds in Zeroizing at decryption"
+    );
+
+    let encrypt_verifier_body =
+        extract_function_body(&main_contents, "async fn encrypt_user_password_verifier(");
+    for required_pattern in [
+        "let new_password = zeroize::Zeroizing::new(new_password);",
+        "zeroize::Zeroizing::new(password_auth::generate_hash(new_password.as_str()))",
+    ] {
+        assert!(
+            encrypt_verifier_body.contains(required_pattern),
+            "encrypt_user_password_verifier must keep password and hash in Zeroizing (`{required_pattern}`)"
+        );
+    }
+
+    let seed_wrapping_contents =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/seed_wrapping.rs"))
+            .expect("seed_wrapping.rs should be readable");
+    let verify_passkey_wrap_body = extract_function_body(
+        &seed_wrapping_contents,
+        "pub fn verify_password_passkey_seed_wrapping",
+    );
+    assert!(
+        verify_passkey_wrap_body.contains("let decrypted_seed = Zeroizing::new("),
+        "verify_password_passkey_seed_wrapping must wrap decrypted_seed in Zeroizing"
+    );
+
+    let encrypt_contents =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/encrypt.rs"))
+            .expect("encrypt.rs should be readable");
+    assert!(
+        encrypt_contents.contains("pub struct CanonicalBytes {\n    bytes: Zeroizing<Vec<u8>>,"),
+        "CanonicalBytes must store its buffer in Zeroizing<Vec<u8>>"
+    );
 
     let authenticate_body = extract_function_body(&main_contents, "async fn authenticate_user");
     for required_pattern in [
@@ -1386,6 +1446,17 @@ impl<'ast> Visit<'ast> for DerivedDebugVisitor<'_> {
             ));
         }
         visit::visit_item_struct(self, item);
+    }
+
+    fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
+        let name = item.ident.to_string();
+        if REDACTED_DEBUG_TYPES.contains(&name.as_str()) && derives_debug(&item.attrs) {
+            self.findings.push(format!(
+                "{}: `{name}` derives `Debug`; write a manual impl that redacts its secrets",
+                self.source_path
+            ));
+        }
+        visit::visit_item_enum(self, item);
     }
 }
 
@@ -3120,27 +3191,110 @@ fn passkey_routes_are_user_only_and_absent_from_the_host_safe_router() {
 
 #[test]
 fn passkey_secret_structs_wrap_verifiers_in_zeroizing() {
+    for borrowed_type in BORROWED_VERIFIER_TYPES {
+        assert!(
+            REDACTED_DEBUG_TYPES.contains(borrowed_type),
+            "borrowed verifier view `{borrowed_type}` must also be listed in REDACTED_DEBUG_TYPES"
+        );
+    }
+
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut findings = Vec::new();
 
-    for root in ["src/passkeys.rs", "src/main.rs"] {
-        let source = fs::read_to_string(manifest_dir.join(root))
-            .unwrap_or_else(|_| panic!("{root} should be readable"));
-        let syntax = syn::parse_file(&source)
-            .unwrap_or_else(|error| panic!("{root} should parse as Rust source: {error}"));
-        let mut visitor = VerifierZeroizingVisitor {
-            source_path: root,
-            findings: Vec::new(),
-        };
-        visitor.visit_file(&syntax);
-        findings.extend(visitor.findings);
+    for root in LOG_SCAN_ROOTS {
+        collect_source_findings_in_path(
+            &manifest_dir.join(root),
+            manifest_dir,
+            collect_verifier_zeroizing_findings,
+            &mut findings,
+        );
     }
 
     assert!(
         findings.is_empty(),
-        "password verifiers held across an await or a challenge lifetime must be Zeroizing-wrapped:\n{}",
+        "password verifiers must be Zeroizing-wrapped (or audited borrowed views without derived Debug):\n{}",
         findings.join("\n")
     );
+}
+
+#[test]
+fn verifier_zeroizing_scanner_flags_unwrapped_owned_and_borrowed_verifiers() {
+    let source = r#"
+struct PlainOwned {
+    verified_password_verifier: String,
+}
+
+#[derive(Debug)]
+struct DerivedZeroizing {
+    verified_password_verifier: Zeroizing<String>,
+}
+
+struct UnlistedBorrowed<'a> {
+    decrypted_password_verifier: &'a str,
+}
+
+#[derive(Debug)]
+struct PasswordPasskeyFacts<'a> {
+    decrypted_password_verifier: &'a str,
+}
+
+enum UnlistedBorrowedEnum<'a> {
+    Case { new_verifier: &'a str },
+}
+
+#[derive(Debug)]
+enum RecoveryResetWrapping<'a> {
+    PreservePasskeys { new_verifier: &'a str },
+}
+
+struct CleanOwned {
+    verified_password_verifier: zeroize::Zeroizing<String>,
+    apple_jwt_verifier: Arc<AppleJwtVerifier>,
+}
+
+struct CleanBorrowedFacts<'a> {
+    unrelated_field: &'a str,
+}
+
+mod clean_views {
+    struct PasswordPasskeyFacts<'a> {
+        decrypted_password_verifier: &'a str,
+    }
+
+    enum RecoveryResetWrapping<'a> {
+        PreservePasskeys { new_verifier: &'a str },
+    }
+}
+"#;
+
+    let findings = collect_verifier_zeroizing_findings("example.rs", source);
+
+    assert_eq!(findings.len(), 6, "unexpected findings: {findings:#?}");
+    for expected in [
+        "PlainOwned::verified_password_verifier",
+        "DerivedZeroizing::verified_password_verifier",
+        "UnlistedBorrowed::decrypted_password_verifier",
+        "PasswordPasskeyFacts::decrypted_password_verifier",
+        "UnlistedBorrowedEnum::new_verifier",
+        "RecoveryResetWrapping::new_verifier",
+    ] {
+        assert!(
+            findings.iter().any(|finding| finding.contains(expected)),
+            "expected finding for `{expected}`, got:\n{}",
+            findings.join("\n")
+        );
+    }
+}
+
+fn collect_verifier_zeroizing_findings(source_path: &str, source: &str) -> Vec<String> {
+    let syntax = syn::parse_file(source)
+        .unwrap_or_else(|error| panic!("{source_path} should parse as Rust source: {error}"));
+    let mut visitor = VerifierZeroizingVisitor {
+        source_path,
+        findings: Vec::new(),
+    };
+    visitor.visit_file(&syntax);
+    visitor.findings
 }
 
 struct VerifierZeroizingVisitor<'a> {
@@ -3148,18 +3302,19 @@ struct VerifierZeroizingVisitor<'a> {
     findings: Vec<String>,
 }
 
-impl<'ast> Visit<'ast> for VerifierZeroizingVisitor<'_> {
-    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
-        for field in item.fields.iter() {
+impl VerifierZeroizingVisitor<'_> {
+    fn check_verifier_fields(
+        &mut self,
+        item_name: &str,
+        item_attrs: &[syn::Attribute],
+        fields: &syn::Fields,
+    ) {
+        let item_derives_debug = derives_debug(item_attrs);
+        for field in fields.iter() {
             let Some(field_name) = field.ident.as_ref() else {
                 continue;
             };
             if !field_name.to_string().ends_with("verifier") {
-                continue;
-            }
-            // Borrowed facts view structs do not own the verifier; the
-            // Zeroizing owner is the struct that produced the borrow.
-            if matches!(field.ty, syn::Type::Reference(_)) {
                 continue;
             }
             // A shared verifier service behind Arc (for example the Apple JWT
@@ -3170,17 +3325,53 @@ impl<'ast> Visit<'ast> for VerifierZeroizingVisitor<'_> {
             {
                 continue;
             }
+            if matches!(field.ty, syn::Type::Reference(_)) {
+                if item_derives_debug {
+                    self.findings.push(format!(
+                        "{}: `{item_name}::{field_name}` borrows a password verifier on a type that derives `Debug`",
+                        self.source_path
+                    ));
+                }
+                if !BORROWED_VERIFIER_TYPES.contains(&item_name) {
+                    self.findings.push(format!(
+                        "{}: `{item_name}::{field_name}` borrows a password verifier outside BORROWED_VERIFIER_TYPES",
+                        self.source_path
+                    ));
+                }
+                continue;
+            }
             let is_zeroizing = matches!(&field.ty, syn::Type::Path(type_path)
                 if type_path.path.segments.last()
                     .is_some_and(|segment| segment.ident == "Zeroizing"));
             if !is_zeroizing {
                 self.findings.push(format!(
-                    "{}: `{}::{}` holds a password verifier outside Zeroizing",
-                    self.source_path, item.ident, field_name
+                    "{}: `{item_name}::{field_name}` holds a password verifier outside Zeroizing",
+                    self.source_path
+                ));
+            }
+            if item_derives_debug {
+                self.findings.push(format!(
+                    "{}: `{item_name}::{field_name}` holds a password verifier on a type that derives `Debug`",
+                    self.source_path
                 ));
             }
         }
+    }
+}
+
+impl<'ast> Visit<'ast> for VerifierZeroizingVisitor<'_> {
+    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        let item_name = item.ident.to_string();
+        self.check_verifier_fields(&item_name, &item.attrs, &item.fields);
         visit::visit_item_struct(self, item);
+    }
+
+    fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
+        let item_name = item.ident.to_string();
+        for variant in &item.variants {
+            self.check_verifier_fields(&item_name, &item.attrs, &variant.fields);
+        }
+        visit::visit_item_enum(self, item);
     }
 }
 

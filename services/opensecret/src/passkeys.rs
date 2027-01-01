@@ -888,11 +888,16 @@ struct PasskeyChallengeStoreInner {
     entries: HashMap<String, StoredPasskeyChallenge>,
 }
 
+type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
 /// Bounded enclave-memory store for single-use WebAuthn challenges bound to
 /// Transport V2/V3 sessions.
 ///
 /// Enforces:
-/// - 5-minute monotonic (`Instant`) TTL;
+/// - 5-minute monotonic (`Instant`) TTL evaluated under the store mutex;
+///   entries with `now >= expires_at` are rejected immediately on lookup and
+///   purged lazily on every `insert` and `consume`, dropping and zeroizing
+///   their `Zeroizing<String>` verifiers;
 /// - per-`TransportSession` cap of 1 (inserting a new challenge replaces any
 ///   prior pending challenge for the same session);
 /// - per-`user_id` cap of 8;
@@ -900,6 +905,7 @@ struct PasskeyChallengeStoreInner {
 #[derive(Clone)]
 pub(crate) struct PasskeyChallengeStore {
     inner: Arc<Mutex<PasskeyChallengeStoreInner>>,
+    clock: Clock,
     ttl: Duration,
     max_per_user: usize,
     max_total: usize,
@@ -933,10 +939,20 @@ impl PasskeyChallengeStore {
     }
 
     pub(crate) fn with_limits(ttl: Duration, max_per_user: usize, max_total: usize) -> Self {
+        Self::with_limits_and_clock(ttl, max_per_user, max_total, Arc::new(Instant::now))
+    }
+
+    fn with_limits_and_clock(
+        ttl: Duration,
+        max_per_user: usize,
+        max_total: usize,
+        clock: Clock,
+    ) -> Self {
         assert!(max_per_user > 0, "per-user challenge cap must be positive");
         assert!(max_total > 0, "global challenge cap must be positive");
         Self {
             inner: Arc::new(Mutex::new(PasskeyChallengeStoreInner::default())),
+            clock,
             ttl,
             max_per_user,
             max_total,
@@ -948,19 +964,33 @@ impl PasskeyChallengeStore {
         session_id: SessionId,
         payload: PendingPasskeyChallenge,
     ) -> Result<String, ChallengeStoreError> {
-        self.insert_at(session_id, payload, Instant::now())
+        self.insert_with_clock(session_id, payload, || (self.clock)())
     }
 
+    #[cfg(test)]
     fn insert_at(
         &self,
         session_id: SessionId,
         payload: PendingPasskeyChallenge,
         now: Instant,
     ) -> Result<String, ChallengeStoreError> {
+        self.insert_with_clock(session_id, payload, || now)
+    }
+
+    fn insert_with_clock<F>(
+        &self,
+        session_id: SessionId,
+        payload: PendingPasskeyChallenge,
+        now: F,
+    ) -> Result<String, ChallengeStoreError>
+    where
+        F: FnOnce() -> Instant,
+    {
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| ChallengeStoreError::LockPoisoned)?;
+        let now = now();
 
         // Purge expired challenges before checking caps.
         inner.entries.retain(|_, entry| entry.expires_at > now);
@@ -1007,12 +1037,12 @@ impl PasskeyChallengeStore {
         session_id: SessionId,
         user_id: Uuid,
     ) -> Option<PendingRegistrationChallenge> {
-        match self.consume_at(
+        match self.consume_with_clock(
             challenge_id,
             session_id,
             Some(user_id),
             ChallengeKind::Registration,
-            Instant::now(),
+            || (self.clock)(),
         ) {
             Some(PendingPasskeyChallenge::Registration(pending)) => Some(*pending),
             _ => None,
@@ -1024,13 +1054,9 @@ impl PasskeyChallengeStore {
         challenge_id: &str,
         session_id: SessionId,
     ) -> Option<PendingLoginChallenge> {
-        match self.consume_at(
-            challenge_id,
-            session_id,
-            None,
-            ChallengeKind::Login,
-            Instant::now(),
-        ) {
+        match self.consume_with_clock(challenge_id, session_id, None, ChallengeKind::Login, || {
+            (self.clock)()
+        }) {
             Some(PendingPasskeyChallenge::Login(pending)) => Some(*pending),
             _ => None,
         }
@@ -1042,22 +1068,19 @@ impl PasskeyChallengeStore {
         session_id: SessionId,
         user_id: Uuid,
     ) -> Option<PendingStepUpChallenge> {
-        match self.consume_at(
+        match self.consume_with_clock(
             challenge_id,
             session_id,
             Some(user_id),
             ChallengeKind::StepUp,
-            Instant::now(),
+            || (self.clock)(),
         ) {
             Some(PendingPasskeyChallenge::StepUp(pending)) => Some(*pending),
             _ => None,
         }
     }
 
-    /// Removes and returns the stored challenge only when the ID, initiating
-    /// `TransportSession`, expected user (if any), and challenge kind all match
-    /// and the entry has not expired. A session/user/kind mismatch leaves the
-    /// challenge in place for its legitimate owner.
+    #[cfg(test)]
     fn consume_at(
         &self,
         challenge_id: &str,
@@ -1066,7 +1089,33 @@ impl PasskeyChallengeStore {
         expected_kind: ChallengeKind,
         now: Instant,
     ) -> Option<PendingPasskeyChallenge> {
+        self.consume_with_clock(
+            challenge_id,
+            session_id,
+            expected_user,
+            expected_kind,
+            || now,
+        )
+    }
+
+    /// Removes and returns the stored challenge only when the ID, initiating
+    /// `TransportSession`, expected user (if any), and challenge kind all match
+    /// and the entry has not expired under the mutex's clock read. A
+    /// session/user/kind mismatch leaves the challenge in place for its
+    /// legitimate owner.
+    fn consume_with_clock<F>(
+        &self,
+        challenge_id: &str,
+        session_id: SessionId,
+        expected_user: Option<Uuid>,
+        expected_kind: ChallengeKind,
+        now: F,
+    ) -> Option<PendingPasskeyChallenge>
+    where
+        F: FnOnce() -> Instant,
+    {
         let mut inner = self.inner.lock().ok()?;
+        let now = now();
         inner.entries.retain(|_, entry| entry.expires_at > now);
 
         let matches = inner.entries.get(challenge_id).is_some_and(|entry| {
@@ -1088,6 +1137,11 @@ impl PasskeyChallengeStore {
         let mut inner = self.inner.lock().unwrap();
         inner.entries.retain(|_, entry| entry.expires_at > now);
         inner.entries.len()
+    }
+
+    #[cfg(test)]
+    fn raw_len(&self) -> usize {
+        self.inner.lock().unwrap().entries.len()
     }
 }
 
@@ -1132,7 +1186,10 @@ struct StepUpGrantStoreInner {
 /// grants issued by `/protected/passkeys/step-up/finish`.
 ///
 /// Enforces:
-/// - 2-minute monotonic (`Instant`) TTL;
+/// - 2-minute monotonic (`Instant`) TTL evaluated under the store mutex;
+///   grants with `now >= expires_at` are rejected immediately on lookup and
+///   purged lazily on every `insert` and `consume`, dropping and zeroizing
+///   their `Zeroizing<String>` verifiers;
 /// - per-`TransportSession` cap of 1 (issuing a new grant replaces any prior
 ///   unconsumed grant on the same session);
 /// - per-`user_id` cap of 8;
@@ -1140,6 +1197,7 @@ struct StepUpGrantStoreInner {
 #[derive(Clone)]
 pub(crate) struct StepUpGrantStore {
     inner: Arc<Mutex<StepUpGrantStoreInner>>,
+    clock: Clock,
     ttl: Duration,
     max_per_user: usize,
     max_total: usize,
@@ -1173,6 +1231,15 @@ impl StepUpGrantStore {
     }
 
     pub(crate) fn with_limits(ttl: Duration, max_per_user: usize, max_total: usize) -> Self {
+        Self::with_limits_and_clock(ttl, max_per_user, max_total, Arc::new(Instant::now))
+    }
+
+    fn with_limits_and_clock(
+        ttl: Duration,
+        max_per_user: usize,
+        max_total: usize,
+        clock: Clock,
+    ) -> Self {
         assert!(
             max_per_user > 0,
             "per-user step-up grant cap must be positive"
@@ -1180,6 +1247,7 @@ impl StepUpGrantStore {
         assert!(max_total > 0, "global step-up grant cap must be positive");
         Self {
             inner: Arc::new(Mutex::new(StepUpGrantStoreInner::default())),
+            clock,
             ttl,
             max_per_user,
             max_total,
@@ -1195,19 +1263,33 @@ impl StepUpGrantStore {
         session_id: SessionId,
         grant: StepUpGrant,
     ) -> Result<String, StepUpGrantError> {
-        self.insert_at(session_id, grant, Instant::now())
+        self.insert_with_clock(session_id, grant, || (self.clock)())
     }
 
+    #[cfg(test)]
     fn insert_at(
         &self,
         session_id: SessionId,
         grant: StepUpGrant,
         now: Instant,
     ) -> Result<String, StepUpGrantError> {
+        self.insert_with_clock(session_id, grant, || now)
+    }
+
+    fn insert_with_clock<F>(
+        &self,
+        session_id: SessionId,
+        grant: StepUpGrant,
+        now: F,
+    ) -> Result<String, StepUpGrantError>
+    where
+        F: FnOnce() -> Instant,
+    {
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| StepUpGrantError::LockPoisoned)?;
+        let now = now();
 
         inner.entries.retain(|_, entry| entry.expires_at > now);
 
@@ -1254,13 +1336,12 @@ impl StepUpGrantStore {
         user_id: Uuid,
         expected_action: StepUpAction,
     ) -> Option<StepUpGrant> {
-        self.consume_at(token, session_id, user_id, expected_action, Instant::now())
+        self.consume_with_clock(token, session_id, user_id, expected_action, || {
+            (self.clock)()
+        })
     }
 
-    /// Removes and returns the stored grant only when the token, initiating
-    /// `TransportSession`, `user_id`, and `StepUpAction` all match and the
-    /// entry has not expired. A mismatch leaves the grant in place for its
-    /// legitimate owner.
+    #[cfg(test)]
     fn consume_at(
         &self,
         token: &str,
@@ -1269,7 +1350,26 @@ impl StepUpGrantStore {
         expected_action: StepUpAction,
         now: Instant,
     ) -> Option<StepUpGrant> {
+        self.consume_with_clock(token, session_id, user_id, expected_action, || now)
+    }
+
+    /// Removes and returns the stored grant only when the token, initiating
+    /// `TransportSession`, `user_id`, and `StepUpAction` all match and the
+    /// entry has not expired under the mutex's clock read. A mismatch leaves
+    /// the grant in place for its legitimate owner.
+    fn consume_with_clock<F>(
+        &self,
+        token: &str,
+        session_id: SessionId,
+        user_id: Uuid,
+        expected_action: StepUpAction,
+        now: F,
+    ) -> Option<StepUpGrant>
+    where
+        F: FnOnce() -> Instant,
+    {
         let mut inner = self.inner.lock().ok()?;
+        let now = now();
         inner.entries.retain(|_, entry| entry.expires_at > now);
 
         let matches = inner.entries.get(token).is_some_and(|entry| {
@@ -1288,6 +1388,11 @@ impl StepUpGrantStore {
         let mut inner = self.inner.lock().unwrap();
         inner.entries.retain(|_, entry| entry.expires_at > now);
         inner.entries.len()
+    }
+
+    #[cfg(test)]
+    fn raw_len(&self) -> usize {
+        self.inner.lock().unwrap().entries.len()
     }
 }
 
@@ -3064,5 +3169,476 @@ mod tests {
         assert!(!store_debug.contains(secret_verifier));
         assert!(!store_debug.contains(&token));
         assert!(store_debug.contains("active_count: Some(1)"));
+    }
+
+    fn dummy_login_challenge(
+        config: &WebAuthnConfig,
+        user_id: Uuid,
+        verifier: &str,
+    ) -> PendingPasskeyChallenge {
+        let (_, credential) = enroll_real_credential(config);
+        let (_, authentication_state) = config.start_authentication(vec![credential]).unwrap();
+        PendingPasskeyChallenge::Login(Box::new(PendingLoginChallenge {
+            user_id,
+            project_id: 1,
+            verified_password_verifier: Zeroizing::new(verifier.to_owned()),
+            expected_password_enc: b"login-pw-enc-secret".to_vec(),
+            authentication_state,
+            verified_public_keys: HashMap::new(),
+        }))
+    }
+
+    fn dummy_step_up_challenge(
+        config: &WebAuthnConfig,
+        user_id: Uuid,
+        verifier: &str,
+    ) -> PendingPasskeyChallenge {
+        let (_, credential) = enroll_real_credential(config);
+        let (_, authentication_state) = config.start_authentication(vec![credential]).unwrap();
+        PendingPasskeyChallenge::StepUp(Box::new(PendingStepUpChallenge {
+            user_id,
+            project_id: 1,
+            action: StepUpAction::ChangePassword,
+            verified_password_verifier: Zeroizing::new(verifier.to_owned()),
+            expected_password_enc: b"step-up-pw-enc-secret".to_vec(),
+            authentication_state,
+            verified_public_keys: HashMap::new(),
+        }))
+    }
+
+    #[test]
+    fn challenge_store_rejects_expired_entries_immediately_before_lazy_purge() {
+        let config = WebAuthnConfig::from_app_mode(&AppMode::Local, None).unwrap();
+        let ttl = Duration::from_secs(300);
+        let user_id = Uuid::new_v4();
+        let session_id = SessionId::from_bytes([21u8; 16]);
+        let t0 = Instant::now();
+
+        let cases: [(&str, ChallengeKind, Option<Uuid>); 3] = [
+            ("registration", ChallengeKind::Registration, Some(user_id)),
+            ("login", ChallengeKind::Login, None),
+            ("step_up", ChallengeKind::StepUp, Some(user_id)),
+        ];
+
+        for (label, kind, expected_user) in cases {
+            let build_payload = |tag: &str| match kind {
+                ChallengeKind::Registration => dummy_registration_challenge(&config, user_id, tag),
+                ChallengeKind::Login => dummy_login_challenge(&config, user_id, tag),
+                ChallengeKind::StepUp => dummy_step_up_challenge(&config, user_id, tag),
+            };
+
+            // Exact expiry boundary (`t0 + ttl`) must fail immediately while
+            // the expired entry is still present in the unpurged map.
+            let store = PasskeyChallengeStore::with_limits(ttl, 1, 1);
+            let id = store
+                .insert_at(session_id, build_payload("at-expiry"), t0)
+                .unwrap();
+            assert_eq!(store.raw_len(), 1, "{label}: entry should be stored");
+            assert!(
+                store
+                    .consume_at(&id, session_id, expected_user, kind, t0 + ttl)
+                    .is_none(),
+                "{label}: challenge at exact expiry boundary must be rejected immediately"
+            );
+            assert_eq!(
+                store.raw_len(),
+                0,
+                "{label}: rejected consume should purge expired entry"
+            );
+
+            // Past expiry (`t0 + ttl + 1s`) must also fail immediately before
+            // any prior purge runs.
+            let past_id = store
+                .insert_at(session_id, build_payload("past-expiry"), t0)
+                .unwrap();
+            assert_eq!(store.raw_len(), 1);
+            assert!(
+                store
+                    .consume_at(
+                        &past_id,
+                        session_id,
+                        expected_user,
+                        kind,
+                        t0 + ttl + Duration::from_secs(1)
+                    )
+                    .is_none(),
+                "{label}: challenge past expiry must be rejected immediately"
+            );
+            assert_eq!(store.raw_len(), 0);
+
+            // Just before expiry (`t0 + ttl - 1ms`) remains valid once.
+            let valid_id = store
+                .insert_at(session_id, build_payload("before-expiry"), t0)
+                .unwrap();
+            assert!(
+                store
+                    .consume_at(
+                        &valid_id,
+                        session_id,
+                        expected_user,
+                        kind,
+                        t0 + ttl - Duration::from_millis(1)
+                    )
+                    .is_some(),
+                "{label}: challenge before expiry should remain consumable"
+            );
+            assert_eq!(store.raw_len(), 0);
+
+            // An unpurged expired entry occupying the only slot must not block
+            // a fresh insert once the clock reaches `t0 + ttl`.
+            let _stale_id = store
+                .insert_at(session_id, build_payload("stale-slot"), t0)
+                .unwrap();
+            let other_session = SessionId::from_bytes([22u8; 16]);
+            assert_eq!(store.raw_len(), 1);
+            assert!(
+                store
+                    .insert_at(other_session, build_payload("fresh-slot"), t0 + ttl)
+                    .is_ok(),
+                "{label}: expired entry must be lazily purged before capacity checks"
+            );
+            assert_eq!(store.raw_len(), 1);
+        }
+    }
+
+    #[test]
+    fn step_up_grant_store_rejects_expired_entries_immediately_before_lazy_purge() {
+        let ttl = Duration::from_secs(120);
+        let user_id = Uuid::new_v4();
+        let passkey_id = Uuid::new_v4();
+        let session_id = SessionId::from_bytes([31u8; 16]);
+        let other_session = SessionId::from_bytes([32u8; 16]);
+        let t0 = Instant::now();
+
+        let store = StepUpGrantStore::with_limits(ttl, 1, 1);
+
+        // Exact expiry boundary (`t0 + ttl`) fails immediately while the entry
+        // is still physically in the map (no prior purge has run).
+        let token = store
+            .insert_at(
+                session_id,
+                dummy_step_up_grant(user_id, StepUpAction::ChangePassword, passkey_id, "v-exp"),
+                t0,
+            )
+            .unwrap();
+        assert_eq!(store.raw_len(), 1);
+        assert!(store
+            .consume_at(
+                &token,
+                session_id,
+                user_id,
+                StepUpAction::ChangePassword,
+                t0 + ttl
+            )
+            .is_none());
+        assert_eq!(store.raw_len(), 0);
+
+        // Past expiry (`t0 + ttl + 1s`) fails immediately before any prior purge.
+        let past_token = store
+            .insert_at(
+                session_id,
+                dummy_step_up_grant(user_id, StepUpAction::DeletePasskey, passkey_id, "v-past"),
+                t0,
+            )
+            .unwrap();
+        assert_eq!(store.raw_len(), 1);
+        assert!(store
+            .consume_at(
+                &past_token,
+                session_id,
+                user_id,
+                StepUpAction::DeletePasskey,
+                t0 + ttl + Duration::from_secs(1)
+            )
+            .is_none());
+        assert_eq!(store.raw_len(), 0);
+
+        // Just before expiry (`t0 + ttl - 1ms`) succeeds once and drops the grant.
+        let valid_token = store
+            .insert_at(
+                session_id,
+                dummy_step_up_grant(user_id, StepUpAction::RecoveryEnroll, passkey_id, "v-ok"),
+                t0,
+            )
+            .unwrap();
+        assert!(store
+            .consume_at(
+                &valid_token,
+                session_id,
+                user_id,
+                StepUpAction::RecoveryEnroll,
+                t0 + ttl - Duration::from_millis(1)
+            )
+            .is_some());
+        assert_eq!(store.raw_len(), 0);
+
+        // An unpurged expired grant occupying the single slot must not block a
+        // new grant once the clock reaches `t0 + ttl`.
+        let _stale_token = store
+            .insert_at(
+                session_id,
+                dummy_step_up_grant(user_id, StepUpAction::RecoveryRotate, passkey_id, "v-stale"),
+                t0,
+            )
+            .unwrap();
+        assert_eq!(store.raw_len(), 1);
+        assert!(store
+            .insert_at(
+                other_session,
+                dummy_step_up_grant(user_id, StepUpAction::RecoveryDisable, passkey_id, "v-new"),
+                t0 + ttl,
+            )
+            .is_ok());
+        assert_eq!(store.raw_len(), 1);
+    }
+
+    struct ControlledClock {
+        origin: Instant,
+        offset_ms: std::sync::atomic::AtomicU64,
+        lock_held: std::sync::atomic::AtomicBool,
+        read_while_lock_held: std::sync::atomic::AtomicBool,
+    }
+
+    impl ControlledClock {
+        fn new(origin: Instant) -> Arc<Self> {
+            Arc::new(Self {
+                origin,
+                offset_ms: std::sync::atomic::AtomicU64::new(0),
+                lock_held: std::sync::atomic::AtomicBool::new(false),
+                read_while_lock_held: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+
+        fn set_offset(&self, offset: Duration) {
+            let millis = u64::try_from(offset.as_millis()).expect("test offset must fit in u64");
+            self.offset_ms
+                .store(millis, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn set_lock_held(&self, held: bool) {
+            self.lock_held
+                .store(held, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn was_read_while_lock_held(&self) -> bool {
+            self.read_while_lock_held
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn clock(self: &Arc<Self>) -> Clock {
+            let this = Arc::clone(self);
+            Arc::new(move || {
+                if this.lock_held.load(std::sync::atomic::Ordering::SeqCst) {
+                    this.read_while_lock_held
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let millis = this.offset_ms.load(std::sync::atomic::Ordering::SeqCst);
+                this.origin + Duration::from_millis(millis)
+            })
+        }
+    }
+
+    #[test]
+    fn challenge_store_reads_clock_under_lock_and_rejects_expired_waiter() {
+        let config = WebAuthnConfig::from_app_mode(&AppMode::Local, None).unwrap();
+        let ttl = Duration::from_secs(300);
+        let user_id = Uuid::new_v4();
+        let session_id = SessionId::from_bytes([41u8; 16]);
+
+        for kind in [
+            ChallengeKind::Registration,
+            ChallengeKind::Login,
+            ChallengeKind::StepUp,
+        ] {
+            let build_payload = |tag: &str| match kind {
+                ChallengeKind::Registration => dummy_registration_challenge(&config, user_id, tag),
+                ChallengeKind::Login => dummy_login_challenge(&config, user_id, tag),
+                ChallengeKind::StepUp => dummy_step_up_challenge(&config, user_id, tag),
+            };
+
+            let consume_once = move |store: &PasskeyChallengeStore, id: &str| match kind {
+                ChallengeKind::Registration => store
+                    .consume_registration(id, session_id, user_id)
+                    .is_some(),
+                ChallengeKind::Login => store.consume_login(id, session_id).is_some(),
+                ChallengeKind::StepUp => store.consume_step_up(id, session_id, user_id).is_some(),
+            };
+
+            // Expired overlap: request begins at TTL - 1s while another caller
+            // holds the mutex, and the lock is released at TTL. Reading the
+            // clock inside the mutex rejects and purges the expired challenge.
+            let clock = ControlledClock::new(Instant::now());
+            let store = PasskeyChallengeStore::with_limits_and_clock(ttl, 1, 1, clock.clock());
+            let id = store
+                .insert(session_id, build_payload("expired-waiter"))
+                .unwrap();
+
+            clock.set_offset(ttl - Duration::from_secs(1));
+            let guard = store.inner.lock().unwrap();
+            clock.set_lock_held(true);
+
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let worker_barrier = Arc::clone(&barrier);
+            let worker_store = store.clone();
+            let worker_id = id.clone();
+            let handle = std::thread::spawn(move || {
+                worker_barrier.wait();
+                consume_once(&worker_store, &worker_id)
+            });
+
+            barrier.wait();
+            std::thread::sleep(Duration::from_millis(10));
+            clock.set_offset(ttl);
+            clock.set_lock_held(false);
+            drop(guard);
+
+            let consumed = handle.join().unwrap();
+            assert!(
+                !consumed,
+                "{kind:?}: waiter that entered before TTL must fail once lock releases at TTL"
+            );
+            assert_eq!(store.raw_len(), 0);
+            assert!(
+                !clock.was_read_while_lock_held(),
+                "{kind:?}: clock must only be evaluated under the store mutex"
+            );
+
+            // Pre-expiry control: same overlap with the clock still below TTL
+            // when the lock releases must succeed.
+            let control_clock = ControlledClock::new(Instant::now());
+            let control_store =
+                PasskeyChallengeStore::with_limits_and_clock(ttl, 1, 1, control_clock.clock());
+            let control_id = control_store
+                .insert(session_id, build_payload("valid-waiter"))
+                .unwrap();
+
+            control_clock.set_offset(ttl - Duration::from_secs(2));
+            let guard = control_store.inner.lock().unwrap();
+            control_clock.set_lock_held(true);
+
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let worker_barrier = Arc::clone(&barrier);
+            let worker_store = control_store.clone();
+            let worker_id = control_id.clone();
+            let handle = std::thread::spawn(move || {
+                worker_barrier.wait();
+                consume_once(&worker_store, &worker_id)
+            });
+
+            barrier.wait();
+            std::thread::sleep(Duration::from_millis(10));
+            control_clock.set_offset(ttl - Duration::from_millis(1));
+            control_clock.set_lock_held(false);
+            drop(guard);
+
+            let consumed = handle.join().unwrap();
+            assert!(
+                consumed,
+                "{kind:?}: pre-expiry control must succeed when lock releases before TTL"
+            );
+            assert_eq!(control_store.raw_len(), 0);
+            assert!(!control_clock.was_read_while_lock_held());
+        }
+    }
+
+    #[test]
+    fn step_up_grant_store_reads_clock_under_lock_and_rejects_expired_waiter() {
+        let ttl = Duration::from_secs(120);
+        let user_id = Uuid::new_v4();
+        let passkey_id = Uuid::new_v4();
+        let session_id = SessionId::from_bytes([51u8; 16]);
+
+        // Expired overlap: waiter starts at TTL - 1s while mutex is held past TTL.
+        let clock = ControlledClock::new(Instant::now());
+        let store = StepUpGrantStore::with_limits_and_clock(ttl, 1, 1, clock.clock());
+        let token = store
+            .insert(
+                session_id,
+                dummy_step_up_grant(
+                    user_id,
+                    StepUpAction::ChangePassword,
+                    passkey_id,
+                    "expired-waiter",
+                ),
+            )
+            .unwrap();
+
+        clock.set_offset(ttl - Duration::from_secs(1));
+        let guard = store.inner.lock().unwrap();
+        clock.set_lock_held(true);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let worker_barrier = Arc::clone(&barrier);
+        let worker_store = store.clone();
+        let worker_token = token.clone();
+        let handle = std::thread::spawn(move || {
+            worker_barrier.wait();
+            worker_store
+                .consume(
+                    &worker_token,
+                    session_id,
+                    user_id,
+                    StepUpAction::ChangePassword,
+                )
+                .is_some()
+        });
+
+        barrier.wait();
+        std::thread::sleep(Duration::from_millis(10));
+        clock.set_offset(ttl);
+        clock.set_lock_held(false);
+        drop(guard);
+
+        let consumed = handle.join().unwrap();
+        assert!(!consumed);
+        assert_eq!(store.raw_len(), 0);
+        assert!(!clock.was_read_while_lock_held());
+
+        // Pre-expiry control: waiter enters at TTL - 2s and lock releases at TTL - 1ms.
+        let control_clock = ControlledClock::new(Instant::now());
+        let control_store =
+            StepUpGrantStore::with_limits_and_clock(ttl, 1, 1, control_clock.clock());
+        let control_token = control_store
+            .insert(
+                session_id,
+                dummy_step_up_grant(
+                    user_id,
+                    StepUpAction::ChangePassword,
+                    passkey_id,
+                    "valid-waiter",
+                ),
+            )
+            .unwrap();
+
+        control_clock.set_offset(ttl - Duration::from_secs(2));
+        let guard = control_store.inner.lock().unwrap();
+        control_clock.set_lock_held(true);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let worker_barrier = Arc::clone(&barrier);
+        let worker_store = control_store.clone();
+        let worker_token = control_token.clone();
+        let handle = std::thread::spawn(move || {
+            worker_barrier.wait();
+            worker_store
+                .consume(
+                    &worker_token,
+                    session_id,
+                    user_id,
+                    StepUpAction::ChangePassword,
+                )
+                .is_some()
+        });
+
+        barrier.wait();
+        std::thread::sleep(Duration::from_millis(10));
+        control_clock.set_offset(ttl - Duration::from_millis(1));
+        control_clock.set_lock_held(false);
+        drop(guard);
+
+        let consumed = handle.join().unwrap();
+        assert!(consumed);
+        assert_eq!(control_store.raw_len(), 0);
+        assert!(!control_clock.was_read_while_lock_held());
     }
 }

@@ -38,10 +38,9 @@ impl PasskeyFixture {
         let account = authenticated_password_fixture(label).await;
         let app = &account.app_state;
         let user = &account.user;
-        let seed = Zeroizing::new(
-            app.decrypt_seed_for_auth_context(user, &account.auth_context)
-                .unwrap(),
-        );
+        let seed = app
+            .decrypt_seed_for_auth_context(user, &account.auth_context)
+            .unwrap();
         let verifier = app
             .verify_user_password(user, account.password.to_string())
             .await

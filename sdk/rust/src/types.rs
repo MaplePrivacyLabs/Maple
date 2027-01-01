@@ -33,12 +33,28 @@ pub struct RefreshResponse {
     pub refresh_token: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CredentialUpdateResponse {
     #[serde(default)]
     pub message: String,
     pub access_token: Option<String>,
     pub refresh_token: Option<String>,
+}
+
+impl std::fmt::Debug for CredentialUpdateResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialUpdateResponse")
+            .field("message", &self.message)
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 // Auth Types
@@ -62,12 +78,23 @@ pub struct RegisterCredentials {
     pub client_id: Uuid,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct LoginResponse {
     pub id: Uuid,
     pub email: Option<String>,
     pub access_token: String,
     pub refresh_token: String,
+}
+
+impl std::fmt::Debug for LoginResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginResponse")
+            .field("id", &self.id)
+            .field("email", &self.email)
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -562,7 +589,7 @@ pub enum PasskeyStepUpAction {
 /// Accounts without passkeys are signed in immediately; accounts with
 /// passkey two-factor return a challenge to finish with
 /// [`crate::OpenSecretClient::finish_passkey_login`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum LoginV2Response {
     Authenticated(LoginResponse),
@@ -574,9 +601,24 @@ pub enum LoginV2Response {
     },
 }
 
+impl std::fmt::Debug for LoginV2Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Authenticated(response) => {
+                f.debug_tuple("Authenticated").field(response).finish()
+            }
+            Self::PasskeyRequired { .. } => f
+                .debug_struct("PasskeyRequired")
+                .field("challenge_id", &"[REDACTED]")
+                .field("public_key_options", &"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
 /// A started passkey ceremony: the WebAuthn options for the authenticator
 /// prompt, and the challenge that identifies the result.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PasskeyChallenge {
     pub challenge_id: String,
     /// WebAuthn options (`PublicKeyCredentialRequestOptions` for sign-in and
@@ -585,8 +627,17 @@ pub struct PasskeyChallenge {
     pub public_key_options: serde_json::Value,
 }
 
+impl std::fmt::Debug for PasskeyChallenge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasskeyChallenge")
+            .field("challenge_id", &"[REDACTED]")
+            .field("public_key_options", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// One enrolled passkey.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PasskeyMetadata {
     pub id: Uuid,
     pub label: String,
@@ -597,6 +648,21 @@ pub struct PasskeyMetadata {
     pub backup_eligible: bool,
     pub backup_state: bool,
     pub transports: Vec<String>,
+}
+
+impl std::fmt::Debug for PasskeyMetadata {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasskeyMetadata")
+            .field("id", &self.id)
+            .field("label", &"[REDACTED]")
+            .field("cose_alg", &self.cose_alg)
+            .field("created_at", &self.created_at)
+            .field("last_used_at", &self.last_used_at)
+            .field("backup_eligible", &self.backup_eligible)
+            .field("backup_state", &self.backup_state)
+            .field("transports", &self.transports)
+            .finish()
+    }
 }
 
 /// Response of `GET /protected/passkeys`.
@@ -2031,6 +2097,224 @@ mod tests {
         for secret in secrets {
             assert!(!debug.contains(secret), "Debug output leaked {secret}");
         }
+    }
+
+    #[test]
+    fn auth_and_passkey_responses_redact_secrets_and_labels_in_debug() {
+        let login_access = "login-access-token-marker";
+        let login_refresh = "login-refresh-token-marker";
+        let v2_challenge_id = "login-v2-challenge-id-marker";
+        let v2_webauthn_challenge = "login-v2-webauthn-challenge-marker";
+        let ceremony_challenge_id = "ceremony-challenge-id-marker";
+        let ceremony_webauthn_challenge = "ceremony-webauthn-challenge-marker";
+        let update_access = "credential-update-access-marker";
+        let update_refresh = "credential-update-refresh-marker";
+        let passkey_label = "my-personal-yubikey-label-marker";
+        let reg_access = "passkey-register-access-marker";
+        let reg_refresh = "passkey-register-refresh-marker";
+
+        let user_id = Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap();
+        let timestamp = DateTime::parse_from_rfc3339("2026-12-21T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let login = LoginResponse {
+            id: user_id,
+            email: Some("alice@example.com".to_string()),
+            access_token: login_access.to_string(),
+            refresh_token: login_refresh.to_string(),
+        };
+        let login_v2_auth = LoginV2Response::Authenticated(login.clone());
+        let login_v2_passkey = LoginV2Response::PasskeyRequired {
+            challenge_id: v2_challenge_id.to_string(),
+            public_key_options: json!({
+                "challenge": v2_webauthn_challenge,
+                "rpId": "maple.ai",
+            }),
+        };
+        let challenge = PasskeyChallenge {
+            challenge_id: ceremony_challenge_id.to_string(),
+            public_key_options: json!({
+                "challenge": ceremony_webauthn_challenge,
+                "rpId": "maple.ai",
+            }),
+        };
+        let credential_update = CredentialUpdateResponse {
+            message: "Password updated.".to_string(),
+            access_token: Some(update_access.to_string()),
+            refresh_token: Some(update_refresh.to_string()),
+        };
+        let passkey_metadata = PasskeyMetadata {
+            id: user_id,
+            label: passkey_label.to_string(),
+            cose_alg: "es256".to_string(),
+            created_at: timestamp,
+            last_used_at: Some(timestamp),
+            backup_eligible: true,
+            backup_state: false,
+            transports: vec!["internal".to_string()],
+        };
+        let registration_result = PasskeyRegistrationResult {
+            passkey: passkey_metadata.clone(),
+            user_verified: true,
+            access_token: Some(reg_access.to_string()),
+            refresh_token: Some(reg_refresh.to_string()),
+        };
+
+        let markers = [
+            login_access,
+            login_refresh,
+            v2_challenge_id,
+            v2_webauthn_challenge,
+            ceremony_challenge_id,
+            ceremony_webauthn_challenge,
+            update_access,
+            update_refresh,
+            passkey_label,
+            reg_access,
+            reg_refresh,
+        ];
+
+        for formatted in [
+            format!("{login:?}"),
+            format!("{login:#?}"),
+            format!("{login_v2_auth:?}"),
+            format!("{login_v2_auth:#?}"),
+            format!("{login_v2_passkey:?}"),
+            format!("{login_v2_passkey:#?}"),
+            format!("{challenge:?}"),
+            format!("{challenge:#?}"),
+            format!("{credential_update:?}"),
+            format!("{credential_update:#?}"),
+            format!("{passkey_metadata:?}"),
+            format!("{passkey_metadata:#?}"),
+            format!("{registration_result:?}"),
+            format!("{registration_result:#?}"),
+        ] {
+            for marker in markers {
+                assert!(
+                    !formatted.contains(marker),
+                    "Debug output leaked {marker}: {formatted}"
+                );
+            }
+            assert!(
+                formatted.contains("[REDACTED]"),
+                "expected [REDACTED] marker in Debug output: {formatted}"
+            );
+        }
+    }
+
+    #[test]
+    fn auth_and_passkey_types_preserve_json_wire_serialization() {
+        let user_id = Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap();
+        let timestamp = DateTime::parse_from_rfc3339("2026-12-21T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let login = LoginResponse {
+            id: user_id,
+            email: Some("alice@example.com".to_string()),
+            access_token: "wire-access".to_string(),
+            refresh_token: "wire-refresh".to_string(),
+        };
+        let login_json = serde_json::to_value(&login).unwrap();
+        assert_eq!(
+            login_json,
+            json!({
+                "id": "11111111-2222-3333-4444-555555555555",
+                "email": "alice@example.com",
+                "access_token": "wire-access",
+                "refresh_token": "wire-refresh",
+            })
+        );
+        let decoded_login: LoginResponse = serde_json::from_value(login_json).unwrap();
+        assert_eq!(decoded_login.access_token, "wire-access");
+        assert_eq!(decoded_login.refresh_token, "wire-refresh");
+
+        let v2_auth_json =
+            serde_json::to_value(LoginV2Response::Authenticated(login.clone())).unwrap();
+        assert_eq!(v2_auth_json["status"], "authenticated");
+        assert_eq!(v2_auth_json["access_token"], "wire-access");
+        assert_eq!(v2_auth_json["refresh_token"], "wire-refresh");
+
+        let v2_passkey = LoginV2Response::PasskeyRequired {
+            challenge_id: "wire-challenge-id".to_string(),
+            public_key_options: json!({ "challenge": "wire-webauthn-challenge" }),
+        };
+        let v2_passkey_json = serde_json::to_value(&v2_passkey).unwrap();
+        assert_eq!(
+            v2_passkey_json,
+            json!({
+                "status": "passkey_required",
+                "challenge_id": "wire-challenge-id",
+                "public_key_options": { "challenge": "wire-webauthn-challenge" },
+            })
+        );
+        let decoded_v2: LoginV2Response = serde_json::from_value(v2_passkey_json).unwrap();
+        match decoded_v2 {
+            LoginV2Response::PasskeyRequired {
+                challenge_id,
+                public_key_options,
+            } => {
+                assert_eq!(challenge_id, "wire-challenge-id");
+                assert_eq!(public_key_options["challenge"], "wire-webauthn-challenge");
+            }
+            LoginV2Response::Authenticated(_) => panic!("expected PasskeyRequired variant"),
+        }
+
+        let challenge = PasskeyChallenge {
+            challenge_id: "wire-ceremony-id".to_string(),
+            public_key_options: json!({ "challenge": "wire-ceremony-challenge" }),
+        };
+        let challenge_json = serde_json::to_value(&challenge).unwrap();
+        assert_eq!(
+            challenge_json,
+            json!({
+                "challenge_id": "wire-ceremony-id",
+                "public_key_options": { "challenge": "wire-ceremony-challenge" },
+            })
+        );
+        let decoded_challenge: PasskeyChallenge = serde_json::from_value(challenge_json).unwrap();
+        assert_eq!(decoded_challenge.challenge_id, "wire-ceremony-id");
+
+        let update = CredentialUpdateResponse {
+            message: "Password updated.".to_string(),
+            access_token: Some("wire-update-access".to_string()),
+            refresh_token: Some("wire-update-refresh".to_string()),
+        };
+        let update_json = serde_json::to_value(&update).unwrap();
+        assert_eq!(
+            update_json,
+            json!({
+                "message": "Password updated.",
+                "access_token": "wire-update-access",
+                "refresh_token": "wire-update-refresh",
+            })
+        );
+        let decoded_update: CredentialUpdateResponse = serde_json::from_value(update_json).unwrap();
+        assert_eq!(
+            decoded_update.access_token.as_deref(),
+            Some("wire-update-access")
+        );
+        assert_eq!(
+            decoded_update.refresh_token.as_deref(),
+            Some("wire-update-refresh")
+        );
+
+        let metadata = PasskeyMetadata {
+            id: user_id,
+            label: "Work YubiKey 5".to_string(),
+            cose_alg: "es256".to_string(),
+            created_at: timestamp,
+            last_used_at: Some(timestamp),
+            backup_eligible: true,
+            backup_state: false,
+            transports: vec!["internal".to_string()],
+        };
+        let metadata_json = serde_json::to_value(&metadata).unwrap();
+        assert_eq!(metadata_json["label"], "Work YubiKey 5");
+        let decoded_metadata: PasskeyMetadata = serde_json::from_value(metadata_json).unwrap();
+        assert_eq!(decoded_metadata.label, "Work YubiKey 5");
     }
 
     #[test]

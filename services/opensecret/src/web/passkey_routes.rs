@@ -182,7 +182,7 @@ pub struct PasskeyRegisterFinishRequest {
     pub credential: RegisterPublicKeyCredential,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct PasskeyMetadata {
     pub id: Uuid,
     pub label: String,
@@ -192,6 +192,21 @@ pub struct PasskeyMetadata {
     pub backup_eligible: bool,
     pub backup_state: bool,
     pub transports: Vec<String>,
+}
+
+impl fmt::Debug for PasskeyMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasskeyMetadata")
+            .field("id", &self.id)
+            .field("label", &"[redacted]")
+            .field("cose_alg", &self.cose_alg)
+            .field("created_at", &self.created_at)
+            .field("last_used_at", &self.last_used_at)
+            .field("backup_eligible", &self.backup_eligible)
+            .field("backup_state", &self.backup_state)
+            .field("transports", &self.transports)
+            .finish()
+    }
 }
 
 impl From<&UserPasskey> for PasskeyMetadata {
@@ -241,10 +256,18 @@ impl fmt::Debug for PasskeyRegisterFinishResponse {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PasskeyRenameRequest {
     pub label: String,
+}
+
+impl fmt::Debug for PasskeyRenameRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasskeyRenameRequest")
+            .field("label", &"[redacted]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -863,10 +886,8 @@ pub async fn register_finish(
             let step1_auth_context = data
                 .password_auth_context_for_user(&fresh_user, &pending.verified_password_verifier)
                 .map_err(|_| ApiError::InternalServerError)?;
-            Zeroizing::new(
-                data.decrypt_seed_for_auth_context(&fresh_user, &step1_auth_context)
-                    .map_err(|_| ApiError::Conflict)?,
-            )
+            data.decrypt_seed_for_auth_context(&fresh_user, &step1_auth_context)
+                .map_err(|_| ApiError::Conflict)?
         }
         RegistrationMode::Additional { step_up_passkey_id } => {
             if auth_context.method != AuthMethod::PasswordPasskey {
@@ -900,10 +921,9 @@ pub async fn register_finish(
                 PasskeyWrapUnwrapError::MissingOrInvalid => ApiError::Conflict,
                 PasskeyWrapUnwrapError::Internal => ApiError::InternalServerError,
             })?;
-            let session_seed = Zeroizing::new(
-                data.decrypt_seed_for_auth_context(&fresh_user, &auth_context)
-                    .map_err(|_| ApiError::Conflict)?,
-            );
+            let session_seed = data
+                .decrypt_seed_for_auth_context(&fresh_user, &auth_context)
+                .map_err(|_| ApiError::Conflict)?;
             if *step_up_seed != *session_seed {
                 error!("Step-up passkey seed wrap disagreed with active session seed wrap");
                 return Err(ApiError::InternalServerError);
@@ -1178,10 +1198,9 @@ pub async fn delete_passkey(
             PasskeyWrapUnwrapError::MissingOrInvalid => ApiError::Conflict,
             PasskeyWrapUnwrapError::Internal => ApiError::InternalServerError,
         })?;
-        let session_seed = Zeroizing::new(
-            data.decrypt_seed_for_auth_context(&fresh_user, &auth_context)
-                .map_err(|_| ApiError::Conflict)?,
-        );
+        let session_seed = data
+            .decrypt_seed_for_auth_context(&fresh_user, &auth_context)
+            .map_err(|_| ApiError::Conflict)?;
         if *target_seed != *session_seed {
             error!("Last passkey seed wrap disagreed with active session seed wrap");
             return Err(ApiError::InternalServerError);
@@ -1253,5 +1272,87 @@ fn map_delete_db_error(err: DBError) -> ApiError {
             error!("Failed to delete passkey: {:?}", other);
             ApiError::InternalServerError
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_metadata(label: &str) -> PasskeyMetadata {
+        let timestamp = DateTime::parse_from_rfc3339("2026-12-21T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        PasskeyMetadata {
+            id: Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap(),
+            label: label.to_owned(),
+            cose_alg: "es256".to_owned(),
+            created_at: timestamp,
+            last_used_at: Some(timestamp),
+            backup_eligible: true,
+            backup_state: false,
+            transports: vec!["internal".to_owned()],
+        }
+    }
+
+    #[test]
+    fn passkey_metadata_and_rename_request_redact_labels_in_debug() {
+        let metadata_label = "personal-macbook-touch-id-marker";
+        let rename_label = "renamed-hardware-key-marker";
+        let access_marker = "register-finish-access-marker";
+        let refresh_marker = "register-finish-refresh-marker";
+
+        let metadata = sample_metadata(metadata_label);
+        let list_response = PasskeyListResponse {
+            passkeys: vec![metadata.clone()],
+        };
+        let rename_response = PasskeyRenameResponse {
+            passkey: metadata.clone(),
+        };
+        let register_response = PasskeyRegisterFinishResponse {
+            passkey: metadata.clone(),
+            user_verified: true,
+            access_token: Some(access_marker.to_owned()),
+            refresh_token: Some(refresh_marker.to_owned()),
+        };
+        let rename_request = PasskeyRenameRequest {
+            label: rename_label.to_owned(),
+        };
+
+        for formatted in [
+            format!("{metadata:?}"),
+            format!("{metadata:#?}"),
+            format!("{list_response:?}"),
+            format!("{list_response:#?}"),
+            format!("{rename_response:?}"),
+            format!("{rename_response:#?}"),
+            format!("{register_response:?}"),
+            format!("{register_response:#?}"),
+            format!("{rename_request:?}"),
+            format!("{rename_request:#?}"),
+        ] {
+            assert!(!formatted.contains(metadata_label));
+            assert!(!formatted.contains(rename_label));
+            assert!(!formatted.contains(access_marker));
+            assert!(!formatted.contains(refresh_marker));
+            assert!(formatted.contains("[redacted]"));
+        }
+    }
+
+    #[test]
+    fn passkey_metadata_and_rename_request_preserve_json_wire_format() {
+        let label = "Work YubiKey 5";
+        let metadata = sample_metadata(label);
+        let encoded = serde_json::to_value(&metadata).unwrap();
+        assert_eq!(encoded["id"], "11111111-2222-3333-4444-555555555555");
+        assert_eq!(encoded["label"], label);
+        assert_eq!(encoded["cose_alg"], "es256");
+        assert_eq!(encoded["backup_eligible"], true);
+        assert_eq!(encoded["backup_state"], false);
+        assert_eq!(encoded["transports"], serde_json::json!(["internal"]));
+
+        let decoded: PasskeyRenameRequest =
+            serde_json::from_value(serde_json::json!({ "label": label })).unwrap();
+        assert_eq!(decoded.label, label);
     }
 }

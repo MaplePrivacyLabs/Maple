@@ -2562,7 +2562,7 @@ async fn password_reset_v2_preserving_reset_races_safely_with_rotation() {
     };
     assert_eq!(
         open_recovery_wrap_with_code(&fixture.user, &final_wrap, &opening_code),
-        seed_before,
+        *seed_before,
         "rotation must preserve the seed in every interleaving"
     );
 
@@ -2684,7 +2684,7 @@ async fn password_reset_v2_preserving_reset_races_safely_with_disablement() {
                 &wrap,
                 &RecoveryCode::parse(&code_display).expect("enrolled code parses"),
             ),
-            seed_before
+            *seed_before
         );
     }
 

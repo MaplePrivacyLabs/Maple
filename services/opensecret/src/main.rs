@@ -1929,7 +1929,7 @@ impl AppState {
         &self,
         user: &User,
         auth_context: &AuthContext,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, Error> {
         if user.project_id != auth_context.project_id {
             return Err(Error::AuthenticationError);
         }
@@ -1957,7 +1957,7 @@ impl AppState {
                 credential_kind,
                 &auth_binding,
             ) {
-                Ok(seed) => return Ok(seed),
+                Ok(seed) => return Ok(zeroize::Zeroizing::new(seed)),
                 Err(_) => continue,
             }
         }
@@ -1970,8 +1970,8 @@ impl AppState {
         user: &User,
         auth_context: &AuthContext,
     ) -> Result<(), Error> {
-        self.decrypt_seed_for_auth_context(user, auth_context)
-            .map(|_| ())
+        let _seed = self.decrypt_seed_for_auth_context(user, auth_context)?;
+        Ok(())
     }
 
     pub(crate) fn new_password_seed_wrapping_for_user(
@@ -2024,17 +2024,19 @@ impl AppState {
     ) -> Result<(), Error> {
         let auth_binding =
             self.password_auth_binding_for_user(user, decrypted_password_verifier)?;
-        let decrypted_seed = decrypt_seed_v1(
-            &self.enclave_key,
-            &new_wrapping.seed_enc,
-            user.uuid,
-            user.project_id,
-            CredentialKind::Password,
-            &auth_binding,
-        )
-        .map_err(|e| Error::EncryptionError(e.to_string()))?;
+        let decrypted_seed = zeroize::Zeroizing::new(
+            decrypt_seed_v1(
+                &self.enclave_key,
+                &new_wrapping.seed_enc,
+                user.uuid,
+                user.project_id,
+                CredentialKind::Password,
+                &auth_binding,
+            )
+            .map_err(|e| Error::EncryptionError(e.to_string()))?,
+        );
 
-        if decrypted_seed != plaintext_seed {
+        if decrypted_seed.as_slice() != plaintext_seed {
             return Err(Error::EncryptionError(
                 "New password seed wrap verification failed".to_string(),
             ));
@@ -2291,6 +2293,7 @@ impl AppState {
         user: &User,
         user_password: String,
     ) -> Result<Option<VerifiedPasswordSnapshot>, Error> {
+        let user_password = zeroize::Zeroizing::new(user_password);
         let Some(password_enc) = user.password_enc.as_ref() else {
             return Ok(None);
         };
@@ -2298,18 +2301,22 @@ impl AppState {
             .map_err(|e| Error::EncryptionError(e.to_string()))?;
         let decrypted_password_bytes = decrypt_with_key(&secret_key, password_enc)
             .map_err(|e| Error::EncryptionError(e.to_string()))?;
-        let decrypted_password_hash = zeroize::Zeroizing::new(
-            String::from_utf8(decrypted_password_bytes)
-                .map_err(|e| Error::EncryptionError(format!("Failed to decode UTF-8: {}", e)))?,
-        );
-        let hash_for_verify = (*decrypted_password_hash).clone();
+        let decrypted_password_hash =
+            zeroize::Zeroizing::new(String::from_utf8(decrypted_password_bytes).map_err(|e| {
+                let utf8_err = e.utf8_error();
+                drop(zeroize::Zeroizing::new(e.into_bytes()));
+                Error::EncryptionError(format!("Failed to decode UTF-8: {utf8_err}"))
+            })?);
 
         // Verifying the password is blocking and potentially slow, so run via
         // `spawn_blocking` under the shared password-hash concurrency cap.
+        // Move the `Zeroizing` verifier in and back out so no plain `String`
+        // copy of the password hash is allocated.
         let permit = acquire_password_hash_permit().await?;
-        let verified = task::spawn_blocking(move || {
+        let (verified, decrypted_password_hash) = task::spawn_blocking(move || {
             let _permit = permit;
-            verify_password(user_password, &hash_for_verify)
+            let result = verify_password(user_password.as_str(), &decrypted_password_hash);
+            (result, decrypted_password_hash)
         })
         .await?;
 
@@ -2801,7 +2808,6 @@ impl AppState {
 
         let (password_hash, encrypted_password) =
             self.encrypt_user_password_verifier(new_password).await?;
-        let password_hash = zeroize::Zeroizing::new(password_hash);
 
         let (wrapping, outcome) = match mode {
             RecoveryResetMode::Preserve if has_passkeys => (
@@ -3048,11 +3054,12 @@ impl AppState {
     async fn encrypt_user_password_verifier(
         &self,
         new_password: String,
-    ) -> Result<(String, Vec<u8>), Error> {
+    ) -> Result<(zeroize::Zeroizing<String>, Vec<u8>), Error> {
+        let new_password = zeroize::Zeroizing::new(new_password);
         let permit = acquire_password_hash_permit().await?;
         let password_hash = task::spawn_blocking(move || {
             let _permit = permit;
-            password_auth::generate_hash(new_password)
+            zeroize::Zeroizing::new(password_auth::generate_hash(new_password.as_str()))
         })
         .await?;
         let secret_key = SecretKey::from_slice(&self.enclave_key)

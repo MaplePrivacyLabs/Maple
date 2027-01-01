@@ -161,9 +161,18 @@ pub fn decrypt_aead_v1(
         .map_err(|_| EncryptError::FailedToDecrypt)
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CanonicalBytes {
-    bytes: Vec<u8>,
+    bytes: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for CanonicalBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CanonicalBytes")
+            .field("len", &self.bytes.len())
+            .field("bytes", &"[redacted]")
+            .finish()
+    }
 }
 
 impl CanonicalBytes {
@@ -193,8 +202,24 @@ impl CanonicalBytes {
         self.append_field(b'u', value.as_bytes())
     }
 
-    pub fn into_bytes(self) -> Vec<u8> {
+    /// Borrows the canonical buffer while keeping ownership inside the
+    /// `Zeroizing` wrapper so secret inputs are wiped on drop across both
+    /// success and early-error returns.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Transfers ownership of the canonical buffer while keeping its
+    /// `Zeroizing` drop guard intact.
+    pub fn into_zeroizing_bytes(self) -> Zeroizing<Vec<u8>> {
         self.bytes
+    }
+
+    /// Extracts the underlying `Vec<u8>` for non-secret callers (such as
+    /// canonical public keys). Callers holding secrets should prefer
+    /// [`Self::as_bytes`] or [`Self::into_zeroizing_bytes`].
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        std::mem::take(&mut *self.bytes)
     }
 
     fn append_field(&mut self, tag: u8, value: &[u8]) -> &mut Self {
@@ -202,10 +227,33 @@ impl CanonicalBytes {
             .len()
             .try_into()
             .expect("canonical field length should fit in u32");
+        self.ensure_additional_capacity(1 + 4 + value.len());
         self.bytes.push(tag);
         self.bytes.extend_from_slice(&len.to_be_bytes());
         self.bytes.extend_from_slice(value);
         self
+    }
+
+    fn ensure_additional_capacity(&mut self, additional: usize) {
+        let required = self
+            .bytes
+            .len()
+            .checked_add(additional)
+            .expect("canonical buffer length overflow");
+        if required <= self.bytes.capacity() {
+            return;
+        }
+        let next_capacity = self
+            .bytes
+            .capacity()
+            .saturating_mul(2)
+            .max(required)
+            .max(64);
+        let mut grown = Zeroizing::new(Vec::with_capacity(next_capacity));
+        grown.extend_from_slice(&self.bytes);
+        // Replacing `self.bytes` drops and zeroizes the previous allocation
+        // before the allocator reclaims it.
+        self.bytes = grown;
     }
 }
 
@@ -1002,7 +1050,33 @@ mod tests {
         let mut second = CanonicalBytes::new("domain");
         second.append_str("a").append_str("bc");
 
+        assert_ne!(first.as_bytes(), second.as_bytes());
         assert_ne!(first.into_bytes(), second.into_bytes());
+    }
+
+    #[test]
+    fn canonical_bytes_debug_redacts_payload_and_growth_preserves_bytes() {
+        let secret_marker = "canonical-secret-verifier-marker";
+        let large_chunk = vec![0x5Au8; 600];
+
+        let mut canonical = CanonicalBytes::new("os.test-canonical.v1");
+        canonical
+            .append_str(secret_marker)
+            .append_bytes(&large_chunk);
+
+        let compact = format!("{canonical:?}");
+        let pretty = format!("{canonical:#?}");
+        for formatted in [&compact, &pretty] {
+            assert!(!formatted.contains(secret_marker));
+            assert!(!formatted.contains("90, 90, 90"));
+            assert!(formatted.contains("[redacted]"));
+        }
+
+        let borrowed = canonical.as_bytes().to_vec();
+        let zeroizing_copy = canonical.clone().into_zeroizing_bytes();
+        let plain_copy = canonical.into_bytes();
+        assert_eq!(borrowed, *zeroizing_copy);
+        assert_eq!(borrowed, plain_copy);
     }
 
     #[test]

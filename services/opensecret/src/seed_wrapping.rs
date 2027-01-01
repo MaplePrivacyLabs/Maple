@@ -1,6 +1,9 @@
+use std::fmt;
+
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::encrypt::{
     decrypt_aead_v1, derive_key, derive_key_with_salt, encrypt_aead_v1, AeadKey, CanonicalBytes,
@@ -122,7 +125,7 @@ pub fn compute_password_auth_binding(
     Ok(AuthBinding(hmac_with_root_domain_key(
         root_key,
         AUTH_BINDING_MAC_INFO,
-        &facts.into_bytes(),
+        facts.as_bytes(),
     )?))
 }
 
@@ -143,7 +146,7 @@ pub fn compute_oauth_auth_binding(
     Ok(AuthBinding(hmac_with_root_domain_key(
         root_key,
         AUTH_BINDING_MAC_INFO,
-        &facts.into_bytes(),
+        facts.as_bytes(),
     )?))
 }
 
@@ -158,7 +161,7 @@ pub fn password_credential_lookup_hash(
     Ok(CredentialLookupHash(hmac_with_root_domain_key(
         root_key,
         CREDENTIAL_LOOKUP_MAC_INFO,
-        &facts.into_bytes(),
+        facts.as_bytes(),
     )?))
 }
 
@@ -179,7 +182,7 @@ pub fn oauth_credential_lookup_hash(
     Ok(CredentialLookupHash(hmac_with_root_domain_key(
         root_key,
         CREDENTIAL_LOOKUP_MAC_INFO,
-        &facts.into_bytes(),
+        facts.as_bytes(),
     )?))
 }
 
@@ -195,7 +198,7 @@ pub fn password_reset_code_mac(
         .append_uuid(user_uuid)
         .append_str(alphanumeric_code);
 
-    hmac_with_root_domain_key(root_key, PASSWORD_RESET_CODE_MAC_INFO, &facts.into_bytes())
+    hmac_with_root_domain_key(root_key, PASSWORD_RESET_CODE_MAC_INFO, facts.as_bytes())
 }
 
 pub fn compute_recovery_auth_binding(
@@ -204,17 +207,17 @@ pub fn compute_recovery_auth_binding(
     user_uuid: Uuid,
     recovery_secret: &[u8; 32],
 ) -> Result<AuthBinding, EncryptError> {
-    let secret_hash = Sha256::digest(recovery_secret);
+    let secret_hash = Zeroizing::new(Sha256::digest(recovery_secret));
     let mut facts = CanonicalBytes::new(RECOVERY_AUTH_BINDING_DOMAIN);
     facts
         .append_i32(project_id)
         .append_uuid(user_uuid)
-        .append_bytes(&secret_hash);
+        .append_bytes(secret_hash.as_slice());
 
     Ok(AuthBinding(hmac_with_root_domain_key(
         root_key,
         AUTH_BINDING_MAC_INFO,
-        &facts.into_bytes(),
+        facts.as_bytes(),
     )?))
 }
 
@@ -229,7 +232,7 @@ pub fn recovery_credential_lookup_hash(
     Ok(CredentialLookupHash(hmac_with_root_domain_key(
         root_key,
         CREDENTIAL_LOOKUP_MAC_INFO,
-        &facts.into_bytes(),
+        facts.as_bytes(),
     )?))
 }
 
@@ -289,25 +292,31 @@ pub fn verify_recovery_seed_wrapping(
 ) -> Result<(), EncryptError> {
     let auth_binding =
         compute_recovery_auth_binding(root_key, user.project_id, user.uuid, code.secret_bytes())?;
-    let decrypted_seed = decrypt_seed_v1(
+    let decrypted_seed = Zeroizing::new(decrypt_seed_v1(
         root_key,
         &wrapping.seed_enc,
         user.uuid,
         user.project_id,
         CredentialKind::Recovery,
         &auth_binding,
-    )?;
+    )?);
 
-    if decrypted_seed != seed {
+    if decrypted_seed.as_slice() != seed {
         return Err(EncryptError::BadData);
     }
 
     Ok(())
 }
 
-/// Verified facts a composite `password_passkey` wrap commits to:
-/// the step-1 password snapshot plus the step-2 verified passkey public key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Short-lived synchronous view of verified facts a composite
+/// `password_passkey` wrap commits to: the step-1 password snapshot plus the
+/// step-2 verified passkey public key.
+///
+/// `decrypted_password_verifier` borrows from a `Zeroizing<String>` owner
+/// (such as `VerifiedPasswordSnapshot`, a pending passkey challenge, or a
+/// `StepUpGrant`) for the duration of one binding computation and is never
+/// stored across an await point.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct PasswordPasskeyFacts<'a> {
     pub login_identifier_kind: PasswordLoginIdentifierKind,
     pub normalized_login_identifier: &'a str,
@@ -316,6 +325,19 @@ pub struct PasswordPasskeyFacts<'a> {
     pub credential_id: &'a [u8],
     /// Canonical bytes from `crate::passkeys::canonical_public_key_bytes`.
     pub canonical_public_key: &'a [u8],
+}
+
+impl fmt::Debug for PasswordPasskeyFacts<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordPasskeyFacts")
+            .field("login_identifier_kind", &self.login_identifier_kind)
+            .field("normalized_login_identifier", &"[redacted]")
+            .field("decrypted_password_verifier", &"[redacted]")
+            .field("rp_id", &self.rp_id)
+            .field("credential_id_len", &self.credential_id.len())
+            .field("canonical_public_key_len", &self.canonical_public_key.len())
+            .finish()
+    }
 }
 
 /// Domain-separated lookup key for one passkey's `password_passkey` wrap so
@@ -337,7 +359,7 @@ pub fn passkey_credential_lookup_hash(
     Ok(CredentialLookupHash(hmac_with_root_domain_key(
         root_key,
         CREDENTIAL_LOOKUP_MAC_INFO,
-        &facts.into_bytes(),
+        facts.as_bytes(),
     )?))
 }
 
@@ -361,7 +383,7 @@ pub fn compute_password_passkey_auth_binding(
     Ok(AuthBinding(hmac_with_root_domain_key(
         root_key,
         AUTH_BINDING_MAC_INFO,
-        &canonical.into_bytes(),
+        canonical.as_bytes(),
     )?))
 }
 
@@ -412,16 +434,16 @@ pub fn verify_password_passkey_seed_wrapping(
 ) -> Result<(), EncryptError> {
     let auth_binding =
         compute_password_passkey_auth_binding(root_key, user.project_id, user.uuid, facts)?;
-    let decrypted_seed = decrypt_seed_v1(
+    let decrypted_seed = Zeroizing::new(decrypt_seed_v1(
         root_key,
         &wrapping.seed_enc,
         user.uuid,
         user.project_id,
         CredentialKind::PasswordPasskey,
         &auth_binding,
-    )?;
+    )?);
 
-    if decrypted_seed != plaintext_seed {
+    if decrypted_seed.as_slice() != plaintext_seed {
         return Err(EncryptError::BadData);
     }
 
@@ -440,7 +462,7 @@ pub fn encrypt_seed_v1(
     {
         return Err(EncryptError::BadData);
     }
-    let aead_key = derive_seed_wrap_aead_key(root_key, auth_binding)?;
+    let aead_key = Zeroizing::new(derive_seed_wrap_aead_key(root_key, auth_binding)?);
     let aad = seed_wrap_aad_v1(user_uuid, project_id, credential_kind, auth_binding);
     encrypt_aead_v1(&aead_key, plaintext_seed, &aad)
 }
@@ -458,7 +480,7 @@ pub fn decrypt_seed_v1(
     {
         return Err(EncryptError::BadData);
     }
-    let aead_key = derive_seed_wrap_aead_key(root_key, auth_binding)?;
+    let aead_key = Zeroizing::new(derive_seed_wrap_aead_key(root_key, auth_binding)?);
     let aad = seed_wrap_aad_v1(user_uuid, project_id, credential_kind, auth_binding);
     decrypt_aead_v1(&aead_key, encrypted_seed, &aad)
 }
@@ -467,9 +489,9 @@ fn derive_seed_wrap_aead_key(
     root_key: &[u8],
     auth_binding: &AuthBinding,
 ) -> Result<AeadKey, EncryptError> {
-    let seed_wrap_root_key = derive_key(root_key, SEED_WRAP_ROOT_INFO)?;
+    let seed_wrap_root_key = Zeroizing::new(derive_key(root_key, SEED_WRAP_ROOT_INFO)?);
     derive_key_with_salt(
-        &seed_wrap_root_key,
+        &*seed_wrap_root_key,
         auth_binding.as_bytes(),
         SEED_WRAP_AEAD_KEY_INFO,
     )
@@ -480,14 +502,14 @@ fn seed_wrap_aad_v1(
     project_id: i32,
     credential_kind: CredentialKind,
     auth_binding: &AuthBinding,
-) -> Vec<u8> {
+) -> Zeroizing<Vec<u8>> {
     let mut aad = CanonicalBytes::new(SEED_WRAP_DOMAIN);
     aad.append_uuid(user_uuid)
         .append_i32(project_id)
         .append_str(credential_kind.as_str())
         .append_i16(SEED_WRAP_VERSION_V1)
         .append_bytes(auth_binding.as_bytes());
-    aad.into_bytes()
+    aad.into_zeroizing_bytes()
 }
 
 fn hmac_with_root_domain_key(
@@ -495,9 +517,9 @@ fn hmac_with_root_domain_key(
     key_info: &[u8],
     message: &[u8],
 ) -> Result<[u8; 32], EncryptError> {
-    let mac_key = derive_key(root_key, key_info)?;
+    let mac_key = Zeroizing::new(derive_key(root_key, key_info)?);
     let mut mac =
-        HmacSha256::new_from_slice(&mac_key).map_err(|_| EncryptError::KeyDerivationFailed)?;
+        HmacSha256::new_from_slice(&*mac_key).map_err(|_| EncryptError::KeyDerivationFailed)?;
     mac.update(message);
 
     let bytes = mac.finalize().into_bytes();
@@ -1885,5 +1907,37 @@ mod tests {
             &victim_wrapping
         )
         .is_err());
+    }
+
+    #[test]
+    fn password_passkey_facts_debug_redacts_verifier_identifier_and_raw_bytes() {
+        let identifier_marker = "alice-login-marker@example.com";
+        let verifier_marker = "$argon2id$v=19$unique-password-verifier-marker";
+        let credential_id = [0xDE, 0xAD, 0xBE, 0xEF];
+        let public_key = [0xCA, 0xFE, 0xBA, 0xBE];
+        let facts = PasswordPasskeyFacts {
+            login_identifier_kind: PasswordLoginIdentifierKind::Email,
+            normalized_login_identifier: identifier_marker,
+            decrypted_password_verifier: verifier_marker,
+            rp_id: "maple.ai",
+            credential_id: &credential_id,
+            canonical_public_key: &public_key,
+        };
+
+        let compact = format!("{facts:?}");
+        let pretty = format!("{facts:#?}");
+        let raw_credential_bytes = format!("{credential_id:?}");
+        let raw_public_key_bytes = format!("{public_key:?}");
+
+        for formatted in [&compact, &pretty] {
+            assert!(!formatted.contains(identifier_marker));
+            assert!(!formatted.contains(verifier_marker));
+            assert!(!formatted.contains(&raw_credential_bytes));
+            assert!(!formatted.contains(&raw_public_key_bytes));
+            assert!(formatted.contains("[redacted]"));
+            assert!(formatted.contains("maple.ai"));
+            assert!(formatted.contains("credential_id_len"));
+            assert!(formatted.contains("canonical_public_key_len"));
+        }
     }
 }

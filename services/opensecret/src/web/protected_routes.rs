@@ -821,10 +821,9 @@ async fn change_passkey_password(
     new_password: String,
     client_app: Option<String>,
 ) -> Result<(NewToken, NewToken), ApiError> {
-    let seed = Zeroizing::new(
-        data.decrypt_seed_for_auth_context(user, auth_context)
-            .map_err(|_| ApiError::Unauthorized)?,
-    );
+    let seed = data
+        .decrypt_seed_for_auth_context(user, auth_context)
+        .map_err(|_| ApiError::Unauthorized)?;
     let passkey = data
         .db
         .get_user_passkey_by_id(user.uuid, grant.passkey_id)
@@ -837,7 +836,6 @@ async fn change_passkey_password(
             Error::PasswordHashBusy => ApiError::ServiceUnavailable,
             _ => ApiError::InternalServerError,
         })?;
-    let new_verifier = Zeroizing::new(new_verifier);
     let (identifier_kind, identifier) = AppState::password_login_identifier_for_user(user);
     let facts = passkey.password_facts(identifier_kind, &identifier, &new_verifier);
     let binding = compute_password_passkey_auth_binding(
@@ -1567,7 +1565,7 @@ async fn seed_for_recovery_management(
     data: &AppState,
     user: &User,
     auth_context: &AuthContext,
-) -> Result<Vec<u8>, ApiError> {
+) -> Result<Zeroizing<Vec<u8>>, ApiError> {
     data.decrypt_seed_for_auth_context(user, auth_context)
         .map_err(|e| {
             error!(
@@ -1621,8 +1619,7 @@ pub async fn enroll_recovery(
     }
     data.rate_limits.recovery_management.check(user.uuid)?;
 
-    let plaintext_seed =
-        Zeroizing::new(seed_for_recovery_management(&data, &user, &auth_context).await?);
+    let plaintext_seed = seed_for_recovery_management(&data, &user, &auth_context).await?;
     let proof = passkey_step_up_proof(grant.as_ref(), &data.enclave_key, &plaintext_seed);
 
     if data
@@ -1702,8 +1699,7 @@ pub async fn rotate_recovery(
     }
     data.rate_limits.recovery_management.check(user.uuid)?;
 
-    let plaintext_seed =
-        Zeroizing::new(seed_for_recovery_management(&data, &user, &auth_context).await?);
+    let plaintext_seed = seed_for_recovery_management(&data, &user, &auth_context).await?;
     let proof = passkey_step_up_proof(grant.as_ref(), &data.enclave_key, &plaintext_seed);
 
     let old_wrap = data
@@ -1780,8 +1776,7 @@ pub async fn disable_recovery(
     data.rate_limits.recovery_management.check(user.uuid)?;
 
     // Disablement still requires an active seed credential.
-    let plaintext_seed =
-        Zeroizing::new(seed_for_recovery_management(&data, &user, &auth_context).await?);
+    let plaintext_seed = seed_for_recovery_management(&data, &user, &auth_context).await?;
     let proof = passkey_step_up_proof(grant.as_ref(), &data.enclave_key, &plaintext_seed);
 
     // Idempotent at the API boundary: deleting an absent wrap is a no-op, so
