@@ -34,11 +34,11 @@ use crate::models::user_passkeys::{
 };
 use crate::models::users::User;
 use crate::passkeys::{
-    backup_eligible_is_unchanged, canonical_public_key_bytes, cose_algorithm_name,
-    credential_from_stored_passkey, prepare_authentication_credentials, sign_count_is_monotonic,
-    transport_names, transports_for_storage, ChallengeStoreError, PendingPasskeyChallenge,
-    PendingRegistrationChallenge, PendingStepUpChallenge, RegistrationMode, StepUpAction,
-    StepUpGrant, StepUpGrantError, WebAuthnConfig,
+    backup_eligible_is_unchanged, canonical_public_key_bytes, checked_stored_public_key,
+    cose_algorithm_name, credential_from_stored_passkey, prepare_authentication_credentials,
+    sign_count_is_monotonic, transport_names, transports_for_storage, ChallengeStoreError,
+    PendingPasskeyChallenge, PendingRegistrationChallenge, PendingStepUpChallenge,
+    RegistrationMode, StepUpAction, StepUpGrant, StepUpGrantError, WebAuthnConfig,
 };
 use crate::seed_wrapping::{
     compute_password_passkey_auth_binding, decrypt_seed_v1, new_password_passkey_seed_wrapping,
@@ -427,7 +427,12 @@ pub async fn list_passkeys(
     let passkeys = match data.inspect_account_passkey_state(&fresh_user) {
         Ok(AccountPasskeyState::Disabled) => Vec::new(),
         Ok(AccountPasskeyState::Enabled { passkeys }) => {
-            passkeys.iter().map(PasskeyMetadata::from).collect()
+            let mut metadata = Vec::with_capacity(passkeys.len());
+            for passkey in &passkeys {
+                checked_stored_public_key(passkey).map_err(|_| ApiError::InternalServerError)?;
+                metadata.push(PasskeyMetadata::from(passkey));
+            }
+            metadata
         }
         Err(e) => {
             error!("Passkey state integrity error on list: {:?}", e);
@@ -1004,7 +1009,9 @@ async fn complete_registration(
     let canonical_public_key =
         canonical_public_key_bytes(&credential.cred).map_err(|_| ApiError::BadRequest)?;
     let cose_alg = cose_algorithm_name(credential.cred.type_).map_err(|_| ApiError::BadRequest)?;
-    let transports = transports_for_storage(credential.transports.as_deref());
+    // With no attestation the verifier drops browser hints. Keep them only
+    // for credential selection, outside the verified key and seed binding.
+    let transports = transports_for_storage(request.credential.response.transports.as_deref());
 
     let fresh_user = load_fresh_user_for_passkeys(data, user)?;
     if fresh_user.project_id != pending.project_id

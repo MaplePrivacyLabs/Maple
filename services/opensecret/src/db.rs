@@ -64,7 +64,7 @@ use crate::models::{
     email_verification::{EmailVerification, EmailVerificationError, NewEmailVerification},
     org_memberships::OrgRole,
 };
-use crate::passkeys::StepUpGrant;
+use crate::passkeys::{checked_stored_public_key, StepUpGrant};
 use crate::seed_wrapping::{
     compute_password_passkey_auth_binding, decrypt_seed_v1, new_password_passkey_seed_wrapping,
     passkey_credential_lookup_hash, AuthBinding, CredentialKind, SEED_WRAP_VERSION_V1,
@@ -655,6 +655,7 @@ fn verify_passkey_seeds_in_tx(
     let passkeys = verify_passkey_bijection_in_tx(conn, user.uuid, user.project_id, enclave_key)?;
     let (identifier_kind, identifier) = crate::AppState::password_login_identifier_for_user(user);
     for passkey in &passkeys {
+        checked_stored_public_key(passkey).map_err(|_| DBError::StaleCredentialState)?;
         let facts = passkey.password_facts(identifier_kind, &identifier, old_verifier);
         let binding =
             compute_password_passkey_auth_binding(enclave_key, user.project_id, user.uuid, &facts)

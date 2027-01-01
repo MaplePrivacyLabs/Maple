@@ -202,9 +202,23 @@ async fn db_passkey_register_and_login_v2_round_trip_es256_and_es384() {
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone());
 
-    for (curve, expected_alg) in [
-        (SoftwareCurve::P256, "es256"),
-        (SoftwareCurve::P384, "es384"),
+    // ES256 supplies mixed browser hints. ES384 omits the optional field.
+    for (curve, expected_alg, hints, expected_transports) in [
+        (
+            SoftwareCurve::P256,
+            "es256",
+            Some(json!([
+                "usb",
+                "internal",
+                "usb",
+                "hybrid",
+                "future",
+                "x".repeat(1024),
+                "internal"
+            ])),
+            vec!["usb", "internal", "hybrid"],
+        ),
+        (SoftwareCurve::P384, "es384", None, vec![]),
     ] {
         let marker = Uuid::new_v4();
         let email = format!("passkey-rt-{expected_alg}-{marker}@example.com");
@@ -337,11 +351,17 @@ async fn db_passkey_register_and_login_v2_round_trip_es256_and_es384() {
         // Finish registration with a real software authenticator.
         let mut authenticator =
             SoftwareAuthenticator::new(curve, "localhost", "http://localhost:5173");
-        let reg_cred = authenticator.registration_response_json(
+        let mut reg_cred = authenticator.registration_response_json(
             start_body["public_key_options"]["challenge"]
                 .as_str()
                 .unwrap(),
         );
+        let response = reg_cred["response"].as_object_mut().unwrap();
+        if let Some(hints) = hints {
+            response.insert("transports".into(), hints);
+        } else {
+            response.remove("transports");
+        }
         let (finish_status, _, finish_body) = send_json(
             app.clone(),
             v2_request(
@@ -359,6 +379,10 @@ async fn db_passkey_register_and_login_v2_round_trip_es256_and_es384() {
         assert_eq!(finish_status, StatusCode::OK, "finish: {finish_body}");
         assert_eq!(finish_body["passkey"]["label"], "MacBook Touch ID");
         assert_eq!(finish_body["passkey"]["cose_alg"], expected_alg);
+        assert_eq!(
+            finish_body["passkey"]["transports"],
+            json!(expected_transports)
+        );
         assert_eq!(finish_body["user_verified"], true);
 
         let enrolled_passkey_id =
@@ -368,6 +392,13 @@ async fn db_passkey_register_and_login_v2_round_trip_es256_and_es384() {
         // Verify stored public_key_data matches canonical_public_key_bytes.
         let stored_passkeys = app_state.db.get_user_passkeys_for_user(user.uuid).unwrap();
         assert_eq!(stored_passkeys.len(), 1);
+        assert_eq!(
+            stored_passkeys[0].transports,
+            expected_transports
+                .iter()
+                .map(|name| Some(name.to_string()))
+                .collect::<Vec<_>>()
+        );
         let expected_canonical =
             canonical_public_key_bytes(&authenticator.expected_cose_key()).unwrap();
         assert_eq!(stored_passkeys[0].public_key_data, expected_canonical);
@@ -467,6 +498,16 @@ async fn db_passkey_register_and_login_v2_round_trip_es256_and_es384() {
         .await;
         assert_eq!(step1_status, StatusCode::OK, "login/v2: {step1_body}");
         assert_eq!(step1_body["status"], "passkey_required");
+        let allowed = &step1_body["public_key_options"]["allowCredentials"][0];
+        assert_eq!(
+            allowed["id"],
+            URL_SAFE_NO_PAD.encode(&authenticator.credential_id)
+        );
+        if expected_transports.is_empty() {
+            assert!(allowed.get("transports").is_none());
+        } else {
+            assert_eq!(allowed["transports"], json!(expected_transports));
+        }
 
         authenticator.sign_count = 3;
         authenticator.backup_state = true;
@@ -3238,6 +3279,44 @@ fn constraint_definition(conn: &mut diesel::PgConnection, name: &str) -> String 
     .get_result::<ConstraintDefinition>(conn)
     .expect("test constraint should exist")
     .definition
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_list_rejects_algorithm_that_disagrees_with_the_stored_key() {
+    let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
+    let client_id = first_active_project(&app_state).client_id;
+    let app = crate::application_routes(app_state.clone());
+    let session = SessionId::from_bytes([0xB0; 16]);
+    let account =
+        register_enrolled_passkey_account(&app_state, &app, client_id, "list-alg", session).await;
+
+    // Both names are valid in storage, but the enrolled key is ES256.
+    let changed =
+        diesel::update(user_passkeys::table.filter(user_passkeys::user_id.eq(account.user.uuid)))
+            .set(user_passkeys::cose_alg.eq("es384"))
+            .execute(&mut app_state.db.get_pool().get().unwrap())
+            .unwrap();
+    assert_eq!(changed, 1);
+
+    let (status, _, body) = send_json(
+        app,
+        v2_request(
+            "GET",
+            "/protected/passkeys",
+            json!({}),
+            session,
+            Some(&account.access_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(body.get("passkeys").is_none());
+    app_state.db.delete_user(&account.user).unwrap();
 }
 
 #[tokio::test]

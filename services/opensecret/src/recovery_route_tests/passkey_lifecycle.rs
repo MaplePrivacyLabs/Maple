@@ -673,6 +673,7 @@ async fn destructive_reset_clears_passkeys_and_every_previous_session() {
 #[derive(Clone, Copy, Debug)]
 enum InvalidPasskeyState {
     ReplacedPublicKey,
+    MismatchedAlgorithm,
     SwappedWrap,
     DifferentSeed,
     MissingWrap,
@@ -722,6 +723,12 @@ impl InvalidPasskeyState {
             Self::ReplacedPublicKey => {
                 diesel::update(user_passkeys::table.find(second.id))
                     .set(user_passkeys::public_key_data.eq(&first.public_key_data))
+                    .execute(conn)
+                    .unwrap();
+            }
+            Self::MismatchedAlgorithm => {
+                diesel::update(user_passkeys::table.find(second.id))
+                    .set(user_passkeys::cose_alg.eq("es384"))
                     .execute(conn)
                     .unwrap();
             }
@@ -797,7 +804,7 @@ struct CredentialSnapshot {
     password_enc: Option<Vec<u8>>,
     legacy_cutoff: Option<i64>,
     updated_at: chrono::DateTime<Utc>,
-    passkeys: Vec<(Uuid, Vec<u8>, Vec<u8>)>,
+    passkeys: Vec<(Uuid, Vec<u8>, Vec<u8>, String)>,
     wraps: Vec<(i64, Vec<u8>, i32)>,
     sessions: Vec<(Uuid, Vec<u8>, Option<i64>)>,
     reset_used: bool,
@@ -819,6 +826,7 @@ fn snapshot(f: &PasskeyFixture, request: &PasswordResetRequest) -> CredentialSna
                 user_passkeys::id,
                 user_passkeys::credential_id,
                 user_passkeys::public_key_data,
+                user_passkeys::cose_alg,
             ))
             .load(conn)
             .unwrap(),
@@ -850,6 +858,7 @@ fn snapshot(f: &PasskeyFixture, request: &PasswordResetRequest) -> CredentialSna
 #[ignore = "requires a disposable migrated recovery test database"]
 async fn credential_lifecycle_rejects_inconsistent_passkey_rows_and_wraps_without_writing() {
     for invalid in [
+        InvalidPasskeyState::MismatchedAlgorithm,
         InvalidPasskeyState::ReplacedPublicKey,
         InvalidPasskeyState::SwappedWrap,
         InvalidPasskeyState::DifferentSeed,

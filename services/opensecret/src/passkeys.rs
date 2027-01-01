@@ -34,7 +34,7 @@ use webauthn_rs_core::WebauthnCore;
 use zeroize::Zeroizing;
 
 use crate::encrypt::{generate_random, CanonicalBytes};
-use crate::models::user_passkeys::UserPasskey;
+use crate::models::user_passkeys::{UserPasskey, KNOWN_PASSKEY_TRANSPORTS, MAX_PASSKEY_TRANSPORTS};
 use crate::transport_v2::crypto::SessionId;
 use crate::AppMode;
 
@@ -615,22 +615,20 @@ fn read_canonical_bytes<'a>(cursor: &mut &'a [u8]) -> Result<&'a [u8], PasskeyEr
     read_canonical_field(cursor, b'b')
 }
 
-/// Converts verified authenticator transport hints into the PostgreSQL
-/// `TEXT[]` representation, filtering unknown values and duplicates.
+/// Browser hints are untrusted. Keep only distinct names allowed by storage.
 pub fn transports_for_storage(
     transports: Option<&[AuthenticatorTransport]>,
 ) -> Vec<Option<String>> {
     let Some(transports) = transports else {
         return Vec::new();
     };
-    let mut stored: Vec<Option<String>> = Vec::with_capacity(transports.len());
+    let mut stored: Vec<Option<String>> = Vec::with_capacity(MAX_PASSKEY_TRANSPORTS);
     for transport in transports {
-        if matches!(transport, AuthenticatorTransport::Unknown) {
-            continue;
-        }
-        let label = transport.as_ref().to_owned();
-        if !stored.iter().any(|item| item.as_deref() == Some(&label)) {
-            stored.push(Some(label));
+        let name = transport.as_ref();
+        if KNOWN_PASSKEY_TRANSPORTS.contains(&name)
+            && !stored.iter().any(|item| item.as_deref() == Some(name))
+        {
+            stored.push(Some(name.to_owned()));
         }
     }
     stored
@@ -662,6 +660,16 @@ pub fn parse_stored_transports(stored: &[Option<String>]) -> Option<Vec<Authenti
     }
 }
 
+/// The seed binding covers the key bytes. Check the separate display
+/// algorithm against those bytes before using or returning it.
+pub(crate) fn checked_stored_public_key(passkey: &UserPasskey) -> Result<COSEKey, PasskeyError> {
+    let key = cose_key_from_canonical_public_key(&passkey.public_key_data)?;
+    if cose_algorithm_name(key.type_)? != passkey.cose_alg {
+        return Err(PasskeyError::InvalidStoredCredential);
+    }
+    Ok(key)
+}
+
 /// Reconstructs a `webauthn-rs-core` [`Credential`] from a stored `UserPasskey`
 /// row, failing closed on RP ID mismatch, algorithm disagreement, invalid
 /// counter, or malformed canonical public key bytes.
@@ -675,10 +683,7 @@ pub fn credential_from_stored_passkey(
     {
         return Err(PasskeyError::InvalidStoredCredential);
     }
-    let cose_key = cose_key_from_canonical_public_key(&passkey.public_key_data)?;
-    if cose_algorithm_name(cose_key.type_)? != passkey.cose_alg {
-        return Err(PasskeyError::InvalidStoredCredential);
-    }
+    let cose_key = checked_stored_public_key(passkey)?;
     let counter =
         u32::try_from(passkey.sign_count).map_err(|_| PasskeyError::InvalidStoredCredential)?;
 
