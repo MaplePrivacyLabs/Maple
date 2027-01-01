@@ -188,9 +188,13 @@ describe("passkey SDK calls", () => {
     const assertFinish = spyOn(transportV2Runtime, "assertPasskeyFinishSession").mockImplementation(
       () => {}
     );
+    const assertStepUp = spyOn(transportV2Runtime, "assertPasskeyStepUpSession").mockImplementation(
+      () => {}
+    );
     restoreRequest = () => {
       request.mockRestore();
       assertFinish.mockRestore();
+      assertStepUp.mockRestore();
     };
   });
 
@@ -785,11 +789,7 @@ describe("passkey transport session handling", () => {
   }
 
   describe("Step 1 calls", () => {
-    for (const target of [
-      "/login/v2",
-      "/protected/passkeys/register/start",
-      "/protected/passkeys/step-up/start"
-    ]) {
+    for (const target of ["/login/v2", "/protected/passkeys/register/start"]) {
       test(`${target} replaces a session with under six minutes left`, async () => {
         const expiring = fakeSession(5 * MINUTE_MS);
         const fresh = fakeSession(60 * MINUTE_MS);
@@ -814,6 +814,30 @@ describe("passkey transport session handling", () => {
         expect(current.targets).toEqual(["/v1/models", target]);
       });
     }
+
+    test("/protected/passkeys/step-up/start replaces a session with under eight minutes left", async () => {
+      const expiring = fakeSession(7 * MINUTE_MS + 59_000);
+      const fresh = fakeSession(60 * MINUTE_MS);
+      const { runtime, establish } = runtimeWith(expiring, fresh);
+      await send(runtime, "/v1/models");
+
+      await send(runtime, "/protected/passkeys/step-up/start");
+
+      expect(establish).toHaveBeenCalledTimes(2);
+      expect(expiring.targets).toEqual(["/v1/models"]);
+      expect(fresh.targets).toEqual(["/protected/passkeys/step-up/start"]);
+    });
+
+    test("/protected/passkeys/step-up/start reuses a session with more than eight minutes left", async () => {
+      const current = fakeSession(8 * MINUTE_MS + 1_000);
+      const { runtime, establish } = runtimeWith(current);
+      await send(runtime, "/v1/models");
+
+      await send(runtime, "/protected/passkeys/step-up/start");
+
+      expect(establish).toHaveBeenCalledTimes(1);
+      expect(current.targets).toEqual(["/v1/models", "/protected/passkeys/step-up/start"]);
+    });
 
     test("other calls keep using a session close to expiry", async () => {
       const expiring = fakeSession(5 * MINUTE_MS);
@@ -1044,9 +1068,13 @@ describe("passkey management SDK calls", () => {
     const assertFinish = spyOn(transportV2Runtime, "assertPasskeyFinishSession").mockImplementation(
       () => {}
     );
+    const assertStepUp = spyOn(transportV2Runtime, "assertPasskeyStepUpSession").mockImplementation(
+      () => {}
+    );
     restoreRequest = () => {
       request.mockRestore();
       assertFinish.mockRestore();
+      assertStepUp.mockRestore();
     };
   });
 
@@ -1750,9 +1778,20 @@ describe("passkey ceremony transport stickiness", () => {
 
   test("step-up registration start keeps its transport even with under six minutes left", async () => {
     signIn("user-1");
-    const current = stubTransport(5 * MINUTE_MS, async (request) => {
+    const current = stubTransport(15 * MINUTE_MS, async (request) => {
       if (request.target === "/protected/user") {
         return logicalJson({ user: { id: "user-1" } });
+      }
+      if (request.target === "/protected/passkeys/step-up/start") {
+        return logicalJson({ challenge_id: "step-up-keep", public_key_options: REQUEST_OPTIONS });
+      }
+      if (request.target === "/protected/passkeys/step-up/finish") {
+        return logicalJson({
+          step_up_token: "grant-on-current",
+          action: "register_passkey",
+          passkey_id: PASSKEY.id,
+          expires_in_seconds: 120
+        });
       }
       if (request.target === "/protected/passkeys/register/start") {
         return logicalJson({ challenge_id: "reg-keep", public_key_options: CREATION_OPTIONS });
@@ -1763,14 +1802,25 @@ describe("passkey ceremony transport stickiness", () => {
 
     try {
       await fetchUser();
+      const stepUpStart = await startPasskeyStepUp("register_passkey", "current-password");
+      nowMs += 9 * MINUTE_MS;
+      const stepUp = await finishPasskeyStepUp(stepUpStart.challenge_id, ASSERTION);
+      nowMs += MINUTE_MS;
+      // Only 5 minutes remain on the transport, below the 6-minute first-key
+      // threshold, yet step-up registration must keep the issuing transport.
       const regStart = await startPasskeyRegistration({
-        step_up_token: "grant-on-current",
+        step_up_token: stepUp.step_up_token,
         label: "Backup Key"
       });
 
       expect(regStart.challenge_id).toBe("reg-keep");
       expect(establish).toHaveBeenCalledTimes(1);
-      expect(current.targets).toEqual(["/protected/user", "/protected/passkeys/register/start"]);
+      expect(current.targets).toEqual([
+        "/protected/user",
+        "/protected/passkeys/step-up/start",
+        "/protected/passkeys/step-up/finish",
+        "/protected/passkeys/register/start"
+      ]);
     } finally {
       establish.mockRestore();
     }
@@ -2195,5 +2245,986 @@ describe("passkey ceremony transport stickiness", () => {
     } finally {
       establish.mockRestore();
     }
+  });
+
+  describe("step-up grant pinning and single-spend enforcement", () => {
+    const STEP_UP_SPEND_CASES = [
+      {
+        name: "POST /protected/passkeys/register/start",
+        action: "register_passkey" as const,
+        target: "/protected/passkeys/register/start",
+        spend: (stepUpToken: string) =>
+          startPasskeyRegistration({ step_up_token: stepUpToken, label: "Backup Key" }),
+        successBody: () => ({ challenge_id: "reg-pinned", public_key_options: CREATION_OPTIONS })
+      },
+      {
+        name: "DELETE /protected/passkeys/:id",
+        action: "delete_passkey" as const,
+        target: `/protected/passkeys/${PASSKEY.id}`,
+        spend: (stepUpToken: string) => deletePasskey(PASSKEY.id, stepUpToken),
+        successBody: () => ({
+          deleted_id: PASSKEY.id,
+          remaining_passkeys: 1,
+          revoked_sessions: 0
+        })
+      },
+      {
+        name: "POST /protected/change_password",
+        action: "change_password" as const,
+        target: "/protected/change_password",
+        spend: (stepUpToken: string) => changePassword(undefined, "new-password", stepUpToken),
+        successBody: () => ({
+          message: "Password changed successfully",
+          access_token: userToken("access", "user-1"),
+          refresh_token: userToken("refresh", "user-1")
+        })
+      },
+      {
+        name: "POST /protected/recovery-code/enroll",
+        action: "recovery_enroll" as const,
+        target: "/protected/recovery-code/enroll",
+        spend: (stepUpToken: string) => enrollRecoveryCode(undefined, undefined, stepUpToken),
+        successBody: () => ({ recovery_code: "MPLRC1-ENROLLED" })
+      },
+      {
+        name: "POST /protected/recovery-code/rotate",
+        action: "recovery_rotate" as const,
+        target: "/protected/recovery-code/rotate",
+        spend: (stepUpToken: string) => rotateRecoveryCode(undefined, undefined, stepUpToken),
+        successBody: () => ({ recovery_code: "MPLRC1-ROTATED" })
+      },
+      {
+        name: "DELETE /protected/recovery-code",
+        action: "recovery_disable" as const,
+        target: "/protected/recovery-code",
+        spend: (stepUpToken: string) => disableRecoveryCode(undefined, undefined, stepUpToken),
+        successBody: () => ({ message: "Recovery disabled successfully" })
+      }
+    ] as const;
+
+    const NON_REGISTRATION_STEP_UP_CASES = STEP_UP_SPEND_CASES.filter(
+      (entry) => entry.action !== "register_passkey"
+    );
+
+    let grantSequence = 0;
+
+    function nextGrantToken(prefix: string): string {
+      grantSequence += 1;
+      return `${prefix}-${grantSequence}`;
+    }
+
+    test.each(STEP_UP_SPEND_CASES)(
+      "$name rejects with restart required when transport is replaced before send",
+      async (entry) => {
+        signIn("user-1");
+        const grantToken = nextGrantToken("grant-before-loss");
+        const first = stubTransport(60 * MINUTE_MS, async (request) => {
+          if (request.target === "/protected/passkeys/step-up/start") {
+            return logicalJson({
+              challenge_id: "ch-before-loss",
+              public_key_options: REQUEST_OPTIONS
+            });
+          }
+          if (request.target === "/protected/passkeys/step-up/finish") {
+            return logicalJson({
+              step_up_token: grantToken,
+              action: entry.action,
+              passkey_id: PASSKEY.id,
+              expires_in_seconds: 120
+            });
+          }
+          if (request.target === "/protected/user") {
+            throw new TransportV2UntrustedRecoveryHint("session_not_found");
+          }
+          throw new Error(`unexpected target on first transport: ${request.target}`);
+        });
+        const replacement = stubTransport(60 * MINUTE_MS, async (request) => {
+          if (request.target === "/protected/user") {
+            return logicalJson({ user: { id: "user-1" } });
+          }
+          throw new Error(`spend must not reach replacement transport: ${request.target}`);
+        });
+        const establish = stubEstablish(first, replacement);
+
+        try {
+          const start = await startPasskeyStepUp(entry.action, "current-password");
+          const grant = await finishPasskeyStepUp(start.challenge_id, ASSERTION);
+
+          // An unrelated request repairs onto a replacement transport.
+          await fetchUser();
+
+          await expect(entry.spend(grant.step_up_token)).rejects.toBeInstanceOf(
+            TransportV2PasskeyRestartRequired
+          );
+          expect(establish).toHaveBeenCalledTimes(2);
+          expect(first.targets.filter((target) => target === entry.target)).toHaveLength(0);
+          expect(replacement.targets).toEqual(["/protected/user"]);
+        } finally {
+          establish.mockRestore();
+        }
+      }
+    );
+
+    test.each(STEP_UP_SPEND_CASES)(
+      "$name rejects with restart required on transport loss after send without recovery replay",
+      async (entry) => {
+        signIn("user-1");
+        const grantToken = nextGrantToken("grant-after-loss");
+        const first = stubTransport(60 * MINUTE_MS, async (request) => {
+          if (request.target === "/protected/passkeys/step-up/start") {
+            return logicalJson({
+              challenge_id: "ch-after-loss",
+              public_key_options: REQUEST_OPTIONS
+            });
+          }
+          if (request.target === "/protected/passkeys/step-up/finish") {
+            return logicalJson({
+              step_up_token: grantToken,
+              action: entry.action,
+              passkey_id: PASSKEY.id,
+              expires_in_seconds: 120
+            });
+          }
+          if (request.target === entry.target) {
+            throw new TransportV2UntrustedRecoveryHint("session_not_found");
+          }
+          throw new Error(`unexpected target on first transport: ${request.target}`);
+        });
+        const unexpectedReplacement = stubTransport(60 * MINUTE_MS, async () =>
+          logicalJson({ error: "Unauthorized" }, 401)
+        );
+        const establish = stubEstablish(first, unexpectedReplacement);
+
+        try {
+          const start = await startPasskeyStepUp(entry.action, "current-password");
+          const grant = await finishPasskeyStepUp(start.challenge_id, ASSERTION);
+
+          await expect(entry.spend(grant.step_up_token)).rejects.toBeInstanceOf(
+            TransportV2PasskeyRestartRequired
+          );
+          expect(establish).toHaveBeenCalledTimes(1);
+          expect(first.targets.filter((target) => target === entry.target)).toHaveLength(1);
+          expect(unexpectedReplacement.targets).toEqual([]);
+        } finally {
+          establish.mockRestore();
+        }
+      }
+    );
+
+    test.each(STEP_UP_SPEND_CASES)(
+      "$name rejects before send when the account switches after grant issuance",
+      async (entry) => {
+        signIn("user-1");
+        const grantToken = nextGrantToken("grant-switch-before");
+        const transport = stubTransport(60 * MINUTE_MS, async (request) => {
+          if (request.target === "/protected/passkeys/step-up/start") {
+            return logicalJson({
+              challenge_id: "ch-switch-before",
+              public_key_options: REQUEST_OPTIONS
+            });
+          }
+          if (request.target === "/protected/passkeys/step-up/finish") {
+            return logicalJson({
+              step_up_token: grantToken,
+              action: entry.action,
+              passkey_id: PASSKEY.id,
+              expires_in_seconds: 120
+            });
+          }
+          throw new Error(`spend must not leave after account switch: ${request.target}`);
+        });
+        const establish = stubEstablish(transport);
+
+        try {
+          const start = await startPasskeyStepUp(entry.action, "current-password");
+          const grant = await finishPasskeyStepUp(start.challenge_id, ASSERTION);
+
+          signIn("user-2");
+
+          await expect(entry.spend(grant.step_up_token)).rejects.toBeInstanceOf(
+            TransportV2AuthorityChangedError
+          );
+          expect(transport.targets.filter((target) => target === entry.target)).toHaveLength(0);
+          expect(readTransportV2Credentials(API_URL, "user")?.principalId).toBe("user-2");
+        } finally {
+          establish.mockRestore();
+        }
+      }
+    );
+
+    test.each(STEP_UP_SPEND_CASES)(
+      "$name rejects an account switch while the spend is in flight with at most one wire send",
+      async (entry) => {
+        signIn("user-1");
+        const grantToken = nextGrantToken("grant-switch-after");
+        const sent = deferred<void>();
+        const release = deferred<ReturnType<typeof logicalJson>>();
+        const transport = stubTransport(60 * MINUTE_MS, async (request) => {
+          if (request.target === "/protected/passkeys/step-up/start") {
+            return logicalJson({
+              challenge_id: "ch-switch-after",
+              public_key_options: REQUEST_OPTIONS
+            });
+          }
+          if (request.target === "/protected/passkeys/step-up/finish") {
+            return logicalJson({
+              step_up_token: grantToken,
+              action: entry.action,
+              passkey_id: PASSKEY.id,
+              expires_in_seconds: 120
+            });
+          }
+          if (request.target === entry.target) {
+            sent.resolve();
+            return release.promise;
+          }
+          throw new Error(`unexpected target: ${request.target}`);
+        });
+        const establish = stubEstablish(transport);
+
+        try {
+          const start = await startPasskeyStepUp(entry.action, "current-password");
+          const grant = await finishPasskeyStepUp(start.challenge_id, ASSERTION);
+
+          const pending = entry.spend(grant.step_up_token);
+          await sent.promise;
+          signIn("user-2");
+          release.resolve(logicalJson(entry.successBody()));
+
+          const caught = await pending.catch((error) => error);
+          expect(isAccountCredentialMismatchError(caught)).toBe(true);
+          expect(transport.targets.filter((target) => target === entry.target)).toHaveLength(1);
+          expect(readTransportV2Credentials(API_URL, "user")?.principalId).toBe("user-2");
+        } finally {
+          establish.mockRestore();
+        }
+      }
+    );
+
+    test.each(STEP_UP_SPEND_CASES)(
+      "$name releases a single-use grant after its first spend",
+      async (entry) => {
+        signIn("user-1");
+        const grantToken = nextGrantToken("grant-once");
+        const transport = stubTransport(60 * MINUTE_MS, async (request) => {
+          if (request.target === "/protected/passkeys/step-up/start") {
+            return logicalJson({ challenge_id: "ch-once", public_key_options: REQUEST_OPTIONS });
+          }
+          if (request.target === "/protected/passkeys/step-up/finish") {
+            return logicalJson({
+              step_up_token: grantToken,
+              action: entry.action,
+              passkey_id: PASSKEY.id,
+              expires_in_seconds: 120
+            });
+          }
+          if (request.target === entry.target) {
+            return logicalJson(entry.successBody());
+          }
+          throw new Error(`unexpected target: ${request.target}`);
+        });
+        const establish = stubEstablish(transport);
+
+        try {
+          const start = await startPasskeyStepUp(entry.action, "current-password");
+          const grant = await finishPasskeyStepUp(start.challenge_id, ASSERTION);
+
+          await entry.spend(grant.step_up_token);
+          await expect(entry.spend(grant.step_up_token)).rejects.toBeInstanceOf(
+            TransportV2PasskeyRestartRequired
+          );
+          expect(transport.targets.filter((target) => target === entry.target)).toHaveLength(1);
+        } finally {
+          establish.mockRestore();
+        }
+      }
+    );
+
+    test.each(STEP_UP_SPEND_CASES)(
+      "$name rejects an empty step_up_token before handshaking",
+      async (entry) => {
+        signIn("user-1");
+        const establish = stubEstablish();
+        try {
+          await expect(entry.spend("")).rejects.toThrow(/non-empty step_up_token/);
+          expect(establish).not.toHaveBeenCalled();
+        } finally {
+          establish.mockRestore();
+        }
+      }
+    );
+
+    test("a proactive token refresh that stays on the issuing transport lets a step-up spend proceed", async () => {
+      signIn("user-1");
+      const grantToken = nextGrantToken("grant-refresh-same");
+      const transport = stubTransport(60 * MINUTE_MS, async (request) => {
+        if (request.target === "/protected/passkeys/step-up/start") {
+          return logicalJson({
+            challenge_id: "ch-refresh-same",
+            public_key_options: REQUEST_OPTIONS
+          });
+        }
+        if (request.target === "/protected/passkeys/step-up/finish") {
+          return logicalJson({
+            step_up_token: grantToken,
+            action: "delete_passkey",
+            passkey_id: PASSKEY.id,
+            expires_in_seconds: 120
+          });
+        }
+        if (request.target === "/refresh") {
+          return logicalJson({
+            access_token: userToken("access", "user-1"),
+            refresh_token: userToken("refresh", "user-1")
+          });
+        }
+        if (request.target === `/protected/passkeys/${PASSKEY.id}`) {
+          return logicalJson({
+            deleted_id: PASSKEY.id,
+            remaining_passkeys: 1,
+            revoked_sessions: 0
+          });
+        }
+        throw new Error(`unexpected target: ${request.target}`);
+      });
+      const establish = stubEstablish(transport);
+
+      try {
+        const start = await startPasskeyStepUp("delete_passkey", "current-password");
+        const grant = await finishPasskeyStepUp(start.challenge_id, ASSERTION);
+        signInExpiringSoon("user-1");
+
+        const result = await deletePasskey(PASSKEY.id, grant.step_up_token);
+        expect(result.deleted_id).toBe(PASSKEY.id);
+        expect(establish).toHaveBeenCalledTimes(1);
+        expect(transport.targets).toEqual([
+          "/protected/passkeys/step-up/start",
+          "/protected/passkeys/step-up/finish",
+          "/refresh",
+          `/protected/passkeys/${PASSKEY.id}`
+        ]);
+      } finally {
+        establish.mockRestore();
+      }
+    });
+
+    test("a proactive token refresh that repairs onto a new transport blocks the step-up spend", async () => {
+      signIn("user-1");
+      const grantToken = nextGrantToken("grant-refresh-repair");
+      const first = stubTransport(60 * MINUTE_MS, async (request) => {
+        if (request.target === "/protected/passkeys/step-up/start") {
+          return logicalJson({
+            challenge_id: "ch-refresh-repair",
+            public_key_options: REQUEST_OPTIONS
+          });
+        }
+        if (request.target === "/protected/passkeys/step-up/finish") {
+          return logicalJson({
+            step_up_token: grantToken,
+            action: "delete_passkey",
+            passkey_id: PASSKEY.id,
+            expires_in_seconds: 120
+          });
+        }
+        if (request.target === "/refresh") {
+          throw new TransportV2UntrustedRecoveryHint("session_not_found");
+        }
+        throw new Error(`unexpected target on first transport: ${request.target}`);
+      });
+      const repaired = stubTransport(60 * MINUTE_MS, async (request) => {
+        if (request.target === "/refresh") {
+          return logicalJson({
+            access_token: userToken("access", "user-1"),
+            refresh_token: userToken("refresh", "user-1")
+          });
+        }
+        throw new Error(`spend must not reach repaired transport: ${request.target}`);
+      });
+      const establish = stubEstablish(first, repaired);
+
+      try {
+        const start = await startPasskeyStepUp("delete_passkey", "current-password");
+        const grant = await finishPasskeyStepUp(start.challenge_id, ASSERTION);
+        signInExpiringSoon("user-1");
+
+        await expect(deletePasskey(PASSKEY.id, grant.step_up_token)).rejects.toBeInstanceOf(
+          TransportV2PasskeyRestartRequired
+        );
+        expect(establish).toHaveBeenCalledTimes(2);
+        expect(repaired.targets).toEqual(["/refresh"]);
+      } finally {
+        establish.mockRestore();
+      }
+    });
+
+    test.each(NON_REGISTRATION_STEP_UP_CASES)(
+      "$name rotates a session under eight minutes and finishes a full challenge-plus-grant window on the fresh transport",
+      async (entry) => {
+        signIn("user-1");
+        const grantToken = nextGrantToken("grant-8m-rotate");
+        const expiring = stubTransport(7 * MINUTE_MS + 59_000, async (request) => {
+          if (request.target === "/protected/user") {
+            return logicalJson({ user: { id: "user-1" } });
+          }
+          throw new Error(
+            `step-up should rotate before using expiring transport: ${request.target}`
+          );
+        });
+        const fresh = stubTransport(60 * MINUTE_MS, async (request) => {
+          if (request.target === "/protected/passkeys/step-up/start") {
+            return logicalJson({
+              challenge_id: "ch-8m-rotate",
+              public_key_options: REQUEST_OPTIONS
+            });
+          }
+          if (request.target === "/protected/passkeys/step-up/finish") {
+            return logicalJson({
+              step_up_token: grantToken,
+              action: entry.action,
+              passkey_id: PASSKEY.id,
+              expires_in_seconds: 120
+            });
+          }
+          if (request.target === entry.target) {
+            return logicalJson(entry.successBody());
+          }
+          throw new Error(`unexpected target on fresh transport: ${request.target}`);
+        });
+        const establish = stubEstablish(expiring, fresh);
+
+        try {
+          await fetchUser();
+          const start = await startPasskeyStepUp(entry.action, "current-password");
+          nowMs += 5 * MINUTE_MS;
+          const grant = await finishPasskeyStepUp(start.challenge_id, ASSERTION);
+          nowMs += 2 * MINUTE_MS - 1_000;
+          await entry.spend(grant.step_up_token);
+
+          expect(establish).toHaveBeenCalledTimes(2);
+          expect(expiring.targets).toEqual(["/protected/user"]);
+          expect(fresh.targets).toEqual([
+            "/protected/passkeys/step-up/start",
+            "/protected/passkeys/step-up/finish",
+            entry.target
+          ]);
+        } finally {
+          establish.mockRestore();
+        }
+      }
+    );
+
+    test.each(NON_REGISTRATION_STEP_UP_CASES)(
+      "$name reuses a session with eight minutes left across the full challenge, grant, and skew window",
+      async (entry) => {
+        signIn("user-1");
+        const grantToken = nextGrantToken("grant-8m-reuse");
+        const transport = stubTransport(8 * MINUTE_MS + 1_000, async (request) => {
+          if (request.target === "/protected/user") {
+            return logicalJson({ user: { id: "user-1" } });
+          }
+          if (request.target === "/protected/passkeys/step-up/start") {
+            return logicalJson({
+              challenge_id: "ch-8m-reuse",
+              public_key_options: REQUEST_OPTIONS
+            });
+          }
+          if (request.target === "/protected/passkeys/step-up/finish") {
+            return logicalJson({
+              step_up_token: grantToken,
+              action: entry.action,
+              passkey_id: PASSKEY.id,
+              expires_in_seconds: 120
+            });
+          }
+          if (request.target === entry.target) {
+            return logicalJson(entry.successBody());
+          }
+          throw new Error(`unexpected target: ${request.target}`);
+        });
+        const establish = stubEstablish(transport);
+
+        try {
+          await fetchUser();
+          const start = await startPasskeyStepUp(entry.action, "current-password");
+          // 5m challenge + 1m59s grant leaves > 1m of skew margin on the 8m session.
+          nowMs += 5 * MINUTE_MS;
+          const grant = await finishPasskeyStepUp(start.challenge_id, ASSERTION);
+          nowMs += 2 * MINUTE_MS - 1_000;
+          await entry.spend(grant.step_up_token);
+
+          expect(establish).toHaveBeenCalledTimes(1);
+          expect(transport.targets).toEqual([
+            "/protected/user",
+            "/protected/passkeys/step-up/start",
+            "/protected/passkeys/step-up/finish",
+            entry.target
+          ]);
+        } finally {
+          establish.mockRestore();
+        }
+      }
+    );
+
+    test("clearing the local transport before spending a step-up grant throws restart required without handshaking", async () => {
+      signIn("user-1");
+      const grantToken = nextGrantToken("grant-cleared");
+      const transport = stubTransport(60 * MINUTE_MS, async (request) => {
+        if (request.target === "/protected/passkeys/step-up/start") {
+          return logicalJson({ challenge_id: "ch-cleared", public_key_options: REQUEST_OPTIONS });
+        }
+        if (request.target === "/protected/passkeys/step-up/finish") {
+          return logicalJson({
+            step_up_token: grantToken,
+            action: "delete_passkey",
+            passkey_id: PASSKEY.id,
+            expires_in_seconds: 120
+          });
+        }
+        throw new Error(`unexpected target: ${request.target}`);
+      });
+      const unexpected = stubTransport(60 * MINUTE_MS, async () =>
+        logicalJson({ error: "Unauthorized" }, 401)
+      );
+      const establish = stubEstablish(transport, unexpected);
+
+      try {
+        const start = await startPasskeyStepUp("delete_passkey", "current-password");
+        const grant = await finishPasskeyStepUp(start.challenge_id, ASSERTION);
+
+        transportV2Runtime.clear();
+
+        await expect(deletePasskey(PASSKEY.id, grant.step_up_token)).rejects.toBeInstanceOf(
+          TransportV2PasskeyRestartRequired
+        );
+        expect(establish).toHaveBeenCalledTimes(1);
+        expect(unexpected.targets).toEqual([]);
+      } finally {
+        establish.mockRestore();
+      }
+    });
+
+    test("signing out and signing back into the same account invalidates a prior step-up grant before send", async () => {
+      signIn("user-1");
+      const grantToken = nextGrantToken("grant-relogin");
+      const transport = stubTransport(60 * MINUTE_MS, async (request) => {
+        if (request.target === "/protected/passkeys/step-up/start") {
+          return logicalJson({ challenge_id: "ch-relogin", public_key_options: REQUEST_OPTIONS });
+        }
+        if (request.target === "/protected/passkeys/step-up/finish") {
+          return logicalJson({
+            step_up_token: grantToken,
+            action: "change_password",
+            passkey_id: PASSKEY.id,
+            expires_in_seconds: 120
+          });
+        }
+        throw new Error(`spend must not leave after re-login: ${request.target}`);
+      });
+      const establish = stubEstablish(transport);
+
+      try {
+        const start = await startPasskeyStepUp("change_password", "current-password");
+        const grant = await finishPasskeyStepUp(start.challenge_id, ASSERTION);
+
+        clearTransportV2Credentials(API_URL, "user");
+        signIn("user-1");
+
+        await expect(
+          changePassword(undefined, "new-password", grant.step_up_token)
+        ).rejects.toBeInstanceOf(TransportV2AuthorityChangedError);
+        expect(transport.targets).toEqual([
+          "/protected/passkeys/step-up/start",
+          "/protected/passkeys/step-up/finish"
+        ]);
+      } finally {
+        establish.mockRestore();
+      }
+    });
+
+    test("additional registration rotates a session under 14 minutes before starting step-up", async () => {
+      signIn("user-1");
+      const grantToken = nextGrantToken("grant-14m-rotate");
+      const expiring = stubTransport(13 * MINUTE_MS + 59_000, async (request) => {
+        if (request.target === "/protected/user") {
+          return logicalJson({ user: { id: "user-1" } });
+        }
+        throw new Error(
+          `register step-up should rotate before using expiring transport: ${request.target}`
+        );
+      });
+      const fresh = stubTransport(60 * MINUTE_MS, async (request) => {
+        if (request.target === "/protected/passkeys/step-up/start") {
+          return logicalJson({
+            challenge_id: "ch-14m-rotate-step-up",
+            public_key_options: REQUEST_OPTIONS
+          });
+        }
+        if (request.target === "/protected/passkeys/step-up/finish") {
+          return logicalJson({
+            step_up_token: grantToken,
+            action: "register_passkey",
+            passkey_id: PASSKEY.id,
+            expires_in_seconds: 120
+          });
+        }
+        if (request.target === "/protected/passkeys/register/start") {
+          return logicalJson({
+            challenge_id: "ch-14m-rotate-reg",
+            public_key_options: CREATION_OPTIONS
+          });
+        }
+        if (request.target === "/protected/passkeys/register/finish") {
+          return logicalJson({ passkey: PASSKEY, user_verified: true });
+        }
+        throw new Error(`unexpected target on fresh transport: ${request.target}`);
+      });
+      const establish = stubEstablish(expiring, fresh);
+
+      try {
+        await fetchUser();
+        const stepUpStart = await startPasskeyStepUp("register_passkey", "current-password");
+        nowMs += 5 * MINUTE_MS;
+        const grant = await finishPasskeyStepUp(stepUpStart.challenge_id, ASSERTION);
+        nowMs += 2 * MINUTE_MS - 1_000;
+        const regStart = await startPasskeyRegistration({
+          step_up_token: grant.step_up_token,
+          label: "Backup Key"
+        });
+        nowMs += 5 * MINUTE_MS;
+        const enrolled = await finishPasskeyRegistration(regStart.challenge_id, ATTESTATION);
+
+        expect(enrolled.passkey.id).toBe(PASSKEY.id);
+        expect(establish).toHaveBeenCalledTimes(2);
+        expect(expiring.targets).toEqual(["/protected/user"]);
+        expect(fresh.targets).toEqual([
+          "/protected/passkeys/step-up/start",
+          "/protected/passkeys/step-up/finish",
+          "/protected/passkeys/register/start",
+          "/protected/passkeys/register/finish"
+        ]);
+      } finally {
+        establish.mockRestore();
+      }
+    });
+
+    test("additional registration completes the full two-prompt window on a 14-minute transport without rotation", async () => {
+      signIn("user-1");
+      const grantToken = nextGrantToken("grant-14m");
+      const transport = stubTransport(14 * MINUTE_MS + 1_000, async (request) => {
+        if (request.target === "/protected/user") {
+          return logicalJson({ user: { id: "user-1" } });
+        }
+        if (request.target === "/protected/passkeys/step-up/start") {
+          return logicalJson({
+            challenge_id: "ch-14m-step-up",
+            public_key_options: REQUEST_OPTIONS
+          });
+        }
+        if (request.target === "/protected/passkeys/step-up/finish") {
+          return logicalJson({
+            step_up_token: grantToken,
+            action: "register_passkey",
+            passkey_id: PASSKEY.id,
+            expires_in_seconds: 120
+          });
+        }
+        if (request.target === "/protected/passkeys/register/start") {
+          return logicalJson({ challenge_id: "ch-14m-reg", public_key_options: CREATION_OPTIONS });
+        }
+        if (request.target === "/protected/passkeys/register/finish") {
+          return logicalJson({ passkey: PASSKEY, user_verified: true });
+        }
+        throw new Error(`unexpected target: ${request.target}`);
+      });
+      const establish = stubEstablish(transport);
+
+      try {
+        await fetchUser();
+        const stepUpStart = await startPasskeyStepUp("register_passkey", "current-password");
+        nowMs += 5 * MINUTE_MS;
+        const grant = await finishPasskeyStepUp(stepUpStart.challenge_id, ASSERTION);
+        nowMs += 2 * MINUTE_MS - 1_000;
+        const regStart = await startPasskeyRegistration({
+          step_up_token: grant.step_up_token,
+          label: "Backup Key"
+        });
+        nowMs += 5 * MINUTE_MS;
+        const enrolled = await finishPasskeyRegistration(regStart.challenge_id, ATTESTATION);
+
+        expect(enrolled.passkey.id).toBe(PASSKEY.id);
+        expect(establish).toHaveBeenCalledTimes(1);
+        expect(transport.targets).toEqual([
+          "/protected/user",
+          "/protected/passkeys/step-up/start",
+          "/protected/passkeys/step-up/finish",
+          "/protected/passkeys/register/start",
+          "/protected/passkeys/register/finish"
+        ]);
+      } finally {
+        establish.mockRestore();
+      }
+    });
+
+    test.each(STEP_UP_SPEND_CASES)(
+      "$name rejects an expired grant locally with zero wire sends",
+      async (entry) => {
+        signIn("user-1");
+        const grantToken = nextGrantToken("grant-expired");
+        const transport = stubTransport(60 * MINUTE_MS, async (request) => {
+          if (request.target === "/protected/passkeys/step-up/start") {
+            return logicalJson({ challenge_id: "ch-expired", public_key_options: REQUEST_OPTIONS });
+          }
+          if (request.target === "/protected/passkeys/step-up/finish") {
+            return logicalJson({
+              step_up_token: grantToken,
+              action: entry.action,
+              passkey_id: PASSKEY.id,
+              expires_in_seconds: 120
+            });
+          }
+          throw new Error(`expired grant must not be sent: ${request.target}`);
+        });
+        const establish = stubEstablish(transport);
+
+        try {
+          const start = await startPasskeyStepUp(entry.action, "current-password");
+          const grant = await finishPasskeyStepUp(start.challenge_id, ASSERTION);
+
+          nowMs += 2 * MINUTE_MS;
+
+          await expect(entry.spend(grant.step_up_token)).rejects.toBeInstanceOf(
+            TransportV2PasskeyRestartRequired
+          );
+          expect(establish).toHaveBeenCalledTimes(1);
+          expect(transport.targets.filter((target) => target === entry.target)).toHaveLength(0);
+        } finally {
+          establish.mockRestore();
+        }
+      }
+    );
+  });
+});
+
+describe("shared transport lifecycle guards", () => {
+  function okLogical() {
+    return {
+      requestId: new Uint8Array(16),
+      status: 200,
+      headers: [{ name: "content-type", value: "application/json" }],
+      body: new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(JSON.stringify({ ok: true })));
+          controller.close();
+        }
+      })
+    };
+  }
+
+  function trackedClient(
+    sessionId: string,
+    handler: (
+      request: TransportV2Request,
+      signal?: AbortSignal | null,
+      beforeSend?: () => void
+    ) => Promise<ReturnType<typeof okLogical>> = async () => okLogical()
+  ) {
+    const targets: string[] = [];
+    const expiresAtMs = Date.now() + 60 * MINUTE_MS;
+    let disposed = false;
+    const client = {
+      sessionId,
+      expiresAtMs,
+      isUsable(checkMs = Date.now()) {
+        return !disposed && checkMs < expiresAtMs;
+      },
+      request(request: TransportV2Request, signal?: AbortSignal | null, beforeSend?: () => void) {
+        signal?.throwIfAborted();
+        beforeSend?.();
+        targets.push(request.target);
+        return handler(request, signal, beforeSend);
+      },
+      dispose() {
+        disposed = true;
+      }
+    } as unknown as TransportV2Client;
+    return {
+      client,
+      targets,
+      isDisposed: () => disposed
+    };
+  }
+
+  test("a delayed AbortSignal waiter from a retired establishment keeps the replacement client installed", async () => {
+    const firstEstablish = deferred<TransportV2Client>();
+    const client1 = trackedClient("client-1", (request) => {
+      if (request.target === "/v1/driver") {
+        // Reject synchronously so retirement and replacement with client2 run
+        // before the AbortSignal waiter's extra microtask hop settles.
+        throw new TransportV2UntrustedRecoveryHint("session_not_found");
+      }
+      return Promise.resolve(okLogical());
+    });
+    const client2 = trackedClient("client-2");
+    const establish = mock(async () =>
+      establish.mock.calls.length === 1 ? firstEstablish.promise : client2.client
+    );
+    const runtime = new TransportV2Runtime({
+      establish,
+      restore: () => {
+        throw new Error("unexpected restore");
+      }
+    });
+
+    const controller = new AbortController();
+    const driver = runtime.request({
+      apiUrl: API_URL,
+      request: { method: "GET", target: "/v1/driver" }
+    });
+    // Passing an AbortSignal makes this waiter settle one microtask later
+    // through waitForSharedEstablishment than the direct driver request.
+    const waiter = runtime.request({
+      apiUrl: API_URL,
+      signal: controller.signal,
+      request: { method: "GET", target: "/v1/waiter" }
+    });
+
+    firstEstablish.resolve(client1.client);
+
+    const [driverResult, waiterResult] = await Promise.all([driver, waiter]);
+    expect(driverResult.response.status).toBe(200);
+    expect(waiterResult.response.status).toBe(200);
+
+    const followUp = await runtime.request({
+      apiUrl: API_URL,
+      request: { method: "GET", target: "/v1/follow-up" }
+    });
+    expect(followUp.response.status).toBe(200);
+    expect(establish).toHaveBeenCalledTimes(2);
+    expect(client1.isDisposed()).toBe(true);
+    expect(client1.targets).toEqual(["/v1/driver"]);
+    expect(client2.isDisposed()).toBe(false);
+    expect(client2.targets).toEqual(["/v1/driver", "/v1/waiter", "/v1/follow-up"]);
+  });
+
+  test("an AbortError on an unrelated request does not retire the shared client or active ceremony", async () => {
+    const inFlight = deferred<void>();
+    const client = trackedClient("client-live", async (request, signal) => {
+      if (request.target === "/v1/cancellable") {
+        return new Promise<ReturnType<typeof okLogical>>((_, reject) => {
+          inFlight.resolve();
+          signal?.addEventListener(
+            "abort",
+            () =>
+              reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError")),
+            { once: true }
+          );
+        });
+      }
+      return okLogical();
+    });
+    const establish = mock(async () => client.client);
+    const runtime = new TransportV2Runtime({
+      establish,
+      restore: () => {
+        throw new Error("unexpected restore");
+      }
+    });
+
+    const started = await runtime.request({
+      apiUrl: API_URL,
+      request: { method: "POST", target: "/protected/passkeys/step-up/start" }
+    });
+    started.rememberPasskeyCeremony?.("step-up-ch-abort");
+
+    const defaultAbort = new AbortController();
+    const cancelledDefault = runtime.request({
+      apiUrl: API_URL,
+      signal: defaultAbort.signal,
+      request: { method: "GET", target: "/v1/cancellable" }
+    });
+    await inFlight.promise;
+    defaultAbort.abort();
+    await expect(cancelledDefault).rejects.toMatchObject({ name: "AbortError" });
+
+    const customAbort = new AbortController();
+    customAbort.abort(new Error("caller cancelled"));
+    await expect(
+      runtime.request({
+        apiUrl: API_URL,
+        signal: customAbort.signal,
+        request: { method: "GET", target: "/v1/other" }
+      })
+    ).rejects.toThrow("caller cancelled");
+
+    expect(client.isDisposed()).toBe(false);
+    expect(establish).toHaveBeenCalledTimes(1);
+
+    const finished = await runtime.request({
+      apiUrl: API_URL,
+      passkeyChallengeId: "step-up-ch-abort",
+      request: { method: "POST", target: "/protected/passkeys/step-up/finish" }
+    });
+    expect(finished.response.status).toBe(200);
+    expect(establish).toHaveBeenCalledTimes(1);
+    expect(client.targets).toEqual([
+      "/protected/passkeys/step-up/start",
+      "/v1/cancellable",
+      "/protected/passkeys/step-up/finish"
+    ]);
+  });
+
+  test("a TransportV2AuthorityChangedError does not retire the shared client or active ceremony", async () => {
+    const client = trackedClient("client-live", async (request) => {
+      if (request.target === "/v1/direct-authority-error") {
+        throw new TransportV2AuthorityChangedError();
+      }
+      return okLogical();
+    });
+    const establish = mock(async () => client.client);
+    const runtime = new TransportV2Runtime({
+      establish,
+      restore: () => {
+        throw new Error("unexpected restore");
+      }
+    });
+
+    const started = await runtime.request({
+      apiUrl: API_URL,
+      request: { method: "POST", target: "/protected/passkeys/step-up/start" }
+    });
+    started.rememberPasskeyCeremony?.("step-up-ch-auth");
+
+    await expect(
+      runtime.request({
+        apiUrl: API_URL,
+        request: { method: "GET", target: "/protected/user" },
+        beforeSend: () => {
+          throw new TransportV2AuthorityChangedError();
+        }
+      })
+    ).rejects.toBeInstanceOf(TransportV2AuthorityChangedError);
+
+    await expect(
+      runtime.request({
+        apiUrl: API_URL,
+        request: { method: "GET", target: "/v1/direct-authority-error" }
+      })
+    ).rejects.toBeInstanceOf(TransportV2AuthorityChangedError);
+
+    expect(client.isDisposed()).toBe(false);
+    expect(establish).toHaveBeenCalledTimes(1);
+
+    const finished = await runtime.request({
+      apiUrl: API_URL,
+      passkeyChallengeId: "step-up-ch-auth",
+      request: { method: "POST", target: "/protected/passkeys/step-up/finish" }
+    });
+    expect(finished.response.status).toBe(200);
+    expect(establish).toHaveBeenCalledTimes(1);
+    expect(client.targets).toEqual([
+      "/protected/passkeys/step-up/start",
+      "/v1/direct-authority-error",
+      "/protected/passkeys/step-up/finish"
+    ]);
   });
 });

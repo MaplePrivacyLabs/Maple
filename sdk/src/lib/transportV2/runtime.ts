@@ -1,4 +1,6 @@
+import { isAccountCredentialMismatchError } from "../credentialIdentity";
 import { serializePcrConfig, snapshotPcrConfig, type PcrConfig } from "../pcr";
+import { TransportV2AuthorityChangedError } from "./auth";
 import {
   TransportV2Client,
   canonicalizeTransportV2ApiUrl,
@@ -14,6 +16,7 @@ import {
 } from "./protocol";
 import {
   SERIALIZED_SESSION_VERSION,
+  TransportV2RemoteError,
   TransportV2UntrustedRecoveryHint,
   type SerializedTransportV2Session,
   type TransportV2RecoveryCode,
@@ -21,18 +24,29 @@ import {
 } from "./session";
 
 const OAUTH_CONTINUATION_PREFIX = "opensecret:transport-v2:oauth-session:v1:";
+const PASSKEY_STEP_UP_START_TARGET = "/protected/passkeys/step-up/start";
 // OpenSecret keeps each passkey challenge in enclave memory bound to the
 // transport session that started it, so the finish step only works on that
 // same session and the start step needs one that will outlive the ceremony.
 const PASSKEY_START_TARGETS = new Set([
   "/login/v2",
   "/protected/passkeys/register/start",
-  "/protected/passkeys/step-up/start"
+  PASSKEY_STEP_UP_START_TARGET
 ]);
 const PASSKEY_FINISH_TARGETS = new Set([
   "/login/v2/passkey/finish",
   "/protected/passkeys/register/finish",
   "/protected/passkeys/step-up/finish"
+]);
+const PASSKEY_DELETE_TARGET_PATTERN = /^\/protected\/passkeys\/[^/]+$/u;
+const ERROR_CONTRACT_HEADER = "x-opensecret-error-contract";
+const ERROR_CODE_HEADER = "x-opensecret-error-code";
+const ACCESS_TOKEN_EXPIRED = "access_token_expired";
+const PASSKEY_STEP_UP_POST_SPEND_TARGETS = new Set([
+  "/protected/passkeys/register/start",
+  "/protected/change_password",
+  "/protected/recovery-code/enroll",
+  "/protected/recovery-code/rotate"
 ]);
 
 /**
@@ -51,13 +65,59 @@ export function isPasskeyStartTarget(target: string): boolean {
 export function isPasskeyFinishTarget(target: string): boolean {
   return PASSKEY_FINISH_TARGETS.has(target.split("?", 1)[0]);
 }
+
+function isPasskeyDeleteTarget(method: string, path: string): boolean {
+  return method === "DELETE" && PASSKEY_DELETE_TARGET_PATTERN.test(path);
+}
+
+/**
+ * Logical method and target (without any query string) can spend a single-use
+ * passkey step-up grant.
+ */
+export function isPasskeyStepUpSpendTarget(method: string, target: string): boolean {
+  const upperMethod = method.toUpperCase();
+  const path = target.split("?", 1)[0];
+  if (upperMethod === "POST") {
+    return PASSKEY_STEP_UP_POST_SPEND_TARGETS.has(path);
+  }
+  if (upperMethod === "DELETE") {
+    return path === "/protected/recovery-code" || isPasskeyDeleteTarget(upperMethod, path);
+  }
+  return false;
+}
+
 // The enclave challenge lives five minutes; one extra minute covers a slow
 // authenticator prompt and clock drift between the SDK and the enclave.
 export const PASSKEY_START_MIN_SESSION_REMAINING_MS = 6 * 60_000;
+// A non-registration step-up holds a 5-minute challenge followed by a 2-minute
+// grant on one transport, plus one minute of margin for prompt lag and skew.
+export const PASSKEY_STEP_UP_MIN_SESSION_REMAINING_MS = 8 * 60_000;
 // Adding a second passkey chains two prompts on one transport: a 5-minute
 // step-up challenge, a 2-minute step-up grant, and a 5-minute registration
 // challenge, plus one minute of margin per prompt.
 export const PASSKEY_STEP_UP_REGISTER_MIN_SESSION_REMAINING_MS = 14 * 60_000;
+
+function defaultMinSessionRemainingMs(path: string): number {
+  if (path === PASSKEY_STEP_UP_START_TARGET) {
+    return PASSKEY_STEP_UP_MIN_SESSION_REMAINING_MS;
+  }
+  if (PASSKEY_START_TARGETS.has(path)) {
+    return PASSKEY_START_MIN_SESSION_REMAINING_MS;
+  }
+  return 0;
+}
+
+function isAccessTokenExpiredLogicalResponse(logical: TransportV2LogicalResponse): boolean {
+  if (logical.status !== 401) return false;
+  let contract = "";
+  let code = "";
+  for (const header of logical.headers) {
+    const name = header.name.toLowerCase();
+    if (name === ERROR_CONTRACT_HEADER) contract = header.value;
+    else if (name === ERROR_CODE_HEADER) code = header.value;
+  }
+  return contract === "1" && code === ACCESS_TOKEN_EXPIRED;
+}
 const MAX_TRACKED_PASSKEY_CEREMONIES = 64;
 const NON_REPLAYABLE_AUTH_TARGETS = new Set([
   "/auth/github/callback",
@@ -90,6 +150,20 @@ export interface TransportV2PublicAttestation {
   sessionId: string;
 }
 
+export interface TransportV2StepUpAuthOwner {
+  apiOrigin: string;
+  principalId: string | null;
+  authorityEpoch: number;
+}
+
+export interface TransportV2StepUpGrantRecord {
+  stepUpToken: string;
+  expiresInSeconds: number;
+  apiOrigin: string;
+  principalId: string;
+  authorityEpoch: number;
+}
+
 export interface TransportV2RuntimeRequest {
   apiUrl: string;
   pcrConfig?: PcrConfig;
@@ -103,6 +177,10 @@ export interface TransportV2RuntimeRequest {
   minSessionRemainingMs?: number;
   /** Challenge ID for a passkey finish request, verified against the starting transport. */
   passkeyChallengeId?: string;
+  /** Single-use step-up grant token, pinned to its issuing transport and auth owner. */
+  passkeyStepUpToken?: string;
+  /** Current auth owner snapshot used to verify a pinned step-up grant. */
+  passkeyStepUpAuthOwner?: TransportV2StepUpAuthOwner;
   oauthCallback?: {
     provider: TransportV2OAuthProvider;
     state: string;
@@ -114,6 +192,8 @@ export interface TransportV2RuntimeResponse {
   rememberOAuthContinuation(provider: TransportV2OAuthProvider, state: string): void;
   /** Bind a started passkey challenge to the transport session that received it. */
   rememberPasskeyCeremony?: (challengeId: string) => void;
+  /** Bind a step-up grant to the transport session and auth owner that received it. */
+  rememberPasskeyStepUpGrant?: (grant: TransportV2StepUpGrantRecord) => void;
 }
 
 export interface TransportV2RuntimeDependencies {
@@ -130,16 +210,49 @@ interface PendingEstablishment {
   promise: Promise<TransportV2Client>;
 }
 
+interface TrackedStepUpGrant {
+  scope: string;
+  clientToken: symbol;
+  apiOrigin: string;
+  principalId: string;
+  authorityEpoch: number;
+  expiresAtMs: number;
+}
+
 function abortReason(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
 }
 
-async function waitForSharedEstablishment<T>(
+function isAbortError(error: unknown, signal?: AbortSignal | null): boolean {
+  if (signal?.aborted && error === signal.reason) return true;
+  if (typeof error !== "object" || error === null) return false;
+  return (error as { name?: unknown }).name === "AbortError";
+}
+
+/**
+ * Only transport-level failures (dropped sessions, protocol/auth errors, or
+ * ambiguous network drops) retire the shared Transport V2 client. Caller
+ * cancellations and pre-send authority checks must leave an active ceremony
+ * or step-up grant in the same tab untouched.
+ */
+function shouldRetireTransportSession(
+  error: unknown,
+  context: { signal?: AbortSignal | null; beforeSendThrew: boolean }
+): boolean {
+  if (context.beforeSendThrew) return false;
+  if (isAbortError(error, context.signal)) return false;
+  if (error instanceof TransportV2AuthorityChangedError) return false;
+  if (isAccountCredentialMismatchError(error)) return false;
+  if (error instanceof TransportV2RemoteError) return false;
+  return true;
+}
+
+function waitForSharedEstablishment<T>(
   pending: Promise<T>,
   signal?: AbortSignal | null
 ): Promise<T> {
   if (!signal) return pending;
-  if (signal.aborted) throw abortReason(signal);
+  if (signal.aborted) return Promise.reject(abortReason(signal));
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => {
       signal.removeEventListener("abort", onAbort);
@@ -349,6 +462,7 @@ export class TransportV2Runtime {
   #retired = new WeakSet<TransportV2Client>();
   #clientTokens = new WeakMap<TransportV2Client, symbol>();
   #passkeyCeremonies = new Map<string, symbol>();
+  #passkeyStepUpGrants = new Map<string, TrackedStepUpGrant>();
   #dependencies: TransportV2RuntimeDependencies;
 
   constructor(dependencies: TransportV2RuntimeDependencies = defaultDependencies()) {
@@ -369,8 +483,21 @@ export class TransportV2Runtime {
     if (this.#retired.has(client)) client.dispose();
   }
 
+  #bumpGeneration(scope: string): void {
+    const generation = this.#generation(scope);
+    if (generation >= Number.MAX_SAFE_INTEGER) {
+      throw new TransportV2ProtocolError("Transport v2 session generation is exhausted.");
+    }
+    this.#generations.set(scope, generation + 1);
+  }
+
   #retire(scope: string, client: TransportV2Client): void {
-    if (this.#clients.get(scope) === client) this.#clients.delete(scope);
+    if (this.#clients.get(scope) === client) {
+      this.#clients.delete(scope);
+      // Advance the generation so a delayed waiter from this client's shared
+      // establishment never treats the retired client as current.
+      this.#bumpGeneration(scope);
+    }
     if (this.#retired.has(client)) return;
     this.#retired.add(client);
     if ((this.#active.get(client) ?? 0) === 0) client.dispose();
@@ -454,14 +581,100 @@ export class TransportV2Runtime {
     this.#requirePasskeyCeremonyClient(identity, challengeId);
   }
 
-  #invalidateScope(scope: string): void {
-    const generation = this.#generation(scope);
-    if (generation >= Number.MAX_SAFE_INTEGER) {
-      throw new TransportV2ProtocolError("Transport v2 session generation is exhausted.");
+  #rememberPasskeyStepUpGrant(
+    client: TransportV2Client,
+    scope: string,
+    grant: TransportV2StepUpGrantRecord
+  ): void {
+    if (!grant.stepUpToken) return;
+    // A missing or non-positive expiry makes the grant unusable immediately;
+    // the server always sends expires_in_seconds for a real grant.
+    const ttlMs =
+      Number.isFinite(grant.expiresInSeconds) && grant.expiresInSeconds > 0
+        ? grant.expiresInSeconds * 1000
+        : 0;
+    this.#passkeyStepUpGrants.delete(grant.stepUpToken);
+    this.#passkeyStepUpGrants.set(grant.stepUpToken, {
+      scope,
+      clientToken: this.#clientToken(client),
+      apiOrigin: grant.apiOrigin,
+      principalId: grant.principalId,
+      authorityEpoch: grant.authorityEpoch,
+      expiresAtMs: Date.now() + ttlMs
+    });
+    while (this.#passkeyStepUpGrants.size > MAX_TRACKED_PASSKEY_CEREMONIES) {
+      const oldest = this.#passkeyStepUpGrants.keys().next().value;
+      if (oldest === undefined) break;
+      this.#passkeyStepUpGrants.delete(oldest);
     }
-    this.#generations.set(scope, generation + 1);
+  }
+
+  #requirePasskeyStepUpClient(
+    identity: { scope: string },
+    stepUpToken?: string,
+    authOwner?: TransportV2StepUpAuthOwner
+  ): TransportV2Client {
+    if (stepUpToken !== undefined) {
+      const grant = this.#passkeyStepUpGrants.get(stepUpToken);
+      if (!grant) {
+        throw new TransportV2PasskeyRestartRequired("session_not_found");
+      }
+      if (authOwner !== undefined) {
+        const sameOwner =
+          authOwner.principalId !== null &&
+          authOwner.apiOrigin === grant.apiOrigin &&
+          authOwner.principalId === grant.principalId &&
+          authOwner.authorityEpoch === grant.authorityEpoch;
+        if (!sameOwner) {
+          throw new TransportV2AuthorityChangedError();
+        }
+      }
+      if (grant.scope !== identity.scope) {
+        throw new TransportV2AuthorityChangedError();
+      }
+      if (Date.now() >= grant.expiresAtMs) {
+        this.#passkeyStepUpGrants.delete(stepUpToken);
+        throw new TransportV2PasskeyRestartRequired("session_not_found");
+      }
+      const current = this.#usableClient(identity, 0);
+      const matchesIssuingClient =
+        current !== undefined && this.#clientToken(current) === grant.clientToken;
+      if (!matchesIssuingClient) {
+        this.#passkeyStepUpGrants.delete(stepUpToken);
+        throw new TransportV2PasskeyRestartRequired("session_not_found");
+      }
+      return current;
+    }
+
+    const current = this.#usableClient(identity, 0);
+    if (!current) {
+      throw new TransportV2PasskeyRestartRequired("session_not_found");
+    }
+    return current;
+  }
+
+  /**
+   * Verifies that a single-use step-up grant is unexpired and still belongs to
+   * the current auth owner and active transport session before any token
+   * refresh or spend request runs.
+   */
+  assertPasskeyStepUpSession(
+    apiUrl: string,
+    pcrConfig: PcrConfig | undefined,
+    stepUpToken: string,
+    authOwner?: TransportV2StepUpAuthOwner
+  ): void {
+    const identity = this.#identity(apiUrl, pcrConfig);
+    this.#requirePasskeyStepUpClient(identity, stepUpToken, authOwner);
+  }
+
+  #invalidateScope(scope: string): void {
+    this.#bumpGeneration(scope);
     const client = this.#clients.get(scope);
-    if (client) this.#retire(scope, client);
+    if (client) {
+      this.#clients.delete(scope);
+      this.#retire(scope, client);
+    }
   }
 
   #identity(apiUrl: string, pcrConfig?: PcrConfig) {
@@ -482,6 +695,7 @@ export class TransportV2Runtime {
     signal?: AbortSignal | null,
     minRemainingMs = 0
   ): Promise<TransportV2Client> {
+    signal?.throwIfAborted();
     const identity = this.#identity(apiUrl, pcrConfig);
     const current = this.#clients.get(identity.scope);
     const usableUntil = Date.now() + minRemainingMs;
@@ -525,11 +739,14 @@ export class TransportV2Runtime {
       void created.promise.catch(() => {});
     }
     const client = await waitForSharedEstablishment(pending.promise, signal);
-    if (this.#generation(identity.scope) !== pending.generation) {
+    const superseded =
+      this.#generation(identity.scope) !== pending.generation ||
+      this.#retired.has(client) ||
+      this.#clients.get(identity.scope) !== client;
+    if (superseded) {
       this.#retire(identity.scope, client);
       return this.#clientFor(identity.apiUrl, identity.policy, signal, minRemainingMs);
     }
-    this.#clients.set(identity.scope, client);
     return client;
   }
 
@@ -600,14 +817,22 @@ export class TransportV2Runtime {
     const request = snapshotRequest(input.request);
     const { signal, beforeSend, canReplay } = input;
     const oauthCallback = input.oauthCallback ? { ...input.oauthCallback } : undefined;
+    const method = request.method.toUpperCase();
     const path = request.target.split("?", 1)[0];
-    const sessionBound = oauthCallback !== undefined || NON_REPLAYABLE_AUTH_TARGETS.has(path);
     const passkeyFinish = PASSKEY_FINISH_TARGETS.has(path);
-    const defaultMinRemainingMs = PASSKEY_START_TARGETS.has(path)
-      ? PASSKEY_START_MIN_SESSION_REMAINING_MS
-      : 0;
-    const minRemainingMs = input.minSessionRemainingMs ?? defaultMinRemainingMs;
+    const passkeyStepUpToken = input.passkeyStepUpToken;
+    const passkeyStepUpAuthOwner = input.passkeyStepUpAuthOwner
+      ? { ...input.passkeyStepUpAuthOwner }
+      : undefined;
+    const passkeyStepUpSpend =
+      passkeyStepUpToken !== undefined || isPasskeyDeleteTarget(method, path);
+    const sessionBound =
+      oauthCallback !== undefined || NON_REPLAYABLE_AUTH_TARGETS.has(path) || passkeyStepUpSpend;
+    const minRemainingMs = input.minSessionRemainingMs ?? defaultMinSessionRemainingMs(path);
     const passkeyChallengeId = input.passkeyChallengeId;
+    // Only a pooled client may be re-acquired after retirement; ceremony, grant,
+    // and OAuth clients are pinned to the session that issued them.
+    const canReacquireClient = !oauthCallback && !passkeyFinish && !passkeyStepUpSpend;
     try {
       signal?.throwIfAborted();
       let client: TransportV2Client;
@@ -624,16 +849,38 @@ export class TransportV2Runtime {
         // The ceremony's challenge lives in enclave memory on the session that
         // issued it; a missing or replacement session can never satisfy it.
         client = this.#requirePasskeyCeremonyClient(identity, passkeyChallengeId);
+      } else if (passkeyStepUpSpend) {
+        // A step-up grant is pinned to the issuing transport and auth owner;
+        // losing or rotating the transport requires restarting step-up.
+        client = this.#requirePasskeyStepUpClient(
+          identity,
+          passkeyStepUpToken,
+          passkeyStepUpAuthOwner
+        );
       } else {
         client = await this.#clientFor(identity.apiUrl, identity.policy, signal, minRemainingMs);
       }
 
       let logical: TransportV2LogicalResponse;
       for (let attempt = 0; ; attempt += 1) {
+        if (canReacquireClient && this.#retired.has(client)) {
+          client = await this.#clientFor(identity.apiUrl, identity.policy, signal, minRemainingMs);
+        }
         let recoveryError: TransportV2UntrustedRecoveryHint;
+        let beforeSendThrew = false;
+        const guardedBeforeSend = beforeSend
+          ? () => {
+              try {
+                beforeSend();
+              } catch (error) {
+                beforeSendThrew = true;
+                throw error;
+              }
+            }
+          : undefined;
         this.#retain(client);
         try {
-          logical = await client.request(request, signal, beforeSend);
+          logical = await client.request(request, signal, guardedBeforeSend);
           // A response settles the ceremony: the enclave consumes the one-time
           // challenge, so the binding is released. A 401 on the anonymous login
           // finish means the challenge is spent as well, so that path requires
@@ -643,14 +890,29 @@ export class TransportV2Runtime {
           if (passkeyFinish && passkeyChallengeId !== undefined && !mayRetryAfter401) {
             this.#passkeyCeremonies.delete(this.#ceremonyKey(identity.scope, passkeyChallengeId));
           }
+          if (passkeyStepUpToken !== undefined && !isAccessTokenExpiredLogicalResponse(logical)) {
+            this.#passkeyStepUpGrants.delete(passkeyStepUpToken);
+          }
           break;
         } catch (error) {
-          this.#retire(identity.scope, client);
+          const retireClient = shouldRetireTransportSession(error, { signal, beforeSendThrew });
+          if (retireClient) {
+            this.#retire(identity.scope, client);
+          }
           if (passkeyFinish && error instanceof TransportV2UntrustedRecoveryHint) {
             if (passkeyChallengeId !== undefined) {
               this.#passkeyCeremonies.delete(this.#ceremonyKey(identity.scope, passkeyChallengeId));
             }
             throw new TransportV2PasskeyRestartRequired(error.code);
+          }
+          if (passkeyStepUpSpend && error instanceof TransportV2UntrustedRecoveryHint) {
+            if (passkeyStepUpToken !== undefined) {
+              this.#passkeyStepUpGrants.delete(passkeyStepUpToken);
+            }
+            throw new TransportV2PasskeyRestartRequired(error.code);
+          }
+          if (passkeyStepUpSpend && retireClient && passkeyStepUpToken !== undefined) {
+            this.#passkeyStepUpGrants.delete(passkeyStepUpToken);
           }
           if (
             attempt !== 0 ||
@@ -678,7 +940,9 @@ export class TransportV2Runtime {
         rememberOAuthContinuation: (provider, state) =>
           this.#rememberOAuth(client, identity.apiUrl, identity.serializedPolicy, provider, state),
         rememberPasskeyCeremony: (challengeId) =>
-          this.#rememberPasskeyCeremony(client, identity.scope, challengeId)
+          this.#rememberPasskeyCeremony(client, identity.scope, challengeId),
+        rememberPasskeyStepUpGrant: (grant) =>
+          this.#rememberPasskeyStepUpGrant(client, identity.scope, grant)
       };
     } finally {
       request.body?.fill(0);

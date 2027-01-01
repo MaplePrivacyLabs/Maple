@@ -8,6 +8,8 @@ import { snapshotClientApp, withClientAppHeader, type ClientApp } from "./client
 import { getPlatformApiUrl, getPlatformPcrConfig } from "./platformApi";
 import { snapshotPcrConfig, type PcrConfig } from "./pcr";
 import {
+  TransportV2AuthorityChangedError,
+  canonicalizeTransportV2ApiOrigin,
   currentAuthorityEpoch,
   getOrCreateTransportV2CacheRoot,
   isAutoClearedPredecessor,
@@ -21,14 +23,17 @@ import {
 } from "./transportV2/authRuntime";
 import { utf8, type TransportV2Credential, type TransportV2Header } from "./transportV2/protocol";
 import {
+  PASSKEY_STEP_UP_MIN_SESSION_REMAINING_MS,
   PASSKEY_STEP_UP_REGISTER_MIN_SESSION_REMAINING_MS,
   TransportV2PasskeyRestartRequired,
   isPasskeyFinishTarget,
   isPasskeyStartTarget,
+  isPasskeyStepUpSpendTarget,
   transportV2LogicalTarget,
   transportV2Runtime,
   type TransportV2OAuthProvider,
-  type TransportV2Runtime
+  type TransportV2Runtime,
+  type TransportV2StepUpAuthOwner
 } from "./transportV2/runtime";
 
 interface ApiResponse<T> {
@@ -153,21 +158,105 @@ function oauthCallback(
   return { provider, state };
 }
 
-function passkeyMinSessionRemainingMs(target: string, data: unknown): number | undefined {
+function passkeyMinSessionRemainingMs(
+  method: string,
+  target: string,
+  data: unknown
+): number | undefined {
   const path = target.split("?", 1)[0];
   if (typeof data !== "object" || data === null || Array.isArray(data)) {
     return undefined;
   }
   const record = data as Record<string, unknown>;
-  if (path === "/protected/passkeys/step-up/start" && record.action === "register_passkey") {
-    return PASSKEY_STEP_UP_REGISTER_MIN_SESSION_REMAINING_MS;
+  if (path === "/protected/passkeys/step-up/start") {
+    if (record.action === "register_passkey") {
+      return PASSKEY_STEP_UP_REGISTER_MIN_SESSION_REMAINING_MS;
+    }
+    return PASSKEY_STEP_UP_MIN_SESSION_REMAINING_MS;
   }
-  if (path === "/protected/passkeys/register/start" && typeof record.step_up_token === "string") {
+  if (isPasskeyStepUpSpendTarget(method, path) && typeof record.step_up_token === "string") {
     // The step-up grant is bound to the current transport session; replacing
-    // it here would invalidate the grant. Step-up already budgeted both prompts.
+    // it here would invalidate the grant. Step-up already budgeted the window.
     return 0;
   }
   return undefined;
+}
+
+function passkeyStepUpSpendToken(
+  method: string,
+  target: string,
+  data: unknown
+): string | undefined {
+  if (!isPasskeyStepUpSpendTarget(method, target)) return undefined;
+  const path = target.split("?", 1)[0];
+  // Passkey deletion always spends a grant, while recovery disable and the
+  // other spend endpoints also accept a current password instead.
+  const isPasskeyDelete = method.toUpperCase() === "DELETE" && path !== "/protected/recovery-code";
+  const record =
+    typeof data === "object" && data !== null && !Array.isArray(data)
+      ? (data as Record<string, unknown>)
+      : undefined;
+  const rawToken = record?.step_up_token;
+  if (rawToken === undefined) {
+    if (isPasskeyDelete) {
+      throw new Error("Passkey deletion requires a non-empty step_up_token.");
+    }
+    return undefined;
+  }
+  if (typeof rawToken !== "string" || rawToken.length === 0) {
+    throw new Error("Step-up requests require a non-empty step_up_token.");
+  }
+  return rawToken;
+}
+
+function passkeyStepUpIssuedGrant(
+  target: string,
+  value: unknown
+): { stepUpToken: string; expiresInSeconds: number } | undefined {
+  if (target.split("?", 1)[0] !== "/protected/passkeys/step-up/finish") return undefined;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  if (typeof record.step_up_token !== "string" || record.step_up_token.length === 0) {
+    return undefined;
+  }
+  const expiresInSeconds =
+    typeof record.expires_in_seconds === "number" && Number.isFinite(record.expires_in_seconds)
+      ? record.expires_in_seconds
+      : 0;
+  return { stepUpToken: record.step_up_token, expiresInSeconds };
+}
+
+function stepUpAuthOwner(
+  apiUrl: string,
+  kind: "user" | "platform",
+  credentials: { apiOrigin: string; principalId: string } | null
+): TransportV2StepUpAuthOwner {
+  return {
+    apiOrigin: credentials?.apiOrigin ?? canonicalizeTransportV2ApiOrigin(apiUrl),
+    principalId: credentials?.principalId ?? null,
+    authorityEpoch: currentAuthorityEpoch(kind)
+  };
+}
+
+function resolveStepUpAuthOwner(
+  stepUpToken: string | undefined,
+  authority: TransportV2Authority | undefined,
+  resolved: Pick<ApiEndpointSnapshot, "apiUrl" | "kind">,
+  dependencies: EncryptedApiDependencies
+): TransportV2StepUpAuthOwner | undefined {
+  if (stepUpToken === undefined) return undefined;
+  if (authority) {
+    return {
+      apiOrigin: authority.snapshot.apiOrigin,
+      principalId: authority.credentials.principalId,
+      authorityEpoch: authority.snapshot.authorityEpoch
+    };
+  }
+  return stepUpAuthOwner(
+    resolved.apiUrl,
+    resolved.kind,
+    dependencies.readCredentials(resolved.apiUrl, resolved.kind)
+  );
 }
 
 function passkeyFinishChallengeId(target: string, data: unknown): string | undefined {
@@ -294,6 +383,13 @@ async function performTransportV2Call<T, U>(
   extraBeforeSend?: () => void
 ): Promise<ApiResponse<U>> {
   const body = data === undefined ? undefined : utf8(JSON.stringify(data));
+  const stepUpToken = passkeyStepUpSpendToken(method, resolved.target, data);
+  const passkeyStepUpAuthOwner = resolveStepUpAuthOwner(
+    stepUpToken,
+    authority,
+    resolved,
+    dependencies
+  );
   const beforeSend =
     authority || extraBeforeSend
       ? () => {
@@ -306,8 +402,10 @@ async function performTransportV2Call<T, U>(
       apiUrl: resolved.apiUrl,
       pcrConfig: resolved.pcrConfig,
       beforeSend,
-      minSessionRemainingMs: passkeyMinSessionRemainingMs(resolved.target, data),
+      minSessionRemainingMs: passkeyMinSessionRemainingMs(method, resolved.target, data),
       passkeyChallengeId: passkeyFinishChallengeId(resolved.target, data),
+      passkeyStepUpToken: stepUpToken,
+      passkeyStepUpAuthOwner,
       oauthCallback: oauthCallback(resolved.target, data),
       request: {
         credential,
@@ -320,6 +418,12 @@ async function performTransportV2Call<T, U>(
     });
     const assertAccount = () => {
       if (authority) {
+        const epochChanged =
+          authority.snapshot.authorityEpoch !== undefined &&
+          currentAuthorityEpoch(resolved.kind) !== authority.snapshot.authorityEpoch;
+        if (epochChanged) {
+          throw new TransportV2AuthorityChangedError();
+        }
         const current =
           dependencies.readCredentials(resolved.apiUrl, resolved.kind)?.principalId ?? null;
         if (current === authority.credentials.principalId) return;
@@ -384,6 +488,16 @@ async function performTransportV2Call<T, U>(
     const challengeId = passkeyStartChallengeId(resolved.target, value);
     if (challengeId) {
       exchange.rememberPasskeyCeremony?.(challengeId);
+    }
+    const stepUpGrant = passkeyStepUpIssuedGrant(resolved.target, value);
+    if (stepUpGrant && authority) {
+      exchange.rememberPasskeyStepUpGrant?.({
+        stepUpToken: stepUpGrant.stepUpToken,
+        expiresInSeconds: stepUpGrant.expiresInSeconds,
+        apiOrigin: authority.snapshot.apiOrigin,
+        principalId: authority.credentials.principalId,
+        authorityEpoch: authority.snapshot.authorityEpoch
+      });
     }
     const provider = oauthProvider(resolved.target);
     if (
@@ -492,6 +606,17 @@ async function performAuthenticatedApiCall<T, U>(
       resolved.apiUrl,
       resolved.pcrConfig,
       requirePasskeyFinishChallengeId(resolved.target, data)
+    );
+  }
+  const stepUpToken = passkeyStepUpSpendToken(method, resolved.target, data);
+  if (stepUpToken !== undefined) {
+    // Verify the grant's issuing transport, expiry, and auth owner before
+    // auth.authority can refresh an expiring token or open a new transport.
+    dependencies.runtime.assertPasskeyStepUpSession(
+      resolved.apiUrl,
+      resolved.pcrConfig,
+      stepUpToken,
+      stepUpAuthOwner(resolved.apiUrl, resolved.kind, startedCredentials)
     );
   }
   const authority =
@@ -718,6 +843,19 @@ export async function encryptedApiCallWithDependencies<T, U>(
       resolved.apiUrl,
       resolved.pcrConfig,
       requirePasskeyFinishChallengeId(resolved.target, data)
+    );
+  }
+  const stepUpToken = passkeyStepUpSpendToken(method, resolved.target, data);
+  if (stepUpToken !== undefined) {
+    dependencies.runtime.assertPasskeyStepUpSession(
+      resolved.apiUrl,
+      resolved.pcrConfig,
+      stepUpToken,
+      stepUpAuthOwner(
+        resolved.apiUrl,
+        resolved.kind,
+        dependencies.readCredentials(resolved.apiUrl, resolved.kind)
+      )
     );
   }
   let credential: TransportV2Credential | undefined;

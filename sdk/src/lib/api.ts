@@ -207,6 +207,13 @@ function assertNonEmptyChallengeId(challengeId: string, operation: string): void
   }
 }
 
+/** Fail closed before any request goes out when a step-up grant token is unusable. */
+function assertNonEmptyStepUpToken(stepUpToken: string, operation: string): void {
+  if (typeof stepUpToken !== "string" || stepUpToken.length === 0) {
+    throw new Error(`${operation} requires a non-empty step_up_token.`);
+  }
+}
+
 function installCredentialUpdate(
   response: CredentialUpdateResponse,
   startedWith: TransportV2AuthSnapshot,
@@ -657,6 +664,9 @@ function credentialChangeBody(
   if (currentPassword === undefined && stepUpToken === undefined) {
     throw new Error("A current password or a passkey step-up token is required");
   }
+  if (stepUpToken !== undefined && stepUpToken.length === 0) {
+    throw new Error("A non-empty step_up_token is required.");
+  }
   return {
     ...(currentPassword !== undefined ? { current_password: currentPassword } : {}),
     ...(stepUpToken !== undefined ? { step_up_token: stepUpToken } : {})
@@ -953,6 +963,7 @@ export async function startPasskeyRegistration(
       expectedUserId
     );
   }
+  assertNonEmptyStepUpToken(currentPasswordOrOptions.step_up_token, "startPasskeyRegistration");
   const body = {
     step_up_token: currentPasswordOrOptions.step_up_token,
     label: currentPasswordOrOptions.label
@@ -1122,6 +1133,7 @@ export async function deletePasskey(
   stepUpToken: string,
   expectedUserId?: string
 ): Promise<PasskeyDeleteResult> {
+  assertNonEmptyStepUpToken(stepUpToken, "deletePasskey");
   const targetApiUrl = apiUrl;
   const pcrConfig = snapshotPcrConfig(apiPcrConfig);
   const result = await authenticatedApiCallWithAuthority<
