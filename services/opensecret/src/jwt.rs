@@ -1,7 +1,7 @@
 use crate::auth_sessions::{
     new_user_session_record, validate_device_name, validate_host_public_key, DurableUserSession,
-    HostProofAlgorithm, ManagedHostContext, SessionBinding, SessionCategory,
-    MANAGED_HOST_ACCESS_MAX_SECS,
+    HostProofAlgorithm, ManagedHostContext, PasskeySessionAttribution, SessionBinding,
+    SessionCategory, MANAGED_HOST_ACCESS_MAX_SECS,
 };
 use crate::aws_credentials::AwsCredentialManager;
 use crate::encrypt::generate_random_enclave;
@@ -799,7 +799,7 @@ pub(crate) fn prepare_durable_user_session(
     auth_context: &AuthContext,
     app_state: &AppState,
     client_app: Option<String>,
-    passkey_id: Option<Uuid>,
+    passkey: Option<PasskeySessionAttribution>,
 ) -> Result<PreparedDurableUserSession, ApiError> {
     if user.project_id != auth_context.project_id || !app_state.allows_project(user.project_id) {
         return Err(ApiError::BadRequest);
@@ -821,7 +821,7 @@ pub(crate) fn prepare_durable_user_session(
         refresh_ttl_secs,
         client_app,
     );
-    record.passkey_id = passkey_id;
+    record.set_passkey_attribution(passkey);
     let binding = SessionBinding {
         session_id,
         user_id: user.uuid,
@@ -884,10 +884,10 @@ pub(crate) fn issue_durable_user_tokens_with_passkey(
     app_state: &AppState,
     client_app: Option<String>,
     guard: UserSessionIssuanceGuard,
-    passkey_id: Option<Uuid>,
+    passkey: Option<PasskeySessionAttribution>,
 ) -> Result<(Uuid, NewToken, NewToken), ApiError> {
     let prepared =
-        prepare_durable_user_session(user, auth_context, app_state, client_app, passkey_id)?;
+        prepare_durable_user_session(user, auth_context, app_state, client_app, passkey)?;
     let deployment = app_state.app_mode.to_string();
     app_state
         .db
@@ -1245,16 +1245,16 @@ pub(crate) fn verify_durable_user_session(
     Ok(Some(DurableUserSession { session_id }))
 }
 
-/// The passkey that authenticated durable session `session_id`, if any. The
-/// native-handoff redemption path uses this so a handoff child session carries
-/// the same passkey binding as the issuing session; the issuance guard
+/// The authenticated passkey attribution of durable session `session_id`, if
+/// any. Native-handoff redemption uses this so a handoff child session carries
+/// the exact same passkey binding as the issuing session; the issuance guard
 /// re-validates the issuing session under lock before the child is persisted.
 /// Returns `None` for password-only sessions.
-pub(crate) fn durable_session_passkey_id(
+pub(crate) fn durable_session_passkey_attribution(
     data: &AppState,
     user: &User,
     session_id: Uuid,
-) -> Result<Option<Uuid>, ApiError> {
+) -> Result<Option<PasskeySessionAttribution>, ApiError> {
     let Some(row) = data
         .db
         .get_auth_session(session_id)
@@ -1279,7 +1279,9 @@ pub(crate) fn durable_session_passkey_id(
     let record = binding
         .open(&data.enclave_key, &row.ciphertext)
         .map_err(|_| ApiError::InvalidJwt)?;
-    Ok(record.passkey_id)
+    record
+        .passkey_attribution()
+        .map_err(|_| ApiError::InvalidJwt)
 }
 
 pub(crate) async fn authenticate_user_access_token(

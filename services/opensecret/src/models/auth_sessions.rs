@@ -101,9 +101,9 @@ pub enum RevokeAnySessionOutcome {
     NotFound,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum UserSessionRevocationScope {
-    MatchingPasskey(Uuid),
+    MatchingPasskeyLookupHash(String),
     AllActive,
 }
 
@@ -135,11 +135,43 @@ pub enum PasswordResetRevocationMode<'a> {
     },
 }
 
+/// Proof that a caller's durable `user` session row was locked `FOR UPDATE`,
+/// AEAD-opened, and verified active under `users FOR UPDATE` earlier in the
+/// same transaction, before any self-revocation or credential write.
+///
+/// Only [`AuthSessionRow::verify_active_caller_user_session_in_tx`] constructs
+/// this type, allowing self-revoking mutations to carry verified caller
+/// authorization into replacement session insertion without re-checking the
+/// now-revoked caller row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedCallerUserSession {
+    session_id: Uuid,
+    user_id: Uuid,
+    project_id: i32,
+}
+
+impl VerifiedCallerUserSession {
+    pub const fn session_id(&self) -> Uuid {
+        self.session_id
+    }
+
+    pub const fn user_id(&self) -> Uuid {
+        self.user_id
+    }
+
+    pub const fn project_id(&self) -> i32 {
+        self.project_id
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserSessionIssuanceGuard {
     /// Ordinary fresh login, registration, OAuth callback, or post-password-change
     /// issuance with no prior session or token precondition to re-verify.
     None,
+    /// Caller's durable session was already locked and verified active under
+    /// `users FOR UPDATE` before self-revocation in the same transaction.
+    VerifiedCallerSession(VerifiedCallerUserSession),
     /// Transparent upgrade of a legacy stateless user refresh token into a
     /// durable `auth_sessions` row; re-verifies `users.legacy_tokens_revoked_before`
     /// under the locked `users` row so concurrent revocation cannot race.
@@ -679,6 +711,11 @@ impl AuthSessionRow {
         }
         match guard {
             UserSessionIssuanceGuard::None => {}
+            UserSessionIssuanceGuard::VerifiedCallerSession(verified) => {
+                if verified.user_id != row.user_id || verified.project_id != row.project_id {
+                    return Err(DBError::InvalidSessionState);
+                }
+            }
             UserSessionIssuanceGuard::LegacyRefresh { issued_at } => {
                 if let Some(cutoff) = legacy_tokens_revoked_before {
                     if issued_at.is_none_or(|iat| iat < cutoff) {
@@ -1466,11 +1503,61 @@ impl AuthSessionRow {
         })
     }
 
+    /// Locks the caller's durable `user` session row `FOR UPDATE`, opens its
+    /// AEAD record, and verifies that it belongs to `(user_id, project_id)` and
+    /// is still active at `now`.
+    ///
+    /// Callers must already hold `users FOR UPDATE` for `user_id` inside the
+    /// active transaction so all multi-table mutations preserve the
+    /// `users -> auth_sessions` lock hierarchy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_active_caller_user_session_in_tx(
+        conn: &mut PgConnection,
+        caller_session_id: Uuid,
+        user_id: Uuid,
+        project_id: i32,
+        deployment: &str,
+        enclave_key: &[u8],
+        now: i64,
+    ) -> Result<VerifiedCallerUserSession, DBError> {
+        let caller_row = auth_sessions::table
+            .find(caller_session_id)
+            .for_update()
+            .first::<Self>(conn)
+            .optional()?
+            .ok_or(DBError::InvalidSessionState)?;
+        if caller_row.user_id != user_id
+            || caller_row.project_id != project_id
+            || caller_row.category != SessionCategory::User.as_str()
+        {
+            return Err(DBError::InvalidSessionState);
+        }
+        let binding = SessionBinding {
+            session_id: caller_session_id,
+            user_id,
+            project_id,
+            deployment,
+            category: SessionCategory::User,
+        };
+        let record = binding
+            .open(enclave_key, &caller_row.ciphertext)
+            .map_err(|_| DBError::InvalidSessionState)?;
+        if !record.is_active(now) {
+            return Err(DBError::InvalidSessionState);
+        }
+        Ok(VerifiedCallerUserSession {
+            session_id: caller_session_id,
+            user_id,
+            project_id,
+        })
+    }
+
     /// Revokes all active `user`-category sessions for `user_id` whose
-    /// AEAD-authenticated `AuthSessionRecord.passkey_id` matches `passkey_id`
-    /// with `RevocationReason::PasskeyRemoved`. Leaves other passkeys' `user`
-    /// sessions and all `managed_work_host` sessions untouched. Caller must
-    /// hold the `users` row lock inside an open transaction.
+    /// AEAD-authenticated `AuthSessionRecord.passkey_credential_lookup_hash`
+    /// matches `passkey_lookup_hash` with `RevocationReason::PasskeyRemoved`.
+    /// Leaves other passkeys' `user` sessions and all `managed_work_host`
+    /// sessions untouched. Caller must hold the `users` row lock inside an
+    /// open transaction.
     #[allow(clippy::too_many_arguments)]
     pub fn revoke_user_sessions_for_passkey_in_tx(
         conn: &mut PgConnection,
@@ -1478,7 +1565,7 @@ impl AuthSessionRow {
         project_id: i32,
         deployment: &str,
         enclave_key: &[u8],
-        passkey_id: Uuid,
+        passkey_lookup_hash: &[u8; 32],
         now: i64,
     ) -> Result<u64, DBError> {
         Self::revoke_matching_user_sessions_in_tx(
@@ -1487,7 +1574,7 @@ impl AuthSessionRow {
             project_id,
             deployment,
             enclave_key,
-            UserSessionRevocationScope::MatchingPasskey(passkey_id),
+            UserSessionRevocationScope::MatchingPasskeyLookupHash(hex::encode(passkey_lookup_hash)),
             RevocationReason::PasskeyRemoved,
             now,
         )
@@ -1556,9 +1643,10 @@ impl AuthSessionRow {
             if !record.is_active(now) {
                 continue;
             }
-            let matches_scope = match scope {
-                UserSessionRevocationScope::MatchingPasskey(target_id) => {
-                    record.passkey_id == Some(target_id)
+            let matches_scope = match &scope {
+                UserSessionRevocationScope::MatchingPasskeyLookupHash(target_hash_hex) => {
+                    record.passkey_credential_lookup_hash.as_deref()
+                        == Some(target_hash_hex.as_str())
                 }
                 UserSessionRevocationScope::AllActive => true,
             };

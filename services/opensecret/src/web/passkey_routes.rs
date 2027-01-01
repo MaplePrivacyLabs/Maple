@@ -19,12 +19,14 @@ use webauthn_rs_core::proto::{
 };
 use zeroize::Zeroizing;
 
+use crate::auth_sessions::{DurableUserSession, PasskeySessionAttribution};
 use crate::client_app::ClientApp;
-use crate::db::DBError;
+use crate::db::{DBError, PasskeyStepUpProof};
 use crate::email::{notify_passkey_changed, PasskeyEvent};
 use crate::jwt::{prepare_durable_user_session, sign_durable_user_tokens, AuthContext, AuthMethod};
 use crate::models::user_passkeys::{
-    validate_passkey_label, NewUserPasskey, UserPasskey, UserPasskeyError, MAX_PASSKEYS_PER_USER,
+    find_matching_passkey, validate_passkey_label, NewUserPasskey, UserPasskey, UserPasskeyError,
+    MAX_PASSKEYS_PER_USER,
 };
 use crate::models::users::User;
 use crate::passkeys::{
@@ -425,10 +427,12 @@ pub async fn step_up_start(
     State(data): State<Arc<AppState>>,
     Extension(user): Extension<User>,
     Extension(auth_context): Extension<AuthContext>,
+    durable_session: Option<Extension<DurableUserSession>>,
     Decrypted(request): Decrypted<PasskeyStepUpStartRequest>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
     let webauthn = data.webauthn().ok_or(ApiError::ServiceUnavailable)?;
+    let caller_session_id = durable_session.ok_or(ApiError::InvalidJwt)?.0.session_id;
     if auth_context.method != AuthMethod::PasswordPasskey {
         return Err(ApiError::BadRequest);
     }
@@ -492,7 +496,9 @@ pub async fn step_up_start(
             PendingPasskeyChallenge::StepUp(Box::new(PendingStepUpChallenge {
                 user_id: fresh_user.uuid,
                 project_id: fresh_user.project_id,
+                caller_session_id,
                 action: request.action,
+                expected_email: fresh_user.email.clone(),
                 verified_password_verifier: snapshot.verifier,
                 expected_password_enc: snapshot.password_enc,
                 authentication_state,
@@ -516,17 +522,27 @@ pub async fn step_up_finish(
     State(data): State<Arc<AppState>>,
     Extension(user): Extension<User>,
     Extension(auth_context): Extension<AuthContext>,
+    durable_session: Option<Extension<DurableUserSession>>,
     Decrypted(request): Decrypted<PasskeyStepUpFinishRequest>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
     let webauthn = data.webauthn().ok_or(ApiError::ServiceUnavailable)?;
+    let caller_session_id = durable_session.ok_or(ApiError::InvalidJwt)?.0.session_id;
     if auth_context.method != AuthMethod::PasswordPasskey {
         return Err(ApiError::BadRequest);
     }
 
     // Reserve before consuming so a throttled attempt keeps its challenge.
     let reservation = data.rate_limits.passkey_auth_assertion.reserve(user.uuid)?;
-    let outcome = verify_step_up_assertion(&data, webauthn, &user, request, &session_id).await;
+    let outcome = verify_step_up_assertion(
+        &data,
+        webauthn,
+        &user,
+        caller_session_id,
+        request,
+        &session_id,
+    )
+    .await;
     reservation.settle(&outcome);
     outcome
 }
@@ -535,12 +551,18 @@ async fn verify_step_up_assertion(
     data: &Arc<AppState>,
     webauthn: &WebAuthnConfig,
     user: &User,
+    caller_session_id: Uuid,
     request: PasskeyStepUpFinishRequest,
     session_id: &TransportSession,
 ) -> Result<Response, ApiError> {
     let pending = data
         .passkey_challenges()
-        .consume_step_up(&request.challenge_id, session_id.session_id(), user.uuid)
+        .consume_step_up(
+            &request.challenge_id,
+            session_id.session_id(),
+            user.uuid,
+            caller_session_id,
+        )
         .ok_or(ApiError::BadRequest)?;
 
     let auth_result = webauthn
@@ -560,6 +582,7 @@ async fn verify_step_up_assertion(
 
     let fresh_user = load_fresh_user_for_passkeys(data, user)?;
     if fresh_user.project_id != pending.project_id
+        || fresh_user.email != pending.expected_email
         || fresh_user.password_enc.as_deref() != Some(pending.expected_password_enc.as_slice())
     {
         return Err(ApiError::Conflict);
@@ -635,6 +658,15 @@ async fn verify_step_up_assertion(
         });
     }
 
+    let matched_lookup_hash = passkey_credential_lookup_hash(
+        &data.enclave_key,
+        fresh_user.project_id,
+        fresh_user.uuid,
+        &matched_passkey.rp_id,
+        &matched_passkey.credential_id,
+    )
+    .map_err(|_| ApiError::InternalServerError)?;
+
     let step_up_token = data
         .passkey_step_up_grants()
         .insert(
@@ -642,8 +674,11 @@ async fn verify_step_up_assertion(
             StepUpGrant {
                 user_id: fresh_user.uuid,
                 project_id: fresh_user.project_id,
+                caller_session_id,
                 action: pending.action,
                 passkey_id: matched_passkey.id,
+                credential_lookup_hash: *matched_lookup_hash.as_bytes(),
+                expected_email: pending.expected_email,
                 verified_password_verifier: pending.verified_password_verifier,
                 expected_password_enc: pending.expected_password_enc,
             },
@@ -668,10 +703,12 @@ pub async fn register_start(
     State(data): State<Arc<AppState>>,
     Extension(user): Extension<User>,
     Extension(auth_context): Extension<AuthContext>,
+    durable_session: Option<Extension<DurableUserSession>>,
     Decrypted(request): Decrypted<PasskeyRegisterStartRequest>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
     let webauthn = data.webauthn().ok_or(ApiError::ServiceUnavailable)?;
+    let caller_session_id = durable_session.ok_or(ApiError::InvalidJwt)?.0.session_id;
     let validated_label =
         validate_passkey_label(&request.label).map_err(|_| ApiError::BadRequest)?;
 
@@ -785,18 +822,29 @@ pub async fn register_start(
                         &step_up_token,
                         session_id.session_id(),
                         fresh_user.uuid,
+                        caller_session_id,
                         StepUpAction::RegisterPasskey,
                     )
                     .ok_or(ApiError::Unauthorized)?;
 
                 if fresh_user.project_id != grant.project_id
+                    || fresh_user.email != grant.expected_email
                     || fresh_user.password_enc.as_deref()
                         != Some(grant.expected_password_enc.as_slice())
                 {
                     return Err(ApiError::Conflict);
                 }
 
-                let step_up_passkey_exists = passkeys.iter().any(|pk| pk.id == grant.passkey_id);
+                let step_up_passkey_exists = find_matching_passkey(
+                    &passkeys,
+                    fresh_user.uuid,
+                    fresh_user.project_id,
+                    &data.enclave_key,
+                    grant.passkey_id,
+                    &grant.credential_lookup_hash,
+                )
+                .map_err(|_| ApiError::InternalServerError)?
+                .is_some();
                 if !step_up_passkey_exists {
                     return Err(ApiError::Conflict);
                 }
@@ -808,13 +856,15 @@ pub async fn register_start(
                 }
 
                 let exclude_credentials = passkeys.into_iter().map(|pk| pk.credential_id).collect();
+                let verified_password_verifier = grant.verified_password_verifier.clone();
+                let expected_password_enc = grant.expected_password_enc.clone();
 
                 (
                     RegistrationMode::Additional {
-                        step_up_passkey_id: grant.passkey_id,
+                        step_up_grant: Box::new(grant),
                     },
-                    grant.verified_password_verifier,
-                    grant.expected_password_enc,
+                    verified_password_verifier,
+                    expected_password_enc,
                     exclude_credentials,
                 )
             }
@@ -842,8 +892,10 @@ pub async fn register_start(
             PendingPasskeyChallenge::Registration(Box::new(PendingRegistrationChallenge {
                 user_id: fresh_user.uuid,
                 project_id: fresh_user.project_id,
+                caller_session_id,
                 mode,
                 label: validated_label,
+                expected_email: fresh_user.email.clone(),
                 verified_password_verifier,
                 expected_password_enc,
                 registration_state,
@@ -866,11 +918,13 @@ pub async fn register_finish(
     State(data): State<Arc<AppState>>,
     Extension(user): Extension<User>,
     Extension(auth_context): Extension<AuthContext>,
+    durable_session: Option<Extension<DurableUserSession>>,
     headers: HeaderMap,
     Decrypted(request): Decrypted<PasskeyRegisterFinishRequest>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
     let webauthn = data.webauthn().ok_or(ApiError::ServiceUnavailable)?;
+    let caller_session_id = durable_session.ok_or(ApiError::InvalidJwt)?.0.session_id;
 
     // Reserve before consuming so a throttled attempt keeps its challenge.
     let reservation = data.rate_limits.passkey_auth_assertion.reserve(user.uuid)?;
@@ -879,6 +933,7 @@ pub async fn register_finish(
         webauthn,
         &user,
         &auth_context,
+        caller_session_id,
         &headers,
         request,
         &session_id,
@@ -888,11 +943,13 @@ pub async fn register_finish(
     outcome
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn complete_registration(
     data: &Arc<AppState>,
     webauthn: &WebAuthnConfig,
     user: &User,
     auth_context: &AuthContext,
+    caller_session_id: Uuid,
     headers: &HeaderMap,
     request: PasskeyRegisterFinishRequest,
     session_id: &TransportSession,
@@ -901,7 +958,12 @@ async fn complete_registration(
     // replayed response can never reuse the challenge.
     let pending = data
         .passkey_challenges()
-        .consume_registration(&request.challenge_id, session_id.session_id(), user.uuid)
+        .consume_registration(
+            &request.challenge_id,
+            session_id.session_id(),
+            user.uuid,
+            caller_session_id,
+        )
         .ok_or(ApiError::BadRequest)?;
 
     let credential = webauthn
@@ -915,12 +977,13 @@ async fn complete_registration(
 
     let fresh_user = load_fresh_user_for_passkeys(data, user)?;
     if fresh_user.project_id != pending.project_id
+        || fresh_user.email != pending.expected_email
         || fresh_user.password_enc.as_deref() != Some(pending.expected_password_enc.as_slice())
     {
         return Err(ApiError::Conflict);
     }
 
-    let plaintext_seed = match pending.mode {
+    let plaintext_seed = match &pending.mode {
         RegistrationMode::First => {
             if auth_context.method != AuthMethod::Password {
                 return Err(ApiError::BadRequest);
@@ -931,7 +994,7 @@ async fn complete_registration(
             data.decrypt_seed_for_auth_context(&fresh_user, &step1_auth_context)
                 .map_err(|_| ApiError::Conflict)?
         }
-        RegistrationMode::Additional { step_up_passkey_id } => {
+        RegistrationMode::Additional { step_up_grant } => {
             if auth_context.method != AuthMethod::PasswordPasskey {
                 return Err(ApiError::BadRequest);
             }
@@ -946,10 +1009,16 @@ async fn complete_registration(
                     return Err(ApiError::InternalServerError);
                 }
             };
-            let step_up_passkey = passkeys
-                .iter()
-                .find(|pk| pk.id == step_up_passkey_id)
-                .ok_or(ApiError::Conflict)?;
+            let step_up_passkey = find_matching_passkey(
+                &passkeys,
+                fresh_user.uuid,
+                fresh_user.project_id,
+                &data.enclave_key,
+                step_up_grant.passkey_id,
+                &step_up_grant.credential_lookup_hash,
+            )
+            .map_err(|_| ApiError::InternalServerError)?
+            .ok_or(ApiError::Conflict)?;
 
             let step_up_seed = decrypt_seed_with_passkey(
                 data,
@@ -1010,6 +1079,7 @@ async fn complete_registration(
     credential_from_stored_passkey(&new_passkey.as_stored_row(), webauthn.rp_id())
         .map_err(|_| ApiError::BadRequest)?;
 
+    let deployment = data.app_mode.to_string();
     let response = match pending.mode {
         RegistrationMode::First => {
             let auth_binding = compute_password_passkey_auth_binding(
@@ -1017,6 +1087,14 @@ async fn complete_registration(
                 fresh_user.project_id,
                 fresh_user.uuid,
                 &facts,
+            )
+            .map_err(|_| ApiError::InternalServerError)?;
+            let new_lookup_hash = passkey_credential_lookup_hash(
+                &data.enclave_key,
+                fresh_user.project_id,
+                fresh_user.uuid,
+                webauthn.rp_id(),
+                &credential.cred_id,
             )
             .map_err(|_| ApiError::InternalServerError)?;
             let new_auth_context = AuthContext::new(
@@ -1031,16 +1109,20 @@ async fn complete_registration(
                 &new_auth_context,
                 data,
                 client_app,
-                Some(passkey_id),
+                Some(PasskeySessionAttribution::new(
+                    passkey_id,
+                    *new_lookup_hash.as_bytes(),
+                )),
             )?;
 
-            let deployment = data.app_mode.to_string();
             let now = prepared_session.approved_at;
             let enrolled = data
                 .db
                 .enroll_first_passkey_atomic(
                     fresh_user.uuid,
                     fresh_user.project_id,
+                    caller_session_id,
+                    pending.expected_email.as_deref(),
                     &pending.expected_password_enc,
                     new_passkey,
                     new_wrapping,
@@ -1063,16 +1145,25 @@ async fn complete_registration(
                 refresh_token: Some(refresh_token.token),
             }
         }
-        RegistrationMode::Additional { .. } => {
+        RegistrationMode::Additional { step_up_grant } => {
+            let now = Utc::now().timestamp();
+            let proof = PasskeyStepUpProof {
+                grant: &step_up_grant,
+                enclave_key: &data.enclave_key,
+                seed: &plaintext_seed,
+            };
             let enrolled = data
                 .db
                 .enroll_additional_passkey_atomic(
                     fresh_user.uuid,
                     fresh_user.project_id,
-                    &pending.expected_password_enc,
+                    caller_session_id,
+                    pending.expected_email.as_deref(),
+                    proof,
                     new_passkey,
                     new_wrapping,
-                    &data.enclave_key,
+                    &deployment,
+                    now,
                 )
                 .map_err(map_enroll_db_error)?;
 
@@ -1090,8 +1181,34 @@ async fn complete_registration(
     encrypt_response(data, session_id, &response).await
 }
 
+fn is_retryable_pg_conflict(err: &DBError) -> bool {
+    let diesel_err = match err {
+        DBError::QueryError(e) => e,
+        DBError::UserPasskeyError(UserPasskeyError::DatabaseError(e)) => e,
+        DBError::UserSeedWrappingError(
+            crate::models::user_seed_wrappings::UserSeedWrappingError::DatabaseError(e),
+        ) => e,
+        _ => return false,
+    };
+    matches!(
+        diesel_err,
+        diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::SerializationFailure,
+            _,
+        )
+    ) || matches!(
+        diesel_err,
+        diesel::result::Error::DatabaseError(_, info)
+            if info.message().contains("deadlock detected")
+    )
+}
+
 fn map_enroll_db_error(err: DBError) -> ApiError {
+    if is_retryable_pg_conflict(&err) {
+        return ApiError::Conflict;
+    }
     match err {
+        DBError::InvalidSessionState | DBError::UserNotFound => ApiError::InvalidJwt,
         DBError::StaleCredentialState
         | DBError::UserPasskeyError(UserPasskeyError::CredentialAlreadyEnrolled)
         | DBError::UserPasskeyError(UserPasskeyError::LimitExceeded) => ApiError::Conflict,
@@ -1134,16 +1251,19 @@ pub async fn rename_passkey(
     encrypt_response(&data, &session_id, &response).await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn delete_passkey(
     State(data): State<Arc<AppState>>,
     Extension(user): Extension<User>,
     Extension(auth_context): Extension<AuthContext>,
+    durable_session: Option<Extension<DurableUserSession>>,
     headers: HeaderMap,
     Path(passkey_id): Path<Uuid>,
     Decrypted(request): Decrypted<PasskeyDeleteRequest>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
     let _webauthn = data.webauthn().ok_or(ApiError::ServiceUnavailable)?;
+    let caller_session_id = durable_session.ok_or(ApiError::InvalidJwt)?.0.session_id;
     data.rate_limits.storage_crud.check(user.uuid)?;
 
     if auth_context.method != AuthMethod::PasswordPasskey {
@@ -1156,12 +1276,14 @@ pub async fn delete_passkey(
             &request.step_up_token,
             session_id.session_id(),
             user.uuid,
+            caller_session_id,
             StepUpAction::DeletePasskey,
         )
         .ok_or(ApiError::Unauthorized)?;
 
     let fresh_user = load_fresh_user_for_passkeys(&data, &user)?;
     if fresh_user.project_id != grant.project_id
+        || fresh_user.email != grant.expected_email
         || fresh_user.password_enc.as_deref() != Some(grant.expected_password_enc.as_slice())
     {
         return Err(ApiError::Conflict);
@@ -1176,7 +1298,16 @@ pub async fn delete_passkey(
         }
     };
 
-    let step_up_passkey_exists = passkeys.iter().any(|pk| pk.id == grant.passkey_id);
+    let step_up_passkey_exists = find_matching_passkey(
+        &passkeys,
+        fresh_user.uuid,
+        fresh_user.project_id,
+        &data.enclave_key,
+        grant.passkey_id,
+        &grant.credential_lookup_hash,
+    )
+    .map_err(|_| ApiError::InternalServerError)?
+    .is_some();
     if !step_up_passkey_exists {
         return Err(ApiError::Conflict);
     }
@@ -1205,8 +1336,10 @@ pub async fn delete_passkey(
             .delete_passkey_atomic(
                 fresh_user.uuid,
                 fresh_user.project_id,
+                grant.expected_email.as_deref(),
                 &grant.expected_password_enc,
                 grant.passkey_id,
+                &grant.credential_lookup_hash,
                 passkey_id,
                 target_lookup_hash.as_bytes(),
                 &deployment,
@@ -1276,8 +1409,10 @@ pub async fn delete_passkey(
             .delete_last_passkey_atomic(
                 fresh_user.uuid,
                 fresh_user.project_id,
+                grant.expected_email.as_deref(),
                 &grant.expected_password_enc,
                 grant.passkey_id,
+                &grant.credential_lookup_hash,
                 passkey_id,
                 target_lookup_hash.as_bytes(),
                 new_password_wrapping,

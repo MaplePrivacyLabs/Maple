@@ -1,3 +1,4 @@
+use crate::auth_sessions::PasskeySessionAttribution;
 use crate::auth_sessions::{RevocationReason, SessionCategory};
 use crate::client_app::ClientApp;
 use crate::models::auth_sessions::{RevokeSessionOutcome, UserSessionIssuanceGuard};
@@ -847,7 +848,10 @@ async fn complete_passkey_login(
         data,
         client_app,
         UserSessionIssuanceGuard::None,
-        Some(matched_passkey.id),
+        Some(PasskeySessionAttribution::new(
+            matched_passkey.id,
+            *lookup_hash.as_bytes(),
+        )),
     )?;
 
     let auth_response = AuthResponse {

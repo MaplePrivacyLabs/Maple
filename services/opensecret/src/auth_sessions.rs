@@ -90,6 +90,29 @@ pub enum RevocationReason {
     PasskeyRecovered,
 }
 
+/// Authenticated passkey identity stored inside an AEAD-sealed user
+/// `AuthSessionRecord`. Keying revocation on `credential_lookup_hash` binds
+/// session attribution to the cryptographic credential rather than the
+/// mutable `user_passkeys.id` row UUID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasskeySessionAttribution {
+    pub passkey_id: Uuid,
+    pub credential_lookup_hash: [u8; 32],
+}
+
+impl PasskeySessionAttribution {
+    pub const fn new(passkey_id: Uuid, credential_lookup_hash: [u8; 32]) -> Self {
+        Self {
+            passkey_id,
+            credential_lookup_hash,
+        }
+    }
+
+    pub fn credential_lookup_hash_hex(&self) -> String {
+        hex::encode(self.credential_lookup_hash)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthSessionRecord {
@@ -123,6 +146,12 @@ pub struct AuthSessionRecord {
     /// so ordinary records stay byte-compatible with pre-passkey servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passkey_id: Option<Uuid>,
+    /// Hex-encoded HMAC-SHA256 `credential_lookup_hash` of the passkey this
+    /// durable session authenticated with. Always paired with `passkey_id` on
+    /// `AuthMethod::PasswordPasskey` sessions and omitted when unset so
+    /// ordinary records stay byte-compatible with pre-passkey servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey_credential_lookup_hash: Option<String>,
 }
 
 impl AuthSessionRecord {
@@ -136,6 +165,49 @@ impl AuthSessionRecord {
     pub fn is_active(&self, now: i64) -> bool {
         self.revoked_at.is_none() && now < self.effective_expiry()
     }
+
+    pub fn passkey_attribution(&self) -> Result<Option<PasskeySessionAttribution>, EncryptError> {
+        match (
+            self.passkey_id,
+            self.passkey_credential_lookup_hash.as_deref(),
+        ) {
+            (None, None) => Ok(None),
+            (Some(passkey_id), Some(hash_hex)) => {
+                let credential_lookup_hash =
+                    parse_lowercase_hex_32(hash_hex).ok_or(EncryptError::FailedToDecrypt)?;
+                Ok(Some(PasskeySessionAttribution::new(
+                    passkey_id,
+                    credential_lookup_hash,
+                )))
+            }
+            _ => Err(EncryptError::FailedToDecrypt),
+        }
+    }
+
+    pub fn set_passkey_attribution(&mut self, attribution: Option<PasskeySessionAttribution>) {
+        match attribution {
+            Some(attribution) => {
+                self.passkey_id = Some(attribution.passkey_id);
+                self.passkey_credential_lookup_hash =
+                    Some(attribution.credential_lookup_hash_hex());
+            }
+            None => {
+                self.passkey_id = None;
+                self.passkey_credential_lookup_hash = None;
+            }
+        }
+    }
+}
+
+fn parse_lowercase_hex_32(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64
+        || text
+            .bytes()
+            .any(|c| !c.is_ascii_digit() && !(b'a'..=b'f').contains(&c))
+    {
+        return None;
+    }
+    hex::decode(text).ok()?.try_into().ok()
 }
 
 pub struct SessionBinding<'a> {
@@ -180,12 +252,18 @@ impl SessionBinding<'_> {
             return Err(EncryptError::FailedToDecrypt);
         }
         match record.category {
-            SessionCategory::User
-                if record.host_public_key.is_some() || record.proof_algorithm.is_some() =>
-            {
-                return Err(EncryptError::FailedToDecrypt);
+            SessionCategory::User => {
+                if record.host_public_key.is_some() || record.proof_algorithm.is_some() {
+                    return Err(EncryptError::FailedToDecrypt);
+                }
+                // Passkey attribution must either be completely absent or carry
+                // both a row UUID and a valid 32-byte lowercase hex lookup hash.
+                record.passkey_attribution()?;
             }
             SessionCategory::ManagedWorkHost => {
+                if record.passkey_id.is_some() || record.passkey_credential_lookup_hash.is_some() {
+                    return Err(EncryptError::FailedToDecrypt);
+                }
                 let algorithm = record.proof_algorithm.unwrap_or_default();
                 if record
                     .host_public_key
@@ -196,7 +274,6 @@ impl SessionBinding<'_> {
                     return Err(EncryptError::FailedToDecrypt);
                 }
             }
-            _ => {}
         }
         Ok(record)
     }
@@ -424,6 +501,7 @@ pub fn new_user_session_record(
         device_name: None,
         client_app: sanitize_client_app(client_app.as_deref()),
         passkey_id: None,
+        passkey_credential_lookup_hash: None,
     }
 }
 
@@ -461,6 +539,7 @@ pub fn new_managed_host_session_record(
         device_name,
         client_app: Some(SessionCategory::ManagedWorkHost.as_str().to_owned()),
         passkey_id: None,
+        passkey_credential_lookup_hash: None,
     }
 }
 
@@ -687,14 +766,18 @@ mod tests {
         assert_eq!(opened.previous_refresh_jti, None);
         assert_eq!(opened.previous_refresh_grace_until, None);
         assert_eq!(opened.passkey_id, None);
+        assert_eq!(opened.passkey_credential_lookup_hash, None);
+        assert_eq!(opened.passkey_attribution().unwrap(), None);
     }
 
     #[test]
-    fn aead_session_record_round_trips_passkey_id_and_passkey_revocation_reasons() {
+    fn aead_session_record_round_trips_passkey_attribution_and_rejects_partial_fields() {
         let root = [0x42u8; 32];
         let sid = Uuid::from_u128(41);
         let user_id = Uuid::from_u128(42);
         let passkey_id = Uuid::from_u128(77);
+        let lookup_hash = [0x5Au8; 32];
+        let attribution = PasskeySessionAttribution::new(passkey_id, lookup_hash);
         let mut record = new_user_session_record(
             sid,
             user_id,
@@ -704,7 +787,7 @@ mod tests {
             90 * 24 * 60 * 60,
             None,
         );
-        record.passkey_id = Some(passkey_id);
+        record.set_passkey_attribution(Some(attribution));
         record.revoked_at = Some(1_700_000_100);
         record.revocation_reason = Some(RevocationReason::PasskeyEnrolled);
 
@@ -719,9 +802,30 @@ mod tests {
         let opened = binding.open(&root, &ciphertext).unwrap();
         assert_eq!(opened.passkey_id, Some(passkey_id));
         assert_eq!(
+            opened.passkey_credential_lookup_hash.as_deref(),
+            Some(hex::encode(lookup_hash).as_str())
+        );
+        assert_eq!(opened.passkey_attribution().unwrap(), Some(attribution));
+        assert_eq!(
             opened.revocation_reason,
             Some(RevocationReason::PasskeyEnrolled)
         );
+
+        // Partial or malformed passkey attribution must fail closed on open.
+        let mut id_only = record.clone();
+        id_only.passkey_credential_lookup_hash = None;
+        let id_only_ct = binding.seal(&root, &id_only).unwrap();
+        assert!(binding.open(&root, &id_only_ct).is_err());
+
+        let mut hash_only = record.clone();
+        hash_only.passkey_id = None;
+        let hash_only_ct = binding.seal(&root, &hash_only).unwrap();
+        assert!(binding.open(&root, &hash_only_ct).is_err());
+
+        let mut malformed_hash = record.clone();
+        malformed_hash.passkey_credential_lookup_hash = Some("not-hex".to_owned());
+        let malformed_ct = binding.seal(&root, &malformed_hash).unwrap();
+        assert!(binding.open(&root, &malformed_ct).is_err());
 
         for reason in [
             RevocationReason::PasskeyEnrolled,
@@ -876,6 +980,11 @@ mod master_fixture_tests {
                 "ordinary record `{}` must omit passkey_id entirely",
                 fixture_record.name
             );
+            assert!(
+                !object.contains_key("passkey_credential_lookup_hash"),
+                "ordinary record `{}` must omit passkey_credential_lookup_hash entirely",
+                fixture_record.name
+            );
             if let Some(reason) = object.get("revocation_reason").and_then(Value::as_str) {
                 assert!(
                     MASTER_REVOCATION_REASONS.contains(&reason),
@@ -953,11 +1062,18 @@ mod master_fixture_tests {
     fn passkey_records_extend_but_do_not_replace_master_vocabulary() {
         let base: AuthSessionRecord = serde_json::from_str(&fixture().2[0].record_json).unwrap();
         let mut passkey_record = base.clone();
-        passkey_record.passkey_id =
-            Some(Uuid::from_u128(0x9999_9999_9999_9999_9999_9999_9999_9999));
+        let lookup_hash = [0xABu8; 32];
+        passkey_record.set_passkey_attribution(Some(PasskeySessionAttribution::new(
+            Uuid::from_u128(0x9999_9999_9999_9999_9999_9999_9999_9999),
+            lookup_hash,
+        )));
         passkey_record.revocation_reason = Some(RevocationReason::PasskeyEnrolled);
         let serialized = serde_json::to_string(&passkey_record).unwrap();
         assert!(serialized.contains("\"passkey_id\":\"99999999-9999-9999-9999-999999999999\""));
+        assert!(serialized.contains(&format!(
+            "\"passkey_credential_lookup_hash\":\"{}\"",
+            hex::encode(lookup_hash)
+        )));
         assert!(serialized.contains("\"revocation_reason\":\"passkey_enrolled\""));
 
         let master_reasons = serde_json::to_value(MASTER_REVOCATION_REASONS).unwrap();
@@ -977,5 +1093,6 @@ mod master_fixture_tests {
         }
         let ordinary = serde_json::to_string(&base).unwrap();
         assert!(!ordinary.contains("passkey_id"));
+        assert!(!ordinary.contains("passkey_credential_lookup_hash"));
     }
 }

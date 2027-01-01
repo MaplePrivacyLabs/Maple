@@ -1,7 +1,7 @@
 use super::*;
 use crate::auth_sessions::{
-    new_managed_host_session_record, AuthSessionRecord, HostProofAlgorithm, RevocationReason,
-    SessionBinding, SessionCategory,
+    new_managed_host_session_record, AuthSessionRecord, HostProofAlgorithm,
+    PasskeySessionAttribution, RevocationReason, SessionBinding, SessionCategory,
 };
 use crate::jwt::{issue_durable_user_tokens_with_passkey, validate_jwt};
 use crate::models::{
@@ -95,13 +95,24 @@ impl PasskeyFixture {
             })
         };
         let auth_context = passkey_context(user, &passkeys[0], &verifier);
+        let pk0_lookup_hash = passkey_credential_lookup_hash(
+            &TEST_ROOT_KEY,
+            user.project_id,
+            user.uuid,
+            &passkeys[0].rp_id,
+            &passkeys[0].credential_id,
+        )
+        .unwrap();
         let (user_session, token, _) = issue_durable_user_tokens_with_passkey(
             user,
             &auth_context,
             app,
             None,
             UserSessionIssuanceGuard::None,
-            Some(passkeys[0].id),
+            Some(PasskeySessionAttribution::new(
+                passkeys[0].id,
+                *pk0_lookup_hash.as_bytes(),
+            )),
         )
         .unwrap();
         let managed_session = Uuid::new_v4();
@@ -143,6 +154,22 @@ impl PasskeyFixture {
     }
 
     fn grant(&self, action: StepUpAction, passkey_id: Uuid, session: [u8; 16]) -> String {
+        let credential_lookup_hash = self
+            .passkeys
+            .iter()
+            .find(|pk| pk.id == passkey_id)
+            .map(|pk| {
+                *passkey_credential_lookup_hash(
+                    &TEST_ROOT_KEY,
+                    self.account.user.project_id,
+                    self.account.user.uuid,
+                    &pk.rp_id,
+                    &pk.credential_id,
+                )
+                .unwrap()
+                .as_bytes()
+            })
+            .unwrap_or([0xEEu8; 32]);
         self.account
             .app_state
             .passkey_step_up_grants()
@@ -151,8 +178,11 @@ impl PasskeyFixture {
                 StepUpGrant {
                     user_id: self.account.user.uuid,
                     project_id: self.account.user.project_id,
+                    caller_session_id: self.user_session,
                     action,
                     passkey_id,
+                    credential_lookup_hash,
+                    expected_email: self.account.user.email.clone(),
                     verified_password_verifier: self.verifier.clone(),
                     expected_password_enc: self.account.user.password_enc.clone().unwrap(),
                 },

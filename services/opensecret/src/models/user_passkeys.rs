@@ -1,6 +1,9 @@
+use crate::encrypt::EncryptError;
 use crate::models::schema::user_passkeys;
 use crate::passkeys::{MAX_CANONICAL_PUBLIC_KEY_BYTES, MAX_CREDENTIAL_ID_BYTES};
-use crate::seed_wrapping::{PasswordLoginIdentifierKind, PasswordPasskeyFacts};
+use crate::seed_wrapping::{
+    passkey_credential_lookup_hash, PasswordLoginIdentifierKind, PasswordPasskeyFacts,
+};
 use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use thiserror::Error;
@@ -57,6 +60,54 @@ pub fn validate_passkey_label(raw: &str) -> Result<String, UserPasskeyError> {
         return Err(UserPasskeyError::InvalidLabel);
     }
     Ok(trimmed.to_owned())
+}
+
+/// Checks whether `passkey` matches both the expected row UUID and its
+/// enclave-authenticated `credential_lookup_hash`.
+pub(crate) fn passkey_matches_identity(
+    passkey: &UserPasskey,
+    user_id: Uuid,
+    project_id: i32,
+    enclave_key: &[u8],
+    expected_passkey_id: Uuid,
+    expected_lookup_hash: &[u8; 32],
+) -> Result<bool, EncryptError> {
+    if passkey.id != expected_passkey_id {
+        return Ok(false);
+    }
+    let computed_lookup = passkey_credential_lookup_hash(
+        enclave_key,
+        project_id,
+        user_id,
+        &passkey.rp_id,
+        &passkey.credential_id,
+    )?;
+    Ok(computed_lookup.as_bytes() == expected_lookup_hash)
+}
+
+/// Finds the passkey in `passkeys` matching both `expected_passkey_id` and its
+/// enclave-authenticated `credential_lookup_hash`.
+pub(crate) fn find_matching_passkey<'a>(
+    passkeys: &'a [UserPasskey],
+    user_id: Uuid,
+    project_id: i32,
+    enclave_key: &[u8],
+    expected_passkey_id: Uuid,
+    expected_lookup_hash: &[u8; 32],
+) -> Result<Option<&'a UserPasskey>, EncryptError> {
+    for passkey in passkeys {
+        if passkey_matches_identity(
+            passkey,
+            user_id,
+            project_id,
+            enclave_key,
+            expected_passkey_id,
+            expected_lookup_hash,
+        )? {
+            return Ok(Some(passkey));
+        }
+    }
+    Ok(None)
 }
 
 /// An enrolled WebAuthn credential. `rp_id`, `credential_id`, `cose_alg` and

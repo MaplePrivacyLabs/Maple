@@ -783,6 +783,7 @@ async fn recovery_error_responses_are_sanitized() {
             State(app_state.clone()),
             Extension(fixture.user.clone()),
             Extension(fixture.auth_context.clone()),
+            None,
             Extension(session.clone()),
             Decrypted(EnrollRecoveryRequest {
                 current_password: Some(fixture.password.to_string()),
@@ -794,6 +795,7 @@ async fn recovery_error_responses_are_sanitized() {
             State(app_state.clone()),
             Extension(fixture.user.clone()),
             Extension(fixture.auth_context.clone()),
+            None,
             Extension(session.clone()),
             Decrypted(RotateRecoveryRequest {
                 current_password: Some(fixture.password.to_string()),
@@ -805,6 +807,7 @@ async fn recovery_error_responses_are_sanitized() {
             State(app_state.clone()),
             Extension(fixture.user.clone()),
             Extension(fixture.auth_context.clone()),
+            None,
             Extension(session),
             Decrypted(DisableRecoveryRequest {
                 current_password: Some(fixture.password.to_string()),

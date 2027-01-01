@@ -1,3 +1,4 @@
+use crate::auth_sessions::{DurableUserSession, PasskeySessionAttribution};
 use crate::client_app::ClientApp;
 use crate::db::PasskeyStepUpProof;
 use crate::email::{notify_recovery_code_changed, RecoveryCodeEvent};
@@ -8,6 +9,7 @@ use crate::jwt::{
 };
 use crate::message_signing::SigningAlgorithm;
 use crate::models::auth_sessions::UserSessionIssuanceGuard;
+use crate::models::user_passkeys::passkey_matches_identity;
 use crate::passkeys::{StepUpAction, StepUpGrant};
 use crate::private_key::{
     derive_bip85_mnemonic_from_root, plaintext_user_seed_to_mnemonic, VALID_BIP39_WORD_COUNTS,
@@ -706,6 +708,7 @@ pub async fn change_password(
     State(data): State<Arc<AppState>>,
     Extension(user): Extension<User>,
     Extension(auth_context): Extension<AuthContext>,
+    durable_session: Option<Extension<DurableUserSession>>,
     headers: HeaderMap,
     Decrypted(change_request): Decrypted<ChangePasswordRequest>,
     Extension(session_id): Extension<TransportSession>,
@@ -724,6 +727,7 @@ pub async fn change_password(
         &data,
         &user,
         &auth_context,
+        durable_session.map(|Extension(session)| session),
         &session_id,
         change_request.step_up_token.as_deref(),
         StepUpAction::ChangePassword,
@@ -777,6 +781,7 @@ fn passkey_step_up_for_credential_change(
     data: &AppState,
     user: &User,
     auth_context: &AuthContext,
+    durable_session: Option<DurableUserSession>,
     session: &TransportSession,
     step_up_token: Option<&str>,
     action: StepUpAction,
@@ -791,10 +796,17 @@ fn passkey_step_up_for_credential_change(
         return Ok(None);
     }
 
+    let caller_session_id = durable_session.ok_or(ApiError::InvalidJwt)?.session_id;
     let token = step_up_token.ok_or(ApiError::Unauthorized)?;
     let grant = data
         .passkey_step_up_grants()
-        .consume(token, session.session_id(), user.uuid, action)
+        .consume(
+            token,
+            session.session_id(),
+            user.uuid,
+            caller_session_id,
+            action,
+        )
         .ok_or(ApiError::Unauthorized)?;
     Ok(Some(grant))
 }
@@ -829,6 +841,18 @@ async fn change_passkey_password(
         .get_user_passkey_by_id(user.uuid, grant.passkey_id)
         .map_err(|_| ApiError::InternalServerError)?
         .ok_or(ApiError::Conflict)?;
+    let matches_grant = passkey_matches_identity(
+        &passkey,
+        user.uuid,
+        user.project_id,
+        &data.enclave_key,
+        grant.passkey_id,
+        &grant.credential_lookup_hash,
+    )
+    .map_err(|_| ApiError::InternalServerError)?;
+    if !matches_grant {
+        return Err(ApiError::Conflict);
+    }
     let (new_verifier, new_password_enc) = data
         .encrypt_user_password_verifier(new_password)
         .await
@@ -855,7 +879,10 @@ async fn change_passkey_password(
         &new_auth_context,
         data,
         client_app,
-        Some(grant.passkey_id),
+        Some(PasskeySessionAttribution::new(
+            grant.passkey_id,
+            grant.credential_lookup_hash,
+        )),
     )?;
     let (_, access_token, refresh_token) =
         sign_durable_user_tokens(user, &new_auth_context, data, &session)?;
@@ -1598,6 +1625,7 @@ pub async fn enroll_recovery(
     State(data): State<Arc<AppState>>,
     Extension(user): Extension<User>,
     Extension(auth_context): Extension<AuthContext>,
+    durable_session: Option<Extension<DurableUserSession>>,
     Extension(transport_session): Extension<TransportSession>,
     Decrypted(request): Decrypted<EnrollRecoveryRequest>,
 ) -> Result<Response, ApiError> {
@@ -1609,6 +1637,7 @@ pub async fn enroll_recovery(
         &data,
         &user,
         &auth_context,
+        durable_session.map(|Extension(session)| session),
         &transport_session,
         request.step_up_token.as_deref(),
         StepUpAction::RecoveryEnroll,
@@ -1678,6 +1707,7 @@ pub async fn rotate_recovery(
     State(data): State<Arc<AppState>>,
     Extension(user): Extension<User>,
     Extension(auth_context): Extension<AuthContext>,
+    durable_session: Option<Extension<DurableUserSession>>,
     Extension(transport_session): Extension<TransportSession>,
     Decrypted(request): Decrypted<RotateRecoveryRequest>,
 ) -> Result<Response, ApiError> {
@@ -1689,6 +1719,7 @@ pub async fn rotate_recovery(
         &data,
         &user,
         &auth_context,
+        durable_session.map(|Extension(session)| session),
         &transport_session,
         request.step_up_token.as_deref(),
         StepUpAction::RecoveryRotate,
@@ -1754,6 +1785,7 @@ pub async fn disable_recovery(
     State(data): State<Arc<AppState>>,
     Extension(user): Extension<User>,
     Extension(auth_context): Extension<AuthContext>,
+    durable_session: Option<Extension<DurableUserSession>>,
     Extension(transport_session): Extension<TransportSession>,
     Decrypted(request): Decrypted<DisableRecoveryRequest>,
 ) -> Result<Response, ApiError> {
@@ -1765,6 +1797,7 @@ pub async fn disable_recovery(
         &data,
         &user,
         &auth_context,
+        durable_session.map(|Extension(session)| session),
         &transport_session,
         request.step_up_token.as_deref(),
         StepUpAction::RecoveryDisable,

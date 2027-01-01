@@ -742,18 +742,20 @@ pub(crate) fn prepare_authentication_credentials(
 
 /// Whether an in-flight registration ceremony is enabling passkey 2FA for the
 /// first time or enrolling an additional passkey after step-up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum RegistrationMode {
     First,
-    Additional { step_up_passkey_id: Uuid },
+    Additional { step_up_grant: Box<StepUpGrant> },
 }
 
 /// Enclave-memory state for an in-flight passkey registration ceremony.
 pub(crate) struct PendingRegistrationChallenge {
     pub(crate) user_id: Uuid,
     pub(crate) project_id: i32,
+    pub(crate) caller_session_id: Uuid,
     pub(crate) mode: RegistrationMode,
     pub(crate) label: String,
+    pub(crate) expected_email: Option<String>,
     pub(crate) verified_password_verifier: Zeroizing<String>,
     pub(crate) expected_password_enc: Vec<u8>,
     pub(crate) registration_state: RegistrationState,
@@ -764,8 +766,13 @@ impl fmt::Debug for PendingRegistrationChallenge {
         f.debug_struct("PendingRegistrationChallenge")
             .field("user_id", &self.user_id)
             .field("project_id", &self.project_id)
+            .field("caller_session_id", &self.caller_session_id)
             .field("mode", &self.mode)
             .field("label", &"[redacted]")
+            .field(
+                "expected_email",
+                &self.expected_email.as_ref().map(|_| "[redacted]"),
+            )
             .field("verified_password_verifier", &"[redacted]")
             .field("expected_password_enc", &"[redacted]")
             .field("registration_state", &"[redacted]")
@@ -808,7 +815,9 @@ impl fmt::Debug for PendingLoginChallenge {
 pub(crate) struct PendingStepUpChallenge {
     pub(crate) user_id: Uuid,
     pub(crate) project_id: i32,
+    pub(crate) caller_session_id: Uuid,
     pub(crate) action: StepUpAction,
+    pub(crate) expected_email: Option<String>,
     pub(crate) verified_password_verifier: Zeroizing<String>,
     pub(crate) expected_password_enc: Vec<u8>,
     pub(crate) authentication_state: AuthenticationState,
@@ -822,7 +831,12 @@ impl fmt::Debug for PendingStepUpChallenge {
         f.debug_struct("PendingStepUpChallenge")
             .field("user_id", &self.user_id)
             .field("project_id", &self.project_id)
+            .field("caller_session_id", &self.caller_session_id)
             .field("action", &self.action)
+            .field(
+                "expected_email",
+                &self.expected_email.as_ref().map(|_| "[redacted]"),
+            )
             .field("verified_password_verifier", &"[redacted]")
             .field("expected_password_enc", &"[redacted]")
             .field("authentication_state", &"[redacted]")
@@ -846,6 +860,14 @@ impl PendingPasskeyChallenge {
             Self::Registration(pending) => pending.user_id,
             Self::Login(pending) => pending.user_id,
             Self::StepUp(pending) => pending.user_id,
+        }
+    }
+
+    fn caller_session_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Registration(pending) => Some(pending.caller_session_id),
+            Self::StepUp(pending) => Some(pending.caller_session_id),
+            Self::Login(_) => None,
         }
     }
 
@@ -1072,11 +1094,13 @@ impl PasskeyChallengeStore {
         challenge_id: &str,
         session_id: SessionId,
         user_id: Uuid,
+        caller_session_id: Uuid,
     ) -> Option<PendingRegistrationChallenge> {
         match self.consume_with_clock(
             challenge_id,
             session_id,
             Some(user_id),
+            Some(caller_session_id),
             ChallengeKind::Registration,
             || (self.clock)(),
         ) {
@@ -1090,9 +1114,14 @@ impl PasskeyChallengeStore {
         challenge_id: &str,
         session_id: SessionId,
     ) -> Option<PendingLoginChallenge> {
-        match self.consume_with_clock(challenge_id, session_id, None, ChallengeKind::Login, || {
-            (self.clock)()
-        }) {
+        match self.consume_with_clock(
+            challenge_id,
+            session_id,
+            None,
+            None,
+            ChallengeKind::Login,
+            || (self.clock)(),
+        ) {
             Some(PendingPasskeyChallenge::Login(pending)) => Some(*pending),
             _ => None,
         }
@@ -1123,11 +1152,13 @@ impl PasskeyChallengeStore {
         challenge_id: &str,
         session_id: SessionId,
         user_id: Uuid,
+        caller_session_id: Uuid,
     ) -> Option<PendingStepUpChallenge> {
         match self.consume_with_clock(
             challenge_id,
             session_id,
             Some(user_id),
+            Some(caller_session_id),
             ChallengeKind::StepUp,
             || (self.clock)(),
         ) {
@@ -1142,6 +1173,7 @@ impl PasskeyChallengeStore {
         challenge_id: &str,
         session_id: SessionId,
         expected_user: Option<Uuid>,
+        expected_caller_session: Option<Uuid>,
         expected_kind: ChallengeKind,
         now: Instant,
     ) -> Option<PendingPasskeyChallenge> {
@@ -1149,21 +1181,23 @@ impl PasskeyChallengeStore {
             challenge_id,
             session_id,
             expected_user,
+            expected_caller_session,
             expected_kind,
             || now,
         )
     }
 
     /// Removes and returns the stored challenge only when the ID, initiating
-    /// `TransportSession`, expected user (if any), and challenge kind all match
-    /// and the entry has not expired under the mutex's clock read. A
-    /// session/user/kind mismatch leaves the challenge in place for its
-    /// legitimate owner.
+    /// `TransportSession`, expected user (if any), expected durable
+    /// `caller_session_id` (if any), and challenge kind all match and the
+    /// entry has not expired under the mutex's clock read. A mismatch leaves
+    /// the challenge in place for its legitimate owner.
     fn consume_with_clock<F>(
         &self,
         challenge_id: &str,
         session_id: SessionId,
         expected_user: Option<Uuid>,
+        expected_caller_session: Option<Uuid>,
         expected_kind: ChallengeKind,
         now: F,
     ) -> Option<PendingPasskeyChallenge>
@@ -1178,6 +1212,8 @@ impl PasskeyChallengeStore {
             entry.session_id == session_id
                 && entry.payload.kind() == expected_kind
                 && expected_user.is_none_or(|uid| entry.payload.user_id() == uid)
+                && expected_caller_session
+                    .is_none_or(|csid| entry.payload.caller_session_id() == Some(csid))
         });
         if !matches {
             return None;
@@ -1203,13 +1239,17 @@ impl PasskeyChallengeStore {
 
 /// Verified single-use step-up grant held in enclave memory after a successful
 /// password + passkey assertion ceremony. Bound to the initiating
-/// `TransportSession`, `user_id`, `action`, `passkey_id`, and `users.password_enc`
-/// CAS snapshot.
+/// `TransportSession`, `user_id`, durable `caller_session_id`, `action`,
+/// `passkey_id`, authenticated `credential_lookup_hash`, `users.email`, and
+/// `users.password_enc` CAS snapshot.
 pub(crate) struct StepUpGrant {
     pub(crate) user_id: Uuid,
     pub(crate) project_id: i32,
+    pub(crate) caller_session_id: Uuid,
     pub(crate) action: StepUpAction,
     pub(crate) passkey_id: Uuid,
+    pub(crate) credential_lookup_hash: [u8; 32],
+    pub(crate) expected_email: Option<String>,
     pub(crate) verified_password_verifier: Zeroizing<String>,
     pub(crate) expected_password_enc: Vec<u8>,
 }
@@ -1219,8 +1259,14 @@ impl fmt::Debug for StepUpGrant {
         f.debug_struct("StepUpGrant")
             .field("user_id", &self.user_id)
             .field("project_id", &self.project_id)
+            .field("caller_session_id", &self.caller_session_id)
             .field("action", &self.action)
             .field("passkey_id", &self.passkey_id)
+            .field("credential_lookup_hash", &"[redacted]")
+            .field(
+                "expected_email",
+                &self.expected_email.as_ref().map(|_| "[redacted]"),
+            )
             .field("verified_password_verifier", &"[redacted]")
             .field("expected_password_enc", &"[redacted]")
             .finish()
@@ -1398,11 +1444,17 @@ impl StepUpGrantStore {
         token: &str,
         session_id: SessionId,
         user_id: Uuid,
+        caller_session_id: Uuid,
         expected_action: StepUpAction,
     ) -> Option<StepUpGrant> {
-        self.consume_with_clock(token, session_id, user_id, expected_action, || {
-            (self.clock)()
-        })
+        self.consume_with_clock(
+            token,
+            session_id,
+            user_id,
+            caller_session_id,
+            expected_action,
+            || (self.clock)(),
+        )
     }
 
     #[cfg(test)]
@@ -1411,21 +1463,31 @@ impl StepUpGrantStore {
         token: &str,
         session_id: SessionId,
         user_id: Uuid,
+        caller_session_id: Uuid,
         expected_action: StepUpAction,
         now: Instant,
     ) -> Option<StepUpGrant> {
-        self.consume_with_clock(token, session_id, user_id, expected_action, || now)
+        self.consume_with_clock(
+            token,
+            session_id,
+            user_id,
+            caller_session_id,
+            expected_action,
+            || now,
+        )
     }
 
     /// Removes and returns the stored grant only when the token, initiating
-    /// `TransportSession`, `user_id`, and `StepUpAction` all match and the
-    /// entry has not expired under the mutex's clock read. A mismatch leaves
-    /// the grant in place for its legitimate owner.
+    /// `TransportSession`, `user_id`, durable `caller_session_id`, and
+    /// `StepUpAction` all match and the entry has not expired under the
+    /// mutex's clock read. A mismatch leaves the grant in place for its
+    /// legitimate owner.
     fn consume_with_clock<F>(
         &self,
         token: &str,
         session_id: SessionId,
         user_id: Uuid,
+        caller_session_id: Uuid,
         expected_action: StepUpAction,
         now: F,
     ) -> Option<StepUpGrant>
@@ -1439,6 +1501,7 @@ impl StepUpGrantStore {
         let matches = inner.entries.get(token).is_some_and(|entry| {
             entry.session_id == session_id
                 && entry.grant.user_id == user_id
+                && entry.grant.caller_session_id == caller_session_id
                 && entry.grant.action == expected_action
         });
         if !matches {
@@ -2891,6 +2954,9 @@ mod tests {
         assert!(require_top_level_client_data(br#"{"crossOrigin": "yes"}"#).is_ok());
     }
 
+    const TEST_CALLER_SESSION: Uuid = Uuid::from_u128(0xABCD_0001);
+    const OTHER_CALLER_SESSION: Uuid = Uuid::from_u128(0xABCD_0002);
+
     fn dummy_registration_challenge(
         config: &WebAuthnConfig,
         user_id: Uuid,
@@ -2902,8 +2968,10 @@ mod tests {
         PendingPasskeyChallenge::Registration(Box::new(PendingRegistrationChallenge {
             user_id,
             project_id: 1,
+            caller_session_id: TEST_CALLER_SESSION,
             mode: RegistrationMode::First,
             label: "SecretLabel".to_owned(),
+            expected_email: Some("alice-secret-email@example.com".to_owned()),
             verified_password_verifier: Zeroizing::new(verifier.to_owned()),
             expected_password_enc: b"encrypted-pw-secret".to_vec(),
             registration_state,
@@ -2934,7 +3002,14 @@ mod tests {
         assert_ne!(first_id, replaced_id);
         assert_eq!(store.len_at(now), 1);
         assert!(store
-            .consume_at(&first_id, s1, Some(alice), ChallengeKind::Registration, now)
+            .consume_at(
+                &first_id,
+                s1,
+                Some(alice),
+                Some(TEST_CALLER_SESSION),
+                ChallengeKind::Registration,
+                now
+            )
             .is_none());
 
         // Per-user cap of 2 allows a 2nd session for Alice, then rejects a 3rd.
@@ -2955,12 +3030,14 @@ mod tests {
             Err(ChallengeStoreError::GlobalCapacityReached)
         );
 
-        // Wrong session or wrong user does not consume the legitimate challenge.
+        // Wrong transport session, wrong user, wrong caller session, or wrong
+        // kind does not consume the legitimate challenge.
         assert!(store
             .consume_at(
                 &replaced_id,
                 s2,
                 Some(alice),
+                Some(TEST_CALLER_SESSION),
                 ChallengeKind::Registration,
                 now
             )
@@ -2970,12 +3047,30 @@ mod tests {
                 &replaced_id,
                 s1,
                 Some(bob),
+                Some(TEST_CALLER_SESSION),
                 ChallengeKind::Registration,
                 now
             )
             .is_none());
         assert!(store
-            .consume_at(&replaced_id, s1, Some(alice), ChallengeKind::Login, now)
+            .consume_at(
+                &replaced_id,
+                s1,
+                Some(alice),
+                Some(OTHER_CALLER_SESSION),
+                ChallengeKind::Registration,
+                now
+            )
+            .is_none());
+        assert!(store
+            .consume_at(
+                &replaced_id,
+                s1,
+                Some(alice),
+                None,
+                ChallengeKind::Login,
+                now
+            )
             .is_none());
 
         // Legitimate owner consumes once; replay fails.
@@ -2984,6 +3079,7 @@ mod tests {
                 &replaced_id,
                 s1,
                 Some(alice),
+                Some(TEST_CALLER_SESSION),
                 ChallengeKind::Registration,
                 now + ttl - Duration::from_millis(1)
             )
@@ -2993,6 +3089,7 @@ mod tests {
                 &replaced_id,
                 s1,
                 Some(alice),
+                Some(TEST_CALLER_SESSION),
                 ChallengeKind::Registration,
                 now
             )
@@ -3020,6 +3117,7 @@ mod tests {
         let payload_debug = format!("{payload:?}");
         assert!(!payload_debug.contains(secret_verifier));
         assert!(!payload_debug.contains("SecretLabel"));
+        assert!(!payload_debug.contains("alice-secret-email@example.com"));
         assert!(!payload_debug.contains("encrypted-pw-secret"));
         assert!(payload_debug.contains("[redacted]"));
 
@@ -3061,8 +3159,11 @@ mod tests {
         StepUpGrant {
             user_id,
             project_id: 1,
+            caller_session_id: TEST_CALLER_SESSION,
             action,
             passkey_id,
+            credential_lookup_hash: [0x5Au8; 32],
+            expected_email: Some("grant-secret-email@example.com".to_owned()),
             verified_password_verifier: Zeroizing::new(verifier.to_owned()),
             expected_password_enc: b"step-up-pw-enc-secret".to_vec(),
         }
@@ -3101,7 +3202,14 @@ mod tests {
         assert_ne!(first_token, active_token);
         assert_eq!(store.len_at(now), 1);
         assert!(store
-            .consume_at(&first_token, s1, alice, StepUpAction::RegisterPasskey, now)
+            .consume_at(
+                &first_token,
+                s1,
+                alice,
+                TEST_CALLER_SESSION,
+                StepUpAction::RegisterPasskey,
+                now
+            )
             .is_none());
 
         // Per-user cap of 2 allows a 2nd session for Alice, then rejects a 3rd.
@@ -3138,16 +3246,47 @@ mod tests {
             Err(StepUpGrantError::GlobalCapacityReached)
         );
 
-        // Wrong session, wrong user, or wrong action is rejected without
-        // consuming the legitimate owner's grant.
+        // Wrong transport session, wrong user, wrong caller session, or wrong
+        // action is rejected without consuming the legitimate owner's grant.
         assert!(store
-            .consume_at(&active_token, s2, alice, StepUpAction::DeletePasskey, now)
+            .consume_at(
+                &active_token,
+                s2,
+                alice,
+                TEST_CALLER_SESSION,
+                StepUpAction::DeletePasskey,
+                now
+            )
             .is_none());
         assert!(store
-            .consume_at(&active_token, s1, bob, StepUpAction::DeletePasskey, now)
+            .consume_at(
+                &active_token,
+                s1,
+                bob,
+                TEST_CALLER_SESSION,
+                StepUpAction::DeletePasskey,
+                now
+            )
             .is_none());
         assert!(store
-            .consume_at(&active_token, s1, alice, StepUpAction::RegisterPasskey, now)
+            .consume_at(
+                &active_token,
+                s1,
+                alice,
+                OTHER_CALLER_SESSION,
+                StepUpAction::DeletePasskey,
+                now
+            )
+            .is_none());
+        assert!(store
+            .consume_at(
+                &active_token,
+                s1,
+                alice,
+                TEST_CALLER_SESSION,
+                StepUpAction::RegisterPasskey,
+                now
+            )
             .is_none());
 
         // Legitimate owner consumes once just before TTL; replay fails.
@@ -3156,16 +3295,25 @@ mod tests {
                 &active_token,
                 s1,
                 alice,
+                TEST_CALLER_SESSION,
                 StepUpAction::DeletePasskey,
                 now + ttl - Duration::from_millis(1),
             )
             .expect("matching owner should consume grant");
         assert_eq!(consumed.user_id, alice);
+        assert_eq!(consumed.caller_session_id, TEST_CALLER_SESSION);
         assert_eq!(consumed.passkey_id, pk_alice);
         assert_eq!(consumed.action, StepUpAction::DeletePasskey);
         assert_eq!(consumed.verified_password_verifier.as_str(), "v2");
         assert!(store
-            .consume_at(&active_token, s1, alice, StepUpAction::DeletePasskey, now)
+            .consume_at(
+                &active_token,
+                s1,
+                alice,
+                TEST_CALLER_SESSION,
+                StepUpAction::DeletePasskey,
+                now
+            )
             .is_none());
 
         // Monotonic TTL expiry purges remaining entries and frees capacity.
@@ -3206,7 +3354,9 @@ mod tests {
         let pending = PendingPasskeyChallenge::StepUp(Box::new(PendingStepUpChallenge {
             user_id,
             project_id: 1,
+            caller_session_id: TEST_CALLER_SESSION,
             action: StepUpAction::DeletePasskey,
+            expected_email: Some("pending-step-up-email@example.com".to_owned()),
             verified_password_verifier: Zeroizing::new(secret_verifier.to_owned()),
             expected_password_enc: b"pending-step-up-enc-secret".to_vec(),
             authentication_state: auth_state,
@@ -3214,6 +3364,7 @@ mod tests {
         }));
         let pending_debug = format!("{pending:?}");
         assert!(!pending_debug.contains(secret_verifier));
+        assert!(!pending_debug.contains("pending-step-up-email@example.com"));
         assert!(!pending_debug.contains("pending-step-up-enc-secret"));
         assert!(pending_debug.contains("[redacted]"));
 
@@ -3225,6 +3376,7 @@ mod tests {
         );
         let grant_debug = format!("{grant:?}");
         assert!(!grant_debug.contains(secret_verifier));
+        assert!(!grant_debug.contains("grant-secret-email@example.com"));
         assert!(!grant_debug.contains("step-up-pw-enc-secret"));
         assert!(grant_debug.contains("[redacted]"));
 
@@ -3265,7 +3417,9 @@ mod tests {
         PendingPasskeyChallenge::StepUp(Box::new(PendingStepUpChallenge {
             user_id,
             project_id: 1,
+            caller_session_id: TEST_CALLER_SESSION,
             action: StepUpAction::ChangePassword,
+            expected_email: Some("step-up-secret-email@example.com".to_owned()),
             verified_password_verifier: Zeroizing::new(verifier.to_owned()),
             expected_password_enc: b"step-up-pw-enc-secret".to_vec(),
             authentication_state,
@@ -3313,6 +3467,7 @@ mod tests {
                 &step_up_id,
                 step_up_session,
                 Some(alice),
+                Some(TEST_CALLER_SESSION),
                 ChallengeKind::StepUp,
                 now
             )
@@ -3395,7 +3550,14 @@ mod tests {
         );
         assert_eq!(bob_over_cap, Err(ChallengeStoreError::UserCapacityReached));
         assert!(store
-            .consume_at(&alice_id, shared_session, None, ChallengeKind::Login, now)
+            .consume_at(
+                &alice_id,
+                shared_session,
+                None,
+                None,
+                ChallengeKind::Login,
+                now
+            )
             .is_some());
     }
 
@@ -3437,6 +3599,7 @@ mod tests {
                 &alice_id,
                 shared_session,
                 Some(alice),
+                Some(TEST_CALLER_SESSION),
                 ChallengeKind::StepUp,
                 now
             )
@@ -3522,7 +3685,14 @@ mod tests {
         );
         assert_eq!(bob_over_cap, Err(StepUpGrantError::UserCapacityReached));
         assert!(store
-            .consume_at(&alice_token, shared_session, alice, action, now)
+            .consume_at(
+                &alice_token,
+                shared_session,
+                alice,
+                TEST_CALLER_SESSION,
+                action,
+                now
+            )
             .is_some());
     }
 
@@ -3534,13 +3704,23 @@ mod tests {
         let session_id = SessionId::from_bytes([21u8; 16]);
         let t0 = Instant::now();
 
-        let cases: [(&str, ChallengeKind, Option<Uuid>); 3] = [
-            ("registration", ChallengeKind::Registration, Some(user_id)),
-            ("login", ChallengeKind::Login, None),
-            ("step_up", ChallengeKind::StepUp, Some(user_id)),
+        let cases: [(&str, ChallengeKind, Option<Uuid>, Option<Uuid>); 3] = [
+            (
+                "registration",
+                ChallengeKind::Registration,
+                Some(user_id),
+                Some(TEST_CALLER_SESSION),
+            ),
+            ("login", ChallengeKind::Login, None, None),
+            (
+                "step_up",
+                ChallengeKind::StepUp,
+                Some(user_id),
+                Some(TEST_CALLER_SESSION),
+            ),
         ];
 
-        for (label, kind, expected_user) in cases {
+        for (label, kind, expected_user, expected_caller_session) in cases {
             let build_payload = |tag: &str| match kind {
                 ChallengeKind::Registration => dummy_registration_challenge(&config, user_id, tag),
                 ChallengeKind::Login => dummy_login_challenge(&config, user_id, tag),
@@ -3556,7 +3736,14 @@ mod tests {
             assert_eq!(store.raw_len(), 1, "{label}: entry should be stored");
             assert!(
                 store
-                    .consume_at(&id, session_id, expected_user, kind, t0 + ttl)
+                    .consume_at(
+                        &id,
+                        session_id,
+                        expected_user,
+                        expected_caller_session,
+                        kind,
+                        t0 + ttl
+                    )
                     .is_none(),
                 "{label}: challenge at exact expiry boundary must be rejected immediately"
             );
@@ -3578,6 +3765,7 @@ mod tests {
                         &past_id,
                         session_id,
                         expected_user,
+                        expected_caller_session,
                         kind,
                         t0 + ttl + Duration::from_secs(1)
                     )
@@ -3596,6 +3784,7 @@ mod tests {
                         &valid_id,
                         session_id,
                         expected_user,
+                        expected_caller_session,
                         kind,
                         t0 + ttl - Duration::from_millis(1)
                     )
@@ -3647,6 +3836,7 @@ mod tests {
                 &token,
                 session_id,
                 user_id,
+                TEST_CALLER_SESSION,
                 StepUpAction::ChangePassword,
                 t0 + ttl
             )
@@ -3667,6 +3857,7 @@ mod tests {
                 &past_token,
                 session_id,
                 user_id,
+                TEST_CALLER_SESSION,
                 StepUpAction::DeletePasskey,
                 t0 + ttl + Duration::from_secs(1)
             )
@@ -3686,6 +3877,7 @@ mod tests {
                 &valid_token,
                 session_id,
                 user_id,
+                TEST_CALLER_SESSION,
                 StepUpAction::RecoveryEnroll,
                 t0 + ttl - Duration::from_millis(1)
             )
@@ -3778,10 +3970,12 @@ mod tests {
 
             let consume_once = move |store: &PasskeyChallengeStore, id: &str| match kind {
                 ChallengeKind::Registration => store
-                    .consume_registration(id, session_id, user_id)
+                    .consume_registration(id, session_id, user_id, TEST_CALLER_SESSION)
                     .is_some(),
                 ChallengeKind::Login => store.consume_login(id, session_id).is_some(),
-                ChallengeKind::StepUp => store.consume_step_up(id, session_id, user_id).is_some(),
+                ChallengeKind::StepUp => store
+                    .consume_step_up(id, session_id, user_id, TEST_CALLER_SESSION)
+                    .is_some(),
             };
 
             // Expired overlap: request begins at TTL - 1s while another caller
@@ -3898,6 +4092,7 @@ mod tests {
                     &worker_token,
                     session_id,
                     user_id,
+                    TEST_CALLER_SESSION,
                     StepUpAction::ChangePassword,
                 )
                 .is_some()
@@ -3945,6 +4140,7 @@ mod tests {
                     &worker_token,
                     session_id,
                     user_id,
+                    TEST_CALLER_SESSION,
                     StepUpAction::ChangePassword,
                 )
                 .is_some()

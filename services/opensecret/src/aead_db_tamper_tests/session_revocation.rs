@@ -9,7 +9,8 @@ use super::{build_local_test_app_state, first_active_project};
 use crate::{
     auth_sessions::{
         new_managed_host_session_record, new_user_session_record, AuthSessionRecord,
-        HostProofAlgorithm, RevocationReason, SessionBinding, SessionCategory,
+        HostProofAlgorithm, PasskeySessionAttribution, RevocationReason, SessionBinding,
+        SessionCategory,
     },
     models::{
         auth_sessions::{AuthSessionRow, NewAuthSessionRow},
@@ -131,7 +132,7 @@ fn make_user_row(
     enclave_key: &[u8],
     user_id: Uuid,
     project_id: i32,
-    passkey_id: Option<Uuid>,
+    passkey: Option<PasskeySessionAttribution>,
 ) -> AuthSessionRecord {
     let mut record = new_user_session_record(
         Uuid::new_v4(),
@@ -142,7 +143,7 @@ fn make_user_row(
         3600,
         Some("fixture-client".to_string()),
     );
-    record.passkey_id = passkey_id;
+    record.set_passkey_attribution(passkey);
     let binding = SessionBinding {
         session_id: record.session_id,
         user_id,
@@ -784,7 +785,9 @@ async fn db_single_passkey_revocation_preserves_managed_host_and_leases() {
         now,
     );
 
-    let passkey = Uuid::new_v4();
+    let passkey_id = Uuid::new_v4();
+    let passkey_lookup_hash = [0x4Cu8; 32];
+    let passkey = PasskeySessionAttribution::new(passkey_id, passkey_lookup_hash);
     let user_row = make_user_row(conn, &enclave_key, user, project.id, Some(passkey));
     let tampered = make_user_row(conn, &enclave_key, user, project.id, None);
     tamper_row(conn, tampered.session_id, None, None);
@@ -795,7 +798,7 @@ async fn db_single_passkey_revocation_preserves_managed_host_and_leases() {
         project.id,
         &deployment,
         &enclave_key,
-        passkey,
+        &passkey_lookup_hash,
         now,
     )
     .unwrap();

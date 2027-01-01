@@ -11,8 +11,9 @@ use crate::{
     auth_sessions::DurableUserSession,
     client_app::ClientApp,
     jwt::{
-        durable_session_passkey_id, issue_durable_user_tokens_with_passkey,
+        durable_session_passkey_attribution, issue_durable_user_tokens_with_passkey,
         issue_native_handoff_grant, validate_jwt, validate_native_handoff_grant, AuthContext,
+        AuthMethod,
     },
     models::{auth_sessions::UserSessionIssuanceGuard, users::User},
     provider_cache::CacheNamespaceRoot,
@@ -77,6 +78,9 @@ async fn create_native_handoff_grant(
 ) -> Result<Response, ApiError> {
     let target_session_id =
         SessionId::from_str(&request.native_session_id).map_err(|_| ApiError::BadRequest)?;
+    if auth_context.method == AuthMethod::PasswordPasskey && durable_session.is_none() {
+        return Err(ApiError::InvalidJwt);
+    }
     let mut issued = issue_native_handoff_grant(
         &user,
         &auth_context,
@@ -126,12 +130,19 @@ async fn redeem_native_handoff(
     }
 
     let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
-    // A handoff child inherits the issuing session's passkey binding (if any)
-    // so passkey deletion revokes it like any other passkey-bound session.
-    let issuing_passkey_id = match issuing_user_sid {
-        Some(sid) => durable_session_passkey_id(&app_state, &user, sid)?,
+    // A handoff child inherits the issuing session's passkey attribution (if
+    // any) so passkey deletion revokes it like any other passkey-bound session.
+    // A passkey-authenticated handoff must never mint an unattributed child.
+    let issuing_passkey = match issuing_user_sid {
+        Some(sid) => durable_session_passkey_attribution(&app_state, &user, sid)?,
         None => None,
     };
+    if auth_context.method == AuthMethod::PasswordPasskey && issuing_passkey.is_none() {
+        return Err(ApiError::InvalidJwt);
+    }
+    if auth_context.method != AuthMethod::PasswordPasskey && issuing_passkey.is_some() {
+        return Err(ApiError::InvalidJwt);
+    }
     let (_sid, access_token, refresh_token) = issue_durable_user_tokens_with_passkey(
         &user,
         &auth_context,
@@ -142,7 +153,7 @@ async fn redeem_native_handoff(
             allow_legacy_without_sid: app_state.config.allow_legacy_stateless_user_tokens,
             issued_at,
         },
-        issuing_passkey_id,
+        issuing_passkey,
     )?;
     account.authenticated(&user, AccountAuth::NativeHandoff);
     encrypt_response(
