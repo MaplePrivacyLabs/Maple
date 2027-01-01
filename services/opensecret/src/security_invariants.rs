@@ -1214,7 +1214,7 @@ fn passkey_state_checks_count_and_bounded_readers_never_load_oversized_rows() {
         ),
         (
             &db_contents,
-            "fn require_no_passkey_state_in_tx",
+            "fn passkey_state_exists_in_tx",
             "count_for_user_and_kind",
         ),
     ] {

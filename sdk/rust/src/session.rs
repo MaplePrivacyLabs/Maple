@@ -191,19 +191,35 @@ impl CredentialVersion {
         if expected.principal_id != target {
             return false;
         }
-        if let Some(pair) = &current.tokens {
-            // An older token without a durable session ID cannot prove
-            // continuity across a refresh.
-            return token_identity(pair) == Some(expected)
-                && (expected.session_id.is_some()
-                    || self.token_generation == current.token_generation);
+        if current.tokens.is_some() {
+            return self.still_holds(current, expected);
         }
         expected.session_id.is_some() && current.last_auto_cleared_session_id == expected.session_id
+    }
+
+    /// Whether `current` still holds the session this version started from
+    /// and it belongs to `target`, even if a refresh rotated its tokens.
+    fn holds_session_of(self, current: &CredentialState, target: Uuid) -> bool {
+        if current.authority_epoch != self.authority_epoch {
+            return false;
+        }
+        match self.owner {
+            CredentialOwner::Session(expected) => {
+                expected.principal_id == target && self.still_holds(current, expected)
+            }
+            CredentialOwner::SignedOut | CredentialOwner::Unidentified => false,
+        }
+    }
+
+    fn still_holds(self, current: &CredentialState, expected: SessionIdentity) -> bool {
+        // An older token without a durable session ID cannot prove
+        // continuity across a refresh.
+        current.tokens.as_ref().and_then(token_identity) == Some(expected)
+            && (expected.session_id.is_some() || self.token_generation == current.token_generation)
     }
 }
 
 pub(crate) enum UserTokenCondition {
-    Generation(u64),
     Login(CredentialVersion),
     Replacement {
         expected: CredentialVersion,
@@ -522,26 +538,6 @@ impl SessionManager {
         Ok(true)
     }
 
-    /// Install ordinary-user tokens only if `token_generation` still matches,
-    /// clearing any stale managed-host signer and draining token notifications
-    /// outside internal locks.
-    pub(crate) fn set_user_tokens_if_generation(
-        &self,
-        expected_token_generation: u64,
-        access_token: String,
-        refresh_token: Option<String>,
-    ) -> Result<bool> {
-        let installed = self.set_user_tokens_if_current_deferred(
-            UserTokenCondition::Generation(expected_token_generation),
-            access_token,
-            refresh_token,
-        )?;
-        if installed {
-            self.drain_token_notifications();
-        }
-        Ok(installed)
-    }
-
     pub(crate) fn begin_login(&self) -> Result<CredentialVersion> {
         let mut credentials = self.credentials.write().map_err(|e| {
             Error::Authentication(format!("Failed to acquire credentials write lock: {}", e))
@@ -566,9 +562,6 @@ impl SessionManager {
             Error::Authentication(format!("Failed to acquire credentials write lock: {}", e))
         })?;
         let current = match condition {
-            UserTokenCondition::Generation(generation) => {
-                credentials.token_generation == generation
-            }
             UserTokenCondition::Login(version) => version.is_current(&credentials),
             UserTokenCondition::Replacement { expected, user_id } => {
                 let target =
@@ -627,18 +620,20 @@ impl SessionManager {
         Ok(true)
     }
 
-    pub(crate) fn clear_tokens_if_generation(
+    /// Sign out locally when the server revoked `user_id`'s sessions and the
+    /// stored session is still the one `started` captured. A newer sign-in,
+    /// a different account, or an explicit sign-out is left alone.
+    pub(crate) fn clear_session_if_owned_by(
         &self,
-        expected_token_generation: u64,
+        started: CredentialVersion,
+        user_id: Uuid,
     ) -> Result<bool> {
         let mut credentials = self.credentials.write().map_err(|e| {
             Error::Authentication(format!("Failed to acquire credentials write lock: {}", e))
         })?;
-
-        if credentials.token_generation != expected_token_generation {
+        if !started.holds_session_of(&credentials, user_id) {
             return Ok(false);
         }
-
         credentials.advance_authority();
         credentials.remove_session();
         Ok(true)
@@ -1025,30 +1020,6 @@ mod tests {
     }
 
     #[test]
-    fn conditional_token_clear_never_removes_newer_credentials() {
-        let manager = SessionManager::new();
-        manager
-            .set_tokens("old-access".to_string(), Some("old-refresh".to_string()))
-            .unwrap();
-        let old_generation = manager.get_credential_snapshot().unwrap().token_generation;
-
-        manager
-            .set_tokens("new-access".to_string(), Some("new-refresh".to_string()))
-            .unwrap();
-
-        assert!(!manager.clear_tokens_if_generation(old_generation).unwrap());
-        assert_eq!(
-            manager.get_access_token().unwrap().as_deref(),
-            Some("new-access")
-        );
-        let current_generation = manager.get_credential_snapshot().unwrap().token_generation;
-        assert!(manager
-            .clear_tokens_if_generation(current_generation)
-            .unwrap());
-        assert!(manager.get_tokens().unwrap().is_none());
-    }
-
-    #[test]
     fn conditional_full_clear_never_removes_newer_credentials() {
         let manager = SessionManager::new_with_api_key("old-key".to_string());
         manager
@@ -1426,61 +1397,6 @@ mod tests {
         assert_eq!(
             *observed.lock().unwrap(),
             vec!["first".to_string(), "reentrant-second".to_string()]
-        );
-    }
-
-    #[test]
-    fn set_user_tokens_if_generation_clears_managed_host_signer_and_checks_generation() {
-        use crate::managed_host::Ed25519ManagedHostKey;
-
-        let manager = SessionManager::new();
-        let signer: Arc<dyn ManagedHostPoPSigner> =
-            Arc::new(Ed25519ManagedHostKey::from_seed([0x55; 32]).unwrap());
-        manager
-            .set_managed_host_tokens(
-                "mh-access".to_string(),
-                Some("mh-refresh".to_string()),
-                signer,
-            )
-            .unwrap();
-        assert!(manager.is_managed_host_session().unwrap());
-
-        let token_gen = manager.get_credential_snapshot().unwrap().token_generation;
-        // Stale generation is rejected without clearing signer.
-        assert!(!manager
-            .set_user_tokens_if_generation(
-                token_gen.wrapping_sub(1),
-                "stale-user-access".to_string(),
-                Some("stale-user-refresh".to_string()),
-            )
-            .unwrap());
-        assert!(manager.is_managed_host_session().unwrap());
-
-        // Matching generation installs ordinary user tokens and clears managed_host_signer.
-        let observed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let observed_for_cb = Arc::clone(&observed);
-        manager
-            .set_on_tokens_updated(Arc::new(move |tokens| {
-                observed_for_cb.lock().unwrap().push(tokens.access_token);
-            }))
-            .unwrap();
-
-        assert!(manager
-            .set_user_tokens_if_generation(
-                token_gen,
-                "user-reset-access".to_string(),
-                Some("user-reset-refresh".to_string()),
-            )
-            .unwrap());
-        assert!(!manager.is_managed_host_session().unwrap());
-        assert_eq!(manager.managed_host_public_key().unwrap(), None);
-        assert_eq!(
-            manager.get_access_token().unwrap().as_deref(),
-            Some("user-reset-access")
-        );
-        assert_eq!(
-            *observed.lock().unwrap(),
-            vec!["user-reset-access".to_string()]
         );
     }
 }

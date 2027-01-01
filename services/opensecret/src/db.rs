@@ -166,6 +166,8 @@ pub enum DBError {
     AppDataMigrationError(#[from] AppDataMigrationError),
     #[error("Credential state changed during update")]
     StaleCredentialState,
+    #[error("Password reset would complete without tokens for a client that cannot handle it")]
+    TokenlessResetNotAllowed,
     #[error("Remote enrollment capacity reached")]
     RemoteEnrollmentCapacity,
     #[error("Remote enrollment forbidden for this host key")]
@@ -629,17 +631,21 @@ fn user_has_oauth_state_in_tx(conn: &mut PgConnection, user_id: Uuid) -> Result<
 /// `FOR UPDATE`) that the account has zero passkey state: no `user_passkeys`
 /// rows and no `password_passkey` wraps. Counts only, so it never reads
 /// `seed_enc` ciphertext.
-pub(crate) fn require_no_passkey_state_in_tx(
-    conn: &mut PgConnection,
-    user_id: Uuid,
-) -> Result<(), DBError> {
+fn passkey_state_exists_in_tx(conn: &mut PgConnection, user_id: Uuid) -> Result<bool, DBError> {
     let passkeys = UserPasskey::count_for_user(conn, user_id)?;
     let passkey_wraps = UserSeedWrapping::count_for_user_and_kind(
         conn,
         user_id,
         CredentialKind::PasswordPasskey.as_str(),
     )?;
-    if passkeys != 0 || passkey_wraps != 0 {
+    Ok(passkeys != 0 || passkey_wraps != 0)
+}
+
+pub(crate) fn require_no_passkey_state_in_tx(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+) -> Result<(), DBError> {
+    if passkey_state_exists_in_tx(conn, user_id)? {
         return Err(DBError::StaleCredentialState);
     }
     Ok(())
@@ -1213,6 +1219,7 @@ pub trait DBConnection {
         recovery_wrap: &UserSeedWrapping,
         new_password_enc: Vec<u8>,
         wrapping: RecoveryResetWrapping<'_>,
+        allow_tokenless_completion: bool,
         deployment: &str,
         enclave_key: &[u8],
     ) -> Result<(), DBError>;
@@ -3148,6 +3155,7 @@ impl DBConnection for PostgresConnection {
         recovery_wrap: &UserSeedWrapping,
         new_password_enc: Vec<u8>,
         wrapping: RecoveryResetWrapping<'_>,
+        allow_tokenless_completion: bool,
         deployment: &str,
         enclave_key: &[u8],
     ) -> Result<(), DBError> {
@@ -3172,6 +3180,24 @@ impl DBConnection for PostgresConnection {
                 && locked_user.password_enc != user.password_enc
             {
                 return Err(DBError::StaleCredentialState);
+            }
+
+            // A client that cannot handle a tokenless outcome is refused
+            // before anything is consumed, so it can retry the same proof.
+            // Checked under the user lock, because a passkey enrolled after
+            // the caller read the reset options turns a token-issuing reset
+            // into a tokenless one.
+            if !allow_tokenless_completion {
+                let tokenless = match wrapping {
+                    RecoveryResetWrapping::Password(_) => {
+                        passkey_state_exists_in_tx(conn, user.uuid)?
+                    }
+                    RecoveryResetWrapping::PreservePasskeys { .. }
+                    | RecoveryResetWrapping::RecoverPasskeys { .. } => true,
+                };
+                if tokenless {
+                    return Err(DBError::TokenlessResetNotAllowed);
+                }
             }
 
             // Recheck the unchanged reset-request predicates at commit time:

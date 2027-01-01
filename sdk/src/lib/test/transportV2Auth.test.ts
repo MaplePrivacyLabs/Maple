@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   TransportV2AuthorityChangedError,
+  bumpTransportV2AuthorityEpoch,
   canonicalizeTransportV2ApiOrigin,
   clearTransportV2CacheRoot,
   clearTransportV2Credentials,
@@ -261,6 +262,52 @@ describe("Transport V2 authentication storage", () => {
     );
     expect(refreshedState.revision).toBe(current.revision + 1);
     expect(isTransportV2AuthSnapshotCurrent(refreshSnapshot)).toBe(false);
+  });
+
+  test("an authority switch makes snapshots of an untouched slot stale", () => {
+    const first = credentials("user", "user-123");
+    installTransportV2Credentials(API_URL, "user", first.access, first.refresh);
+    const beforeSwitch = snapshotTransportV2Auth(API_URL, "user");
+    const installed = readTransportV2Credentials(API_URL, "user");
+
+    // What an API origin or policy change does; this origin's slot is untouched.
+    bumpTransportV2AuthorityEpoch();
+
+    expect(isTransportV2AuthSnapshotCurrent(beforeSwitch)).toBe(false);
+    expect(clearTransportV2CredentialsIfCurrent(beforeSwitch)).toBe(false);
+    const replacement = credentials("user", "user-123", 1);
+    expect(() =>
+      installTransportV2Credentials(
+        API_URL,
+        "user",
+        replacement.access,
+        replacement.refresh,
+        beforeSwitch
+      )
+    ).toThrow(TransportV2AuthorityChangedError);
+    expect(readTransportV2Credentials(API_URL, "user")).toEqual(installed);
+  });
+
+  test("an auto-cleared predecessor admits only one replacement", () => {
+    const first = credentials("user", "user-123");
+    installTransportV2Credentials(API_URL, "user", first.access, first.refresh);
+    const predecessor = snapshotTransportV2Auth(API_URL, "user");
+    expect(clearTransportV2CredentialsIfCurrent(predecessor)).toBe(true);
+
+    const replacement = credentials("user", "user-123", 1);
+    const installed = installTransportV2Credentials(
+      API_URL,
+      "user",
+      replacement.access,
+      replacement.refresh,
+      predecessor
+    );
+
+    const late = credentials("user", "user-123", 2);
+    expect(() =>
+      installTransportV2Credentials(API_URL, "user", late.access, late.refresh, predecessor)
+    ).toThrow(TransportV2AuthorityChangedError);
+    expect(readTransportV2Credentials(API_URL, "user")).toEqual(installed);
   });
 
   test("notifies React only when the slot's effective principal changes", () => {

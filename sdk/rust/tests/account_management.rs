@@ -207,6 +207,7 @@ async fn test_v2_password_reset_rejects_invalid_proofs() -> Result<()> {
                     "New-password-1234".to_string(),
                     client_id,
                     mode,
+                    None,
                 )
                 .await,
             400,

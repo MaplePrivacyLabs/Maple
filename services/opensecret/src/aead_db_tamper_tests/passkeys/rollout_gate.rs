@@ -855,7 +855,8 @@ async fn db_already_enrolled_account_retains_full_lifecycle_while_first_enrollme
                 "new_password": new_password,
                 "mode": {
                     "recover_passkeys": { "recovery_code": recovery_code }
-                }
+                },
+                "allow_tokenless_completion": true
             }),
             SessionId::from_bytes(Uuid::new_v4().into_bytes()),
             None,

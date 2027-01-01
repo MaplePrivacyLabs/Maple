@@ -84,14 +84,17 @@ const lastAutoCleared: Partial<
   Record<TransportV2AuthKind, { apiOrigin: string; revision: number }>
 > = {};
 
-/** Bumps the authority epoch for a kind, or for both kinds when omitted. */
+/**
+ * Bumps the authority epoch for a kind, or for both kinds when omitted. The
+ * remembered auto-cleared predecessor belongs to the old authority, so it is
+ * forgotten: a later slot that happens to reuse its revision must not inherit
+ * its permission to be replaced.
+ */
 export function bumpTransportV2AuthorityEpoch(kind?: TransportV2AuthKind): void {
-  if (kind === undefined) {
-    authorityEpochs.user += 1;
-    authorityEpochs.platform += 1;
-    return;
+  for (const selected of kind === undefined ? (["user", "platform"] as const) : [kind]) {
+    authorityEpochs[selected] += 1;
+    delete lastAutoCleared[selected];
   }
-  authorityEpochs[kind] += 1;
 }
 
 /** The current authority epoch for a credential kind. */
@@ -544,6 +547,9 @@ function notifyInvalidated(apiOrigin: string, kind: TransportV2AuthKind): void {
 }
 
 function snapshotMatchesState(snapshot: TransportV2AuthSnapshot, state: PersistedState): boolean {
+  // An origin or policy switch leaves the old origin's slot untouched, so the
+  // slot alone cannot show that its authority was superseded.
+  if (authorityEpochs[snapshot.kind] !== snapshot.authorityEpoch) return false;
   if (snapshot.apiOrigin !== state.api_origin) return false;
   const slot = state[snapshot.kind];
   if (slot.revision !== snapshot.revision) return false;
@@ -722,6 +728,9 @@ function installCredentials(
   };
   commitState(state, persistentCacheRoot === undefined ? "best-effort" : "native");
   clearLegacyCredentials();
+  // The slot moved on from the auto-cleared predecessor, so a stale install
+  // for that predecessor must not inherit its permission to be replaced.
+  delete lastAutoCleared[kind];
   if (options?.bumpAuthorityEpoch) bumpTransportV2AuthorityEpoch(kind);
   if (previousPrincipal !== hints.access.principalId) notifyInvalidated(apiOrigin, kind);
   return {

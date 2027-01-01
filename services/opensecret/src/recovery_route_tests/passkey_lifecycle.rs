@@ -538,7 +538,7 @@ async fn preserving_reset_rewraps_each_passkey_and_requires_passkey_login() {
 
     let response = complete_request(
         router,
-        complete_body(&proof, NEW_PASSWORD, preserve_mode(&recovery.display())),
+        tokenless_complete_body(&proof, NEW_PASSWORD, preserve_mode(&recovery.display())),
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -546,6 +546,7 @@ async fn preserving_reset_rewraps_each_passkey_and_requires_passkey_login() {
         response_json(response).await,
         json!({
             "message": "Password reset successful.", "passkey_login_required": true,
+            "user_id": f.account.user.uuid,
         })
     );
     assert!(reset_request_by_id(app, request.id).is_reset);
@@ -562,7 +563,7 @@ async fn lost_passkey_recovery_requires_new_password_and_returns_no_tokens() {
     let app = &f.account.app_state;
     let (proof, request) = f.reset_proof();
     let router = login_router(app.clone());
-    let body = complete_body(&proof, NEW_PASSWORD, recover_mode(&recovery.display()));
+    let body = tokenless_complete_body(&proof, NEW_PASSWORD, recover_mode(&recovery.display()));
     let mut invalid = body.clone();
     invalid["proof"]["plaintext_secret"] = json!("incorrect-reset-secret");
     assert_generic_bad_request(complete_request(router.clone(), invalid).await).await;
@@ -581,7 +582,7 @@ async fn lost_passkey_recovery_requires_new_password_and_returns_no_tokens() {
     assert_generic_bad_request(
         complete_request(
             router.clone(),
-            complete_body(&proof, NEW_PASSWORD, recover_mode("malformed-code")),
+            tokenless_complete_body(&proof, NEW_PASSWORD, recover_mode("malformed-code")),
         )
         .await,
     )
@@ -594,19 +595,19 @@ async fn lost_passkey_recovery_requires_new_password_and_returns_no_tokens() {
     assert_generic_bad_request(
         complete_request(
             router.clone(),
-            complete_body(&proof, NEW_PASSWORD, recover_mode(&wrong_code.display())),
+            tokenless_complete_body(&proof, NEW_PASSWORD, recover_mode(&wrong_code.display())),
         )
         .await,
     )
     .await;
     assert!(reset_request_by_id(app, request.id).is_reset);
     let (proof, request) = f.reset_proof();
-    let body = complete_body(&proof, NEW_PASSWORD, recover_mode(&recovery.display()));
+    let body = tokenless_complete_body(&proof, NEW_PASSWORD, recover_mode(&recovery.display()));
     let response = complete_request(router, body).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response_json(response).await,
-        json!({ "message": "Password reset successful." })
+        json!({ "message": "Password reset successful.", "user_id": f.account.user.uuid })
     );
     let user = &f.account.user;
     assert_eq!(app.db.count_user_passkeys_for_user(user.uuid).unwrap(), 0);
@@ -892,7 +893,7 @@ async fn credential_lifecycle_rejects_inconsistent_passkey_rows_and_wraps_withou
 
         let response = complete_request(
             router.clone(),
-            complete_body(&proof, NEW_PASSWORD, preserve_mode(&recovery.display())),
+            tokenless_complete_body(&proof, NEW_PASSWORD, preserve_mode(&recovery.display())),
         )
         .await;
         assert_generic_bad_request(response).await;
@@ -904,7 +905,7 @@ async fn credential_lifecycle_rejects_inconsistent_passkey_rows_and_wraps_withou
 
         let response = complete_request(
             router,
-            complete_body(&proof, NEW_PASSWORD, recover_mode(&recovery.display())),
+            tokenless_complete_body(&proof, NEW_PASSWORD, recover_mode(&recovery.display())),
         )
         .await;
         assert_generic_bad_request(response).await;
@@ -1167,5 +1168,104 @@ async fn passkey_password_change_rolls_back_when_the_replacement_session_insert_
         .is_none());
     f.assert_revoked(RevocationReason::PasswordChanged);
     f.assert_passkeys_rewrapped().await;
+    f.cleanup();
+}
+
+async fn assert_upgrade_required(response: axum::http::Response<Body>) {
+    assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+    assert_eq!(
+        response.headers()["x-opensecret-error-code"],
+        "passkey_reset_upgrade_required"
+    );
+    let body = response_json(response).await;
+    assert_eq!(body["status"], json!(426));
+    assert_eq!(body["error"], json!("passkey_reset_upgrade_required"));
+    assert!(body["message"].as_str().is_some_and(|m| !m.is_empty()));
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable migrated recovery test database"]
+async fn tokenless_reset_refuses_older_clients_without_spending_the_proof() {
+    let f = PasskeyFixture::new("pk-upgrade").await;
+    let recovery = f.enroll_recovery();
+    let (proof, request) = f.reset_proof();
+    let router = login_router(f.account.app_state.clone());
+    let before = snapshot(&f, &request);
+
+    // A bad proof gets the generic rejection, so the upgrade error never
+    // reveals passkey enrollment to someone without the emailed code.
+    let mut bad_proof = complete_body(&proof, NEW_PASSWORD, preserve_mode(&recovery.display()));
+    bad_proof["proof"]["plaintext_secret"] = json!("incorrect-reset-secret");
+    assert_generic_bad_request(complete_request(router.clone(), bad_proof).await).await;
+
+    let wrong_code = RecoveryCode {
+        secret: Zeroizing::new([0x23; 32]),
+    };
+    for (mode, allow) in [
+        (preserve_mode(&recovery.display()), None),
+        (preserve_mode(&recovery.display()), Some(false)),
+        (recover_mode(&recovery.display()), None),
+        (recover_mode(&recovery.display()), Some(false)),
+        // Refused before the code is tried, so a wrong one burns nothing.
+        (preserve_mode(&wrong_code.display()), None),
+    ] {
+        let mut body = complete_body(&proof, NEW_PASSWORD, mode);
+        if let Some(allow) = allow {
+            body["allow_tokenless_completion"] = json!(allow);
+        }
+        assert_upgrade_required(complete_request(router.clone(), body).await).await;
+        assert_eq!(snapshot(&f, &request), before);
+    }
+
+    let response = complete_request(
+        router,
+        tokenless_complete_body(&proof, NEW_PASSWORD, preserve_mode(&recovery.display())),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(response).await,
+        json!({
+            "message": "Password reset successful.", "passkey_login_required": true,
+            "user_id": f.account.user.uuid,
+        })
+    );
+    assert!(reset_request_by_id(&f.account.app_state, request.id).is_reset);
+    f.assert_passkeys_rewrapped().await;
+    f.cleanup();
+}
+
+/// A passkey enrolled after the route read the account's state still turns
+/// the reset tokenless; the transaction refuses it under the user lock before
+/// consuming the proof.
+#[tokio::test]
+#[ignore = "requires a disposable migrated recovery test database"]
+async fn reset_transaction_rechecks_tokenless_outcome_under_the_user_lock() {
+    let f = PasskeyFixture::new("pk-upgrade-tx").await;
+    f.enroll_recovery();
+    let (_proof, request) = f.reset_proof();
+    let before = snapshot(&f, &request);
+    let app = &f.account.app_state;
+    let user = &f.account.user;
+    let recovery_wrap = app.db.get_recovery_wrap(user.uuid).unwrap().unwrap();
+    let password_wrap =
+        NewUserSeedWrapping::new(user.uuid, "password", vec![2; 32], 1, vec![3; 32]);
+
+    let result = app.db.complete_preserving_password_reset(
+        user,
+        &request,
+        &recovery_wrap,
+        vec![4; 32],
+        crate::db::RecoveryResetWrapping::Password(password_wrap),
+        false,
+        &app.app_mode.to_string(),
+        &TEST_ROOT_KEY,
+    );
+
+    assert!(matches!(
+        result,
+        Err(crate::DBError::TokenlessResetNotAllowed)
+    ));
+    assert_eq!(snapshot(&f, &request), before);
     f.cleanup();
 }

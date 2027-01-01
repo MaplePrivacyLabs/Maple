@@ -23,6 +23,12 @@ fn test_signer() -> Arc<Ed25519ManagedHostKey> {
     Arc::new(Ed25519ManagedHostKey::from_seed(seed).unwrap())
 }
 
+fn session_token(user: Uuid, session: Uuid) -> String {
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256K","typ":"JWT"}"#);
+    let payload = URL_SAFE_NO_PAD.encode(format!(r#"{{"sub":"{user}","sid":"{session}"}}"#));
+    format!("{header}.{payload}.sig")
+}
+
 fn encoded_timing_token(exp: u64) -> String {
     let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256K","typ":"JWT"}"#);
     let payload = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{exp}}}"#));
@@ -1381,13 +1387,15 @@ async fn managed_host_refresh_rejects_superseded_credentials_mid_flight() {
 
 #[tokio::test]
 async fn complete_password_reset_clears_managed_host_signer() {
+    let user = Uuid::from_u128(1);
+    let reset_access = session_token(user, Uuid::from_u128(12));
     let server = MockServer::start().await;
     let state = TestV2ServerState::new();
     state.queue_json_response(
         200,
         serde_json::json!({
             "message": "Password reset successful.",
-            "access_token": "reset-user-access",
+            "access_token": reset_access,
             "refresh_token": "reset-user-refresh",
         }),
     );
@@ -1410,7 +1418,7 @@ async fn complete_password_reset_clears_managed_host_signer() {
     let client = OpenSecretClient::new(server.uri()).unwrap();
     client
         .set_managed_host_tokens(
-            "mh-access".to_string(),
+            session_token(user, Uuid::from_u128(11)),
             Some("mh-refresh".to_string()),
             test_signer() as Arc<dyn ManagedHostPoPSigner>,
         )
@@ -1427,13 +1435,14 @@ async fn complete_password_reset_clears_managed_host_signer() {
             PasswordResetCompletion::Destructive {
                 acknowledge_data_loss: true,
             },
+            None,
         )
         .await
         .unwrap();
-    assert_eq!(response.access_token.as_deref(), Some("reset-user-access"));
+    assert_eq!(response.access_token, Some(reset_access.clone()));
     assert!(!client.is_managed_host_session().unwrap());
     assert_eq!(client.managed_host_public_key().unwrap(), None);
     let tokens = client.get_tokens().unwrap().unwrap();
-    assert_eq!(tokens.access_token, "reset-user-access");
+    assert_eq!(tokens.access_token, reset_access);
     assert_eq!(tokens.refresh_token.as_deref(), Some("reset-user-refresh"));
 }

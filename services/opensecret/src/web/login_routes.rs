@@ -130,6 +130,11 @@ pub struct CompletePasswordResetV2Request {
     pub proof: PasswordResetV2Proof,
     pub new_password: String,
     pub mode: CompletePasswordResetMode,
+    /// Set by clients that handle a reset completing without tokens. Clients
+    /// predating passkey 2FA omit it, and a reset that would sign them out
+    /// without tokens is refused with an upgrade-required error instead.
+    #[serde(default)]
+    pub allow_tokenless_completion: bool,
 }
 
 #[derive(Serialize)]
@@ -141,6 +146,10 @@ pub struct CompletePasswordResetV2Response {
     pub refresh_token: Option<String>,
     #[serde(skip_serializing_if = "is_false")]
     pub passkey_login_required: bool,
+    /// The reset account, so clients can tell whether the account they hold
+    /// locally is the one whose sessions the reset revoked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<Uuid>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1458,6 +1467,7 @@ pub async fn password_reset_v2_options(
 fn map_preserving_completion_error(e: Error) -> ApiError {
     match e {
         Error::DatabaseError(ref err) if err.is_retryable_conflict() => ApiError::Conflict,
+        Error::PasskeyResetUpgradeRequired => ApiError::PasskeyResetUpgradeRequired,
         Error::PasswordHashBusy => ApiError::ServiceUnavailable,
         Error::InvalidRecoveryCode
         | Error::AuthenticationError
@@ -1510,6 +1520,7 @@ pub async fn password_reset_v2_complete(
         )
         .map_err(map_reset_proof_error)?;
 
+    let allow_tokenless = request.allow_tokenless_completion;
     let outcome = match request.mode {
         CompletePasswordResetMode::Preserve { recovery_code } => data
             .complete_preserving_password_reset_v2(
@@ -1518,6 +1529,7 @@ pub async fn password_reset_v2_complete(
                 &recovery_code,
                 request.new_password,
                 RecoveryResetMode::Preserve,
+                allow_tokenless,
             )
             .await
             .map_err(map_preserving_completion_error)?,
@@ -1528,6 +1540,7 @@ pub async fn password_reset_v2_complete(
                 &recovery_code,
                 request.new_password,
                 RecoveryResetMode::RecoverPasskeys,
+                allow_tokenless,
             )
             .await
             .map_err(map_preserving_completion_error)?,
@@ -1554,6 +1567,7 @@ pub async fn password_reset_v2_complete(
         access_token: None,
         refresh_token: None,
         passkey_login_required: false,
+        user_id: Some(user.uuid),
     };
     match outcome {
         PasswordResetV2Outcome::Password(new_auth_context) => {

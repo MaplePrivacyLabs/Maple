@@ -526,6 +526,7 @@ async fn recovery_wrap_loading_bounds_host_data_and_rejects_duplicate_slots() {
                 &old,
                 vec![9; 32],
                 crate::db::RecoveryResetWrapping::Password(replacement.clone()),
+                false,
                 "local",
                 &[0u8; 32],
             ),
@@ -668,6 +669,7 @@ async fn recovery_reset_rechecks_expiry_after_waiting_for_the_user_lock() {
                 &wrap,
                 vec![4; 32],
                 crate::db::RecoveryResetWrapping::Password(new_wrap),
+                false,
                 "local",
                 &[0u8; 32],
             )

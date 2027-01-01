@@ -224,6 +224,10 @@ function installCredentialUpdate(
   if (!response.access_token || !response.refresh_token) {
     throw new Error("Transport v2 credential update returned an incomplete token pair.");
   }
+  if (apiUrl !== targetApiUrl) {
+    // The origin switched mid-flight; never install into a superseded one.
+    throw new TransportV2AuthorityChangedError();
+  }
   // The replacement pair must belong to the account the operation started on;
   // the subject of the freshly issued access token is authoritative for that.
   const targetUserId = transportV2CredentialPrincipalHint(
@@ -488,9 +492,24 @@ export type CompletePasswordResetResponse = {
   refresh_token?: string;
   /** True when the account kept its passkeys and must sign in with one again. */
   passkey_login_required?: boolean;
-  /** Account the new tokens belong to; cross-checked against the token subject when present. */
+  /**
+   * The reset account. Servers predating passkey 2FA omit it; tokens are then
+   * attributed by their subject.
+   */
   user_id?: string;
 };
+
+const PASSKEY_RESET_UPGRADE_REQUIRED_CODE = "passkey_reset_upgrade_required";
+const PASSKEY_RESET_UPGRADE_REQUIRED_STATUS = 426;
+
+function isPasskeyResetUpgradeRequiredError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const { status, headers } = error as Error & { status?: number; headers?: Headers };
+  return (
+    status === PASSKEY_RESET_UPGRADE_REQUIRED_STATUS &&
+    headers?.get(ERROR_CODE_HEADER) === PASSKEY_RESET_UPGRADE_REQUIRED_CODE
+  );
+}
 
 type PasswordResetProof = {
   email: string;
@@ -577,6 +596,13 @@ export async function fetchPasswordResetOptions(
  * Preserving codes are normalized and checked for syntax, padding and checksum
  * before sending. Invalid codes throw RecoveryCodeFormatError locally. Applications must extract
  * codes from file contents themselves; the SDK accepts standalone codes only.
+ *
+ * Pass the `options` from {@link fetchPasswordResetOptions} so a reset of a
+ * passkey account goes out in one request. Without them, or when a passkey
+ * was enrolled after they were read, the server refuses the tokenless
+ * completion without spending the proof, and the reset is retried once if
+ * the local sign-in is unchanged; otherwise it fails with
+ * TransportV2AuthorityChangedError and the proof stays usable.
  */
 export async function completePasswordReset(
   email: string,
@@ -584,39 +610,74 @@ export async function completePasswordReset(
   plaintextSecret: string,
   newPassword: string,
   client_id: string,
-  completion: PasswordResetCompletion
+  completion: PasswordResetCompletion,
+  options?: Pick<PasswordResetOptions, "passkeys_enrolled">
 ): Promise<CompletePasswordResetResponse> {
   const targetApiUrl = apiUrl;
   const expected = snapshotTransportV2Auth(targetApiUrl, "user");
-  const completeData: {
-    proof: PasswordResetProof;
-    new_password: string;
-    mode: PasswordResetCompletionWire;
-  } = {
-    proof: {
-      email,
-      alphanumeric_code: alphanumericCode,
-      plaintext_secret: plaintextSecret,
-      client_id
-    },
-    new_password: newPassword,
-    mode: await passwordResetCompletionWire(completion)
+  const proof: PasswordResetProof = {
+    email,
+    alphanumeric_code: alphanumericCode,
+    plaintext_secret: plaintextSecret,
+    client_id
   };
-  const response = await encryptedApiCall<typeof completeData, CompletePasswordResetResponse>(
-    `${targetApiUrl}/password-reset/v2/complete`,
-    "POST",
-    completeData,
-    undefined,
-    "Failed to complete password reset"
-  );
+  const mode = await passwordResetCompletionWire(completion);
+  // Servers predating passkey 2FA reject unknown fields, so the flag is sent
+  // only when a tokenless outcome is expected.
+  const expectsTokenless =
+    options?.passkeys_enrolled === true || completion.mode === "recover_passkeys";
+  // The proof is spent only for the sign-in this reset started from: a
+  // sign-out, new sign-in, refresh, or origin change since then means the
+  // caller no longer expects this reset to complete.
+  const assertSignInUnchanged = () => {
+    const signInUnchanged = apiUrl === targetApiUrl && isTransportV2AuthSnapshotCurrent(expected);
+    if (!signInUnchanged) {
+      throw new TransportV2AuthorityChangedError();
+    }
+  };
+  const send = (allowTokenless: boolean, beforeSend?: () => void) => {
+    const completeData: {
+      proof: PasswordResetProof;
+      new_password: string;
+      mode: PasswordResetCompletionWire;
+      allow_tokenless_completion?: true;
+    } = { proof, new_password: newPassword, mode };
+    if (allowTokenless) completeData.allow_tokenless_completion = true;
+    return encryptedApiCall<typeof completeData, CompletePasswordResetResponse>(
+      `${targetApiUrl}/password-reset/v2/complete`,
+      "POST",
+      completeData,
+      undefined,
+      "Failed to complete password reset",
+      beforeSend
+    );
+  };
+
+  let response: CompletePasswordResetResponse;
+  try {
+    response = await send(expectsTokenless);
+  } catch (error) {
+    if (expectsTokenless || !isPasskeyResetUpgradeRequiredError(error)) throw error;
+    // The proof is still unspent. Check before the retry and again as it is
+    // sealed, since a transport handshake can take long enough for the
+    // sign-in to change.
+    assertSignInUnchanged();
+    response = await send(true, assertSignInUnchanged);
+  }
+
   if (response.access_token || response.refresh_token) {
     installCredentialUpdate(response, expected, targetApiUrl, response.user_id);
-  } else if (expected.principalId !== null) {
-    // A tokenless reset revoked every session on the server; clear the local
-    // session if the same account is still stored, without clobbering a
-    // concurrent sign-in by another user.
+  } else if (response.user_id !== undefined) {
+    // A tokenless reset revoked every session of the reset account. Clear the
+    // local one if it is still the session this reset started from, even
+    // after a refresh. A reset started signed out owns no local session; a
+    // sign-in another tab stored since then does not move this tab's epoch.
+    const startedSignedInAsResetAccount = expected.principalId === response.user_id;
     const current = snapshotTransportV2Auth(targetApiUrl, "user");
-    if (current.principalId === expected.principalId) {
+    const stillThatSignIn =
+      current.principalId === response.user_id &&
+      current.authorityEpoch === expected.authorityEpoch;
+    if (startedSignedInAsResetAccount && stillThatSignIn) {
       clearTransportV2CredentialsIfCurrent(current, { explicit: true });
     }
   }

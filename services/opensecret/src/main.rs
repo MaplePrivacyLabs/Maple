@@ -184,6 +184,7 @@ pub(crate) const INFERENCE_CAPACITY_ERROR_CODE: &str = "inference_capacity";
 const PASSKEY_2FA_REQUIRED_ERROR_CODE: &str = "passkey_2fa_required";
 pub(crate) const PASSKEY_FIRST_ENROLLMENT_DISABLED_ERROR_CODE: &str =
     "passkey_first_enrollment_disabled";
+const PASSKEY_RESET_UPGRADE_REQUIRED_ERROR_CODE: &str = "passkey_reset_upgrade_required";
 const CLIENT_REPLAY_SAFE: &str = "safe";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -307,6 +308,9 @@ pub enum Error {
 
     #[error("Passkey storage integrity check failed")]
     PasskeyStorageIntegrity,
+
+    #[error("This password reset needs a client that supports passkey sign-in")]
+    PasskeyResetUpgradeRequired,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -501,6 +505,9 @@ pub enum ApiError {
 
     #[error("First passkey enrollment is currently disabled")]
     PasskeyFirstEnrollmentDisabled,
+
+    #[error("This account uses passkey sign-in. Please update your app to reset your password.")]
+    PasskeyResetUpgradeRequired,
 }
 
 impl ApiError {
@@ -564,6 +571,7 @@ impl IntoResponse for ApiError {
             ApiError::EmailVerificationRequired => StatusCode::FORBIDDEN,
             ApiError::Passkey2faRequired => StatusCode::FORBIDDEN,
             ApiError::PasskeyFirstEnrollmentDisabled => StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::PasskeyResetUpgradeRequired => StatusCode::UPGRADE_REQUIRED,
         };
         // Preserve the legacy flat fields while making these application
         // rejections readable by independently versioned OpenAI clients.
@@ -609,21 +617,31 @@ impl IntoResponse for ApiError {
             ApiError::PasskeyFirstEnrollmentDisabled => {
                 Some(PASSKEY_FIRST_ENROLLMENT_DISABLED_ERROR_CODE)
             }
+            ApiError::PasskeyResetUpgradeRequired => {
+                Some(PASSKEY_RESET_UPGRADE_REQUIRED_ERROR_CODE)
+            }
             ApiError::InferenceProvider(error) => Some(error.code()),
             ApiError::SystemOneRequest(error) => Some(error.code()),
             ApiError::Transcription(error) => Some(error.code()),
             _ => openai_error_code,
         };
         let message = self.to_string();
-        // Passkey-2FA rejections keep the flat `{error, message}` body legacy
-        // /login clients match on; every other error uses the nested
-        // OpenAI-style envelope below.
-        let mut response = if matches!(self, ApiError::Passkey2faRequired) {
+        // Passkey rejections that older clients must recognize keep the flat
+        // `{error, message}` body legacy /login clients match on; every other
+        // error uses the nested OpenAI-style envelope below.
+        let flat_error_code = match &self {
+            ApiError::Passkey2faRequired => Some(PASSKEY_2FA_REQUIRED_ERROR_CODE),
+            ApiError::PasskeyResetUpgradeRequired => {
+                Some(PASSKEY_RESET_UPGRADE_REQUIRED_ERROR_CODE)
+            }
+            _ => None,
+        };
+        let mut response = if let Some(error) = flat_error_code {
             (
                 status,
-                Json(Passkey2faErrorResponse {
+                Json(FlatErrorResponse {
                     status: status.as_u16(),
-                    error: PASSKEY_2FA_REQUIRED_ERROR_CODE,
+                    error,
                     message,
                 }),
             )
@@ -729,7 +747,7 @@ pub struct ErrorResponse {
 }
 
 #[derive(Debug, Serialize)]
-struct Passkey2faErrorResponse {
+struct FlatErrorResponse {
     status: u16,
     error: &'static str,
     message: String,
@@ -891,6 +909,17 @@ mod api_error_contract_tests {
             StatusCode::FORBIDDEN,
             br#"{"status":403,"error":"passkey_2fa_required","message":"Passkey two-factor authentication is required for this account. Please update your app or sign in on the web."}"#,
             Some("passkey_2fa_required"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn passkey_reset_upgrade_required_returns_426_with_structured_error_and_header() {
+        assert_error_response(
+            ApiError::PasskeyResetUpgradeRequired,
+            StatusCode::UPGRADE_REQUIRED,
+            br#"{"status":426,"error":"passkey_reset_upgrade_required","message":"This account uses passkey sign-in. Please update your app to reset your password."}"#,
+            Some("passkey_reset_upgrade_required"),
         )
         .await;
     }
@@ -2989,6 +3018,7 @@ impl AppState {
         recovery_code_input: &str,
         new_password: String,
         mode: RecoveryResetMode,
+        allow_tokenless_completion: bool,
     ) -> Result<PasswordResetV2Outcome, Error> {
         // Reject malformed input before any database work; the reset request
         // remains usable for a corrected or destructive attempt.
@@ -3000,6 +3030,12 @@ impl AppState {
         let has_passkeys = self.user_has_any_passkey_state(user.uuid)?;
         if matches!(mode, RecoveryResetMode::RecoverPasskeys) && !has_passkeys {
             return Err(Error::AuthenticationError);
+        }
+        // Refuse a client that cannot handle a tokenless outcome before the
+        // recovery code is tried, so a wrong code cannot burn its reset
+        // request either. The transaction repeats this under the user lock.
+        if has_passkeys && !allow_tokenless_completion {
+            return Err(Error::PasskeyResetUpgradeRequired);
         }
 
         let recovery_wrap = self
@@ -3090,10 +3126,14 @@ impl AppState {
                 &recovery_wrap,
                 encrypted_password,
                 wrapping,
+                allow_tokenless_completion,
                 &deployment,
                 &self.enclave_key,
             )
-            .map_err(Error::from)?;
+            .map_err(|e| match e {
+                DBError::TokenlessResetNotAllowed => Error::PasskeyResetUpgradeRequired,
+                e => Error::from(e),
+            })?;
 
         if let PasswordResetV2Outcome::Password(new_auth_context) = &outcome {
             self.verify_seed_wrap_for_auth_context(user, new_auth_context)?;

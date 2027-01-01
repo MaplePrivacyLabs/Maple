@@ -292,37 +292,42 @@ impl RaceAccount {
     }
 
     fn reset_completion(&self, h: &Harness, mode: Value) -> Request<Body> {
-        let code = "RACE0001";
-        let secret = format!("reset-race-secret-{}", Uuid::new_v4());
-        let user = self.user();
-        let mac = password_reset_code_mac(&h.app_state.enclave_key, h.project.id, user.uuid, code)
-            .unwrap();
-        h.app_state
-            .db
-            .create_password_reset_request(NewPasswordResetRequest::new(
-                user.uuid,
-                generate_reset_hash(secret.clone()),
-                mac.to_vec(),
-                24,
-            ))
-            .unwrap();
-        v2_request(
-            "POST",
-            "/password-reset/v2/complete",
-            json!({
-                "proof": {
-                    "email": self.account.email,
-                    "alphanumeric_code": code,
-                    "plaintext_secret": secret,
-                    "client_id": h.project.client_id,
-                },
-                "new_password": "reset-race-new-password",
-                "mode": mode,
-            }),
-            fresh_transport(),
-            None,
-        )
+        reset_completion_request(h, self.user(), &self.account.email, mode)
     }
+}
+
+/// Files a reset request for `user` and returns the completion that spends it.
+fn reset_completion_request(h: &Harness, user: &User, email: &str, mode: Value) -> Request<Body> {
+    let code = "RACE0001";
+    let secret = format!("reset-race-secret-{}", Uuid::new_v4());
+    let mac =
+        password_reset_code_mac(&h.app_state.enclave_key, h.project.id, user.uuid, code).unwrap();
+    h.app_state
+        .db
+        .create_password_reset_request(NewPasswordResetRequest::new(
+            user.uuid,
+            generate_reset_hash(secret.clone()),
+            mac.to_vec(),
+            24,
+        ))
+        .unwrap();
+    v2_request(
+        "POST",
+        "/password-reset/v2/complete",
+        json!({
+            "proof": {
+                "email": email,
+                "alphanumeric_code": code,
+                "plaintext_secret": secret,
+                "client_id": h.project.client_id,
+            },
+            "new_password": "reset-race-new-password",
+            "mode": mode,
+            "allow_tokenless_completion": true,
+        }),
+        fresh_transport(),
+        None,
+    )
 }
 
 /// A write that invalidates an in-flight passkey operation.
@@ -877,6 +882,7 @@ async fn db_passkey_login_commit_rolls_back_usage_when_session_insert_fails() {
 /// A password-only account signed in on one durable session.
 struct PasswordAccount {
     user: User,
+    email: String,
     password: &'static str,
     sid: Uuid,
     access_token: String,
@@ -898,7 +904,7 @@ async fn password_account(h: &Harness, label: &str) -> PasswordAccount {
         .unwrap();
     let auth = h
         .app_state
-        .authenticate_user(Some(email), None, password.to_owned(), h.project.id)
+        .authenticate_user(Some(email.clone()), None, password.to_owned(), h.project.id)
         .await
         .unwrap()
         .unwrap();
@@ -912,6 +918,7 @@ async fn password_account(h: &Harness, label: &str) -> PasswordAccount {
     .unwrap();
     PasswordAccount {
         user,
+        email,
         password,
         sid,
         access_token: access.token,
@@ -950,7 +957,12 @@ fn password_change_request(account: &PasswordAccount, current_password: &str) ->
     )
 }
 
-fn refresh_request(account: &PasswordAccount) -> Request<Body> {
+fn session_row_exists(app_state: &AppState, session_id: Uuid) -> bool {
+    let conn = &mut app_state.db.get_pool().get().unwrap();
+    AuthSessionRow::get(conn, session_id).unwrap().is_some()
+}
+
+fn refresh_request(refresh_token: &str) -> Request<Body> {
     Request::builder()
         .method("POST")
         .uri("/refresh")
@@ -958,7 +970,7 @@ fn refresh_request(account: &PasswordAccount) -> Request<Body> {
         .extension(
             Credential::new(
                 crate::transport_v2::envelope::CredentialKind::Resumption,
-                account.refresh_token.clone(),
+                refresh_token.to_owned(),
             )
             .unwrap(),
         )
@@ -966,48 +978,141 @@ fn refresh_request(account: &PasswordAccount) -> Request<Body> {
         .unwrap()
 }
 
-#[derive(Clone, Copy, Debug)]
+/// A write that revokes the session a concurrent refresh rotates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RefreshRacer {
     FirstEnrollment,
     PasswordChange,
+    /// A password-only account's reset without a recovery code, which
+    /// deletes the session history and signs in a new session.
+    DestructiveReset,
+    /// A password-only account's recovery-code reset, which revokes the old
+    /// sessions and signs in a new one.
+    PreservingReset,
+    /// A passkey account's recovery-code reset, which signs nothing in.
+    TokenlessReset,
+}
+
+/// The session a refresh race rotates, and the write racing it.
+struct RefreshRace {
+    user: User,
+    sid: Uuid,
+    refresh_token: String,
+    writer: Request<Body>,
+}
+
+impl RefreshRacer {
+    async fn prepare(self, h: &Harness) -> RefreshRace {
+        match self {
+            RefreshRacer::FirstEnrollment => {
+                let account = password_account(h, "refresh-race").await;
+                let writer = first_enrollment_request(h, &account).await;
+                account.racing(writer)
+            }
+            RefreshRacer::PasswordChange => {
+                let account = password_account(h, "refresh-race").await;
+                let writer = password_change_request(&account, account.password);
+                account.racing(writer)
+            }
+            RefreshRacer::DestructiveReset => {
+                let account = password_account(h, "refresh-race").await;
+                let destructive = json!({ "destructive": { "acknowledge_data_loss": true } });
+                let writer =
+                    reset_completion_request(h, &account.user, &account.email, destructive);
+                account.racing(writer)
+            }
+            RefreshRacer::PreservingReset => {
+                let account = password_account(h, "refresh-race").await;
+                let recovery_code = enroll_password_recovery_code(h, &account).await;
+                let preserve = json!({ "preserve": { "recovery_code": recovery_code } });
+                let writer = reset_completion_request(h, &account.user, &account.email, preserve);
+                account.racing(writer)
+            }
+            RefreshRacer::TokenlessReset => tokenless_reset_race(h).await,
+        }
+    }
+}
+
+async fn enroll_password_recovery_code(h: &Harness, account: &PasswordAccount) -> String {
+    let (status, body) = h
+        .send(v2_request(
+            "POST",
+            "/protected/recovery-code/enroll",
+            json!({ "current_password": account.password }),
+            fresh_transport(),
+            Some(&account.access_token),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "recovery enroll: {body}");
+    body["recovery_code"].as_str().unwrap().to_owned()
+}
+
+impl PasswordAccount {
+    fn racing(self, writer: Request<Body>) -> RefreshRace {
+        RefreshRace {
+            user: self.user,
+            sid: self.sid,
+            refresh_token: self.refresh_token,
+            writer,
+        }
+    }
+}
+
+/// Signs a passkey account in on a session with a refresh token and prepares
+/// a recovery-code reset, which revokes every session without minting one.
+async fn tokenless_reset_race(h: &Harness) -> RefreshRace {
+    let mut acct = RaceAccount::new(h, "refresh-race-tokenless").await;
+    acct.enroll_recovery_code(h).await;
+    let session = login_with_passkey(
+        &h.app,
+        &acct.account.email,
+        acct.account.password,
+        h.project.client_id,
+        fresh_transport(),
+        acct.account.user.uuid,
+        &mut acct.account.authenticator,
+    )
+    .await;
+    let code = acct.recovery_code.clone().unwrap();
+    let writer = acct.reset_completion(h, json!({ "recover_passkeys": { "recovery_code": code } }));
+    RefreshRace {
+        user: acct.user().clone(),
+        sid: durable_session_id(&h.app_state, session["access_token"].as_str().unwrap()),
+        refresh_token: session["refresh_token"].as_str().unwrap().to_owned(),
+        writer,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
-async fn db_session_refresh_races_first_enrollment_and_password_change_in_both_orders() {
+async fn db_session_refresh_races_credential_writers_in_both_orders() {
     let Some(h) = Harness::new().await else {
         eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
         return;
     };
-    for racer in [RefreshRacer::FirstEnrollment, RefreshRacer::PasswordChange] {
+    let racers = [
+        RefreshRacer::FirstEnrollment,
+        RefreshRacer::PasswordChange,
+        RefreshRacer::DestructiveReset,
+        RefreshRacer::PreservingReset,
+        RefreshRacer::TokenlessReset,
+    ];
+    for racer in racers {
         for writer_first in [true, false] {
             let case = format!("{racer:?}, writer_first={writer_first}");
-            let account = password_account(&h, "refresh-race").await;
-            let writer = match racer {
-                RefreshRacer::FirstEnrollment => first_enrollment_request(&h, &account).await,
-                RefreshRacer::PasswordChange => password_change_request(&account, account.password),
-            };
+            let race = racer.prepare(&h).await;
             // Refresh never touches `users`, so the writers and the refresh
             // only meet on the session row. Queue them there.
-            let barrier = open_session_lock_barrier(&h.database_url, account.sid);
+            let barrier = open_session_lock_barrier(&h.database_url, race.sid);
+            let refresh = Job::Route(refresh_request(&race.refresh_token));
+            let writer = Job::Route(race.writer);
+            // Both sides finishing with a definite status also shows neither
+            // was aborted as a deadlock victim.
             let (writer_out, refresh_out) = if writer_first {
-                run_in_lock_order(
-                    &h.app,
-                    &h.database_url,
-                    barrier,
-                    Job::Route(writer),
-                    Job::Route(refresh_request(&account)),
-                )
-                .await
+                run_in_lock_order(&h.app, &h.database_url, barrier, writer, refresh).await
             } else {
-                let (refresh, writer) = run_in_lock_order(
-                    &h.app,
-                    &h.database_url,
-                    barrier,
-                    Job::Route(refresh_request(&account)),
-                    Job::Route(writer),
-                )
-                .await;
+                let (refresh, writer) =
+                    run_in_lock_order(&h.app, &h.database_url, barrier, refresh, writer).await;
                 (writer, refresh)
             };
 
@@ -1033,25 +1138,46 @@ async fn db_session_refresh_races_first_enrollment_and_password_change_in_both_o
                 );
                 assert_eq!(
                     minted_session_id(&h.app_state, &refresh_out.body),
-                    Some(account.sid),
+                    Some(race.sid),
                     "{case}: refresh rotates the same durable session"
                 );
             }
-            let record = read_session_record(
-                &h.app_state,
-                &account.user,
-                account.sid,
-                SessionCategory::User,
-            );
-            assert!(
-                record.revoked_at.is_some(),
-                "{case}: the writer revokes the refreshed session in either order"
-            );
-            assert!(
-                !active_user_session_ids(&h.app_state, &account.user).contains(&account.sid),
-                "{case}"
-            );
-            let _ = h.app_state.db.delete_user(&account.user);
+            let active = active_user_session_ids(&h.app_state, &race.user);
+            assert!(!active.contains(&race.sid), "{case}");
+            if racer == RefreshRacer::DestructiveReset {
+                assert!(
+                    !session_row_exists(&h.app_state, race.sid),
+                    "{case}: a destructive reset deletes the session history"
+                );
+            } else {
+                let record =
+                    read_session_record(&h.app_state, &race.user, race.sid, SessionCategory::User);
+                assert!(
+                    record.revoked_at.is_some(),
+                    "{case}: the writer revokes the refreshed session in either order"
+                );
+            }
+            match racer {
+                RefreshRacer::DestructiveReset | RefreshRacer::PreservingReset => {
+                    let minted = minted_session_id(&h.app_state, &writer_out.body)
+                        .expect("a token-bearing reset signs in a new session");
+                    assert_eq!(
+                        active,
+                        HashSet::from([minted]),
+                        "{case}: only the reset's own session survives"
+                    );
+                }
+                RefreshRacer::TokenlessReset => {
+                    assert!(
+                        writer_out.body.get("access_token").is_none(),
+                        "{case}: {}",
+                        writer_out.body
+                    );
+                    assert!(active.is_empty(), "{case}: every session is revoked");
+                }
+                RefreshRacer::FirstEnrollment | RefreshRacer::PasswordChange => {}
+            }
+            let _ = h.app_state.db.delete_user(&race.user);
         }
     }
 }

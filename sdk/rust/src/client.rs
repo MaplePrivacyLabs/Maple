@@ -950,6 +950,11 @@ fn permits_session_recovery(target: &str, source: CredentialSource) -> bool {
     )
 }
 
+fn is_passkey_reset_upgrade_required(error: &Error) -> bool {
+    error.api_status() == Some(426)
+        && error.api_error_code().as_deref() == Some("passkey_reset_upgrade_required")
+}
+
 fn map_passkey_2fa_required(error: Error) -> Error {
     if error.api_status() == Some(403)
         && error.api_error_code().as_deref() == Some("passkey_2fa_required")
@@ -3733,13 +3738,24 @@ impl OpenSecretClient {
     /// account (a preserving reset that kept the passkeys, or a
     /// [`PasswordResetCompletion::RecoverPasskeys`] reset) issues no tokens;
     /// every session was revoked server-side, so the local sign-in is cleared
-    /// as well and the user signs in again with the new password.
+    /// as well when it belongs to the reset account and the user signs in
+    /// again with the new password. A different account or a newer sign-in
+    /// stays signed in.
+    ///
+    /// Pass the `options` from
+    /// [`get_password_reset_options`](Self::get_password_reset_options) so a
+    /// reset of a passkey account goes out in one request. Without them, or
+    /// when a passkey was enrolled after they were read, the server refuses
+    /// the tokenless completion without spending the proof, and the reset is
+    /// retried once if the local sign-in is unchanged. Otherwise it fails with
+    /// [`Error::Authentication`] and the proof stays usable.
     ///
     /// A [`PasswordResetCompletion::Preserve`] completion with a well-formed
     /// but wrong recovery code consumes the reset request, so the user must
     /// request a new reset email before trying again. A malformed code leaves
     /// the request active. The server returns the same generic error for every
     /// rejection.
+    #[allow(clippy::too_many_arguments)]
     pub async fn complete_password_reset(
         &self,
         email: String,
@@ -3748,8 +3764,14 @@ impl OpenSecretClient {
         new_password: String,
         client_id: Uuid,
         mode: PasswordResetCompletion,
+        options: Option<&PasswordResetOptions>,
     ) -> Result<CompletePasswordResetResponse> {
-        let request = CompletePasswordResetRequest {
+        const ENDPOINT: &str = "/password-reset/v2/complete";
+        // Servers predating passkey two-factor reject unknown fields, so the
+        // flag is sent only when a tokenless outcome is expected.
+        let expects_tokenless = options.is_some_and(|options| options.passkeys_enrolled)
+            || matches!(mode, PasswordResetCompletion::RecoverPasskeys { .. });
+        let mut request = CompletePasswordResetRequest {
             proof: PasswordResetProof {
                 email,
                 alphanumeric_code,
@@ -3758,32 +3780,54 @@ impl OpenSecretClient {
             },
             new_password,
             mode,
+            allow_tokenless_completion: expects_tokenless,
         };
-        // A sign-in or sign-out while the reset is in flight supersedes it.
-        // Install the reset account's tokens only into the token state this
-        // request started from.
-        let token_generation = self
-            .session_manager
-            .get_credential_snapshot()?
-            .token_generation;
-        let mut response: CompletePasswordResetResponse = self
-            .encrypted_api_call("/password-reset/v2/complete", "POST", Some(request))
-            .await?;
+        // The sign-in this reset started from: its outcome may replace or
+        // clear only that session.
+        let started = self.session_manager.get_credential_snapshot()?.version();
+        let mut response: CompletePasswordResetResponse = match self
+            .encrypted_api_call(ENDPOINT, "POST", Some(&request))
+            .await
+        {
+            Err(error) if !expects_tokenless && is_passkey_reset_upgrade_required(&error) => {
+                // The proof is still unspent. Spend it only for the sign-in
+                // this reset started from; the fence refuses to send otherwise.
+                request.allow_tokenless_completion = true;
+                let auth = ResolvedAuth {
+                    token: None,
+                    source: CredentialSource::Login(started),
+                };
+                self.json_request(ENDPOINT, "POST", Some(&request), auth)
+                    .await?
+            }
+            response => response?,
+        };
 
         let applied = match (
             response.access_token.clone(),
             response.refresh_token.clone(),
         ) {
             (Some(access_token), Some(refresh_token)) => {
-                self.session_manager.set_user_tokens_if_generation(
-                    token_generation,
+                let installed = self.session_manager.set_user_tokens_if_current_deferred(
+                    UserTokenCondition::Replacement {
+                        expected: started,
+                        user_id: response.user_id,
+                    },
                     access_token,
                     Some(refresh_token),
-                )?
+                )?;
+                if installed {
+                    self.session_manager.drain_token_notifications();
+                }
+                installed
             }
-            (None, None) => self
-                .session_manager
-                .clear_tokens_if_generation(token_generation)?,
+            (None, None) => {
+                if let Some(user_id) = response.user_id {
+                    self.session_manager
+                        .clear_session_if_owned_by(started, user_id)?;
+                }
+                true
+            }
             (Some(_), None) | (None, Some(_)) => {
                 response.access_token.zeroize();
                 response.refresh_token.zeroize();
@@ -5158,111 +5202,6 @@ mod tests {
         assert_eq!(tokens.refresh_token.as_deref(), Some("new-refresh"));
         assert!(client.current_transport_session().unwrap().is_none());
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
-    }
-
-    /// Completes a V2 password reset whose response is delayed, running
-    /// `in_flight` once the request reaches the server.
-    async fn complete_password_reset_with_in_flight_change(
-        in_flight: impl FnOnce(&OpenSecretClient),
-    ) -> (Arc<OpenSecretClient>, Result<CompletePasswordResetResponse>) {
-        let server = MockServer::start().await;
-        let state = TestV2ServerState::new();
-        state.queue_delayed_json_response(
-            200,
-            serde_json::json!({
-                "message": "Password reset successful.",
-                "access_token": "reset-access",
-                "refresh_token": "reset-refresh",
-            }),
-            std::time::Duration::from_millis(500),
-        );
-        Mock::given(method("POST"))
-            .and(path("/v3/session"))
-            .respond_with(SessionResponder {
-                state: Some(state.clone()),
-                delay: None,
-            })
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/v2/request"))
-            .respond_with(state.request_responder())
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let client = Arc::new(OpenSecretClient::new(server.uri()).unwrap());
-        let pending = {
-            let client = Arc::clone(&client);
-            tokio::spawn(async move {
-                client
-                    .complete_password_reset(
-                        "user@example.test".to_string(),
-                        "ABCD1234".to_string(),
-                        "client-reset-secret".to_string(),
-                        "new-password".to_string(),
-                        Uuid::nil(),
-                        PasswordResetCompletion::Destructive {
-                            acknowledge_data_loss: true,
-                        },
-                    )
-                    .await
-            })
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                if state.captured_requests().len() == 1 {
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("password reset request was not observed");
-        in_flight(&client);
-
-        let result = pending.await.unwrap();
-        (client, result)
-    }
-
-    #[tokio::test]
-    async fn password_reset_installs_tokens_when_credentials_are_unchanged() {
-        let (client, result) = complete_password_reset_with_in_flight_change(|_| {}).await;
-
-        assert_eq!(
-            result.unwrap().access_token.as_deref(),
-            Some("reset-access")
-        );
-        let tokens = client.get_tokens().unwrap().unwrap();
-        assert_eq!(tokens.access_token, "reset-access");
-        assert_eq!(tokens.refresh_token.as_deref(), Some("reset-refresh"));
-    }
-
-    #[tokio::test]
-    async fn password_reset_response_cannot_overwrite_a_newer_sign_in() {
-        let (client, result) = complete_password_reset_with_in_flight_change(|client| {
-            client
-                .set_tokens("new-access".to_string(), Some("new-refresh".to_string()))
-                .unwrap();
-        })
-        .await;
-
-        assert!(matches!(result, Err(Error::Authentication(_))));
-        let tokens = client.get_tokens().unwrap().unwrap();
-        assert_eq!(tokens.access_token, "new-access");
-        assert_eq!(tokens.refresh_token.as_deref(), Some("new-refresh"));
-    }
-
-    #[tokio::test]
-    async fn password_reset_response_cannot_undo_a_sign_out() {
-        let (client, result) = complete_password_reset_with_in_flight_change(|client| {
-            client.session_manager.clear_tokens().unwrap();
-        })
-        .await;
-
-        assert!(matches!(result, Err(Error::Authentication(_))));
-        assert!(client.get_tokens().unwrap().is_none());
     }
 
     #[tokio::test]

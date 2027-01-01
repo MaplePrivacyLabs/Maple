@@ -1480,6 +1480,7 @@ async fn two_binary_rolling_upgrade_rehearsal() {
                     "proof": proof_c,
                     "new_password": pw_c2,
                     "mode": { "recover_passkeys": { "recovery_code": code_c } },
+                    "allow_tokenless_completion": true,
                 })),
                 None,
                 200,

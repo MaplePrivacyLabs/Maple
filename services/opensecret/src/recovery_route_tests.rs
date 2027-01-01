@@ -1537,6 +1537,14 @@ fn complete_body(proof: &ResetProofFixture, new_password: &str, mode: Value) -> 
     })
 }
 
+/// The completion body from a client that handles a reset completing without
+/// tokens, as a passkey 2FA account's preserving and recovery resets do.
+fn tokenless_complete_body(proof: &ResetProofFixture, new_password: &str, mode: Value) -> Value {
+    let mut body = complete_body(proof, new_password, mode);
+    body["allow_tokenless_completion"] = json!(true);
+    body
+}
+
 async fn complete_request(app: axum::Router, body: Value) -> axum::http::Response<Body> {
     send(
         app,
@@ -1856,8 +1864,9 @@ async fn password_reset_v2_preserving_completion_preserves_seed_wrap_and_encrypt
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = response_json(response).await;
-    assert_eq!(body.as_object().unwrap().len(), 3);
+    assert_eq!(body.as_object().unwrap().len(), 4);
     assert_eq!(body["message"], json!("Password reset successful."));
+    assert_eq!(body["user_id"], json!(fixture.user.uuid));
     assert!(body["access_token"].as_str().is_some_and(|t| !t.is_empty()));
     assert!(body["refresh_token"]
         .as_str()

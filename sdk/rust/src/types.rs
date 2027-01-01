@@ -490,6 +490,10 @@ pub struct CompletePasswordResetRequest {
     pub proof: PasswordResetProof,
     pub new_password: String,
     pub mode: PasswordResetCompletion,
+    /// Accepts a completion that issues no tokens. Omitted when false, since
+    /// servers predating passkey two-factor reject unknown fields.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_tokenless_completion: bool,
 }
 
 impl std::fmt::Debug for CompletePasswordResetRequest {
@@ -498,6 +502,10 @@ impl std::fmt::Debug for CompletePasswordResetRequest {
             .field("proof", &self.proof)
             .field("new_password", &"[REDACTED]")
             .field("mode", &self.mode)
+            .field(
+                "allow_tokenless_completion",
+                &self.allow_tokenless_completion,
+            )
             .finish()
     }
 }
@@ -515,6 +523,10 @@ pub struct CompletePasswordResetResponse {
     /// needs the passkey step again.
     #[serde(default)]
     pub passkey_login_required: Option<bool>,
+    /// The reset account. Servers predating passkey two-factor omit it;
+    /// tokens are then attributed by their subject.
+    #[serde(default)]
+    pub user_id: Option<Uuid>,
 }
 
 impl std::fmt::Debug for CompletePasswordResetResponse {
@@ -524,6 +536,7 @@ impl std::fmt::Debug for CompletePasswordResetResponse {
             .field("access_token", &"[REDACTED]")
             .field("refresh_token", &"[REDACTED]")
             .field("passkey_login_required", &self.passkey_login_required)
+            .field("user_id", &self.user_id)
             .finish()
     }
 }
@@ -2007,6 +2020,7 @@ mod tests {
             mode: PasswordResetCompletion::Preserve {
                 recovery_code: "MPLRC1-CODE".to_string(),
             },
+            allow_tokenless_completion: false,
         };
         assert_eq!(
             serde_json::to_value(&preserve).unwrap(),
@@ -2023,9 +2037,23 @@ mod tests {
             },
             ..preserve
         };
+        assert!(serde_json::to_value(&destructive)
+            .unwrap()
+            .get("allow_tokenless_completion")
+            .is_none());
         assert_eq!(
             serde_json::to_value(&destructive).unwrap()["mode"],
             json!({"destructive": {"acknowledge_data_loss": true}})
+        );
+
+        // Older servers reject unknown fields, so the flag only appears when set.
+        let tokenless = CompletePasswordResetRequest {
+            allow_tokenless_completion: true,
+            ..destructive
+        };
+        assert_eq!(
+            serde_json::to_value(&tokenless).unwrap()["allow_tokenless_completion"],
+            json!(true)
         );
 
         assert_eq!(
@@ -2080,6 +2108,7 @@ mod tests {
                 mode: PasswordResetCompletion::Preserve {
                     recovery_code: "MPLRC1-SECRET".to_string(),
                 },
+                allow_tokenless_completion: false,
             },
             RecoveryCodePasswordRequest {
                 current_password: "current-password".to_string(),
@@ -2092,6 +2121,7 @@ mod tests {
                 access_token: Some("reset-access-token".to_string()),
                 refresh_token: Some("reset-refresh-token".to_string()),
                 passkey_login_required: None,
+                user_id: None,
             },
         );
         for secret in secrets {

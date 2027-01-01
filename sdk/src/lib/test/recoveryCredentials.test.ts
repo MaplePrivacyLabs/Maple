@@ -8,15 +8,19 @@ import {
   fetchRecoveryCodeStatus,
   getApiPcrConfig,
   getApiUrl,
+  refreshToken,
   rotateRecoveryCode,
   setApiUrl
 } from "../api";
 import type { PcrConfig } from "../pcr";
 import {
+  clearTransportV2Credentials,
   clearTransportV2CredentialsIfCurrent,
   installTransportV2Credentials,
   readTransportV2Credentials,
-  snapshotTransportV2Auth
+  snapshotTransportV2Auth,
+  subscribeTransportV2AuthInvalidation,
+  TransportV2AuthorityChangedError
 } from "../transportV2/auth";
 import { transportV2Runtime, type TransportV2RuntimeRequest } from "../transportV2/runtime";
 import { RecoveryCodeFormatError } from "../recoveryCode";
@@ -41,7 +45,9 @@ type SeenRequest = {
 };
 
 let seen: SeenRequest[];
-let respond: () => Response | Promise<Response>;
+let respond: (request: TransportV2RuntimeRequest["request"]) => Response | Promise<Response>;
+/** Runs where the runtime would establish a session, before sealing the request. */
+let handshake: () => void;
 let restoreRequest: () => void;
 let previousApiUrl: string;
 let previousPcrConfig: PcrConfig;
@@ -50,14 +56,16 @@ function base64Url(value: string | Uint8Array): string {
   return Buffer.from(value).toString("base64url");
 }
 
-function userToken(purpose: "access" | "refresh", principalId: string): string {
+function userToken(purpose: "access" | "refresh", principalId: string, tag = ""): string {
   const audience =
     purpose === "access"
       ? "urn:opensecret:internal:transport-v2:user:access-token"
       : "urn:opensecret:internal:transport-v2:user:refresh-token";
   return [
     base64Url(JSON.stringify({ alg: "ES256K", typ: "JWT" })),
-    base64Url(JSON.stringify({ aud: audience, sub: principalId, exp: 2_000_000_000, tf: 2 })),
+    base64Url(
+      JSON.stringify({ aud: audience, sub: principalId, exp: 2_000_000_000, tf: 2, jti: tag })
+    ),
     base64Url(new Uint8Array(64).fill(0x5a))
   ].join(".");
 }
@@ -101,14 +109,17 @@ beforeEach(() => {
   setApiUrl(API_URL, { environment: "development" });
   seen = [];
   respond = () => jsonResponse({});
+  handshake = () => {};
   const request = spyOn(transportV2Runtime, "request").mockImplementation(async (input) => {
+    handshake();
+    input.beforeSend?.();
     // The encrypted API clears request bytes after the call; keep a copy.
     const body = input.request.body ? new Uint8Array(input.request.body) : undefined;
     seen.push({
       request: { ...input.request, body },
       body: body ? JSON.parse(new TextDecoder().decode(body)) : undefined
     });
-    return { response: await respond(), rememberOAuthContinuation() {} };
+    return { response: await respond(input.request), rememberOAuthContinuation() {} };
   });
   restoreRequest = () => request.mockRestore();
 });
@@ -270,7 +281,7 @@ describe("V2 password reset", () => {
       userToken("access", "user-1"),
       userToken("refresh", "user-1")
     );
-    respond = () => jsonResponse({ message: "Password reset successful." });
+    respond = () => jsonResponse({ message: "Password reset successful.", user_id: "user-1" });
 
     const response = await completePasswordReset(
       EMAIL,
@@ -286,6 +297,7 @@ describe("V2 password reset", () => {
       target: "/password-reset/v2/complete"
     });
     expect(seen[0].body).toEqual({
+      allow_tokenless_completion: true,
       proof: PROOF,
       new_password: "new-password",
       mode: { recover_passkeys: { recovery_code: RECOVERY_CODE } }
@@ -303,7 +315,11 @@ describe("V2 password reset", () => {
       userToken("refresh", "user-1")
     );
     respond = () =>
-      jsonResponse({ message: "Password reset successful.", passkey_login_required: true });
+      jsonResponse({
+        message: "Password reset successful.",
+        passkey_login_required: true,
+        user_id: "user-1"
+      });
 
     const response = await completePasswordReset(
       EMAIL,
@@ -330,7 +346,11 @@ describe("V2 password reset", () => {
     const otherRefresh = userToken("refresh", "user-2");
     respond = () => {
       installTransportV2Credentials(API_URL, "user", otherAccess, otherRefresh);
-      return jsonResponse({ message: "Password reset successful.", passkey_login_required: true });
+      return jsonResponse({
+        message: "Password reset successful.",
+        passkey_login_required: true,
+        user_id: "user-1"
+      });
     };
 
     await completePasswordReset(EMAIL, RESET_CODE, RESET_SECRET, "new-password", CLIENT_ID, {
@@ -359,7 +379,7 @@ describe("V2 password reset", () => {
         userToken("access", "user-1"),
         userToken("refresh", "user-1")
       );
-      return jsonResponse({ message: "Password reset successful." });
+      return jsonResponse({ message: "Password reset successful.", user_id: "user-1" });
     };
 
     await completePasswordReset(EMAIL, RESET_CODE, RESET_SECRET, "new-password", CLIENT_ID, {
@@ -497,24 +517,6 @@ describe("recovery code management", () => {
     });
   });
 
-  test("a reset rejects a replacement pair minted for a different account", async () => {
-    signIn("user-1");
-    respond = () =>
-      jsonResponse({
-        message: "Password reset successful.",
-        access_token: userToken("access", "user-2"),
-        refresh_token: userToken("refresh", "user-2")
-      });
-
-    await expect(
-      completePasswordReset(EMAIL, RESET_CODE, RESET_SECRET, "new-password", CLIENT_ID, {
-        mode: "preserve",
-        recoveryCode: RECOVERY_CODE
-      })
-    ).rejects.toMatchObject({ code: "chat_account_credential_mismatch" });
-    expect(readTransportV2Credentials(API_URL, "user")?.principalId).toBe("user-1");
-  });
-
   test("a reset response whose user_id disagrees with the token subject is rejected", async () => {
     signIn("user-1");
     respond = () =>
@@ -558,5 +560,443 @@ describe("recovery code management", () => {
       principalId: "user-1",
       accessToken
     });
+  });
+});
+
+describe("password reset negotiation and sign-in ownership", () => {
+  const RESET_TARGET = "/password-reset/v2/complete";
+  const OTHER_API_URL = "https://other-recovery.example.test/backend";
+  const preserve = { mode: "preserve", recoveryCode: RECOVERY_CODE } as const;
+  const resetSends = () => seen.filter((entry) => entry.request.target === RESET_TARGET);
+
+  function upgradeRequired(): Response {
+    return jsonResponse(
+      { status: 426, error: "passkey_reset_upgrade_required", message: "Update required" },
+      { status: 426, headers: { "x-opensecret-error-code": "passkey_reset_upgrade_required" } }
+    );
+  }
+
+  function tokenlessResponse(userId: string): Response {
+    return jsonResponse({
+      message: "Password reset successful.",
+      passkey_login_required: true,
+      user_id: userId
+    });
+  }
+
+  /** Tokens as a server predating passkey 2FA returns them: no `user_id`. */
+  function masterTokenResponse(userId: string, tag: string): Response {
+    return jsonResponse({
+      message: "Password reset successful.",
+      access_token: userToken("access", userId, tag),
+      refresh_token: userToken("refresh", userId, tag)
+    });
+  }
+
+  function candidateTokenResponse(userId: string, tag: string): Response {
+    return jsonResponse({
+      message: "Password reset successful.",
+      access_token: userToken("access", userId, tag),
+      refresh_token: userToken("refresh", userId, tag),
+      user_id: userId
+    });
+  }
+
+  function reset(
+    completion: Parameters<typeof completePasswordReset>[5] = preserve,
+    options?: { passkeys_enrolled: boolean }
+  ) {
+    return completePasswordReset(
+      EMAIL,
+      RESET_CODE,
+      RESET_SECRET,
+      "new-password",
+      CLIENT_ID,
+      completion,
+      options
+    );
+  }
+
+  function countInvalidations(): () => number {
+    let count = 0;
+    const unsubscribe = subscribeTransportV2AuthInvalidation(API_URL, "user", () => {
+      count += 1;
+    });
+    cleanups.push(unsubscribe);
+    return () => count;
+  }
+
+  async function untilSent(target: string): Promise<void> {
+    while (!seen.some((entry) => entry.request.target === target)) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  }
+
+  let cleanups: (() => void)[] = [];
+  afterEach(() => {
+    for (const cleanup of cleanups) cleanup();
+    cleanups = [];
+  });
+
+  test("ordinary completions omit the tokenless flag and install the token subject", async () => {
+    for (const [completion, options] of [
+      [preserve, undefined],
+      [preserve, { passkeys_enrolled: false }],
+      [{ mode: "destructive", acknowledgeDataLoss: true }, undefined]
+    ] as const) {
+      globalThis.localStorage.clear();
+      seen = [];
+      respond = () => masterTokenResponse("user-1", "reset");
+
+      await reset(completion, options);
+
+      expect(resetSends()).toHaveLength(1);
+      expect(resetSends()[0].body).not.toHaveProperty("allow_tokenless_completion");
+      expect(readTransportV2Credentials(API_URL, "user")).toMatchObject({
+        principalId: "user-1",
+        accessToken: userToken("access", "user-1", "reset")
+      });
+    }
+  });
+
+  test("passkey accounts and lost-passkey recovery send the tokenless flag up front", async () => {
+    for (const [completion, options] of [
+      [preserve, { passkeys_enrolled: true }],
+      [{ mode: "recover_passkeys", recoveryCode: RECOVERY_CODE }, undefined]
+    ] as const) {
+      seen = [];
+      respond = () => tokenlessResponse("user-1");
+
+      await reset(completion, options);
+
+      expect(resetSends()).toHaveLength(1);
+      expect(resetSends()[0].body).toMatchObject({ allow_tokenless_completion: true });
+    }
+  });
+
+  test("an upgrade refusal retries once with the flag when the sign-in is unchanged", async () => {
+    signIn("user-1");
+    let calls = 0;
+    respond = () => (++calls === 1 ? upgradeRequired() : tokenlessResponse("user-1"));
+
+    const response = await reset();
+
+    expect(response.passkey_login_required).toBe(true);
+    expect(resetSends().map((entry) => entry.body)).toEqual([
+      expect.not.objectContaining({ allow_tokenless_completion: expect.anything() }),
+      expect.objectContaining({ allow_tokenless_completion: true })
+    ]);
+    expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
+  });
+
+  test("an upgrade refusal to a request that already sent the flag is not retried", async () => {
+    respond = () => upgradeRequired();
+
+    await expect(reset(preserve, { passkeys_enrolled: true })).rejects.toMatchObject({
+      status: 426
+    });
+    expect(resetSends()).toHaveLength(1);
+  });
+
+  for (const [name, change, expectedPrincipal] of [
+    ["a sign-out", () => clearTransportV2Credentials(API_URL, "user"), null],
+    ["a same-account re-login", () => signIn("user-1"), "user-1"],
+    ["a switch to another account", () => signIn("user-2"), "user-2"],
+    [
+      "a same-session refresh",
+      () => {
+        installTransportV2Credentials(
+          API_URL,
+          "user",
+          userToken("access", "user-1", "refreshed"),
+          userToken("refresh", "user-1", "refreshed"),
+          snapshotTransportV2Auth(API_URL, "user")
+        );
+      },
+      "user-1"
+    ],
+    [
+      "an API origin change",
+      () => setApiUrl(OTHER_API_URL, { environment: "development" }),
+      "user-1"
+    ]
+  ] as const) {
+    test(`${name} during an upgrade refusal aborts without retrying`, async () => {
+      signIn("user-1");
+      respond = () => {
+        change();
+        return upgradeRequired();
+      };
+
+      await expect(reset()).rejects.toBeInstanceOf(TransportV2AuthorityChangedError);
+
+      expect(resetSends()).toHaveLength(1);
+      expect(readTransportV2Credentials(API_URL, "user")?.principalId ?? null).toBe(
+        expectedPrincipal
+      );
+    });
+
+    test(`${name} while the retry's session is established aborts before it is sent`, async () => {
+      signIn("user-1");
+      respond = () => upgradeRequired();
+      let handshakes = 0;
+      handshake = () => {
+        handshakes += 1;
+        const establishingRetry = handshakes === 2;
+        if (establishingRetry) change();
+      };
+
+      await expect(reset()).rejects.toBeInstanceOf(TransportV2AuthorityChangedError);
+
+      expect(resetSends()).toHaveLength(1);
+      expect(readTransportV2Credentials(API_URL, "user")?.principalId ?? null).toBe(
+        expectedPrincipal
+      );
+    });
+  }
+
+  for (const [name, signedIn, change] of [
+    [
+      "an API origin change while signed in",
+      true,
+      () => setApiUrl(OTHER_API_URL, { environment: "development" })
+    ],
+    [
+      "an API origin change while signed out",
+      false,
+      () => setApiUrl(OTHER_API_URL, { environment: "development" })
+    ],
+    [
+      "a PCR policy change while signed in",
+      true,
+      () => setApiUrl(API_URL, { environment: "production" })
+    ]
+  ] as const) {
+    test(`a token-bearing reset never installs after ${name}`, async () => {
+      if (signedIn) signIn("user-1");
+      const before = readTransportV2Credentials(API_URL, "user");
+      respond = () => {
+        change();
+        return candidateTokenResponse("user-1", "reset");
+      };
+
+      await expect(reset()).rejects.toBeInstanceOf(TransportV2AuthorityChangedError);
+
+      expect(readTransportV2Credentials(API_URL, "user")).toEqual(before);
+    });
+  }
+
+  test("a tokenless reset started signed out leaves a sign-in from another tab alone", async () => {
+    respond = () => {
+      // Another tab writes shared storage without moving this tab's epoch.
+      installTransportV2Credentials(
+        API_URL,
+        "user",
+        userToken("access", "user-1", "other-tab"),
+        userToken("refresh", "user-1", "other-tab")
+      );
+      return tokenlessResponse("user-1");
+    };
+
+    await reset(preserve, { passkeys_enrolled: true });
+
+    expect(readTransportV2Credentials(API_URL, "user")?.accessToken).toBe(
+      userToken("access", "user-1", "other-tab")
+    );
+  });
+
+  test("a tokenless reset of another account leaves the signed-in account alone", async () => {
+    signIn("user-2");
+    const before = readTransportV2Credentials(API_URL, "user");
+    const invalidations = countInvalidations();
+    respond = () => tokenlessResponse("user-1");
+
+    await reset(preserve, { passkeys_enrolled: true });
+
+    expect(readTransportV2Credentials(API_URL, "user")).toEqual(before);
+    expect(invalidations()).toBe(0);
+  });
+
+  test("a tokenless reset keeps a same-account sign-in made while it was in flight", async () => {
+    signIn("user-1");
+    respond = () => {
+      installTransportV2Credentials(
+        API_URL,
+        "user",
+        userToken("access", "user-1", "newer-login"),
+        userToken("refresh", "user-1", "newer-login"),
+        undefined,
+        { bumpAuthorityEpoch: true }
+      );
+      return tokenlessResponse("user-1");
+    };
+
+    await reset(preserve, { passkeys_enrolled: true });
+
+    expect(readTransportV2Credentials(API_URL, "user")?.accessToken).toBe(
+      userToken("access", "user-1", "newer-login")
+    );
+  });
+
+  for (const [shape, response] of [
+    ["an older server", masterTokenResponse],
+    ["a current server", candidateTokenResponse]
+  ] as const) {
+    test(`a token-bearing reset from ${shape} never replaces another signed-in account`, async () => {
+      signIn("user-2");
+      const before = readTransportV2Credentials(API_URL, "user");
+      const invalidations = countInvalidations();
+      respond = () => response("user-1", "reset");
+
+      await expect(reset()).rejects.toMatchObject({ code: "chat_account_credential_mismatch" });
+
+      expect(readTransportV2Credentials(API_URL, "user")).toEqual(before);
+      expect(invalidations()).toBe(0);
+    });
+
+    test(`another account's rejected refresh never lets a reset from ${shape} install`, async () => {
+      signIn("user-2");
+      const invalidations = countInvalidations();
+      const resetGate = deferred<Response>();
+      respond = (request) =>
+        request.target === "/refresh"
+          ? jsonResponse({ status: 401, message: "Unauthorized" }, { status: 401 })
+          : resetGate.promise;
+      const pending = reset();
+      await untilSent(RESET_TARGET);
+
+      await expect(refreshToken()).rejects.toThrow();
+      expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
+      resetGate.resolve(response("user-1", "reset"));
+
+      await expect(pending).rejects.toMatchObject({ code: "chat_account_credential_mismatch" });
+      expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
+      expect(invalidations()).toBe(1);
+    });
+  }
+
+  describe("token-bearing reset racing a refresh of the same session", () => {
+    const resetAccess = userToken("access", "user-1", "reset");
+    let resetGate: ReturnType<typeof deferred<Response>>;
+    let refreshGate: ReturnType<typeof deferred<Response>>;
+
+    beforeEach(() => {
+      signIn("user-1");
+      resetGate = deferred<Response>();
+      refreshGate = deferred<Response>();
+      respond = (request) =>
+        request.target === "/refresh" ? refreshGate.promise : resetGate.promise;
+    });
+
+    const refreshed = () =>
+      jsonResponse({
+        access_token: userToken("access", "user-1", "refreshed"),
+        refresh_token: userToken("refresh", "user-1", "refreshed")
+      });
+    const rejected = (status: 401 | 403) =>
+      jsonResponse({ status, message: "Unauthorized" }, { status });
+
+    test("a refresh that lands first does not block the reset session", async () => {
+      const pendingReset = reset();
+      const pendingRefresh = refreshToken();
+      await untilSent(RESET_TARGET);
+      refreshGate.resolve(refreshed());
+      await pendingRefresh;
+      resetGate.resolve(candidateTokenResponse("user-1", "reset"));
+
+      await pendingReset;
+      expect(readTransportV2Credentials(API_URL, "user")?.accessToken).toBe(resetAccess);
+    });
+
+    test("a refresh that lands after the reset cannot overwrite it", async () => {
+      const pendingRefresh = refreshToken();
+      const pendingReset = reset();
+      await untilSent(RESET_TARGET);
+      resetGate.resolve(masterTokenResponse("user-1", "reset"));
+      await pendingReset;
+      refreshGate.resolve(refreshed());
+
+      await expect(pendingRefresh).rejects.toBeInstanceOf(TransportV2AuthorityChangedError);
+      expect(readTransportV2Credentials(API_URL, "user")?.accessToken).toBe(resetAccess);
+    });
+
+    for (const status of [401, 403] as const) {
+      test(`a ${status} refresh rejection before the reset lets the replacement install`, async () => {
+        const pendingReset = reset();
+        await untilSent(RESET_TARGET);
+        refreshGate.resolve(rejected(status));
+        await expect(refreshToken()).rejects.toThrow();
+        expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
+        resetGate.resolve(masterTokenResponse("user-1", "reset"));
+
+        await pendingReset;
+        expect(readTransportV2Credentials(API_URL, "user")?.accessToken).toBe(resetAccess);
+      });
+
+      test(`a ${status} refresh rejection after the reset leaves the replacement`, async () => {
+        const pendingRefresh = refreshToken();
+        const pendingReset = reset();
+        await untilSent(RESET_TARGET);
+        resetGate.resolve(candidateTokenResponse("user-1", "reset"));
+        await pendingReset;
+        refreshGate.resolve(rejected(status));
+
+        await expect(pendingRefresh).rejects.toThrow();
+        expect(readTransportV2Credentials(API_URL, "user")?.accessToken).toBe(resetAccess);
+      });
+    }
+
+    test("a sign-out between a refresh rejection and the reset keeps the client signed out", async () => {
+      const pendingReset = reset();
+      await untilSent(RESET_TARGET);
+      refreshGate.resolve(rejected(401));
+      await expect(refreshToken()).rejects.toThrow();
+      clearTransportV2Credentials(API_URL, "user");
+      resetGate.resolve(masterTokenResponse("user-1", "reset"));
+
+      await expect(pendingReset).rejects.toBeInstanceOf(TransportV2AuthorityChangedError);
+      expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
+    });
+  });
+
+  test("a refresh rejection is forgotten once the sign-in changes", async () => {
+    signIn("user-2");
+    respond = () => jsonResponse({ status: 401, message: "Unauthorized" }, { status: 401 });
+    await expect(refreshToken()).rejects.toThrow();
+    // Storage lost with the slot's revision history, then a new sign-in that
+    // lands on the revision the rejected session had.
+    globalThis.localStorage.clear();
+    signIn("user-1");
+    const refreshGate = deferred<Response>();
+    respond = (request) =>
+      request.target === "/refresh"
+        ? refreshGate.promise
+        : candidateTokenResponse("user-1", "reset");
+    const pendingRefresh = refreshToken();
+    await reset();
+    refreshGate.resolve(
+      jsonResponse({
+        access_token: userToken("access", "user-1", "refreshed"),
+        refresh_token: userToken("refresh", "user-1", "refreshed")
+      })
+    );
+
+    await expect(pendingRefresh).rejects.toBeInstanceOf(TransportV2AuthorityChangedError);
+    expect(readTransportV2Credentials(API_URL, "user")?.accessToken).toBe(
+      userToken("access", "user-1", "reset")
+    );
+  });
+
+  test("a sign-in and sign-out during a signed-out reset discards the replacement", async () => {
+    const resetGate = deferred<Response>();
+    respond = () => resetGate.promise;
+    const pending = reset();
+    await untilSent(RESET_TARGET);
+    signIn("user-1");
+    clearTransportV2Credentials(API_URL, "user");
+    resetGate.resolve(masterTokenResponse("user-1", "reset"));
+
+    await expect(pending).rejects.toBeInstanceOf(TransportV2AuthorityChangedError);
+    expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
   });
 });

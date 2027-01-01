@@ -394,7 +394,8 @@ fn password_reset_wire_types_cover_passkey_accounts() {
             "message": "Password reset.",
             "access_token": "access",
             "refresh_token": "refresh",
-            "passkey_login_required": null
+            "passkey_login_required": null,
+            "user_id": null
         })
     );
 }
@@ -805,6 +806,11 @@ enum Replacement {
     Password,
     FirstRegistration,
     LastKeyDeletion,
+    /// A token-bearing password reset, from a server that reports the reset
+    /// account (`true`) or one predating that field (`false`).
+    PasswordReset {
+        reports_user_id: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -839,6 +845,13 @@ async fn race_rejected_refresh(operation: Replacement, first: FirstReply, status
             response["revoked_sessions"] = json!(1);
             format!("/protected/passkeys/{key}")
         }
+        Replacement::PasswordReset { reports_user_id } => {
+            response["message"] = json!("Password reset successful.");
+            if !reports_user_id {
+                response.as_object_mut().unwrap().remove("user_id");
+            }
+            RESET_TARGET.to_owned()
+        }
     };
     let before = client.session_manager.get_credential_snapshot().unwrap();
     state.queue_json_response(status, json!({"error": "unauthorized"}));
@@ -855,13 +868,18 @@ async fn race_rejected_refresh(operation: Replacement, first: FirstReply, status
             Replacement::LastKeyDeletion => {
                 client.delete_passkey(key, "grant".into()).await.map(|_| ())
             }
+            Replacement::PasswordReset { .. } => {
+                complete_reset(&client, preserve(), None).await.map(|_| ())
+            }
         }
     });
     pause_after_send(&state, update.as_mut(), &target).await;
     let requests = state.captured_requests();
     let sent = &requests[requests.len() - 2..];
     assert_eq!(sent[0]["credential"]["value"], "user-refresh");
-    assert_eq!(sent[1]["credential"]["value"], initial_access());
+    if !matches!(operation, Replacement::PasswordReset { .. }) {
+        assert_eq!(sent[1]["credential"]["value"], initial_access());
+    }
 
     match first {
         FirstReply::Rejection => {
@@ -913,6 +931,22 @@ async fn last_key_deletion_survives_an_earlier_401() {
 #[tokio::test]
 async fn a_late_403_cannot_clear_the_password_only_session() {
     race_rejected_refresh(Replacement::LastKeyDeletion, FirstReply::Replacement, 403).await;
+}
+
+#[tokio::test]
+async fn password_reset_survives_an_earlier_refresh_rejection() {
+    for (reports_user_id, status) in [(true, 401), (false, 403)] {
+        let operation = Replacement::PasswordReset { reports_user_id };
+        race_rejected_refresh(operation, FirstReply::Rejection, status).await;
+    }
+}
+
+#[tokio::test]
+async fn a_late_refresh_rejection_cannot_clear_the_password_reset_session() {
+    for (reports_user_id, status) in [(true, 403), (false, 401)] {
+        let operation = Replacement::PasswordReset { reports_user_id };
+        race_rejected_refresh(operation, FirstReply::Replacement, status).await;
+    }
 }
 
 #[tokio::test]
@@ -1678,7 +1712,10 @@ async fn tokenless_passkey_reset_clears_the_local_sign_in() {
     let client = OpenSecretClient::new(server.uri()).unwrap();
     sign_in(&client);
 
-    state.queue_json_response(200, json!({"message": "Password reset successful."}));
+    state.queue_json_response(
+        200,
+        json!({"message": "Password reset successful.", "user_id": ALICE}),
+    );
     let response = client
         .complete_password_reset(
             "user@example.test".to_string(),
@@ -1689,6 +1726,7 @@ async fn tokenless_passkey_reset_clears_the_local_sign_in() {
             PasswordResetCompletion::RecoverPasskeys {
                 recovery_code: "MPLRC1-SECRET".to_string(),
             },
+            None,
         )
         .await
         .unwrap();
@@ -2194,4 +2232,490 @@ async fn a_refresh_that_replaces_the_bound_session_makes_the_finish_restart() {
     assert!(matches!(error, Error::PasskeyRestartRequired));
     assert_eq!(handshakes(&server).await, 2);
     assert!(finish_targets(&state.captured_requests()).is_empty());
+}
+
+const RESET_TARGET: &str = "/password-reset/v2/complete";
+
+fn preserve() -> PasswordResetCompletion {
+    PasswordResetCompletion::Preserve {
+        recovery_code: "MPLRC1-SECRET".to_string(),
+    }
+}
+
+fn reset_options(passkeys_enrolled: bool) -> PasswordResetOptions {
+    PasswordResetOptions {
+        recovery_enrolled: true,
+        passkeys_enrolled,
+        destructive_reset_available: true,
+    }
+}
+
+async fn complete_reset(
+    client: &OpenSecretClient,
+    mode: PasswordResetCompletion,
+    options: Option<PasswordResetOptions>,
+) -> Result<CompletePasswordResetResponse> {
+    client
+        .complete_password_reset(
+            "user@example.test".to_string(),
+            "ABCD1234".to_string(),
+            "reset-secret".to_string(),
+            "new-password".to_string(),
+            Uuid::nil(),
+            mode,
+            options.as_ref(),
+        )
+        .await
+}
+
+fn reset_bodies(state: &TestV2ServerState) -> Vec<Value> {
+    let targets: Vec<Value> = state
+        .captured_requests()
+        .iter()
+        .map(|request| request["target"].clone())
+        .collect();
+    state
+        .captured_request_bodies()
+        .iter()
+        .zip(targets)
+        .filter(|(_, target)| target == RESET_TARGET)
+        .map(|(body, _)| serde_json::from_slice(body).unwrap())
+        .collect()
+}
+
+fn queue_upgrade_required(state: &TestV2ServerState) {
+    state.queue_json_response(
+        426,
+        json!({"status": 426, "error": "passkey_reset_upgrade_required", "message": "Update"}),
+    );
+}
+
+fn tokenless_reset(user: Uuid) -> Value {
+    json!({"message": "Password reset successful.", "passkey_login_required": true, "user_id": user})
+}
+
+/// Tokens as a server predating passkey two-factor returns them: no `user_id`.
+fn reset_tokens(user: Uuid, reports_user_id: bool) -> Value {
+    let mut body = json!({
+        "message": "Password reset successful.",
+        "access_token": access_for(user, REPLACEMENT_SESSION, "reset"),
+        "refresh_token": "reset-refresh",
+        "user_id": user,
+    });
+    if !reports_user_id {
+        body.as_object_mut().unwrap().remove("user_id");
+    }
+    body
+}
+
+fn sign_in_as_bob(client: &OpenSecretClient) {
+    client
+        .set_tokens(
+            access_for(BOB, ORIGINAL_SESSION, "bob"),
+            Some("bob-refresh".into()),
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_resets_omit_the_tokenless_flag_and_install_the_token_subject() {
+    for (mode, options) in [
+        (preserve(), None),
+        (preserve(), Some(reset_options(false))),
+        (
+            PasswordResetCompletion::Destructive {
+                acknowledge_data_loss: true,
+            },
+            None,
+        ),
+    ] {
+        let (_server, state) = mount_passkey_server(1).await;
+        let client = OpenSecretClient::new(_server.uri()).unwrap();
+        state.queue_json_response(200, reset_tokens(ALICE, false));
+
+        complete_reset(&client, mode, options).await.unwrap();
+
+        let bodies = reset_bodies(&state);
+        assert_eq!(bodies.len(), 1);
+        assert!(bodies[0].get("allow_tokenless_completion").is_none());
+        assert_eq!(
+            client.get_access_token().unwrap(),
+            Some(access_for(ALICE, REPLACEMENT_SESSION, "reset"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn passkey_resets_send_the_tokenless_flag_up_front() {
+    for (mode, options) in [
+        (preserve(), Some(reset_options(true))),
+        (
+            PasswordResetCompletion::RecoverPasskeys {
+                recovery_code: "MPLRC1-SECRET".to_string(),
+            },
+            None,
+        ),
+    ] {
+        let (server, state) = mount_passkey_server(1).await;
+        let client = OpenSecretClient::new(server.uri()).unwrap();
+        state.queue_json_response(200, tokenless_reset(ALICE));
+
+        complete_reset(&client, mode, options).await.unwrap();
+
+        let bodies = reset_bodies(&state);
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["allow_tokenless_completion"], json!(true));
+    }
+}
+
+#[tokio::test]
+async fn an_upgrade_refusal_retries_once_with_the_flag_for_an_unchanged_sign_in() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    queue_upgrade_required(&state);
+    state.queue_json_response(200, tokenless_reset(ALICE));
+
+    let response = complete_reset(&client, preserve(), None).await.unwrap();
+
+    assert_eq!(response.passkey_login_required, Some(true));
+    let bodies = reset_bodies(&state);
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].get("allow_tokenless_completion").is_none());
+    assert_eq!(bodies[1]["allow_tokenless_completion"], json!(true));
+    assert!(client.get_tokens().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn an_upgrade_refusal_to_a_flagged_request_is_not_retried() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    queue_upgrade_required(&state);
+
+    let error = complete_reset(&client, preserve(), Some(reset_options(true)))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.api_status(), Some(426));
+    assert_eq!(reset_bodies(&state).len(), 1);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SignInChange {
+    SignOut,
+    SameAccountLogin,
+    SwitchToBob,
+    SameSessionRefresh,
+    /// Another operation installs a replacement session for the same account.
+    SessionReplacement,
+}
+
+async fn apply_sign_in_change(
+    client: &OpenSecretClient,
+    state: &TestV2ServerState,
+    change: SignInChange,
+) {
+    match change {
+        SignInChange::SignOut => client.clear_tokens().await.unwrap(),
+        SignInChange::SameAccountLogin => client
+            .set_tokens(
+                access_for(ALICE, Uuid::from_u128(13), "login"),
+                Some("login-refresh".into()),
+            )
+            .unwrap(),
+        SignInChange::SwitchToBob => sign_in_as_bob(client),
+        SignInChange::SameSessionRefresh => {
+            state.queue_json_response(
+                200,
+                json!({"access_token": access_for(ALICE, ORIGINAL_SESSION, "rotated"), "refresh_token": "rotated-refresh"}),
+            );
+            client.refresh_token().await.unwrap();
+        }
+        SignInChange::SessionReplacement => {
+            state.queue_json_response(
+                200,
+                json!({"access_token": replacement_access(), "refresh_token": "enrolled-refresh"}),
+            );
+            client
+                .change_password("current".into(), "new".into())
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_change_during_an_upgrade_refusal_aborts_without_a_retry() {
+    for change in [
+        SignInChange::SignOut,
+        SignInChange::SameAccountLogin,
+        SignInChange::SwitchToBob,
+        SignInChange::SameSessionRefresh,
+    ] {
+        let (server, state) = mount_passkey_server(1).await;
+        let client = OpenSecretClient::new(server.uri()).unwrap();
+        sign_in(&client);
+        queue_upgrade_required(&state);
+        let mut reset = std::pin::pin!(complete_reset(&client, preserve(), None));
+        pause_after_send(&state, reset.as_mut(), RESET_TARGET).await;
+        apply_sign_in_change(&client, &state, change).await;
+        let expected = client.get_tokens().unwrap();
+
+        let result = reset.await;
+
+        assert!(
+            matches!(result, Err(Error::Authentication(_))),
+            "{change:?}"
+        );
+        assert_eq!(reset_bodies(&state).len(), 1, "{change:?}");
+        assert_eq!(
+            client.get_tokens().unwrap().map(|pair| pair.access_token),
+            expected.map(|pair| pair.access_token),
+            "{change:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_tokenless_reset_of_another_account_leaves_the_signed_in_account_alone() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in_as_bob(&client);
+    let updates = record_updates(&client);
+    state.queue_json_response(200, tokenless_reset(ALICE));
+
+    complete_reset(&client, preserve(), Some(reset_options(true)))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        client.get_access_token().unwrap(),
+        Some(access_for(BOB, ORIGINAL_SESSION, "bob"))
+    );
+    assert!(updates.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_tokenless_reset_clears_only_the_session_it_started_from() {
+    // A refresh of that session still leaves it revoked; a newer sign-in or
+    // another account made while the reset was in flight is kept.
+    for (change, cleared) in [
+        (SignInChange::SameSessionRefresh, true),
+        (SignInChange::SameAccountLogin, false),
+        (SignInChange::SwitchToBob, false),
+        (SignInChange::SessionReplacement, false),
+    ] {
+        let (server, state) = mount_passkey_server(1).await;
+        let client = OpenSecretClient::new(server.uri()).unwrap();
+        sign_in(&client);
+        state.queue_json_response(200, tokenless_reset(ALICE));
+        let mut reset = std::pin::pin!(complete_reset(
+            &client,
+            preserve(),
+            Some(reset_options(true))
+        ));
+        pause_after_send(&state, reset.as_mut(), RESET_TARGET).await;
+        apply_sign_in_change(&client, &state, change).await;
+        let during = client.get_tokens().unwrap();
+
+        reset.await.unwrap();
+
+        if cleared {
+            assert!(client.get_tokens().unwrap().is_none(), "{change:?}");
+        } else {
+            assert_eq!(
+                client.get_tokens().unwrap().map(|pair| pair.access_token),
+                during.map(|pair| pair.access_token),
+                "{change:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_token_bearing_reset_never_replaces_another_signed_in_account() {
+    for reports_user_id in [true, false] {
+        let (server, state) = mount_passkey_server(1).await;
+        let client = OpenSecretClient::new(server.uri()).unwrap();
+        sign_in_as_bob(&client);
+        let updates = record_updates(&client);
+        state.queue_json_response(200, reset_tokens(ALICE, reports_user_id));
+
+        let result = complete_reset(&client, preserve(), None).await;
+
+        assert!(matches!(result, Err(Error::Authentication(_))));
+        assert_eq!(
+            client.get_access_token().unwrap(),
+            Some(access_for(BOB, ORIGINAL_SESSION, "bob"))
+        );
+        assert!(updates.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn another_accounts_rejected_refresh_never_admits_a_reset_install() {
+    for reports_user_id in [true, false] {
+        let (server, state) = mount_passkey_server(1).await;
+        let client = OpenSecretClient::new(server.uri()).unwrap();
+        sign_in_as_bob(&client);
+        let updates = record_updates(&client);
+        state.queue_json_response(200, reset_tokens(ALICE, reports_user_id));
+        let mut reset = std::pin::pin!(complete_reset(&client, preserve(), None));
+        pause_after_send(&state, reset.as_mut(), RESET_TARGET).await;
+        state.queue_json_response(401, json!({"error": "unauthorized"}));
+        assert_eq!(
+            client.refresh_token().await.unwrap_err().api_status(),
+            Some(401)
+        );
+
+        assert!(matches!(reset.await, Err(Error::Authentication(_))));
+        assert!(client.get_tokens().unwrap().is_none());
+        assert!(updates.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_token_bearing_reset_yields_to_a_sign_in_change_but_not_a_refresh() {
+    for (change, installs) in [
+        (SignInChange::SameSessionRefresh, true),
+        (SignInChange::SignOut, false),
+        (SignInChange::SameAccountLogin, false),
+        (SignInChange::SwitchToBob, false),
+    ] {
+        let (server, state) = mount_passkey_server(1).await;
+        let client = OpenSecretClient::new(server.uri()).unwrap();
+        sign_in(&client);
+        state.queue_json_response(200, reset_tokens(ALICE, false));
+        let mut reset = std::pin::pin!(complete_reset(&client, preserve(), None));
+        pause_after_send(&state, reset.as_mut(), RESET_TARGET).await;
+        apply_sign_in_change(&client, &state, change).await;
+        let during = client.get_tokens().unwrap();
+
+        let result = reset.await;
+
+        let current = client.get_tokens().unwrap().map(|pair| pair.access_token);
+        if installs {
+            result.unwrap();
+            assert_eq!(
+                current,
+                Some(access_for(ALICE, REPLACEMENT_SESSION, "reset"))
+            );
+        } else {
+            assert!(
+                matches!(result, Err(Error::Authentication(_))),
+                "{change:?}"
+            );
+            assert_eq!(current, during.map(|pair| pair.access_token), "{change:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refresh_landing_after_the_reset_cannot_overwrite_it() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    state.queue_json_response(
+        200,
+        json!({"access_token": access_for(ALICE, ORIGINAL_SESSION, "late"), "refresh_token": "late-refresh"}),
+    );
+    let mut refresh = std::pin::pin!(client.refresh_token());
+    pause_after_send(&state, refresh.as_mut(), "/refresh").await;
+    state.queue_json_response(200, reset_tokens(ALICE, true));
+
+    complete_reset(&client, preserve(), None).await.unwrap();
+    let _ = refresh.await;
+
+    assert_eq!(
+        client.get_access_token().unwrap(),
+        Some(access_for(ALICE, REPLACEMENT_SESSION, "reset"))
+    );
+}
+
+#[tokio::test]
+async fn a_sign_out_between_a_refresh_rejection_and_the_reset_keeps_the_client_signed_out() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    let updates = record_updates(&client);
+    state.queue_json_response(200, reset_tokens(ALICE, false));
+    let mut reset = std::pin::pin!(complete_reset(&client, preserve(), None));
+    pause_after_send(&state, reset.as_mut(), RESET_TARGET).await;
+    state.queue_json_response(403, json!({"error": "forbidden"}));
+    assert_eq!(
+        client.refresh_token().await.unwrap_err().api_status(),
+        Some(403)
+    );
+    client.clear_tokens().await.unwrap();
+
+    assert!(matches!(reset.await, Err(Error::Authentication(_))));
+    assert!(client.get_tokens().unwrap().is_none());
+    assert!(updates.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_sign_in_and_sign_out_during_a_signed_out_reset_discards_the_replacement() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    let updates = record_updates(&client);
+    state.queue_json_response(200, reset_tokens(ALICE, false));
+    let mut reset = std::pin::pin!(complete_reset(&client, preserve(), None));
+    pause_after_send(&state, reset.as_mut(), RESET_TARGET).await;
+    sign_in(&client);
+    client.clear_tokens().await.unwrap();
+
+    assert!(matches!(reset.await, Err(Error::Authentication(_))));
+    assert!(client.get_tokens().unwrap().is_none());
+    let history = updates.lock().unwrap();
+    assert!(history
+        .iter()
+        .all(|pair| pair.access_token != access_for(ALICE, REPLACEMENT_SESSION, "reset")));
+}
+
+#[tokio::test]
+async fn a_partial_reset_token_pair_changes_nothing() {
+    for body in [
+        json!({"message": "Password reset successful.", "access_token": access_for(ALICE, REPLACEMENT_SESSION, "reset")}),
+        json!({"message": "Password reset successful.", "refresh_token": "reset-refresh"}),
+    ] {
+        let (server, state) = mount_passkey_server(1).await;
+        let client = OpenSecretClient::new(server.uri()).unwrap();
+        sign_in(&client);
+        state.queue_json_response(200, body);
+
+        let result = complete_reset(&client, preserve(), None).await;
+
+        assert!(matches!(result, Err(Error::InvalidResponse(_))));
+        assert_eq!(client.get_access_token().unwrap(), Some(initial_access()));
+    }
+}
+
+#[tokio::test]
+async fn a_tokenless_reset_leaves_a_sign_in_started_after_it_able_to_finish() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    let newer = access_for(ALICE, Uuid::from_u128(13), "login");
+    state.queue_json_response(200, tokenless_reset(ALICE));
+    state.queue_json_response(
+        200,
+        json!({
+            "status": "authenticated", "id": ALICE, "email": null,
+            "access_token": newer, "refresh_token": "login-refresh"
+        }),
+    );
+    let mut reset = std::pin::pin!(complete_reset(
+        &client,
+        preserve(),
+        Some(reset_options(true))
+    ));
+    pause_after_send(&state, reset.as_mut(), RESET_TARGET).await;
+    let mut login =
+        std::pin::pin!(client.login_v2("user@example.test".into(), "password".into(), Uuid::nil()));
+    pause_after_send(&state, login.as_mut(), "/login/v2").await;
+
+    reset.await.unwrap();
+    login.await.unwrap();
+
+    assert_eq!(client.get_access_token().unwrap(), Some(newer));
 }
