@@ -61,6 +61,19 @@ async fn issue_grant(
     action: PasskeyStepUpAction,
     token: &str,
 ) {
+    let challenge = start_step_up(client, state, action, token).await;
+    client
+        .finish_passkey_step_up(challenge, assertion_credential())
+        .await
+        .unwrap();
+}
+
+async fn start_step_up(
+    client: &OpenSecretClient,
+    state: &TestV2ServerState,
+    action: PasskeyStepUpAction,
+    token: &str,
+) -> String {
     state.queue_json_response(200, passkey_challenge_body());
     let challenge = client
         .start_passkey_step_up(action, "current-password".into())
@@ -75,10 +88,7 @@ async fn issue_grant(
             "expires_in_seconds": 120
         }),
     );
-    client
-        .finish_passkey_step_up(challenge.challenge_id, assertion_credential())
-        .await
-        .unwrap();
+    challenge.challenge_id
 }
 
 fn assertion_credential() -> Value {
@@ -1959,8 +1969,193 @@ async fn a_replaced_transport_blocks_every_grant_before_send() {
     }
 }
 
+fn grant_response(action: PasskeyStepUpAction) -> Value {
+    match action {
+        PasskeyStepUpAction::RegisterPasskey => passkey_challenge_body(),
+        PasskeyStepUpAction::DeletePasskey => json!({
+            "deleted_id": Uuid::from_u128(0xaa),
+            "remaining_passkeys": 1,
+            "revoked_sessions": 0
+        }),
+        PasskeyStepUpAction::RecoveryEnroll | PasskeyStepUpAction::RecoveryRotate => {
+            json!({"recovery_code": "new-code"})
+        }
+        PasskeyStepUpAction::ChangePassword | PasskeyStepUpAction::RecoveryDisable => {
+            json!({"message": "ok"})
+        }
+    }
+}
+
+async fn rotate_bearer(client: &OpenSecretClient, state: &TestV2ServerState, access: &str) {
+    state.queue_json_response(
+        200,
+        json!({"access_token": access, "refresh_token": "rotated-refresh"}),
+    );
+    client.refresh_token().await.unwrap();
+}
+
 #[tokio::test]
-async fn rotating_credentials_invalidates_every_grant_before_send() {
+async fn every_grant_survives_same_session_refresh_and_spends_once() {
+    for action in GRANT_ACTIONS {
+        let (server, state) = mount_passkey_server(1).await;
+        let client = OpenSecretClient::new(server.uri()).unwrap();
+        sign_in(&client);
+        issue_grant(&client, &state, action, "grant").await;
+        let rotated = access_for(ALICE, ORIGINAL_SESSION, "rotated");
+        rotate_bearer(&client, &state, &rotated).await;
+        state.queue_json_response(200, grant_response(action));
+        spend_grant(&client, action).await.unwrap();
+        assert!(matches!(
+            spend_grant(&client, action).await,
+            Err(Error::PasskeyRestartRequired)
+        ));
+        let requests = state.captured_requests();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[3]["credential"]["value"], rotated);
+        assert_eq!(request_body(&state, 3)["step_up_token"], "grant");
+    }
+}
+
+#[tokio::test]
+async fn refresh_during_step_up_finish_preserves_the_grant() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    let action = PasskeyStepUpAction::RecoveryDisable;
+    let challenge = start_step_up(&client, &state, action, "grant").await;
+    let mut finish =
+        std::pin::pin!(client.finish_passkey_step_up(challenge, assertion_credential()));
+    pause_after_send(
+        &state,
+        finish.as_mut(),
+        "/protected/passkeys/step-up/finish",
+    )
+    .await;
+    let rotated = access_for(ALICE, ORIGINAL_SESSION, "rotated");
+    rotate_bearer(&client, &state, &rotated).await;
+    finish.await.unwrap();
+    state.queue_json_response(200, grant_response(action));
+    spend_grant(&client, action).await.unwrap();
+    let requests = state.captured_requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[3]["credential"]["value"], rotated);
+}
+
+#[tokio::test]
+async fn an_expiring_bearer_refreshes_before_the_grant_is_spent() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    let action = PasskeyStepUpAction::RecoveryDisable;
+    issue_grant(&client, &state, action, "grant").await;
+    rotate_bearer(&client, &state, &expiring_access_token()).await;
+    let fresh = access_for(ALICE, ORIGINAL_SESSION, "fresh");
+    state.queue_json_response(
+        200,
+        json!({"access_token": fresh, "refresh_token": "fresh-refresh"}),
+    );
+    state.queue_json_response(200, grant_response(action));
+    spend_grant(&client, action).await.unwrap();
+    let requests = state.captured_requests();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[3]["target"], "/refresh");
+    assert_eq!(requests[4]["credential"]["value"], fresh);
+    assert_eq!(request_body(&state, 4)["step_up_token"], "grant");
+}
+
+#[tokio::test]
+async fn an_account_switch_during_step_up_refresh_requires_a_restart() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    let action = PasskeyStepUpAction::RecoveryDisable;
+    issue_grant(&client, &state, action, "grant").await;
+    rotate_bearer(&client, &state, &expiring_access_token()).await;
+    state.queue_json_response(
+        200,
+        json!({
+            "access_token": initial_access(),
+            "refresh_token": "late-refresh"
+        }),
+    );
+    let mut spend = std::pin::pin!(spend_grant(&client, action));
+    pause_after_send(&state, spend.as_mut(), "/refresh").await;
+    sign_in_as_bob(&client);
+    assert!(matches!(spend.await, Err(Error::PasskeyRestartRequired)));
+    assert_eq!(state.captured_requests().len(), 4);
+    assert_eq!(
+        client.get_access_token().unwrap(),
+        Some(access_for(BOB, ORIGINAL_SESSION, "bob"))
+    );
+}
+
+#[tokio::test]
+async fn transport_recovery_during_refresh_never_moves_the_grant() {
+    let (server, state) = mount_recovery_hint_server(2, 3).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    let action = PasskeyStepUpAction::RecoveryDisable;
+    issue_grant(&client, &state, action, "grant").await;
+    rotate_bearer(&client, &state, &expiring_access_token()).await;
+    state.queue_json_response(200, json!({"unused": true}));
+    state.queue_json_response(
+        200,
+        json!({
+            "access_token": access_for(ALICE, ORIGINAL_SESSION, "fresh"),
+            "refresh_token": "fresh-refresh"
+        }),
+    );
+    assert!(matches!(
+        spend_grant(&client, action).await,
+        Err(Error::PasskeyRestartRequired)
+    ));
+    let requests = state.captured_requests();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[3]["target"], "/refresh");
+    assert_eq!(requests[4]["target"], "/refresh");
+}
+
+#[tokio::test]
+async fn an_expired_bearer_response_never_replays_a_grant() {
+    for action in GRANT_ACTIONS {
+        let (server, state) = mount_passkey_server(1).await;
+        let client = OpenSecretClient::new(server.uri()).unwrap();
+        sign_in(&client);
+        issue_grant(&client, &state, action, "grant").await;
+        state.queue_json_response_with_headers(
+            401,
+            json!({"error":"access_token_expired"}),
+            &[("x-opensecret-error-code", "access_token_expired")],
+        );
+        let error = spend_grant(&client, action).await.unwrap_err();
+        assert_eq!(error.api_status(), Some(401));
+        assert!(matches!(
+            spend_grant(&client, action).await,
+            Err(Error::PasskeyRestartRequired)
+        ));
+        assert_eq!(state.captured_requests().len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn sign_out_invalidates_every_grant_before_send() {
+    for action in GRANT_ACTIONS {
+        let (server, state) = mount_passkey_server(1).await;
+        let client = OpenSecretClient::new(server.uri()).unwrap();
+        sign_in(&client);
+        issue_grant(&client, &state, action, "grant").await;
+        client.clear_tokens().await.unwrap();
+        assert!(matches!(
+            spend_grant(&client, action).await,
+            Err(Error::PasskeyRestartRequired)
+        ));
+        assert_eq!(state.captured_requests().len(), 2);
+        assert!(client.get_access_token().unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_new_login_with_identical_tokens_invalidates_every_grant_before_send() {
     for action in GRANT_ACTIONS {
         let (server, state) = mount_passkey_server(1).await;
         let client = OpenSecretClient::new(server.uri()).unwrap();
@@ -1974,6 +2169,49 @@ async fn rotating_credentials_invalidates_every_grant_before_send() {
         assert_eq!(state.captured_requests().len(), 2);
         assert_eq!(client.get_access_token().unwrap(), Some(initial_access()));
     }
+}
+
+#[tokio::test]
+async fn a_different_account_or_durable_session_invalidates_every_grant() {
+    for action in GRANT_ACTIONS {
+        for access in [
+            access_for(BOB, ORIGINAL_SESSION, "bob"),
+            replacement_access(),
+        ] {
+            let (server, state) = mount_passkey_server(1).await;
+            let client = OpenSecretClient::new(server.uri()).unwrap();
+            sign_in(&client);
+            issue_grant(&client, &state, action, "grant").await;
+            rotate_bearer(&client, &state, &access).await;
+            assert!(matches!(
+                spend_grant(&client, action).await,
+                Err(Error::PasskeyRestartRequired)
+            ));
+            assert_eq!(state.captured_requests().len(), 3);
+            assert_eq!(client.get_access_token().unwrap(), Some(access));
+        }
+    }
+}
+
+#[tokio::test]
+async fn another_api_origin_cannot_spend_the_issuing_clients_grant() {
+    let (server, state) = mount_passkey_server(1).await;
+    let (other_server, other_state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    let other = OpenSecretClient::new(other_server.uri()).unwrap();
+    sign_in(&client);
+    sign_in(&other);
+    other_state.queue_json_response(200, json!({"passkeys": []}));
+    other.list_passkeys().await.unwrap();
+    for action in GRANT_ACTIONS {
+        issue_grant(&client, &state, action, "grant").await;
+        assert!(matches!(
+            spend_grant(&other, action).await,
+            Err(Error::PasskeyRestartRequired)
+        ));
+    }
+    assert_eq!(other_state.captured_requests().len(), 1);
+    assert_eq!(state.captured_requests().len(), 2 * GRANT_ACTIONS.len());
 }
 
 #[tokio::test]
@@ -2008,7 +2246,7 @@ async fn an_expired_grant_never_reaches_the_wire() {
     {
         let mut ceremonies = client.ceremonies().unwrap();
         let grant = ceremonies.grants.front_mut().unwrap();
-        grant.issued_at -= grant.lifetime;
+        grant.lifetime = Duration::ZERO;
     }
     assert!(matches!(
         spend_grant(&client, action).await,
