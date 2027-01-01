@@ -147,6 +147,49 @@ async fn enroll_first_passkey(
     finish_body
 }
 
+async fn spawn_always_enabled_passkey_flags_server() -> String {
+    use axum::{extract::Path, routing::get, Json, Router};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = Router::new().route(
+        "/v1/users/:user_uuid/flags",
+        get(|Path(user_uuid): Path<Uuid>| async move {
+            Json(json!({
+                "user_uuid": user_uuid,
+                "flags": {
+                    (crate::os_flags::PASSKEY_FIRST_ENROLLMENT_FLAG_KEY): true
+                }
+            }))
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    format!("http://{addr}")
+}
+
+/// Builds a Local-mode `AppState` wired to a loopback mock `os-flags` server
+/// returning `passkey_first_enrollment = true` so existing passkey lifecycle
+/// tests exercise the real `OsFlagsClient` path while `build_local_test_app_state`
+/// remains fail-closed by default.
+async fn build_passkey_test_app_state(database_url: String) -> AppState {
+    let flags_url = spawn_always_enabled_passkey_flags_server().await;
+    let db = setup_test_db(database_url);
+    AppStateBuilder::default()
+        .app_mode(AppMode::Local)
+        .db(db)
+        .enclave_key([42u8; 32].to_vec())
+        .aws_credential_manager(Arc::new(RwLock::new(None)))
+        .openai_api_base("http://localhost:9".to_string())
+        .tinfoil_api_base("http://localhost:9".to_string())
+        .jwt_secret([24u8; 32].to_vec())
+        .os_flags_base_url(Some(flags_url))
+        .build()
+        .await
+        .expect("local passkey test app state should build")
+}
+
 #[tokio::test]
 #[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
 async fn db_passkey_register_and_login_v2_round_trip_es256_and_es384() {
@@ -155,7 +198,7 @@ async fn db_passkey_register_and_login_v2_round_trip_es256_and_es384() {
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone());
 
@@ -507,7 +550,7 @@ async fn db_passkey_legacy_login_returns_401_on_wrong_password_and_403_on_correc
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone());
     let marker = Uuid::new_v4();
@@ -619,7 +662,7 @@ async fn db_passkey_ceremony_rejects_replay_wrong_session_origin_up_zero_counter
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone());
     let marker = Uuid::new_v4();
@@ -935,7 +978,7 @@ async fn db_passkey_mixed_state_fails_closed_on_login_and_login_v2() {
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone());
     let marker = Uuid::new_v4();
@@ -1043,7 +1086,7 @@ async fn db_passkey_enrollment_rejects_oauth_guest_second_passkey_and_managed_ho
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone());
     let marker = Uuid::new_v4();
@@ -1248,7 +1291,7 @@ async fn db_passkey_001_down_migration_guard_refuses_rollback_with_passkey_or_wr
         return;
     };
 
-    let app_state = build_local_test_app_state(database_url).await;
+    let app_state = build_passkey_test_app_state(database_url).await;
     let project = first_active_project(&app_state);
     // The EIF build compiles ignored tests without packaging Diesel migrations.
     let down_sql = std::fs::read_to_string(
@@ -1590,7 +1633,7 @@ async fn db_passkey_step_up_token_rejects_replay_wrong_action_wrong_session_wron
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone());
     let marker = Uuid::new_v4();
@@ -1911,7 +1954,7 @@ async fn db_passkey_additional_enrollment_excludes_existing_keeps_sessions_and_c
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone());
     let marker = Uuid::new_v4();
@@ -2231,7 +2274,7 @@ async fn db_passkey_list_and_rename_enforce_safe_metadata_and_label_bounds() {
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone());
     let marker = Uuid::new_v4();
@@ -2402,7 +2445,7 @@ async fn db_passkey_delete_selective_revocation_and_last_passkey_reseal() {
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone());
     let marker = Uuid::new_v4();
@@ -2796,7 +2839,7 @@ async fn db_passkey_delete_verifies_step_up_passkey_is_still_enrolled() {
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone());
     let marker = Uuid::new_v4();
@@ -3205,7 +3248,7 @@ async fn db_passkey_row_tamper_fails_closed_on_login_without_sign_count_updates(
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone());
     let marker = Uuid::new_v4();
@@ -3516,7 +3559,7 @@ async fn db_cross_user_passkey_wrap_copy_fails_aead_and_orphan_wrap_fails_closed
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone());
     let marker = Uuid::new_v4();
@@ -3731,7 +3774,7 @@ async fn db_api_keys_survive_passkey_lifecycle_and_stay_full_user_only() {
         return;
     };
 
-    let mut app_state = build_local_test_app_state(database_url).await;
+    let mut app_state = build_passkey_test_app_state(database_url).await;
     // API-key creation requires a paid plan from billing; stub a loopback
     // paid-plan response so this test exercises the passkey lifecycle.
     let billing_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3971,7 +4014,7 @@ async fn db_passkey_handoff_child_inherits_issuing_passkey_and_drops_with_it() {
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
     let project = first_active_project(&app_state);
     // application_routes does not carry the native-handoff routes; they are
     // merged alongside it in the Transport V2 application.
@@ -4175,7 +4218,7 @@ async fn db_passkey_rs256_enrollment_reload_and_login_round_trip() {
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone());
 
@@ -4261,7 +4304,7 @@ async fn db_passkey_registration_rejects_framing_and_credential_id_bounds_withou
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone());
 
@@ -4607,7 +4650,7 @@ async fn db_passkey_login_floods_leave_signed_in_owner_able_to_secure_the_accoun
     // Both login budgets admit 20 attempts per 15 minutes.
     const LOGIN_BUDGET: usize = 20;
 
-    let mut state = build_local_test_app_state(database_url).await;
+    let mut state = build_passkey_test_app_state(database_url).await;
     state.passkey_challenges = crate::passkeys::PasskeyChallengeStore::with_limits(
         std::time::Duration::from_secs(300),
         CHALLENGES_PER_USER,
@@ -4948,7 +4991,7 @@ async fn db_enroll_first_passkey_rolls_back_revocation_and_writes_on_replacement
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
     let project = first_active_project(&app_state);
     let marker = Uuid::new_v4();
     let email = format!("passkey-first-rollback-{marker}@example.com");
@@ -5080,6 +5123,7 @@ async fn db_enroll_first_passkey_rolls_back_revocation_and_writes_on_replacement
             &deployment,
             &app_state.enclave_key,
             valid_session.approved_at,
+            &crate::db::FirstEnrollmentBudget::default_now(),
         )
         .unwrap_err();
     assert!(
@@ -5150,6 +5194,7 @@ async fn db_enroll_first_passkey_rolls_back_revocation_and_writes_on_replacement
             &deployment,
             &app_state.enclave_key,
             valid_session.approved_at,
+            &crate::db::FirstEnrollmentBudget::default_now(),
         )
         .unwrap();
     assert_eq!(enrolled.id, passkey_id);
@@ -5191,7 +5236,7 @@ async fn db_enroll_first_passkey_barrier_races_logout_and_revoke_others_in_both_
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url.clone()).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url.clone()).await);
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone())
         .merge(crate::web::managed_host_routes(app_state.clone()));
@@ -5524,7 +5569,7 @@ async fn db_enroll_additional_passkey_barrier_races_session_revocation_and_appro
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url.clone()).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url.clone()).await);
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone())
         .merge(crate::web::managed_host_routes(app_state.clone()));
@@ -6007,7 +6052,7 @@ async fn db_reassigned_passkey_row_uuids_reject_step_up_and_preserve_session_rev
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone());
     let marker = Uuid::new_v4();
@@ -6290,7 +6335,7 @@ async fn db_changed_email_and_stale_session_spend_are_rejected() {
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone());
     let marker = Uuid::new_v4();
@@ -6423,6 +6468,7 @@ async fn db_changed_email_and_stale_session_spend_are_rejected() {
             &deployment,
             &app_state.enclave_key,
             direct_session.approved_at,
+            &crate::db::FirstEnrollmentBudget::default_now(),
         )
         .unwrap_err();
     assert!(
@@ -6608,7 +6654,7 @@ async fn db_password_passkey_native_handoff_rejects_null_issuing_passkey() {
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
     assert!(
         app_state.config.allow_legacy_stateless_user_tokens,
         "local test state must exercise the legacy-stateless-allowed branch too"
@@ -6768,7 +6814,7 @@ async fn setup_two_key_account_with_swapped_uuids(
     database_url: String,
     tag: &str,
 ) -> SwappedTwoKeyFixture {
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone());
     let marker = Uuid::new_v4();
@@ -7077,7 +7123,7 @@ async fn db_passkey_routes_require_live_durable_session_even_when_legacy_tokens_
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
     assert!(
         app_state.config.allow_legacy_stateless_user_tokens,
         "local test state must run with ALLOW_LEGACY_STATELESS_USER_TOKENS=true"
@@ -7605,7 +7651,7 @@ async fn db_passkey_rename_enforces_config_auth_method_eligibility_and_inventory
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone());
     let marker = Uuid::new_v4();
@@ -7875,7 +7921,7 @@ async fn db_passkey_guest_and_oauth_read_empty_list_and_fail_closed_on_writes() 
         return;
     };
 
-    let app_state = Arc::new(build_local_test_app_state(database_url).await);
+    let app_state = Arc::new(build_passkey_test_app_state(database_url).await);
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone());
     let marker = Uuid::new_v4();
@@ -8034,3 +8080,4 @@ async fn db_passkey_guest_and_oauth_read_empty_list_and_fail_closed_on_writes() 
 }
 
 mod commit_races;
+mod rollout_gate;

@@ -12,12 +12,14 @@ use uuid::Uuid;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const USER_FLAGS_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
-const WEB_SEARCH_V2_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
-const WEB_SEARCH_V2_CACHE_TTL: Duration = Duration::from_secs(30);
+const SHORT_TTL_CACHE_TTL: Duration = Duration::from_secs(30);
+const SHORT_TTL_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
+const UNCACHED_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const USER_FLAGS_CACHE_MAX_ENTRIES: usize = 10_000;
 const MAX_FLAGS_RESPONSE_BYTES: usize = 64 * 1024;
 
 pub const WEB_SEARCH_V2_RESPONSES_FEATURE_FLAG_KEY: &str = "web_search_v2_responses";
+pub const PASSKEY_FIRST_ENROLLMENT_FLAG_KEY: &str = "passkey_first_enrollment";
 
 #[derive(Debug, thiserror::Error)]
 pub enum OsFlagsError {
@@ -46,7 +48,7 @@ pub struct OsFlagsClient {
     base_url: Url,
     api_key: Option<Arc<String>>,
     cache: UserFlagsCache,
-    web_search_v2_cache: UserFlagsCache,
+    short_ttl_cache: UserFlagsCache,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -131,10 +133,10 @@ impl OsFlagsClient {
             base_url,
             api_key: api_key.map(Arc::new),
             cache: UserFlagsCache::default(),
-            web_search_v2_cache: UserFlagsCache::with_capacity(
+            short_ttl_cache: UserFlagsCache::with_capacity(
                 NonZeroUsize::new(USER_FLAGS_CACHE_MAX_ENTRIES)
                     .expect("cache capacity is non-zero"),
-                WEB_SEARCH_V2_CACHE_TTL,
+                SHORT_TTL_CACHE_TTL,
             ),
         })
     }
@@ -153,40 +155,75 @@ impl OsFlagsClient {
         &self,
         user_uuid: Uuid,
     ) -> Result<Option<bool>, OsFlagsError> {
-        let keys = [WEB_SEARCH_V2_RESPONSES_FEATURE_FLAG_KEY];
+        self.get_bool_flag_short_ttl(user_uuid, WEB_SEARCH_V2_RESPONSES_FEATURE_FLAG_KEY)
+            .await
+    }
+
+    /// Bounded boolean flag lookup backed by the shared 30-second cache keyed
+    /// by `(user_uuid, keys)`.
+    pub async fn get_bool_flag_short_ttl(
+        &self,
+        user_uuid: Uuid,
+        key: &str,
+    ) -> Result<Option<bool>, OsFlagsError> {
+        let keys = [key];
         let response = self
             .get_user_flags_with_cache(
                 user_uuid,
                 Some(&keys),
-                &self.web_search_v2_cache,
-                WEB_SEARCH_V2_REQUEST_TIMEOUT,
+                &self.short_ttl_cache,
+                SHORT_TTL_REQUEST_TIMEOUT,
             )
             .await?;
-        Ok(response
-            .flags
-            .get(WEB_SEARCH_V2_RESPONSES_FEATURE_FLAG_KEY)
-            .copied())
+        Ok(response.flags.get(key).copied())
     }
 
-    async fn get_user_flags_with_cache(
+    /// Direct, cache-free boolean flag lookup with a bounded request timeout.
+    pub async fn get_bool_flag_uncached(
+        &self,
+        user_uuid: Uuid,
+        key: &str,
+    ) -> Result<Option<bool>, OsFlagsError> {
+        self.get_bool_flag_uncached_with_timeout(user_uuid, key, UNCACHED_REQUEST_TIMEOUT)
+            .await
+    }
+
+    /// Direct, cache-free boolean flag lookup capped at the smaller of
+    /// `max_timeout` and the default uncached request timeout.
+    pub(crate) async fn get_bool_flag_uncached_with_timeout(
+        &self,
+        user_uuid: Uuid,
+        key: &str,
+        max_timeout: Duration,
+    ) -> Result<Option<bool>, OsFlagsError> {
+        let keys = [key];
+        let timeout = max_timeout.min(UNCACHED_REQUEST_TIMEOUT);
+        let response = self
+            .fetch_user_flags(user_uuid, Some(&keys), timeout)
+            .await?;
+        Ok(response.flags.get(key).copied())
+    }
+
+    async fn fetch_user_flags(
         &self,
         user_uuid: Uuid,
         keys: Option<&[&str]>,
-        cache: &UserFlagsCache,
         request_timeout: Duration,
     ) -> Result<UserFlagsResponse, OsFlagsError> {
-        let cache_key = UserFlagsCacheKey::new(user_uuid, keys);
-        if let Some(response) = cache.get(&cache_key) {
-            return Ok(response);
+        if request_timeout.is_zero() {
+            return Err(OsFlagsError::InvalidResponse(
+                "os-flags request budget exhausted".to_owned(),
+            ));
         }
 
+        let normalized_keys = normalize_keys(keys);
         let mut url = self
             .base_url
             .join(&format!("v1/users/{}/flags", user_uuid))?;
 
         {
             let mut qp = url.query_pairs_mut();
-            if let Some(keys) = cache_key.keys.as_ref() {
+            if let Some(keys) = normalized_keys.as_ref() {
                 if !keys.is_empty() {
                     qp.append_pair("keys", &keys.join(","));
                 }
@@ -212,7 +249,11 @@ impl OsFlagsClient {
                 })?;
             let response = serde_json::from_slice::<UserFlagsResponse>(&body)
                 .map_err(|_| OsFlagsError::InvalidResponse("invalid os-flags JSON".to_owned()))?;
-            cache.insert(cache_key, response.clone());
+            if response.user_uuid != user_uuid {
+                return Err(OsFlagsError::InvalidResponse(
+                    "os-flags response user_uuid did not match request".to_owned(),
+                ));
+            }
             Ok(response)
         } else {
             Err(OsFlagsError::Service {
@@ -220,6 +261,25 @@ impl OsFlagsClient {
                 message: format!("os-flags returned HTTP {}", status.as_u16()),
             })
         }
+    }
+
+    async fn get_user_flags_with_cache(
+        &self,
+        user_uuid: Uuid,
+        keys: Option<&[&str]>,
+        cache: &UserFlagsCache,
+        request_timeout: Duration,
+    ) -> Result<UserFlagsResponse, OsFlagsError> {
+        let cache_key = UserFlagsCacheKey::new(user_uuid, keys);
+        if let Some(response) = cache.get(&cache_key) {
+            return Ok(response);
+        }
+
+        let response = self
+            .fetch_user_flags(user_uuid, keys, request_timeout)
+            .await?;
+        cache.insert(cache_key, response.clone());
+        Ok(response)
     }
 
     pub async fn is_enabled(&self, user_uuid: Uuid, key: &str) -> Result<bool, OsFlagsError> {
@@ -589,6 +649,176 @@ mod tests {
             Some(true)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn short_ttl_cache_separates_keys_and_caches_false() {
+        async fn multi_key_handler(
+            Path(user_uuid): Path<Uuid>,
+            Query(query): Query<HashMap<String, String>>,
+            State(state): State<FlagServerState>,
+        ) -> Json<serde_json::Value> {
+            state.calls.fetch_add(1, Ordering::SeqCst);
+            let key = query.get("keys").cloned().unwrap_or_default();
+            let value = key == WEB_SEARCH_V2_RESPONSES_FEATURE_FLAG_KEY;
+            Json(json!({
+                "user_uuid": user_uuid,
+                "flags": { key: value }
+            }))
+        }
+
+        let state = FlagServerState::default();
+        let calls = state.calls.clone();
+        let (base_url, server) = spawn_flag_server(state, get(multi_key_handler)).await;
+        let client = OsFlagsClient::new(base_url, None).unwrap();
+        let user_uuid = Uuid::new_v4();
+
+        assert_eq!(
+            client
+                .get_web_search_v2_responses_flag(user_uuid)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            client
+                .get_bool_flag_short_ttl(user_uuid, PASSKEY_FIRST_ENROLLMENT_FLAG_KEY)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        // Repeated lookups for both keys stay cached.
+        assert_eq!(
+            client
+                .get_web_search_v2_responses_flag(user_uuid)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            client
+                .get_bool_flag_short_ttl(user_uuid, PASSKEY_FIRST_ENROLLMENT_FLAG_KEY)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn uncached_lookup_bypasses_all_caches_and_honors_timeout() {
+        async fn flipping_handler(
+            Path(user_uuid): Path<Uuid>,
+            State(state): State<FlagServerState>,
+        ) -> Json<serde_json::Value> {
+            let call = state.calls.fetch_add(1, Ordering::SeqCst);
+            Json(json!({
+                "user_uuid": user_uuid,
+                "flags": { (PASSKEY_FIRST_ENROLLMENT_FLAG_KEY): call % 2 == 0 }
+            }))
+        }
+
+        let state = FlagServerState::default();
+        let calls = state.calls.clone();
+        let (base_url, server) = spawn_flag_server(state, get(flipping_handler)).await;
+        let client = OsFlagsClient::new(base_url, None).unwrap();
+        let user_uuid = Uuid::new_v4();
+
+        // Populate both caches first; uncached lookup must not read them.
+        assert_eq!(
+            client
+                .get_bool_flag_short_ttl(user_uuid, PASSKEY_FIRST_ENROLLMENT_FLAG_KEY)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            client
+                .get_bool_flag_uncached(user_uuid, PASSKEY_FIRST_ENROLLMENT_FLAG_KEY)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            client
+                .get_bool_flag_uncached(user_uuid, PASSKEY_FIRST_ENROLLMENT_FLAG_KEY)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        // Short-TTL cache entry from the first call was not overwritten by uncached lookups.
+        assert_eq!(
+            client
+                .get_bool_flag_short_ttl(user_uuid, PASSKEY_FIRST_ENROLLMENT_FLAG_KEY)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        let zero_budget_err = client
+            .get_bool_flag_uncached_with_timeout(
+                user_uuid,
+                PASSKEY_FIRST_ENROLLMENT_FLAG_KEY,
+                Duration::ZERO,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(zero_budget_err, OsFlagsError::InvalidResponse(_)));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mismatched_response_user_uuid_fails_closed_and_is_never_cached() {
+        async fn mismatch_then_valid(
+            Path(user_uuid): Path<Uuid>,
+            State(state): State<FlagServerState>,
+        ) -> Json<serde_json::Value> {
+            let call = state.calls.fetch_add(1, Ordering::SeqCst);
+            let reported_uuid = if call < 3 { Uuid::new_v4() } else { user_uuid };
+            Json(json!({
+                "user_uuid": reported_uuid,
+                "flags": { (PASSKEY_FIRST_ENROLLMENT_FLAG_KEY): true }
+            }))
+        }
+
+        let state = FlagServerState::default();
+        let calls = state.calls.clone();
+        let (base_url, server) = spawn_flag_server(state, get(mismatch_then_valid)).await;
+        let client = OsFlagsClient::new(base_url, None).unwrap();
+        let user_uuid = Uuid::new_v4();
+
+        // All three lookup paths reject mismatched user_uuid fail-closed without caching.
+        let err_default = client
+            .get_user_flags(user_uuid, Some(&[PASSKEY_FIRST_ENROLLMENT_FLAG_KEY]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err_default, OsFlagsError::InvalidResponse(_)));
+
+        let err_short = client
+            .get_bool_flag_short_ttl(user_uuid, PASSKEY_FIRST_ENROLLMENT_FLAG_KEY)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_short, OsFlagsError::InvalidResponse(_)));
+
+        let err_uncached = client
+            .get_bool_flag_uncached(user_uuid, PASSKEY_FIRST_ENROLLMENT_FLAG_KEY)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_uncached, OsFlagsError::InvalidResponse(_)));
+
+        // Because mismatched responses were not cached, a subsequent matching response succeeds.
+        assert_eq!(
+            client
+                .get_bool_flag_short_ttl(user_uuid, PASSKEY_FIRST_ENROLLMENT_FLAG_KEY)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
         server.abort();
     }
 }

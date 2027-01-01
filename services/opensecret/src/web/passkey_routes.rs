@@ -771,6 +771,12 @@ pub async fn register_start(
                 data.rate_limits
                     .passkey_auth_challenge
                     .check(fresh_user.uuid)?;
+                if !data
+                    .is_passkey_first_enrollment_enabled_short_ttl(fresh_user.uuid)
+                    .await
+                {
+                    return Err(ApiError::PasskeyFirstEnrollmentDisabled);
+                }
                 let pw_reservation = data.rate_limits.password_stepup.reserve(fresh_user.uuid)?;
 
                 let snapshot = match data
@@ -1107,6 +1113,25 @@ async fn complete_registration(
     let deployment = data.app_mode.to_string();
     let response = match pending.mode {
         RegistrationMode::First => {
+            // Start the cumulative execution deadline and increment the
+            // in-flight drain guard BEFORE the uncached os-flags lookup so
+            // operators waiting for drain observe every request that might
+            // still admit a write, and move the guard into the blocking DB
+            // task so it stays held through actual PostgreSQL commit or
+            // rollback even if the HTTP client disconnects.
+            let budget = data.new_first_enrollment_budget();
+            let drain_guard = data.enter_first_enrollment_in_flight();
+
+            let Some(flag_timeout) = budget.flag_lookup_timeout() else {
+                return Err(ApiError::ServiceUnavailable);
+            };
+            if !data
+                .is_passkey_first_enrollment_enabled_uncached(fresh_user.uuid, flag_timeout)
+                .await
+            {
+                return Err(ApiError::PasskeyFirstEnrollmentDisabled);
+            }
+
             let auth_binding = compute_password_passkey_auth_binding(
                 &data.enclave_key,
                 fresh_user.project_id,
@@ -1141,22 +1166,36 @@ async fn complete_registration(
             )?;
 
             let now = prepared_session.approved_at;
-            let enrolled = data
-                .db
-                .enroll_first_passkey_atomic(
-                    fresh_user.uuid,
-                    fresh_user.project_id,
+            let db = Arc::clone(&data.db);
+            let user_id = fresh_user.uuid;
+            let project_id = fresh_user.project_id;
+            let expected_email = pending.expected_email;
+            let expected_password_enc = pending.expected_password_enc;
+            let new_session_row = prepared_session.row.clone();
+            let enclave_key = data.enclave_key.clone();
+            let enrolled = tokio::task::spawn_blocking(move || {
+                let _drain_guard = drain_guard;
+                db.enroll_first_passkey_atomic(
+                    user_id,
+                    project_id,
                     caller_session_id,
-                    pending.expected_email.as_deref(),
-                    &pending.expected_password_enc,
+                    expected_email.as_deref(),
+                    &expected_password_enc,
                     new_passkey,
                     new_wrapping,
-                    &prepared_session.row,
+                    &new_session_row,
                     &deployment,
-                    &data.enclave_key,
+                    &enclave_key,
                     now,
+                    &budget,
                 )
-                .map_err(map_enroll_db_error)?;
+            })
+            .await
+            .map_err(|e| {
+                error!("First passkey enrollment task failed: {:?}", e);
+                ApiError::InternalServerError
+            })?
+            .map_err(map_enroll_db_error)?;
 
             notify_passkey_changed(data, &fresh_user, PasskeyEvent::Enrolled);
 
@@ -1233,6 +1272,9 @@ fn map_step_up_commit_error(err: DBError) -> ApiError {
 fn map_enroll_db_error(err: DBError) -> ApiError {
     if err.is_retryable_conflict() {
         return ApiError::Conflict;
+    }
+    if err.is_timeout() {
+        return ApiError::ServiceUnavailable;
     }
     match err {
         DBError::InvalidSessionState | DBError::UserNotFound => ApiError::InvalidJwt,
@@ -1616,6 +1658,31 @@ mod tests {
         assert!(matches!(
             map_step_up_commit_error(DBError::InvalidSessionState),
             ApiError::InvalidJwt
+        ));
+    }
+
+    #[test]
+    fn enroll_db_error_maps_deadline_and_pg_timeouts_to_service_unavailable() {
+        use diesel::result::{DatabaseErrorKind, Error as DieselError};
+        let lock_timeout = DBError::QueryError(DieselError::DatabaseError(
+            DatabaseErrorKind::Unknown,
+            Box::new("canceling statement due to lock timeout".to_owned()),
+        ));
+        let statement_timeout = DBError::QueryError(DieselError::DatabaseError(
+            DatabaseErrorKind::Unknown,
+            Box::new("canceling statement due to statement timeout".to_owned()),
+        ));
+        assert!(matches!(
+            map_enroll_db_error(DBError::DeadlineExceeded),
+            ApiError::ServiceUnavailable
+        ));
+        assert!(matches!(
+            map_enroll_db_error(lock_timeout),
+            ApiError::ServiceUnavailable
+        ));
+        assert!(matches!(
+            map_enroll_db_error(statement_timeout),
+            ApiError::ServiceUnavailable
         ));
     }
 

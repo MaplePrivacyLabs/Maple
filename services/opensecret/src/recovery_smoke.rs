@@ -119,6 +119,35 @@ impl Client {
         .await
     }
 
+    async fn refresh(&self, refresh_token: &str) -> Value {
+        self.raw(
+            "POST",
+            "/refresh",
+            None,
+            Some(Credential::new(CredentialKind::Resumption, refresh_token.into()).unwrap()),
+            200,
+        )
+        .await
+    }
+
+    async fn call_with_headers(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        token: Option<&str>,
+        expected: u16,
+    ) -> (Value, Vec<(String, String)>) {
+        self.raw_with_headers(
+            method,
+            path,
+            body.map(|v| v.to_string().into_bytes()),
+            token.map(|t| Credential::new(CredentialKind::Bearer, t.into()).unwrap()),
+            expected,
+        )
+        .await
+    }
+
     async fn raw(
         &self,
         method: &str,
@@ -127,6 +156,19 @@ impl Client {
         credential: Option<Credential>,
         expected: u16,
     ) -> Value {
+        self.raw_with_headers(method, path, body, credential, expected)
+            .await
+            .0
+    }
+
+    async fn raw_with_headers(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+        credential: Option<Credential>,
+        expected: u16,
+    ) -> (Value, Vec<(String, String)>) {
         let id = RequestId::random();
         let envelope = RequestEnvelope::new(
             id,
@@ -165,6 +207,7 @@ impl Client {
         assert!(bytes.len() < 1024 * 1024, "bounded smoke response");
         let mut remaining = bytes.as_ref();
         let mut status = None;
+        let mut response_headers = Vec::new();
         let mut ended = false;
         let mut plaintext = Vec::new();
         let mut sequence = 0;
@@ -180,6 +223,11 @@ impl Client {
                 ResponseRecord::Start(head) => {
                     assert!(status.is_none() && sequence == 0);
                     status = Some(head.status());
+                    response_headers = head
+                        .headers()
+                        .iter()
+                        .map(|h| (h.name().to_ascii_lowercase(), h.value().to_owned()))
+                        .collect();
                 }
                 ResponseRecord::Chunk(chunk) => {
                     assert!(status.is_some());
@@ -197,7 +245,12 @@ impl Client {
             remaining = &remaining[4 + length..];
         }
         assert!(ended, "authenticated terminal record required");
-        assert_eq!(status, Some(expected), "logical status for {method} {path}");
+        assert_eq!(
+            status,
+            Some(expected),
+            "logical status for {method} {path} (body={})",
+            String::from_utf8_lossy(&plaintext)
+        );
         let value = serde_json::from_slice(&plaintext).unwrap_or(Value::Null);
         if expected == 400 {
             assert!(
@@ -211,7 +264,7 @@ impl Client {
                 "sanitized storage error for {path}"
             );
         }
-        value
+        (value, response_headers)
     }
 }
 
@@ -947,5 +1000,518 @@ async fn encrypted_account_flow() {
         }
         assert!(!log.contains("panicked at"), "backend panic in smoke run");
         println!("PASS runtime log scan for generated credentials, codes, tokens and private data");
+    }
+}
+
+/// Real two-binary rolling-upgrade rehearsal driven against live local
+/// `origin/master` and candidate `opensecret` processes sharing one disposable
+/// PostgreSQL database.
+#[tokio::test]
+#[ignore = "requires live local binaries configured via COMPAT_* env vars"]
+async fn two_binary_rolling_upgrade_rehearsal() {
+    use crate::models::schema::org_projects;
+    use crate::passkeys::test_authenticator::{SoftwareAuthenticator, SoftwareCurve};
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let phase = std::env::var("COMPAT_PHASE").expect("COMPAT_PHASE required");
+    let db_url = std::env::var("COMPAT_DATABASE_URL").expect("COMPAT_DATABASE_URL required");
+    let root = hex::decode(std::env::var("ENCLAVE_SECRET_MOCK").expect("ENCLAVE_SECRET_MOCK"))
+        .expect("hex ENCLAVE_SECRET_MOCK");
+    let db = setup_test_db(db_url);
+    let project = {
+        let conn = &mut db.get_pool().get().unwrap();
+        org_projects::table
+            .filter(org_projects::status.eq("active"))
+            .order(org_projects::id.asc())
+            .first::<OrgProject>(conn)
+            .expect("active project")
+    };
+
+    let make_reset_proof = |user_id: Uuid, email: &str| -> Value {
+        let code = crate::generate_alphanumeric_code();
+        let secret = Uuid::new_v4().to_string();
+        let mac = password_reset_code_mac(&root, project.id, user_id, &code).unwrap();
+        db.create_password_reset_request(NewPasswordResetRequest::new(
+            user_id,
+            crate::generate_reset_hash(secret.clone()),
+            mac.to_vec(),
+            1,
+        ))
+        .unwrap();
+        json!({
+            "email": email,
+            "alphanumeric_code": code,
+            "plaintext_secret": secret,
+            "client_id": project.client_id,
+        })
+    };
+
+    let assert_first_enroll_closed = |headers: &[(String, String)]| {
+        assert!(
+            headers.iter().any(|(name, val)| {
+                name == crate::ERROR_CODE_HEADER
+                    && val == crate::PASSKEY_FIRST_ENROLLMENT_DISABLED_ERROR_CODE
+            }),
+            "expected x-opensecret-error-code: passkey_first_enrollment_disabled, got {headers:?}"
+        );
+    };
+
+    if phase == "mixed_closed" {
+        let master_url = std::env::var("COMPAT_MASTER_URL").expect("COMPAT_MASTER_URL");
+        let cand_url =
+            std::env::var("COMPAT_CANDIDATE_CLOSED_URL").expect("COMPAT_CANDIDATE_CLOSED_URL");
+
+        let health: Value = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("{cand_url}/health-check"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["status"], "pass");
+        assert_eq!(health["in_flight_first_enrollments"], 0);
+
+        let master = Client::connect(master_url).await;
+        let cand = Client::connect(cand_url).await;
+
+        // User A registered on origin/master: refresh & use across both servers.
+        let email_a = format!("compat-a-{}@example.com", Uuid::new_v4());
+        let pw_a1 = format!("CompatA1!{}", Uuid::new_v4().simple());
+        let pw_a2 = format!("CompatA2!{}", Uuid::new_v4().simple());
+        let pw_a3 = format!("CompatA3!{}", Uuid::new_v4().simple());
+        let reg_a = master
+            .call(
+                "POST",
+                "/register",
+                Some(json!({
+                    "name": "Compat A",
+                    "email": email_a,
+                    "password": pw_a1,
+                    "client_id": project.client_id,
+                })),
+                None,
+                200,
+            )
+            .await;
+        let user_a_id = Uuid::parse_str(reg_a["id"].as_str().unwrap()).unwrap();
+        cand.call(
+            "GET",
+            "/protected/user",
+            None,
+            reg_a["access_token"].as_str(),
+            200,
+        )
+        .await;
+        let ref_a_cand = cand.refresh(reg_a["refresh_token"].as_str().unwrap()).await;
+        master
+            .call(
+                "GET",
+                "/protected/user",
+                None,
+                ref_a_cand["access_token"].as_str(),
+                200,
+            )
+            .await;
+        let ref_a_master = master
+            .refresh(ref_a_cand["refresh_token"].as_str().unwrap())
+            .await;
+        cand.call(
+            "GET",
+            "/protected/user",
+            None,
+            ref_a_master["access_token"].as_str(),
+            200,
+        )
+        .await;
+
+        // Enroll recovery on master, preserving reset on candidate, destructive reset on master.
+        let rec_a = master
+            .call(
+                "POST",
+                "/protected/recovery-code/enroll",
+                Some(json!({ "current_password": pw_a1 })),
+                ref_a_master["access_token"].as_str(),
+                200,
+            )
+            .await;
+        let code_a = rec_a["recovery_code"].as_str().unwrap();
+        let proof_a1 = make_reset_proof(user_a_id, &email_a);
+        let pres_a = cand
+            .call(
+                "POST",
+                "/password-reset/v2/complete",
+                Some(json!({
+                    "proof": proof_a1,
+                    "new_password": pw_a2,
+                    "mode": { "preserve": { "recovery_code": code_a } },
+                })),
+                None,
+                200,
+            )
+            .await;
+        master
+            .call(
+                "GET",
+                "/protected/user",
+                None,
+                pres_a["access_token"].as_str(),
+                200,
+            )
+            .await;
+        let proof_a2 = make_reset_proof(user_a_id, &email_a);
+        let dest_a = master
+            .call(
+                "POST",
+                "/password-reset/v2/complete",
+                Some(json!({
+                    "proof": proof_a2,
+                    "new_password": pw_a3,
+                    "mode": { "destructive": { "acknowledge_data_loss": true } },
+                })),
+                None,
+                200,
+            )
+            .await;
+        cand.call(
+            "GET",
+            "/protected/user",
+            None,
+            dest_a["access_token"].as_str(),
+            200,
+        )
+        .await;
+        println!("PASS mixed_closed User A (master -> candidate cross-refresh + both reset modes)");
+
+        // User B registered on candidate: refresh & password change across both servers,
+        // and verify first passkey enrollment is rejected closed.
+        let email_b = format!("compat-b-{}@example.com", Uuid::new_v4());
+        let pw_b1 = format!("CompatB1!{}", Uuid::new_v4().simple());
+        let pw_b2 = format!("CompatB2!{}", Uuid::new_v4().simple());
+        let pw_b3 = format!("CompatB3!{}", Uuid::new_v4().simple());
+        let reg_b = cand
+            .call(
+                "POST",
+                "/register",
+                Some(json!({
+                    "name": "Compat B",
+                    "email": email_b,
+                    "password": pw_b1,
+                    "client_id": project.client_id,
+                })),
+                None,
+                200,
+            )
+            .await;
+        let user_b_id = Uuid::parse_str(reg_b["id"].as_str().unwrap()).unwrap();
+        let (_, closed_headers) = cand
+            .call_with_headers(
+                "POST",
+                "/protected/passkeys/register/start",
+                Some(json!({ "current_password": pw_b1, "label": "Blocked Key" })),
+                reg_b["access_token"].as_str(),
+                503,
+            )
+            .await;
+        assert_first_enroll_closed(&closed_headers);
+
+        let ref_b_master = master
+            .refresh(reg_b["refresh_token"].as_str().unwrap())
+            .await;
+        cand.call(
+            "GET",
+            "/protected/user",
+            None,
+            ref_b_master["access_token"].as_str(),
+            200,
+        )
+        .await;
+        let chg_b = cand
+            .call(
+                "POST",
+                "/protected/change_password",
+                Some(json!({ "current_password": pw_b1, "new_password": pw_b2 })),
+                ref_b_master["access_token"].as_str(),
+                200,
+            )
+            .await;
+        master
+            .call(
+                "GET",
+                "/protected/user",
+                None,
+                chg_b["access_token"].as_str(),
+                200,
+            )
+            .await;
+        let rec_b = cand
+            .call(
+                "POST",
+                "/protected/recovery-code/enroll",
+                Some(json!({ "current_password": pw_b2 })),
+                chg_b["access_token"].as_str(),
+                200,
+            )
+            .await;
+        let code_b = rec_b["recovery_code"].as_str().unwrap();
+        let proof_b1 = make_reset_proof(user_b_id, &email_b);
+        let pres_b = master
+            .call(
+                "POST",
+                "/password-reset/v2/complete",
+                Some(json!({
+                    "proof": proof_b1,
+                    "new_password": pw_b3,
+                    "mode": { "preserve": { "recovery_code": code_b } },
+                })),
+                None,
+                200,
+            )
+            .await;
+        cand.call(
+            "GET",
+            "/protected/user",
+            None,
+            pres_b["access_token"].as_str(),
+            200,
+        )
+        .await;
+        let proof_b2 = make_reset_proof(user_b_id, &email_b);
+        let dest_b = cand
+            .call(
+                "POST",
+                "/password-reset/v2/complete",
+                Some(json!({
+                    "proof": proof_b2,
+                    "new_password": pw_b1,
+                    "mode": { "destructive": { "acknowledge_data_loss": true } },
+                })),
+                None,
+                200,
+            )
+            .await;
+        master
+            .call(
+                "GET",
+                "/protected/user",
+                None,
+                dest_b["access_token"].as_str(),
+                200,
+            )
+            .await;
+        println!(
+            "PASS mixed_closed User B (candidate -> master cross-refresh, change_password, gate 503, both reset modes)"
+        );
+    } else if phase == "post_drain_rollout" {
+        let open_url =
+            std::env::var("COMPAT_CANDIDATE_OPEN_URL").expect("COMPAT_CANDIDATE_OPEN_URL");
+        let closed_url =
+            std::env::var("COMPAT_CANDIDATE_CLOSED_URL").expect("COMPAT_CANDIDATE_CLOSED_URL");
+
+        let open = Client::connect(open_url).await;
+        let closed = Client::connect(closed_url.clone()).await;
+
+        // Enroll User C with passkey + recovery on candidate while gate is open.
+        let email_c = format!("compat-c-{}@example.com", Uuid::new_v4());
+        let pw_c1 = format!("CompatC1!{}", Uuid::new_v4().simple());
+        let pw_c2 = format!("CompatC2!{}", Uuid::new_v4().simple());
+        let reg_c = open
+            .call(
+                "POST",
+                "/register",
+                Some(json!({
+                    "name": "Compat C",
+                    "email": email_c,
+                    "password": pw_c1,
+                    "client_id": project.client_id,
+                })),
+                None,
+                200,
+            )
+            .await;
+        let user_c_id = Uuid::parse_str(reg_c["id"].as_str().unwrap()).unwrap();
+        let start_c = open
+            .call(
+                "POST",
+                "/protected/passkeys/register/start",
+                Some(json!({ "current_password": pw_c1, "label": "Rehearsal Key" })),
+                reg_c["access_token"].as_str(),
+                200,
+            )
+            .await;
+        let authn =
+            SoftwareAuthenticator::new(SoftwareCurve::P256, "localhost", "http://localhost:5173");
+        let reg_cred = authn.registration_response_json(
+            start_c["public_key_options"]["challenge"].as_str().unwrap(),
+        );
+        let fin_c = open
+            .call(
+                "POST",
+                "/protected/passkeys/register/finish",
+                Some(json!({
+                    "challenge_id": start_c["challenge_id"],
+                    "credential": reg_cred,
+                })),
+                reg_c["access_token"].as_str(),
+                200,
+            )
+            .await;
+        let pk_token = fin_c["access_token"].as_str().unwrap();
+
+        let su_start = open
+            .call(
+                "POST",
+                "/protected/passkeys/step-up/start",
+                Some(json!({ "action": "recovery_enroll", "current_password": pw_c1 })),
+                Some(pk_token),
+                200,
+            )
+            .await;
+        let su_cred = authn.assertion_response_json(
+            su_start["public_key_options"]["challenge"]
+                .as_str()
+                .unwrap(),
+            Some(user_c_id.as_bytes()),
+        );
+        let su_fin = open
+            .call(
+                "POST",
+                "/protected/passkeys/step-up/finish",
+                Some(json!({
+                    "challenge_id": su_start["challenge_id"],
+                    "credential": su_cred,
+                })),
+                Some(pk_token),
+                200,
+            )
+            .await;
+        let rec_c = open
+            .call(
+                "POST",
+                "/protected/recovery-code/enroll",
+                Some(json!({
+                    "current_password": pw_c1,
+                    "step_up_token": su_fin["step_up_token"],
+                })),
+                Some(pk_token),
+                200,
+            )
+            .await;
+        let code_c = rec_c["recovery_code"].as_str().unwrap();
+
+        // Now verify the compatible reader/writer rollback build (gate CLOSED):
+        // 1. New ordinary User D cannot start first enrollment.
+        let email_d = format!("compat-d-{}@example.com", Uuid::new_v4());
+        let pw_d = format!("CompatD1!{}", Uuid::new_v4().simple());
+        let reg_d = closed
+            .call(
+                "POST",
+                "/register",
+                Some(json!({
+                    "name": "Compat D",
+                    "email": email_d,
+                    "password": pw_d,
+                    "client_id": project.client_id,
+                })),
+                None,
+                200,
+            )
+            .await;
+        let (_, closed_hdrs) = closed
+            .call_with_headers(
+                "POST",
+                "/protected/passkeys/register/start",
+                Some(json!({ "current_password": pw_d, "label": "Blocked Rollback Key" })),
+                reg_d["access_token"].as_str(),
+                503,
+            )
+            .await;
+        assert_first_enroll_closed(&closed_hdrs);
+
+        // 2. Enrolled User C retains passkey login and recovery on rollback build.
+        let login_c = closed
+            .call(
+                "POST",
+                "/login/v2",
+                Some(json!({
+                    "email": email_c,
+                    "password": pw_c1,
+                    "client_id": project.client_id,
+                })),
+                None,
+                200,
+            )
+            .await;
+        let assert_cred = authn.assertion_response_json(
+            login_c["public_key_options"]["challenge"].as_str().unwrap(),
+            Some(user_c_id.as_bytes()),
+        );
+        let logged_in = closed
+            .call(
+                "POST",
+                "/login/v2/passkey/finish",
+                Some(json!({
+                    "challenge_id": login_c["challenge_id"],
+                    "credential": assert_cred,
+                })),
+                None,
+                200,
+            )
+            .await;
+        closed
+            .call(
+                "GET",
+                "/protected/passkeys",
+                None,
+                logged_in["access_token"].as_str(),
+                200,
+            )
+            .await;
+
+        let proof_c = make_reset_proof(user_c_id, &email_c);
+        closed
+            .call(
+                "POST",
+                "/password-reset/v2/complete",
+                Some(json!({
+                    "proof": proof_c,
+                    "new_password": pw_c2,
+                    "mode": { "recover_passkeys": { "recovery_code": code_c } },
+                })),
+                None,
+                200,
+            )
+            .await;
+        closed
+            .call(
+                "POST",
+                "/login/v2",
+                Some(json!({
+                    "email": email_c,
+                    "password": pw_c2,
+                    "client_id": project.client_id,
+                })),
+                None,
+                200,
+            )
+            .await;
+        let health: Value = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("{closed_url}/health-check"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["in_flight_first_enrollments"], 0);
+        println!("PASS post_drain_rollout (candidate enrollment + rollback passkey login, recovery, and closed gate)");
+    } else {
+        panic!("unknown COMPAT_PHASE: {phase}");
     }
 }

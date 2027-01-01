@@ -176,6 +176,8 @@ pub enum DBError {
     AuthSessionAlreadyExists,
     #[error("Auth session state is invalid or revoked")]
     InvalidSessionState,
+    #[error("Database operation deadline exceeded")]
+    DeadlineExceeded,
 }
 
 impl DBError {
@@ -202,6 +204,118 @@ impl DBError {
             _ => false,
         }
     }
+
+    /// True when a bounded database deadline, pool checkout timeout, or
+    /// PostgreSQL `lock_timeout` / `statement_timeout` fired.
+    pub fn is_timeout(&self) -> bool {
+        if matches!(self, DBError::DeadlineExceeded) {
+            return true;
+        }
+        let diesel_err = match self {
+            DBError::QueryError(e) => e,
+            DBError::UserPasskeyError(UserPasskeyError::DatabaseError(e)) => e,
+            DBError::UserSeedWrappingError(UserSeedWrappingError::DatabaseError(e)) => e,
+            DBError::UserError(UserError::DatabaseError(e)) => e,
+            DBError::PasswordResetError(PasswordResetError::DatabaseError(e)) => e,
+            _ => return false,
+        };
+        match diesel_err {
+            diesel::result::Error::DatabaseError(_, info) => {
+                let message = info.message();
+                message.contains("lock timeout") || message.contains("statement timeout")
+            }
+            _ => false,
+        }
+    }
+}
+
+pub(crate) type MonotonicClock = Arc<dyn Fn() -> std::time::Instant + Send + Sync>;
+
+pub(crate) const FIRST_ENROLLMENT_TOTAL_DEADLINE: std::time::Duration =
+    std::time::Duration::from_secs(10);
+pub(crate) const FIRST_ENROLLMENT_MAX_PHASE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(5);
+pub(crate) const FIRST_ENROLLMENT_FLAG_LOOKUP_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(2);
+
+#[derive(Clone)]
+pub(crate) struct FirstEnrollmentBudgetConfig {
+    pub(crate) total_deadline: std::time::Duration,
+    pub(crate) max_phase_timeout: std::time::Duration,
+    pub(crate) flag_lookup_timeout: std::time::Duration,
+    pub(crate) clock: MonotonicClock,
+}
+
+impl Default for FirstEnrollmentBudgetConfig {
+    fn default() -> Self {
+        Self {
+            total_deadline: FIRST_ENROLLMENT_TOTAL_DEADLINE,
+            max_phase_timeout: FIRST_ENROLLMENT_MAX_PHASE_TIMEOUT,
+            flag_lookup_timeout: FIRST_ENROLLMENT_FLAG_LOOKUP_TIMEOUT,
+            clock: Arc::new(std::time::Instant::now),
+        }
+    }
+}
+
+/// Cumulative monotonic execution budget shared across the uncached `os-flags`
+/// lookup, bounded pool checkout, every SQL phase, and the final pre-`COMMIT`
+/// check of first passkey enrollment.
+#[derive(Clone)]
+pub struct FirstEnrollmentBudget {
+    deadline: std::time::Instant,
+    max_phase_timeout: std::time::Duration,
+    flag_lookup_timeout: std::time::Duration,
+    clock: MonotonicClock,
+}
+
+impl FirstEnrollmentBudget {
+    pub(crate) fn start(config: &FirstEnrollmentBudgetConfig) -> Self {
+        let now = (config.clock)();
+        Self {
+            deadline: now + config.total_deadline,
+            max_phase_timeout: config.max_phase_timeout,
+            flag_lookup_timeout: config.flag_lookup_timeout,
+            clock: Arc::clone(&config.clock),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn default_now() -> Self {
+        Self::start(&FirstEnrollmentBudgetConfig::default())
+    }
+
+    pub(crate) fn remaining(&self) -> std::time::Duration {
+        self.deadline.saturating_duration_since((self.clock)())
+    }
+
+    pub(crate) fn flag_lookup_timeout(&self) -> Option<std::time::Duration> {
+        let remaining = self.remaining();
+        (!remaining.is_zero()).then(|| remaining.min(self.flag_lookup_timeout))
+    }
+
+    pub(crate) fn phase_timeout(&self) -> Option<std::time::Duration> {
+        let remaining = self.remaining();
+        (!remaining.is_zero()).then(|| remaining.min(self.max_phase_timeout))
+    }
+}
+
+fn apply_phase_timeouts_in_tx(
+    conn: &mut PgConnection,
+    budget: &FirstEnrollmentBudget,
+) -> Result<(), DBError> {
+    let Some(phase_timeout) = budget.phase_timeout() else {
+        return Err(DBError::DeadlineExceeded);
+    };
+    // PostgreSQL treats 0ms as an unbounded timeout, so clamp any positive
+    // sub-millisecond remainder to 1ms while staying within PostgreSQL's int4
+    // millisecond GUC ceiling.
+    let max_pg_timeout_ms = i32::MAX as u64;
+    let timeout_ms = u64::try_from(phase_timeout.as_millis())
+        .unwrap_or(max_pg_timeout_ms)
+        .clamp(1, max_pg_timeout_ms);
+    diesel::sql_query(format!("SET LOCAL lock_timeout = '{timeout_ms}ms'")).execute(conn)?;
+    diesel::sql_query(format!("SET LOCAL statement_timeout = '{timeout_ms}ms'")).execute(conn)?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -852,14 +966,16 @@ pub trait DBConnection {
         user_id: Uuid,
         credential_kind: &str,
     ) -> Result<usize, DBError>;
-    /// Atomically enrolls an account's first passkey in one transaction:
-    /// Enrolls a user's first passkey in one transaction: locks `users`
-    /// `FOR UPDATE`, verifies the caller's durable session is active
-    /// before self-revocation, checks locked `email` and `password_enc`,
-    /// re-checks that no OAuth links/wraps or existing passkeys/composite wraps
-    /// exist, deletes the standalone `password` wrap, inserts `user_passkeys`
-    /// and the composite `password_passkey` wrap, revokes all prior active
-    /// `user` and `managed_work_host` sessions
+    /// Enrolls a user's first passkey in one transaction under a cumulative
+    /// execution budget: checks out a pooled connection within
+    /// `remaining.min(5s)`, sets dynamic `SET LOCAL lock_timeout` and
+    /// `SET LOCAL statement_timeout` before every SQL phase and right before
+    /// `COMMIT`, locks `users FOR UPDATE`, verifies the caller's durable
+    /// session is active before self-revocation, checks locked `email` and
+    /// `password_enc`, re-checks that no OAuth links/wraps or existing
+    /// passkeys/composite wraps exist, deletes the standalone `password` wrap,
+    /// inserts `user_passkeys` and the composite `password_passkey` wrap,
+    /// revokes all prior active `user` and `managed_work_host` sessions
     /// (`RevocationReason::PasskeyEnrolled`) and bumps
     /// `users.legacy_tokens_revoked_before`, and inserts the new durable
     /// `PasswordPasskey` session row.
@@ -877,6 +993,7 @@ pub trait DBConnection {
         deployment: &str,
         enclave_key: &[u8],
         now: i64,
+        budget: &FirstEnrollmentBudget,
     ) -> Result<UserPasskey, DBError>;
     /// Atomically enrolls a 2nd+ passkey in one transaction: locks `users`
     /// `FOR UPDATE`, verifies the caller's durable session is active, checks
@@ -2072,9 +2189,18 @@ impl DBConnection for PostgresConnection {
         deployment: &str,
         enclave_key: &[u8],
         now: i64,
+        budget: &FirstEnrollmentBudget,
     ) -> Result<UserPasskey, DBError> {
-        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        let checkout_timeout = budget.phase_timeout().ok_or(DBError::DeadlineExceeded)?;
+        let conn = &mut self.db.get_timeout(checkout_timeout).map_err(|err| {
+            if err.to_string().contains("timed out") {
+                DBError::DeadlineExceeded
+            } else {
+                DBError::ConnectionError
+            }
+        })?;
         conn.transaction::<_, DBError, _>(|conn| {
+            apply_phase_timeouts_in_tx(conn, budget)?;
             let (_locked_user, verified_caller) =
                 lock_user_and_verify_caller_for_passkey_change_in_tx(
                     conn,
@@ -2088,12 +2214,14 @@ impl DBConnection for PostgresConnection {
                     now,
                 )?;
 
+            apply_phase_timeouts_in_tx(conn, budget)?;
             if user_has_oauth_state_in_tx(conn, user_id)? {
                 return Err(DBError::StaleCredentialState);
             }
 
             require_no_passkey_state_in_tx(conn, user_id)?;
 
+            apply_phase_timeouts_in_tx(conn, budget)?;
             let deleted_password_wraps = UserSeedWrapping::delete_for_user_and_kind(
                 conn,
                 user_id,
@@ -2103,9 +2231,11 @@ impl DBConnection for PostgresConnection {
                 return Err(DBError::StaleCredentialState);
             }
 
+            apply_phase_timeouts_in_tx(conn, budget)?;
             let enrolled = new_passkey.insert_capped(conn)?;
             new_wrapping.insert(conn)?;
 
+            apply_phase_timeouts_in_tx(conn, budget)?;
             AuthSessionRow::revoke_all_active_sessions_with_reason_in_tx(
                 conn,
                 user_id,
@@ -2116,6 +2246,7 @@ impl DBConnection for PostgresConnection {
                 now,
             )?;
 
+            apply_phase_timeouts_in_tx(conn, budget)?;
             AuthSessionRow::insert_user_session_in_tx(
                 conn,
                 deployment,
@@ -2125,6 +2256,9 @@ impl DBConnection for PostgresConnection {
                 now,
             )?;
 
+            // Final pre-COMMIT budget check: roll back cleanly if elapsed time
+            // reached the cumulative deadline before COMMIT is dispatched.
+            apply_phase_timeouts_in_tx(conn, budget)?;
             Ok(enrolled)
         })
     }
@@ -5467,11 +5601,20 @@ pub(crate) fn setup_db(url: String) -> Arc<dyn DBConnection + Send + Sync> {
 /// opening native libpq/OpenSSL connections. Production keeps its warm pool.
 #[cfg(test)]
 pub(crate) fn setup_test_db(url: String) -> Arc<dyn DBConnection + Send + Sync> {
+    setup_test_db_with_pool_size(url, 20, std::time::Duration::from_secs(30))
+}
+
+#[cfg(test)]
+pub(crate) fn setup_test_db_with_pool_size(
+    url: String,
+    max_size: u32,
+    connection_timeout: std::time::Duration,
+) -> Arc<dyn DBConnection + Send + Sync> {
     let manager = ConnectionManager::<PgConnection>::new(url);
     let pool = Pool::builder()
-        .max_size(20)
+        .max_size(max_size)
         .min_idle(Some(0))
-        .connection_timeout(std::time::Duration::from_secs(30))
+        .connection_timeout(connection_timeout)
         .idle_timeout(Some(std::time::Duration::from_secs(600)))
         .max_lifetime(Some(std::time::Duration::from_secs(1800)))
         .test_on_check_out(true)

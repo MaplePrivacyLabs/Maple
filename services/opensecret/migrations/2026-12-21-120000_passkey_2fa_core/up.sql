@@ -1,3 +1,7 @@
+-- Keep DDL lock waits bounded so concurrent traffic is never queued behind a
+-- stuck metadata lock.
+SET LOCAL lock_timeout = '5s';
+
 -- Passkey 2FA (Wave 1): WebAuthn credential metadata plus composite
 -- password_passkey seed wraps. The cryptographic identity columns
 -- (rp_id, credential_id, cose_alg, public_key_data) are committed to
@@ -56,4 +60,5 @@ ALTER TABLE user_seed_wrappings
 
 ALTER TABLE user_seed_wrappings
     ADD CONSTRAINT user_seed_wrappings_credential_kind_check
-    CHECK (credential_kind IN ('password', 'oauth', 'recovery', 'password_passkey'));
+    CHECK (credential_kind IN ('password', 'oauth', 'recovery', 'password_passkey'))
+    NOT VALID;

@@ -1,7 +1,24 @@
 use axum::{routing::get, Json, Router};
 use serde::Serialize;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const API_VERSION: &str = "v1";
+
+static IN_FLIGHT_FIRST_ENROLLMENTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn increment_in_flight_first_enrollments() -> u64 {
+    IN_FLIGHT_FIRST_ENROLLMENTS.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+pub(crate) fn decrement_in_flight_first_enrollments() -> u64 {
+    IN_FLIGHT_FIRST_ENROLLMENTS
+        .fetch_sub(1, Ordering::SeqCst)
+        .saturating_sub(1)
+}
+
+pub(crate) fn in_flight_first_enrollments() -> u64 {
+    IN_FLIGHT_FIRST_ENROLLMENTS.load(Ordering::SeqCst)
+}
 
 /// Process liveness only: an upstream outage must not remove a healthy enclave
 /// from the load balancer.
@@ -13,12 +30,14 @@ pub fn router() -> Router {
 struct HealthResponse {
     status: &'static str,
     version: &'static str,
+    in_flight_first_enrollments: u64,
 }
 
 async fn health_check() -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "pass",
         version: API_VERSION,
+        in_flight_first_enrollments: in_flight_first_enrollments(),
     })
 }
 
@@ -51,9 +70,16 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        let body = response.json::<serde_json::Value>().await.unwrap();
+        assert_eq!(body["status"], json!("pass"));
+        assert_eq!(body["version"], json!("v1"));
+        assert!(
+            body["in_flight_first_enrollments"].is_u64(),
+            "liveness must expose the process-local in-flight first-enrollment gauge"
+        );
         assert_eq!(
-            response.json::<serde_json::Value>().await.unwrap(),
-            json!({"status": "pass", "version": "v1"}),
+            body.as_object().unwrap().len(),
+            3,
             "liveness must not claim outbound connectivity or model health"
         );
 

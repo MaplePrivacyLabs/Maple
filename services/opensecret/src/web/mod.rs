@@ -24,6 +24,9 @@ pub mod web_routes;
 pub(crate) mod web_safety;
 
 pub use health_routes::router as health_routes;
+pub(crate) use health_routes::{
+    decrement_in_flight_first_enrollments, increment_in_flight_first_enrollments,
+};
 pub use login_routes::router as login_routes;
 pub(crate) use managed_host_routes::router as managed_host_routes;
 pub(crate) use native_handoff_routes::router as native_handoff_routes;

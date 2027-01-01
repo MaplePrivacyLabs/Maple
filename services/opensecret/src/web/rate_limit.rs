@@ -274,6 +274,7 @@ impl AdmissionReservation<'_> {
             outcome,
             Err(ApiError::InternalServerError
                 | ApiError::ServiceUnavailable
+                | ApiError::PasskeyFirstEnrollmentDisabled
                 | ApiError::TooManyRequests)
         );
         if outcome.is_ok() || is_server_side_failure {

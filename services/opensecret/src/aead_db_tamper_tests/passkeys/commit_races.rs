@@ -180,7 +180,7 @@ struct Harness {
 impl Harness {
     async fn new() -> Option<Self> {
         let database_url = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok()?;
-        let app_state = Arc::new(build_local_test_app_state(database_url.clone()).await);
+        let app_state = Arc::new(build_passkey_test_app_state(database_url.clone()).await);
         let project = first_active_project(&app_state);
         let app = crate::application_routes(app_state.clone());
         Some(Self {

@@ -182,6 +182,8 @@ const ACCESS_TOKEN_EXPIRED_ERROR_CODE: &str = "access_token_expired";
 const IMAGE_DESCRIPTION_UNAVAILABLE_ERROR_CODE: &str = "image_description_unavailable";
 pub(crate) const INFERENCE_CAPACITY_ERROR_CODE: &str = "inference_capacity";
 const PASSKEY_2FA_REQUIRED_ERROR_CODE: &str = "passkey_2fa_required";
+pub(crate) const PASSKEY_FIRST_ENROLLMENT_DISABLED_ERROR_CODE: &str =
+    "passkey_first_enrollment_disabled";
 const CLIENT_REPLAY_SAFE: &str = "safe";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -496,6 +498,9 @@ pub enum ApiError {
         "Passkey two-factor authentication is required for this account. Please update your app or sign in on the web."
     )]
     Passkey2faRequired,
+
+    #[error("First passkey enrollment is currently disabled")]
+    PasskeyFirstEnrollmentDisabled,
 }
 
 impl ApiError {
@@ -558,6 +563,7 @@ impl IntoResponse for ApiError {
             | ApiError::InternalAccountRequired => StatusCode::FORBIDDEN,
             ApiError::EmailVerificationRequired => StatusCode::FORBIDDEN,
             ApiError::Passkey2faRequired => StatusCode::FORBIDDEN,
+            ApiError::PasskeyFirstEnrollmentDisabled => StatusCode::SERVICE_UNAVAILABLE,
         };
         // Preserve the legacy flat fields while making these application
         // rejections readable by independently versioned OpenAI clients.
@@ -600,6 +606,9 @@ impl IntoResponse for ApiError {
             ApiError::RateLimited { .. } => Some("rate_limit_exceeded"),
             ApiError::EmailVerificationRequired => Some("email_verification_required"),
             ApiError::Passkey2faRequired => Some(PASSKEY_2FA_REQUIRED_ERROR_CODE),
+            ApiError::PasskeyFirstEnrollmentDisabled => {
+                Some(PASSKEY_FIRST_ENROLLMENT_DISABLED_ERROR_CODE)
+            }
             ApiError::InferenceProvider(error) => Some(error.code()),
             ApiError::SystemOneRequest(error) => Some(error.code()),
             ApiError::Transcription(error) => Some(error.code()),
@@ -1132,6 +1141,125 @@ mod default_log_filter_tests {
     }
 }
 
+pub(crate) const PASSKEY_FIRST_ENROLLMENT_IN_FLIGHT_METRIC: &str =
+    "passkey_first_enrollment_in_flight";
+
+/// Drop guard tracking an in-flight first-passkey enrollment from before the
+/// uncached `os-flags` lookup through PostgreSQL commit or rollback.
+pub(crate) struct FirstEnrollmentDrainGuard {
+    app_counter: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl FirstEnrollmentDrainGuard {
+    fn enter(app_counter: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        app_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let node_in_flight = web::increment_in_flight_first_enrollments();
+        tracing::info!(
+            metric = PASSKEY_FIRST_ENROLLMENT_IN_FLIGHT_METRIC,
+            in_flight_first_enrollments = node_in_flight,
+            "entered first passkey enrollment admission window"
+        );
+        Self { app_counter }
+    }
+}
+
+impl Drop for FirstEnrollmentDrainGuard {
+    fn drop(&mut self) {
+        self.app_counter
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        let node_in_flight = web::decrement_in_flight_first_enrollments();
+        tracing::info!(
+            metric = PASSKEY_FIRST_ENROLLMENT_IN_FLIGHT_METRIC,
+            in_flight_first_enrollments = node_in_flight,
+            "exited first passkey enrollment admission window"
+        );
+    }
+}
+
+/// Resolves the optional local-development override for first passkey
+/// enrollment. Strictly returns `false` outside `AppMode::Local`.
+pub(crate) fn resolve_local_passkey_first_enrollment_override(
+    app_mode: &AppMode,
+    raw_env: Option<&str>,
+) -> bool {
+    if *app_mode != AppMode::Local {
+        return false;
+    }
+    matches!(
+        raw_env.map(str::trim),
+        Some(value) if value.eq_ignore_ascii_case("true") || value == "1"
+    )
+}
+
+#[cfg(test)]
+mod first_enrollment_gate_unit_tests {
+    use super::*;
+
+    #[test]
+    fn local_first_enrollment_override_defaults_closed_and_is_ignored_outside_local() {
+        assert!(!resolve_local_passkey_first_enrollment_override(
+            &AppMode::Local,
+            None
+        ));
+        assert!(!resolve_local_passkey_first_enrollment_override(
+            &AppMode::Local,
+            Some("false")
+        ));
+        assert!(!resolve_local_passkey_first_enrollment_override(
+            &AppMode::Local,
+            Some("0")
+        ));
+        assert!(resolve_local_passkey_first_enrollment_override(
+            &AppMode::Local,
+            Some("true")
+        ));
+        assert!(resolve_local_passkey_first_enrollment_override(
+            &AppMode::Local,
+            Some(" 1 ")
+        ));
+
+        for non_local in [
+            AppMode::Prod,
+            AppMode::Dev,
+            AppMode::Preview,
+            AppMode::Custom("staging".to_owned()),
+        ] {
+            for raw in [Some("true"), Some("TRUE"), Some("1")] {
+                assert!(
+                    !resolve_local_passkey_first_enrollment_override(&non_local, raw),
+                    "override must be ignored in {non_local:?} for raw={raw:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn first_enrollment_disabled_error_is_503_with_distinct_error_code() {
+        let disabled = ApiError::PasskeyFirstEnrollmentDisabled.into_response();
+        assert_eq!(disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            disabled
+                .headers()
+                .get(ERROR_CODE_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(PASSKEY_FIRST_ENROLLMENT_DISABLED_ERROR_CODE)
+        );
+
+        let webauthn_unavailable = ApiError::ServiceUnavailable.into_response();
+        assert_eq!(
+            webauthn_unavailable.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(
+            webauthn_unavailable
+                .headers()
+                .get(ERROR_CODE_HEADER)
+                .is_none(),
+            "generic ServiceUnavailable must stay distinct from passkey_first_enrollment_disabled"
+        );
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     hosted: Option<hosted::MapleProject>,
@@ -1151,6 +1279,15 @@ pub struct AppState {
     sqs_publisher: Option<Arc<SqsEventPublisher>>,
     billing_client: Option<BillingClient>,
     os_flags_client: Option<os_flags::OsFlagsClient>,
+    /// Local-only development override for first passkey enrollment when no
+    /// `os-flags` client is configured. Always `false` outside `AppMode::Local`.
+    local_allow_passkey_first_enrollment: bool,
+    /// Active first-passkey enrollment requests in the pre-fetch-to-commit
+    /// drain window for this `AppState`.
+    in_flight_first_enrollments: Arc<std::sync::atomic::AtomicU64>,
+    /// Cumulative monotonic budget for first passkey enrollment admission and
+    /// transaction execution.
+    first_enrollment_budget: db::FirstEnrollmentBudgetConfig,
     responses_message_reservations: ResponseMessageReservations,
     apple_jwt_verifier: Arc<AppleJwtVerifier>,
     response_executions: web::responses::ResponseExecutionRegistry,
@@ -1329,6 +1466,9 @@ pub struct AppStateBuilder {
     billing_server_url: Option<String>,
     os_flags_base_url: Option<String>,
     os_flags_api_key: Option<String>,
+    local_allow_passkey_first_enrollment: bool,
+    #[cfg(test)]
+    first_enrollment_budget: Option<db::FirstEnrollmentBudgetConfig>,
     kagi_api_key: Option<String>,
     exa_api_key: Option<String>,
     remote_relay_token: Option<zeroize::Zeroizing<String>>,
@@ -1442,6 +1582,20 @@ impl AppStateBuilder {
 
     pub fn os_flags_api_key(mut self, os_flags_api_key: Option<String>) -> Self {
         self.os_flags_api_key = os_flags_api_key;
+        self
+    }
+
+    pub fn local_allow_passkey_first_enrollment(mut self, allow: bool) -> Self {
+        self.local_allow_passkey_first_enrollment = allow;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn first_enrollment_budget(
+        mut self,
+        budget: db::FirstEnrollmentBudgetConfig,
+    ) -> Self {
+        self.first_enrollment_budget = Some(budget);
         self
     }
 
@@ -1695,6 +1849,13 @@ impl AppStateBuilder {
             }
         };
 
+        let local_allow_passkey_first_enrollment =
+            app_mode == AppMode::Local && self.local_allow_passkey_first_enrollment;
+        #[cfg(test)]
+        let first_enrollment_budget = self.first_enrollment_budget.unwrap_or_default();
+        #[cfg(not(test))]
+        let first_enrollment_budget = db::FirstEnrollmentBudgetConfig::default();
+
         Ok(AppState {
             hosted: hosted::MapleProject::resolve(&app_mode, db.as_ref())?,
             hosted_oauth: None,
@@ -1713,6 +1874,9 @@ impl AppStateBuilder {
             sqs_publisher,
             billing_client,
             os_flags_client,
+            local_allow_passkey_first_enrollment,
+            in_flight_first_enrollments: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            first_enrollment_budget,
             responses_message_reservations: ResponseMessageReservations::default(),
             apple_jwt_verifier,
             response_executions: web::responses::ResponseExecutionRegistry::default(),
@@ -1801,6 +1965,79 @@ impl AppState {
 
     pub fn os_flags(&self) -> Option<&os_flags::OsFlagsClient> {
         self.os_flags_client.as_ref()
+    }
+
+    pub(crate) fn enter_first_enrollment_in_flight(&self) -> FirstEnrollmentDrainGuard {
+        FirstEnrollmentDrainGuard::enter(Arc::clone(&self.in_flight_first_enrollments))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight_first_enrollments(&self) -> u64 {
+        self.in_flight_first_enrollments
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn new_first_enrollment_budget(&self) -> db::FirstEnrollmentBudget {
+        db::FirstEnrollmentBudget::start(&self.first_enrollment_budget)
+    }
+
+    fn local_first_enrollment_override_active(&self) -> bool {
+        self.app_mode == AppMode::Local
+            && self.local_allow_passkey_first_enrollment
+            && self.os_flags_client.is_none()
+    }
+
+    pub(crate) async fn is_passkey_first_enrollment_enabled_short_ttl(
+        &self,
+        user_uuid: Uuid,
+    ) -> bool {
+        if self.local_first_enrollment_override_active() {
+            return true;
+        }
+        let Some(client) = &self.os_flags_client else {
+            return false;
+        };
+
+        match client
+            .get_bool_flag_short_ttl(user_uuid, os_flags::PASSKEY_FIRST_ENROLLMENT_FLAG_KEY)
+            .await
+        {
+            Ok(Some(true)) => true,
+            Ok(Some(false)) | Ok(None) => false,
+            Err(_) => {
+                warn!("os-flags short-TTL passkey first enrollment check failed; failing closed");
+                false
+            }
+        }
+    }
+
+    pub(crate) async fn is_passkey_first_enrollment_enabled_uncached(
+        &self,
+        user_uuid: Uuid,
+        max_timeout: Duration,
+    ) -> bool {
+        if self.local_first_enrollment_override_active() {
+            return true;
+        }
+        let Some(client) = &self.os_flags_client else {
+            return false;
+        };
+
+        match client
+            .get_bool_flag_uncached_with_timeout(
+                user_uuid,
+                os_flags::PASSKEY_FIRST_ENROLLMENT_FLAG_KEY,
+                max_timeout,
+            )
+            .await
+        {
+            Ok(Some(true)) => true,
+            Ok(Some(false)) | Ok(None) => false,
+            Err(_) => {
+                warn!("os-flags uncached passkey first enrollment check failed; failing closed");
+                false
+            }
+        }
     }
 
     pub async fn is_feature_enabled(&self, user_uuid: Uuid, flag_key: &str) -> bool {
@@ -4691,6 +4928,10 @@ async fn main() -> Result<(), Error> {
         .billing_server_url(billing_server_url)
         .os_flags_base_url(os_flags_base_url)
         .os_flags_api_key(os_flags_api_key)
+        .local_allow_passkey_first_enrollment(resolve_local_passkey_first_enrollment_override(
+            &app_mode,
+            optional_env("LOCAL_ALLOW_PASSKEY_FIRST_ENROLLMENT").as_deref(),
+        ))
         .kagi_api_key(kagi_api_key)
         .exa_api_key(exa_api_key)
         .remote_relay_token(remote_relay_token)
