@@ -1614,6 +1614,100 @@ mod state_tests {
     }
 
     #[gpui::test]
+    fn code_block_drag_copies_just_the_long_first_line(cx: &mut TestAppContext) {
+        let command = format!("echo {} done", "a".repeat(180));
+        let (_, cx) = chat_window(cx, |this, _| {
+            let mut reply = item(
+                "reply",
+                "message",
+                Some(&format!("```sh\n{command}\necho next\n```")),
+            );
+            reply.role = Some("assistant".into());
+            this.replace_timeline(vec![reply]);
+        });
+        let body = cx.debug_bounds("code-body").expect("code block");
+        let left = gpui::MouseButton::Left;
+        let first_line = |x| gpui::point(x, body.top() + px(15.));
+        for (start, outside) in [
+            (
+                first_line(body.left() + px(5.)),
+                first_line(body.right() + px(32.)),
+            ),
+            (
+                first_line(body.right() - px(5.)),
+                first_line(body.left() - px(32.)),
+            ),
+        ] {
+            cx.update(|_, app| {
+                app.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()))
+            });
+            cx.simulate_mouse_move(start, None, Default::default());
+            cx.simulate_mouse_down(start, left, Default::default());
+            cx.simulate_mouse_move(outside, left, Default::default());
+            // Hold the pointer still beyond the edge until the end comes into view.
+            for _ in 0..60 {
+                cx.update(|window, app| window.simulate_next_frame(app));
+                cx.run_until_parked();
+            }
+            cx.simulate_mouse_up(outside, left, Default::default());
+            cx.simulate_keystrokes("secondary-c");
+            assert_eq!(
+                cx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text())),
+                Some(command.clone()),
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn code_block_scrollbar_and_wheel_reach_both_ends(cx: &mut TestAppContext) {
+        let markdown = format!("```md\nstart {} finish\nnext\n```", "x".repeat(180));
+        let (_, cx) = chat_window(cx, |this, _| {
+            let mut reply = item("reply", "message", Some(&markdown));
+            reply.role = Some("assistant".into());
+            this.replace_timeline(vec![reply]);
+        });
+        let body = cx.debug_bounds("code-body").expect("code block");
+        let left = gpui::MouseButton::Left;
+        let thumb = gpui::point(body.left() + px(10.), body.bottom() - px(6.));
+        let end = gpui::point(body.right(), thumb.y);
+        cx.simulate_mouse_move(thumb, None, Default::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_down(thumb, left, Default::default());
+        cx.simulate_mouse_move(end, left, Default::default());
+        cx.simulate_mouse_up(end, left, Default::default());
+        cx.run_until_parked();
+
+        let copy_word = |cx: &mut gpui::VisualTestContext, x| {
+            let position = gpui::point(x, body.top() + px(15.));
+            cx.simulate_mouse_move(position, None, Default::default());
+            cx.simulate_event(gpui::MouseDownEvent {
+                position,
+                button: left,
+                click_count: 2,
+                ..Default::default()
+            });
+            cx.simulate_mouse_up(position, left, Default::default());
+            cx.simulate_keystrokes("secondary-c");
+            cx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()))
+        };
+        assert_eq!(
+            copy_word(cx, body.right() - px(24.)).as_deref(),
+            Some("finish")
+        );
+        cx.simulate_event(gpui::ScrollEvent {
+            position: body.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(2000.), px(0.))),
+            touch_phase: gpui::TouchPhase::Started,
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            copy_word(cx, body.left() + px(24.)).as_deref(),
+            Some("start")
+        );
+    }
+
+    #[gpui::test]
     fn transcript_context_menu_copies_link_destinations(cx: &mut TestAppContext) {
         let url = "https://example.test/docs?q=maple#install";
         let (chat, cx) = chat_window(cx, |this, _| {
