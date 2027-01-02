@@ -737,6 +737,10 @@ pub struct PasskeyDeleteResult {
     pub deleted_id: Uuid,
     pub remaining_passkeys: usize,
     pub revoked_sessions: u64,
+    /// Whether the deletion revoked this client's session. When it did and no
+    /// replacement was issued, the client is now signed out. A server that
+    /// predates this field is treated as having revoked it.
+    pub current_session_revoked: bool,
 }
 
 /// Authorizes enrolling a passkey: the signed-in account's current password

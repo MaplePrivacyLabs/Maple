@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import {
   changePassword,
+  completePasswordReset,
   disableRecoveryCode,
   enrollRecoveryCode,
   fetchLogin,
@@ -97,10 +98,14 @@ function base64Url(value: string | Uint8Array): string {
   return Buffer.from(value).toString("base64url");
 }
 
+const SIGNED_IN_SESSION = "signed-in";
+
+/** `sessionId` is the durable session; a refresh keeps it, a new sign-in changes it. */
 function userToken(
   purpose: "access" | "refresh",
   principalId: string,
-  expiresAt: number = 2_000_000_000
+  expiresAt: number = 2_000_000_000,
+  sessionId: string = SIGNED_IN_SESSION
 ): string {
   const audience =
     purpose === "access"
@@ -108,7 +113,15 @@ function userToken(
       : "urn:opensecret:internal:transport-v2:user:refresh-token";
   return [
     base64Url(JSON.stringify({ alg: "ES256K", typ: "JWT" })),
-    base64Url(JSON.stringify({ aud: audience, sub: principalId, exp: expiresAt, tf: 2 })),
+    base64Url(
+      JSON.stringify({
+        aud: audience,
+        sub: principalId,
+        sid: `${principalId}:${sessionId}`,
+        exp: expiresAt,
+        tf: 2
+      })
+    ),
     base64Url(new Uint8Array(64).fill(0x5a))
   ].join(".");
 }
@@ -1191,11 +1204,21 @@ describe("passkey management SDK calls", () => {
 
   test("deletePasskey sends the step-up token and returns the outcome", async () => {
     respond = () =>
-      jsonResponse({ deleted_id: PASSKEY.id, remaining_passkeys: 1, revoked_sessions: 2 });
+      jsonResponse({
+        deleted_id: PASSKEY.id,
+        remaining_passkeys: 1,
+        revoked_sessions: 2,
+        current_session_revoked: false
+      });
 
     const result = await deletePasskey(PASSKEY.id, "step-up-token");
 
-    expect(result).toEqual({ deleted_id: PASSKEY.id, remaining_passkeys: 1, revoked_sessions: 2 });
+    expect(result).toEqual({
+      deleted_id: PASSKEY.id,
+      remaining_passkeys: 1,
+      revoked_sessions: 2,
+      current_session_revoked: false
+    });
     expect(seen[0].request).toMatchObject({
       method: "DELETE",
       target: `/protected/passkeys/${PASSKEY.id}`,
@@ -1212,13 +1235,19 @@ describe("passkey management SDK calls", () => {
         deleted_id: PASSKEY.id,
         remaining_passkeys: 0,
         revoked_sessions: 3,
+        current_session_revoked: true,
         access_token: accessToken,
         refresh_token: refreshToken
       });
 
     const result = await deletePasskey(PASSKEY.id, "step-up-token");
 
-    expect(result).toEqual({ deleted_id: PASSKEY.id, remaining_passkeys: 0, revoked_sessions: 3 });
+    expect(result).toEqual({
+      deleted_id: PASSKEY.id,
+      remaining_passkeys: 0,
+      revoked_sessions: 3,
+      current_session_revoked: true
+    });
     expect(readTransportV2Credentials(API_URL, "user")).toMatchObject({
       accessToken,
       refreshToken
@@ -1298,8 +1327,8 @@ describe("passkey management SDK calls", () => {
 
   describe("replacement tokens vs concurrent session changes", () => {
     const replacementBody = (principalId: string) => ({
-      access_token: userToken("access", principalId),
-      refresh_token: userToken("refresh", principalId)
+      access_token: userToken("access", principalId, undefined, "replacement"),
+      refresh_token: userToken("refresh", principalId, undefined, "replacement")
     });
 
     test("changePassword installs after the predecessor is auto-cleared mid-flight", async () => {
@@ -1464,6 +1493,84 @@ describe("passkey management SDK calls", () => {
       });
     });
 
+    test.each([
+      [
+        "last-key deletion",
+        () => deletePasskey(PASSKEY.id, "step-up-token"),
+        { deleted_id: PASSKEY.id, remaining_passkeys: 0, revoked_sessions: 1 }
+      ],
+      [
+        "changePassword",
+        () => changePassword("current-password", "new-password"),
+        { message: "Password changed successfully" }
+      ],
+      [
+        "first-passkey enrollment",
+        () => finishPasskeyRegistration(CHALLENGE_ID, ATTESTATION),
+        { passkey: PASSKEY, user_verified: true }
+      ]
+    ] as const)(
+      "%s installs after a same-session refresh and then a rejected refresh",
+      async (_name, start, body) => {
+        const gate = deferred<Response>();
+        let sawRequest = false;
+        respond = () => {
+          sawRequest = true;
+          return gate.promise;
+        };
+        const pending = start();
+        while (!sawRequest) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+
+        // One refresh rotates the same session, then the next one is rejected.
+        installTransportV2Credentials(
+          API_URL,
+          "user",
+          userToken("access", "user-1", 2_000_000_050),
+          userToken("refresh", "user-1", 2_000_000_050),
+          snapshotTransportV2Auth(API_URL, "user")
+        );
+        const refreshed = snapshotTransportV2Auth(API_URL, "user");
+        expect(clearTransportV2CredentialsIfCurrent(refreshed)).toBe(true);
+
+        const replacement = replacementBody("user-1");
+        gate.resolve(jsonResponse({ ...body, ...replacement }));
+        await pending;
+        expect(readTransportV2Credentials(API_URL, "user")).toMatchObject({
+          principalId: "user-1",
+          accessToken: replacement.access_token
+        });
+      }
+    );
+
+    test("a replacement does not overwrite a newer sign-in of the same account", async () => {
+      const gate = deferred<Response>();
+      let sawRequest = false;
+      respond = () => {
+        sawRequest = true;
+        return gate.promise;
+      };
+      const pending = changePassword("current-password", "new-password");
+      while (!sawRequest) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      const otherTab = userToken("access", "user-1", undefined, "other-tab");
+      installTransportV2Credentials(
+        API_URL,
+        "user",
+        otherTab,
+        userToken("refresh", "user-1", undefined, "other-tab")
+      );
+
+      gate.resolve(
+        jsonResponse({ message: "Password changed successfully", ...replacementBody("user-1") })
+      );
+
+      await expect(pending).rejects.toBeInstanceOf(TransportV2AuthorityChangedError);
+      expect(readTransportV2Credentials(API_URL, "user")?.accessToken).toBe(otherTab);
+    });
+
     test("a cross-account refresh rejection cannot smuggle another account into the replacement", async () => {
       const gate = deferred<Response>();
       let sawRequest = false;
@@ -1499,6 +1606,214 @@ describe("passkey management SDK calls", () => {
         code: "chat_account_credential_mismatch"
       });
       expect(readTransportV2Credentials(API_URL, "user")?.principalId).toBe("user-1");
+    });
+  });
+
+  describe("deleting a passkey vs concurrent session changes", () => {
+    const deleted = (currentSessionRevoked: boolean | undefined) => ({
+      deleted_id: PASSKEY.id,
+      remaining_passkeys: 1,
+      revoked_sessions: 1,
+      ...(currentSessionRevoked === undefined
+        ? {}
+        : { current_session_revoked: currentSessionRevoked })
+    });
+
+    /** Starts a deletion, runs `during` while it is in flight, then delivers `body`. */
+    async function deleteWhile(during: () => void, body: unknown) {
+      const gate = deferred<Response>();
+      let sawRequest = false;
+      respond = () => {
+        sawRequest = true;
+        return gate.promise;
+      };
+      const invalidations = mock(() => {});
+      const unsubscribe = subscribeTransportV2AuthInvalidation(API_URL, "user", invalidations);
+      const pending = deletePasskey(PASSKEY.id, "step-up-token");
+      while (!sawRequest) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      during();
+      invalidations.mockClear();
+      gate.resolve(jsonResponse(body));
+      const outcome = await pending.then(
+        (value) => ({ value }),
+        (error: unknown) => ({ error })
+      );
+      unsubscribe();
+      return { outcome, invalidations: invalidations.mock.calls.length };
+    }
+
+    const refreshSameSession = () => {
+      installTransportV2Credentials(
+        API_URL,
+        "user",
+        userToken("access", "user-1"),
+        userToken("refresh", "user-1"),
+        snapshotTransportV2Auth(API_URL, "user")
+      );
+    };
+
+    test.each([
+      ["nothing else happens", () => {}],
+      ["the same session refreshes", refreshSameSession]
+    ] as const)(
+      "removing this session's key signs this client out when %s",
+      async (_case, during) => {
+        const { outcome, invalidations } = await deleteWhile(during, deleted(true));
+
+        expect(outcome).toEqual({ value: deleted(true) });
+        expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
+        expect(invalidations).toBe(1);
+      }
+    );
+
+    test("a server without current_session_revoked is treated as having revoked this session", async () => {
+      const { outcome } = await deleteWhile(() => {}, deleted(undefined));
+
+      expect(outcome).toEqual({ value: deleted(true) });
+      expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
+    });
+
+    test.each([
+      ["nothing else happens", () => {}],
+      ["the same session refreshes", refreshSameSession]
+    ] as const)("removing another key keeps this session when %s", async (_case, during) => {
+      const { outcome, invalidations } = await deleteWhile(() => {
+        during();
+      }, deleted(false));
+      const kept = readTransportV2Credentials(API_URL, "user");
+
+      expect(outcome).toEqual({ value: deleted(false) });
+      expect(kept?.principalId).toBe("user-1");
+      expect(invalidations).toBe(0);
+    });
+
+    test.each([
+      ["another account signs in", () => signIn("user-2"), "user-2"],
+      ["the same account signs in again", () => signIn("user-1"), "user-1"]
+    ] as const)(
+      "a self-revoking deletion leaves the new sign-in alone when %s",
+      async (_case, during, principalId) => {
+        let newer: string | undefined;
+        const { outcome, invalidations } = await deleteWhile(() => {
+          during();
+          newer = readTransportV2Credentials(API_URL, "user")?.accessToken;
+        }, deleted(true));
+
+        // The response belongs to a sign-in this client already replaced.
+        expect(outcome).toEqual({ error: expect.any(TransportV2AuthorityChangedError) });
+        expect(readTransportV2Credentials(API_URL, "user")).toMatchObject({
+          principalId,
+          accessToken: newer
+        });
+        expect(invalidations).toBe(0);
+      }
+    );
+
+    test("a reset that replaced this session mid-flight keeps its new session", async () => {
+      const gate = deferred<Response>();
+      const resetTokens = {
+        access_token: userToken("access", "user-1", undefined, "after-reset"),
+        refresh_token: userToken("refresh", "user-1", undefined, "after-reset")
+      };
+      respond = () =>
+        seen[seen.length - 1].request.target === "/password-reset/v2/complete"
+          ? jsonResponse({ message: "Password reset.", user_id: "user-1", ...resetTokens })
+          : gate.promise;
+      const pending = deletePasskey(PASSKEY.id, "step-up-token");
+      while (seen.length === 0) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      await completePasswordReset(EMAIL, "ABCD1234", "secret", "new-password", CLIENT_ID, {
+        mode: "destructive",
+        acknowledgeDataLoss: true
+      });
+
+      gate.resolve(jsonResponse(deleted(true)));
+
+      await pending.catch(() => {});
+      expect(readTransportV2Credentials(API_URL, "user")?.accessToken).toBe(
+        resetTokens.access_token
+      );
+    });
+
+    test("another tab signing the same account in again keeps that tab's session", async () => {
+      const otherTab = {
+        access: userToken("access", "user-1", undefined, "other-tab"),
+        refresh: userToken("refresh", "user-1", undefined, "other-tab")
+      };
+      const { outcome, invalidations } = await deleteWhile(() => {
+        // Another tab writes the shared slot; this tab's authority is unchanged.
+        installTransportV2Credentials(API_URL, "user", otherTab.access, otherTab.refresh);
+      }, deleted(true));
+
+      expect(outcome).toEqual({ value: deleted(true) });
+      expect(readTransportV2Credentials(API_URL, "user")).toMatchObject({
+        accessToken: otherTab.access,
+        revision: 2
+      });
+      expect(invalidations).toBe(0);
+    });
+
+    test("a late refresh of the revoked session cannot restore it", async () => {
+      const predecessor = snapshotTransportV2Auth(API_URL, "user");
+      respond = () => jsonResponse(deleted(true));
+
+      await deletePasskey(PASSKEY.id, "step-up-token");
+
+      expect(() =>
+        installTransportV2Credentials(
+          API_URL,
+          "user",
+          userToken("access", "user-1"),
+          userToken("refresh", "user-1"),
+          predecessor
+        )
+      ).toThrow(TransportV2AuthorityChangedError);
+      expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
+    });
+
+    test("a late refresh of the old session cannot overwrite a last-key replacement", async () => {
+      const predecessor = snapshotTransportV2Auth(API_URL, "user");
+      const replacement = {
+        access_token: userToken("access", "user-1", 2_000_000_100),
+        refresh_token: userToken("refresh", "user-1", 2_000_000_100)
+      };
+      respond = () =>
+        jsonResponse({
+          ...deleted(true),
+          remaining_passkeys: 0,
+          ...replacement
+        });
+
+      await deletePasskey(PASSKEY.id, "step-up-token");
+
+      expect(() =>
+        installTransportV2Credentials(
+          API_URL,
+          "user",
+          userToken("access", "user-1"),
+          userToken("refresh", "user-1"),
+          predecessor
+        )
+      ).toThrow(TransportV2AuthorityChangedError);
+      expect(clearTransportV2CredentialsIfCurrent(predecessor)).toBe(false);
+      expect(readTransportV2Credentials(API_URL, "user")?.accessToken).toBe(
+        replacement.access_token
+      );
+    });
+
+    test("an explicit sign-out before a last-key replacement arrives discards it", async () => {
+      const { outcome } = await deleteWhile(() => clearTransportV2Credentials(API_URL, "user"), {
+        ...deleted(true),
+        remaining_passkeys: 0,
+        access_token: userToken("access", "user-1"),
+        refresh_token: userToken("refresh", "user-1")
+      });
+
+      expect("error" in outcome && isAccountCredentialMismatchError(outcome.error)).toBe(true);
+      expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
     });
   });
 

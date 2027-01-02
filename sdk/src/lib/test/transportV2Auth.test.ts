@@ -8,6 +8,7 @@ import {
   clearTransportV2CredentialsIfCurrent,
   getOrCreateTransportV2CacheRoot,
   installTransportV2Credentials,
+  isSameTransportV2Session,
   isTransportV2AuthSnapshotCurrent,
   readTransportV2Credentials,
   snapshotTransportV2Auth,
@@ -118,6 +119,46 @@ describe("Transport V2 authentication storage", () => {
     );
   });
 
+  test("reads the durable session from the access token and never matches a missing one", () => {
+    const withSid = (purpose: "access" | "refresh", sid: unknown) => {
+      const claims = {
+        aud: AUDIENCES.user[purpose],
+        sub: "user-123",
+        exp: 2_000_000_000,
+        tf: 2,
+        sid
+      };
+      return [
+        base64Url(JSON.stringify({ alg: "ES256K", typ: "JWT" })),
+        base64Url(JSON.stringify(claims)),
+        base64Url(new Uint8Array(64).fill(0x5a))
+      ].join(".");
+    };
+    installTransportV2Credentials(
+      API_URL,
+      "user",
+      withSid("access", "s-1"),
+      withSid("refresh", "s-1")
+    );
+    const stored = snapshotTransportV2Auth(API_URL, "user");
+    expect(stored.sessionId).toBe("s-1");
+    expect(isSameTransportV2Session(stored, { principalId: "user-123", sessionId: "s-1" })).toBe(
+      true
+    );
+    expect(isSameTransportV2Session(stored, { principalId: "user-123", sessionId: "s-2" })).toBe(
+      false
+    );
+
+    // Credentials stored before the SDK read `sid`, or a token without one,
+    // stay readable but identify no session.
+    const legacy = credentials("user", "user-123");
+    installTransportV2Credentials(API_URL, "user", legacy.access, legacy.refresh);
+    const unidentified = snapshotTransportV2Auth(API_URL, "user");
+    expect(readTransportV2Credentials(API_URL, "user")?.accessToken).toBe(legacy.access);
+    expect(unidentified.sessionId).toBeNull();
+    expect(isSameTransportV2Session(unidentified, unidentified)).toBe(false);
+  });
+
   test("atomically stores separate user and platform slots in one origin blob", () => {
     globalThis.localStorage.setItem("access_token", "legacy-access");
     globalThis.localStorage.setItem("refresh_token", "legacy-refresh");
@@ -216,6 +257,7 @@ describe("Transport V2 authentication storage", () => {
       isTransportV2AuthSnapshotCurrent({
         kind: "user",
         principalId: "user-123",
+        sessionId: null,
         apiOrigin: "https://api.example.test",
         revision: 1,
         authorityEpoch: 0

@@ -173,6 +173,14 @@ impl CredentialVersion {
             && self.authority_epoch == credentials.authority_epoch
     }
 
+    /// The account this version was signed in as, when its tokens name one.
+    pub(crate) fn principal_id(self) -> Option<Uuid> {
+        match self.owner {
+            CredentialOwner::Session(identity) => Some(identity.principal_id),
+            CredentialOwner::SignedOut | CredentialOwner::Unidentified => None,
+        }
+    }
+
     pub(crate) fn same_authority(self, other: Self) -> bool {
         self.authority_epoch == other.authority_epoch && self.owner == other.owner
     }

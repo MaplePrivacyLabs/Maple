@@ -42,12 +42,27 @@ function base64Url(value: string | Uint8Array): string {
   return Buffer.from(value).toString("base64url");
 }
 
+/**
+ * A refresh keeps the signed-in durable session; any other tag is a sign-in or
+ * replacement that the server issues under a new session.
+ */
+function sessionFor(principalId: string, tag: string): string {
+  return `${principalId}:${["", "existing", "refreshed"].includes(tag) ? "signed-in" : tag}`;
+}
+
 function userToken(purpose: "access" | "refresh", principalId: string, tag = ""): string {
   const audience = `urn:opensecret:internal:transport-v2:user:${purpose}-token`;
   return [
     base64Url(JSON.stringify({ alg: "ES256K", typ: "JWT" })),
     base64Url(
-      JSON.stringify({ aud: audience, sub: principalId, exp: 2_000_000_000, tf: 2, jti: tag })
+      JSON.stringify({
+        aud: audience,
+        sub: principalId,
+        sid: sessionFor(principalId, tag),
+        exp: 2_000_000_000,
+        tf: 2,
+        jti: tag
+      })
     ),
     base64Url(new Uint8Array(64).fill(0x5a))
   ].join(".");
@@ -737,6 +752,162 @@ describe("OpenSecretProvider password reset racing a refresh", () => {
     expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
     expect(provider.context.auth).toEqual({ loading: false, user: undefined });
     expect(provider.principalsSince(publishedBefore)).toEqual([]);
+  });
+});
+
+describe("OpenSecretProvider passkey deletion racing a refresh", () => {
+  const PASSKEY_ID = "8f0e7c55-0000-4000-8000-000000000001";
+  const DELETE_TARGET = `/protected/passkeys/${PASSKEY_ID}`;
+
+  // The step-up grant's transport session is the runtime's concern.
+  beforeEach(() => {
+    const assertStepUp = spyOn(transportV2Runtime, "assertPasskeyStepUpSession");
+    assertStepUp.mockImplementation(() => {});
+    cleanups.push(() => assertStepUp.mockRestore());
+  });
+
+  function deletion(currentSessionRevoked: boolean, replacement?: string): Response {
+    return jsonResponse({
+      deleted_id: PASSKEY_ID,
+      remaining_passkeys: replacement ? 0 : 1,
+      revoked_sessions: currentSessionRevoked ? 1 : 0,
+      current_session_revoked: currentSessionRevoked,
+      ...(replacement ? tokens(replacement, "replacement") : {})
+    });
+  }
+
+  /** Holds refresh and delete responses until the test releases each one. */
+  function gateRefreshAndDelete() {
+    const refresh = deferred<Response>();
+    const removal = deferred<Response>();
+    respond = server(() => refresh.promise, { [DELETE_TARGET]: () => removal.promise });
+    return { refresh, removal };
+  }
+
+  async function startRacing(provider: Provider) {
+    const gates = gateRefreshAndDelete();
+    const publishedBefore = provider.published.length;
+    const pendingDelete = api.deletePasskey(PASSKEY_ID, "step-up-token");
+    const pendingRefresh = api.refreshToken();
+    await untilSent(DELETE_TARGET);
+    await untilSent("/refresh");
+    return { gates, publishedBefore, pendingDelete, pendingRefresh };
+  }
+
+  for (const order of ["before", "after"] as const) {
+    test(`a same-session refresh landing ${order} removal of this session's key still signs User A out`, async () => {
+      const provider = await mountSignedIn(USER_A);
+      const { gates, publishedBefore, pendingDelete, pendingRefresh } = await startRacing(provider);
+
+      if (order === "before") {
+        gates.refresh.resolve(refreshed(USER_A));
+        await pendingRefresh;
+        gates.removal.resolve(deletion(true));
+        await pendingDelete;
+      } else {
+        gates.removal.resolve(deletion(true));
+        await pendingDelete;
+        gates.refresh.resolve(refreshed(USER_A));
+        await expect(pendingRefresh).rejects.toBeInstanceOf(TransportV2AuthorityChangedError);
+      }
+      await settle();
+
+      expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
+      expect(provider.context.auth).toEqual({ loading: false, user: undefined });
+      expect(provider.principalsSince(publishedBefore)).toEqual([null]);
+    });
+
+    test(`a same-session refresh landing ${order} removal of another key keeps User A signed in`, async () => {
+      const provider = await mountSignedIn(USER_A);
+      const { gates, publishedBefore, pendingDelete, pendingRefresh } = await startRacing(provider);
+
+      if (order === "before") {
+        gates.refresh.resolve(refreshed(USER_A));
+        await pendingRefresh;
+        gates.removal.resolve(deletion(false));
+        await pendingDelete;
+      } else {
+        gates.removal.resolve(deletion(false));
+        await pendingDelete;
+        gates.refresh.resolve(refreshed(USER_A));
+        await pendingRefresh;
+      }
+      await settle();
+
+      expect(readTransportV2Credentials(API_URL, "user")?.accessToken).toBe(
+        userToken("access", USER_A, "refreshed")
+      );
+      expect(provider.context.auth).toMatchObject({ loading: false, user: profile(USER_A) });
+      expect(provider.principalsSince(publishedBefore)).toEqual([]);
+    });
+  }
+
+  for (const refreshOutcome of ["success", 401, 403] as const) {
+    for (const order of ["before", "after"] as const) {
+      test(`a refresh ${refreshOutcome === "success" ? "succeeding" : `rejected with ${refreshOutcome}`} ${order} last-key removal leaves User A on the replacement`, async () => {
+        const provider = await mountSignedIn(USER_A);
+        const { gates, pendingDelete, pendingRefresh } = await startRacing(provider);
+        const refreshReply = () =>
+          refreshOutcome === "success" ? refreshed(USER_A) : unauthorized(refreshOutcome);
+
+        if (order === "before") {
+          gates.refresh.resolve(refreshReply());
+          await pendingRefresh.catch(() => {});
+          gates.removal.resolve(deletion(true, USER_A));
+          await pendingDelete;
+        } else {
+          gates.removal.resolve(deletion(true, USER_A));
+          await pendingDelete;
+          const publishedAfterRemoval = provider.published.length;
+          gates.refresh.resolve(refreshReply());
+          await expect(pendingRefresh).rejects.toThrow();
+          await settle();
+          expect(provider.principalsSince(publishedAfterRemoval)).toEqual([]);
+        }
+        await settle();
+
+        expect(readTransportV2Credentials(API_URL, "user")?.accessToken).toBe(
+          userToken("access", USER_A, "replacement")
+        );
+        expect(provider.context.auth).toMatchObject({ loading: false, user: profile(USER_A) });
+      });
+    }
+  }
+
+  test("signing out before last-key removal returns keeps the provider signed out", async () => {
+    const provider = await mountSignedIn(USER_A);
+    const gate = deferred<Response>();
+    respond = server(() => jsonResponse({}), { [DELETE_TARGET]: () => gate.promise });
+    const pendingDelete = api.deletePasskey(PASSKEY_ID, "step-up-token");
+    await untilSent(DELETE_TARGET);
+    await provider.context.signOut();
+    const publishedBefore = provider.published.length;
+
+    gate.resolve(deletion(true, USER_A));
+
+    await expect(pendingDelete).rejects.toThrow();
+    await settle();
+    expect(readTransportV2Credentials(API_URL, "user")).toBeNull();
+    expect(provider.context.auth).toEqual({ loading: false, user: undefined });
+    expect(provider.principalsSince(publishedBefore)).toEqual([]);
+  });
+
+  test("User B signing in while User A removes their session's key stays signed in", async () => {
+    const provider = await mountSignedIn(USER_A);
+    const gate = deferred<Response>();
+    respond = server(() => jsonResponse({}), { [DELETE_TARGET]: () => gate.promise });
+    const pendingDelete = api.deletePasskey(PASSKEY_ID, "step-up-token");
+    await untilSent(DELETE_TARGET);
+    await signInUserB(provider);
+    const publishedBefore = provider.published.length;
+    const invalidations = countInvalidations();
+
+    gate.resolve(deletion(true));
+
+    await expect(pendingDelete).rejects.toBeInstanceOf(TransportV2AuthorityChangedError);
+    await settle();
+    expectUserBKept(provider, publishedBefore);
+    expect(invalidations()).toBe(0);
   });
 });
 

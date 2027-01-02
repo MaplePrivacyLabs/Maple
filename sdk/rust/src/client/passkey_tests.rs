@@ -959,6 +959,182 @@ async fn a_late_refresh_rejection_cannot_clear_the_password_reset_session() {
     }
 }
 
+/// What happens to the local sign-in while a non-final passkey deletion is in
+/// flight.
+#[derive(Clone, Copy, Debug)]
+enum DuringDeletion {
+    Nothing,
+    /// The same session refreshes and the refresh lands first.
+    RefreshFirst,
+    /// The same session refreshes but the deletion lands first.
+    DeletionFirst,
+    /// Another account signs in.
+    BobSignsIn,
+    /// The same account signs in again with a new session.
+    AliceSignsInAgain,
+}
+
+const RELOGIN_SESSION: Uuid = Uuid::from_u128(14);
+
+fn rotated_access() -> String {
+    access_for(ALICE, ORIGINAL_SESSION, "rotated")
+}
+
+/// Deletes a non-final key while `during` happens. `revoked` is the server's
+/// `current_session_revoked`, or `None` for a server that predates it.
+/// Returns the deletion result, the tokens left stored, and the callback
+/// history.
+async fn race_non_final_deletion(
+    revoked: Option<bool>,
+    during: DuringDeletion,
+) -> NonFinalDeletion {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    let key = Uuid::from_u128(0xaa);
+    issue_grant(&client, &state, PasskeyStepUpAction::DeletePasskey, "grant").await;
+    let updates = record_updates(&client);
+    let mut response = json!({"deleted_id": key, "remaining_passkeys": 1, "revoked_sessions": 1});
+    if let Some(revoked) = revoked {
+        response["current_session_revoked"] = json!(revoked);
+    }
+    let refreshes = matches!(
+        during,
+        DuringDeletion::RefreshFirst | DuringDeletion::DeletionFirst
+    );
+    let mut refresh = std::pin::pin!(client.refresh_token());
+    if refreshes {
+        state.queue_json_response(
+            200,
+            json!({"access_token": rotated_access(), "refresh_token": "rotated-refresh"}),
+        );
+        pause_after_send(&state, refresh.as_mut(), "/refresh").await;
+    }
+    state.queue_json_response(200, response);
+    let mut deletion = std::pin::pin!(client.delete_passkey(key, "grant".into()));
+    pause_after_send(
+        &state,
+        deletion.as_mut(),
+        &format!("/protected/passkeys/{key}"),
+    )
+    .await;
+
+    let result = match during {
+        DuringDeletion::Nothing => deletion.await,
+        DuringDeletion::RefreshFirst => {
+            refresh.await.unwrap();
+            deletion.await
+        }
+        DuringDeletion::DeletionFirst => {
+            let result = deletion.await;
+            // Whatever the late refresh reports, the stored tokens decide.
+            let _ = refresh.await;
+            result
+        }
+        DuringDeletion::BobSignsIn => {
+            client
+                .set_tokens(
+                    access_for(BOB, Uuid::from_u128(21), "bob"),
+                    Some("bob-refresh".into()),
+                )
+                .unwrap();
+            deletion.await
+        }
+        DuringDeletion::AliceSignsInAgain => {
+            client
+                .set_tokens(
+                    access_for(ALICE, RELOGIN_SESSION, "relogin"),
+                    Some("relogin-refresh".into()),
+                )
+                .unwrap();
+            deletion.await
+        }
+    };
+    let updates = updates
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|pair| pair.access_token.clone())
+        .collect();
+    NonFinalDeletion {
+        result,
+        tokens: client.get_tokens().unwrap(),
+        updates,
+    }
+}
+
+struct NonFinalDeletion {
+    result: Result<PasskeyDeleteResult>,
+    tokens: Option<TokenPair>,
+    /// Access tokens passed to `on_tokens_updated`, in order.
+    updates: Vec<String>,
+}
+
+#[tokio::test]
+async fn removing_this_sessions_key_signs_out_even_across_a_same_session_refresh() {
+    // Clearing a revoked session reports nothing to `on_tokens_updated`; only
+    // a refresh that landed first did.
+    for (during, updates) in [
+        (DuringDeletion::Nothing, vec![]),
+        (DuringDeletion::RefreshFirst, vec![rotated_access()]),
+        (DuringDeletion::DeletionFirst, vec![]),
+    ] {
+        let race = race_non_final_deletion(Some(true), during).await;
+        assert!(race.result.unwrap().current_session_revoked, "{during:?}");
+        assert!(
+            race.tokens.is_none(),
+            "{during:?}: revoked session must be cleared"
+        );
+        assert_eq!(race.updates, updates, "{during:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_server_without_current_session_revoked_is_treated_as_revoking_this_session() {
+    let race = race_non_final_deletion(None, DuringDeletion::Nothing).await;
+    assert!(race.result.unwrap().current_session_revoked);
+    assert!(race.tokens.is_none());
+    assert!(race.updates.is_empty());
+}
+
+#[tokio::test]
+async fn removing_another_key_keeps_this_session_and_its_refreshed_tokens() {
+    for (during, access) in [
+        (DuringDeletion::Nothing, initial_access()),
+        (DuringDeletion::RefreshFirst, rotated_access()),
+        (DuringDeletion::DeletionFirst, rotated_access()),
+    ] {
+        let race = race_non_final_deletion(Some(false), during).await;
+        assert!(!race.result.unwrap().current_session_revoked, "{during:?}");
+        assert_eq!(race.tokens.unwrap().access_token, access, "{during:?}");
+        let refreshed = !matches!(during, DuringDeletion::Nothing);
+        let expected: Vec<String> = refreshed.then(rotated_access).into_iter().collect();
+        assert_eq!(race.updates, expected, "{during:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_self_revoking_deletion_leaves_a_newer_sign_in_alone() {
+    for (during, access) in [
+        (
+            DuringDeletion::BobSignsIn,
+            access_for(BOB, Uuid::from_u128(21), "bob"),
+        ),
+        (
+            DuringDeletion::AliceSignsInAgain,
+            access_for(ALICE, RELOGIN_SESSION, "relogin"),
+        ),
+    ] {
+        let race = race_non_final_deletion(Some(true), during).await;
+        assert_eq!(race.tokens.unwrap().access_token, access, "{during:?}");
+        assert_eq!(
+            race.updates,
+            vec![access],
+            "{during:?}: only the newer sign-in is reported"
+        );
+    }
+}
+
 #[tokio::test]
 async fn same_session_rotation_between_registration_steps_uses_the_rotated_bearer() {
     let (server, state) = mount_passkey_server(1).await;
@@ -1124,6 +1300,72 @@ async fn sign_out_after_refresh_rejection_retires_the_pending_replacement() {
     assert_ne!(after.authority_epoch, before.authority_epoch);
     assert!(after.tokens.is_none());
     assert!(updates.lock().unwrap().is_empty());
+}
+
+fn last_key_deletion_response(key: Uuid) -> Value {
+    json!({
+        "deleted_id": key,
+        "remaining_passkeys": 0,
+        "revoked_sessions": 1,
+        "current_session_revoked": true,
+        "access_token": replacement_access(),
+        "refresh_token": "enrolled-refresh"
+    })
+}
+
+#[tokio::test]
+async fn sign_out_after_refresh_rejection_discards_the_last_key_replacement() {
+    for status in [401, 403] {
+        let (server, state) = mount_passkey_server(1).await;
+        let client = OpenSecretClient::new(server.uri()).unwrap();
+        sign_in(&client);
+        let key = Uuid::from_u128(0xaa);
+        issue_grant(&client, &state, PasskeyStepUpAction::DeletePasskey, "grant").await;
+        let updates = record_updates(&client);
+        state.queue_json_response(200, last_key_deletion_response(key));
+        let mut deletion = std::pin::pin!(client.delete_passkey(key, "grant".into()));
+        pause_after_send(
+            &state,
+            deletion.as_mut(),
+            &format!("/protected/passkeys/{key}"),
+        )
+        .await;
+        state.queue_json_response(status, json!({"error": "unauthorized"}));
+        assert_eq!(
+            client.refresh_token().await.unwrap_err().api_status(),
+            Some(status)
+        );
+        client.clear_tokens().await.unwrap();
+
+        assert!(
+            matches!(deletion.await, Err(Error::Authentication(_))),
+            "{status}"
+        );
+        assert!(client.get_tokens().unwrap().is_none(), "{status}");
+        assert!(updates.lock().unwrap().is_empty(), "{status}");
+    }
+}
+
+#[tokio::test]
+async fn a_late_successful_refresh_cannot_overwrite_the_last_key_replacement() {
+    let (server, state) = mount_passkey_server(1).await;
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    sign_in(&client);
+    let key = Uuid::from_u128(0xaa);
+    issue_grant(&client, &state, PasskeyStepUpAction::DeletePasskey, "grant").await;
+    let updates = record_updates(&client);
+    state.queue_json_response(
+        200,
+        json!({"access_token": rotated_access(), "refresh_token": "rotated-refresh"}),
+    );
+    let mut refresh = std::pin::pin!(client.refresh_token());
+    pause_after_send(&state, refresh.as_mut(), "/refresh").await;
+    state.queue_json_response(200, last_key_deletion_response(key));
+
+    client.delete_passkey(key, "grant".into()).await.unwrap();
+    let _ = refresh.await;
+
+    assert_replacement(&client, &updates, 1);
 }
 
 #[tokio::test]

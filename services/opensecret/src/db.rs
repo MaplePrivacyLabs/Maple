@@ -324,6 +324,8 @@ fn apply_phase_timeouts_in_tx(
 pub struct DeletePasskeyOutcome {
     pub remaining_passkeys: usize,
     pub revoked_sessions: u64,
+    /// Whether the deletion revoked the caller's own durable session.
+    pub current_session_revoked: bool,
 }
 
 /// The seed opened by the signed session anchors the step-up proof.
@@ -460,37 +462,6 @@ pub(crate) fn verify_passkey_wrap_bijection(
     }
 
     Ok(())
-}
-
-/// Locks the owning `users` row `FOR UPDATE` and re-checks the credential CAS
-/// snapshot (including locked `email` and `password_enc`) before any passkey
-/// credential mutation. Every register/delete/password-change transaction
-/// starts here so a concurrent password change, email change, reset, or
-/// recovery fails the whole mutation instead of half-applying.
-fn lock_user_for_passkey_change_in_tx(
-    conn: &mut PgConnection,
-    user_id: Uuid,
-    project_id: i32,
-    expected_email: Option<&str>,
-    expected_password_enc: &[u8],
-) -> Result<User, DBError> {
-    use diesel::OptionalExtension;
-
-    let locked_user = users::table
-        .filter(users::uuid.eq(user_id))
-        .for_update()
-        .first::<User>(conn)
-        .optional()?
-        .ok_or(DBError::UserNotFound)?;
-
-    if locked_user.project_id != project_id
-        || locked_user.email.as_deref() != expected_email
-        || locked_user.password_enc.as_deref() != Some(expected_password_enc)
-    {
-        return Err(DBError::StaleCredentialState);
-    }
-
-    Ok(locked_user)
 }
 
 /// Locks the owning `users` row `FOR UPDATE` for a passkey login and
@@ -1022,7 +993,8 @@ pub trait DBConnection {
         now: i64,
     ) -> Result<UserPasskey, DBError>;
     /// Atomically deletes one passkey when at least two remain: locks `users`
-    /// `FOR UPDATE` with CAS on `email` and `password_enc`, verifies the 1:1
+    /// `FOR UPDATE`, verifies the caller's durable session is still active,
+    /// CASes `email` and `password_enc`, verifies the 1:1
     /// bijection, confirms the approving passkey is still enrolled with matching
     /// authenticated `credential_lookup_hash`, verifies `count >= 2`, deletes
     /// the target `user_passkeys` row and its exact v1 `password_passkey` wrap,
@@ -1033,6 +1005,7 @@ pub trait DBConnection {
         &self,
         user_id: Uuid,
         project_id: i32,
+        caller_session_id: Uuid,
         expected_email: Option<&str>,
         expected_password_enc: &[u8],
         step_up_passkey_id: Uuid,
@@ -1044,18 +1017,21 @@ pub trait DBConnection {
         now: i64,
     ) -> Result<DeletePasskeyOutcome, DBError>;
     /// Atomically deletes the final passkey and disables 2FA: locks `users`
-    /// `FOR UPDATE` with CAS on `email` and `password_enc`, verifies the 1:1
+    /// `FOR UPDATE`, verifies the caller's durable session is still active,
+    /// CASes `email` and `password_enc`, verifies the 1:1
     /// bijection, confirms the approving passkey is still enrolled with matching
     /// authenticated `credential_lookup_hash`, verifies `count == 1`, deletes
     /// the target `user_passkeys` row and final `password_passkey` wrap, inserts
-    /// the re-sealed standalone `password` wrap, revokes active `user` sessions
+    /// the re-sealed standalone `password` wrap, bumps
+    /// `users.legacy_tokens_revoked_before`, revokes active `user` sessions
     /// with `RevocationReason::PasskeyRemoved`, and inserts the fresh durable
-    /// `Password` session row.
+    /// `Password` session row. A revoked caller fails before any write.
     #[allow(clippy::too_many_arguments)]
     fn delete_last_passkey_atomic(
         &self,
         user_id: Uuid,
         project_id: i32,
+        caller_session_id: Uuid,
         expected_email: Option<&str>,
         expected_password_enc: &[u8],
         step_up_passkey_id: Uuid,
@@ -2330,6 +2306,7 @@ impl DBConnection for PostgresConnection {
         &self,
         user_id: Uuid,
         project_id: i32,
+        caller_session_id: Uuid,
         expected_email: Option<&str>,
         expected_password_enc: &[u8],
         step_up_passkey_id: Uuid,
@@ -2344,13 +2321,18 @@ impl DBConnection for PostgresConnection {
 
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
         conn.transaction::<_, DBError, _>(|conn| {
-            lock_user_for_passkey_change_in_tx(
-                conn,
-                user_id,
-                project_id,
-                expected_email,
-                expected_password_enc,
-            )?;
+            let (_locked_user, verified_caller) =
+                lock_user_and_verify_caller_for_passkey_change_in_tx(
+                    conn,
+                    user_id,
+                    project_id,
+                    caller_session_id,
+                    expected_email,
+                    expected_password_enc,
+                    deployment,
+                    enclave_key,
+                    now,
+                )?;
 
             let passkeys = verify_passkey_bijection_in_tx(conn, user_id, project_id, enclave_key)?;
             let step_up_passkey_exists = find_matching_passkey(
@@ -2400,7 +2382,7 @@ impl DBConnection for PostgresConnection {
                 return Err(DBError::StaleCredentialState);
             }
 
-            let revoked_sessions = AuthSessionRow::revoke_user_sessions_for_passkey_in_tx(
+            let revoked = AuthSessionRow::revoke_user_sessions_for_passkey_in_tx(
                 conn,
                 user_id,
                 project_id,
@@ -2412,7 +2394,8 @@ impl DBConnection for PostgresConnection {
 
             Ok(DeletePasskeyOutcome {
                 remaining_passkeys: passkeys.len() - 1,
-                revoked_sessions,
+                revoked_sessions: revoked.len() as u64,
+                current_session_revoked: revoked.contains(&verified_caller.session_id()),
             })
         })
     }
@@ -2421,6 +2404,7 @@ impl DBConnection for PostgresConnection {
         &self,
         user_id: Uuid,
         project_id: i32,
+        caller_session_id: Uuid,
         expected_email: Option<&str>,
         expected_password_enc: &[u8],
         step_up_passkey_id: Uuid,
@@ -2437,13 +2421,18 @@ impl DBConnection for PostgresConnection {
 
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
         conn.transaction::<_, DBError, _>(|conn| {
-            lock_user_for_passkey_change_in_tx(
-                conn,
-                user_id,
-                project_id,
-                expected_email,
-                expected_password_enc,
-            )?;
+            let (_locked_user, verified_caller) =
+                lock_user_and_verify_caller_for_passkey_change_in_tx(
+                    conn,
+                    user_id,
+                    project_id,
+                    caller_session_id,
+                    expected_email,
+                    expected_password_enc,
+                    deployment,
+                    enclave_key,
+                    now,
+                )?;
 
             let passkeys = verify_passkey_bijection_in_tx(conn, user_id, project_id, enclave_key)?;
             let step_up_passkey_exists = find_matching_passkey(
@@ -2493,7 +2482,11 @@ impl DBConnection for PostgresConnection {
 
             new_password_wrapping.insert(conn)?;
 
-            let revoked_sessions = AuthSessionRow::revoke_all_user_sessions_with_reason_in_tx(
+            // Legacy stateless tokens predate passkey attribution, so none of
+            // them may outlive the switch back to password-only sign-in.
+            // Managed-host sessions keep their own lifecycle.
+            User::bump_legacy_tokens_revoked_before_in_tx(conn, user_id, now)?;
+            let revoked = AuthSessionRow::revoke_all_user_sessions_with_reason_in_tx(
                 conn,
                 user_id,
                 project_id,
@@ -2508,13 +2501,14 @@ impl DBConnection for PostgresConnection {
                 deployment,
                 enclave_key,
                 new_session_row,
-                UserSessionIssuanceGuard::None,
+                UserSessionIssuanceGuard::VerifiedCallerSession(verified_caller),
                 now,
             )?;
 
             Ok(DeletePasskeyOutcome {
                 remaining_passkeys: 0,
-                revoked_sessions,
+                revoked_sessions: revoked.len() as u64,
+                current_session_revoked: revoked.contains(&verified_caller.session_id()),
             })
         })
     }

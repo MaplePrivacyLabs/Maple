@@ -12,6 +12,7 @@ import {
   bumpTransportV2AuthorityEpoch,
   clearLegacyTransportV1Credentials,
   clearTransportV2CredentialsIfCurrent,
+  isSameTransportV2Session,
   installTransportV2Credentials,
   isTransportV2AuthSnapshotCurrent,
   readTransportV2Credentials,
@@ -251,7 +252,7 @@ function installCredentialUpdate(
     response.access_token,
     response.refresh_token,
     startedWith,
-    { allowPrincipalMatch: true }
+    { sameSessionOnly: true }
   );
 }
 
@@ -686,17 +687,11 @@ export async function completePasswordReset(
       );
     }
   } else if (response.user_id !== undefined) {
-    // A tokenless reset revoked every session of the reset account. Clear the
-    // local one if it is still the session this reset started from, even
-    // after a refresh. A reset started signed out owns no local session; a
-    // sign-in another tab stored since then does not move this tab's epoch.
-    const startedSignedInAsResetAccount = expected.principalId === response.user_id;
-    const current = snapshotTransportV2Auth(targetApiUrl, "user");
-    const stillThatSignIn =
-      current.principalId === response.user_id &&
-      current.authorityEpoch === expected.authorityEpoch;
-    if (startedSignedInAsResetAccount && stillThatSignIn) {
-      clearTransportV2CredentialsIfCurrent(current, { explicit: true });
+    // A tokenless reset revoked every session of the reset account. A reset
+    // started signed out owns no local session; a sign-in another tab stored
+    // since then does not move this tab's epoch.
+    if (expected.principalId === response.user_id) {
+      clearRevokedSessionIfCurrent(expected, targetApiUrl);
     }
   }
   return response;
@@ -1200,9 +1195,16 @@ export type PasskeyDeleteResult = {
   deleted_id: string;
   remaining_passkeys: number;
   revoked_sessions: number;
+  /**
+   * Whether the deletion revoked this client's session. When it did and no
+   * replacement was issued, this client is now signed out. A server that
+   * predates this field is treated as having revoked it.
+   */
+  current_session_revoked: boolean;
 };
 
-type PasskeyDeleteResponse = PasskeyDeleteResult & {
+type PasskeyDeleteResponse = Omit<PasskeyDeleteResult, "current_session_revoked"> & {
+  current_session_revoked?: boolean;
   /** Present only when the last passkey was removed, re-issuing a password-only session. */
   access_token?: string;
   refresh_token?: string;
@@ -1211,7 +1213,8 @@ type PasskeyDeleteResponse = PasskeyDeleteResult & {
 /**
  * Deletes a passkey. Deleting the last passkey turns the account back into a
  * password-only account; the server re-issues credentials for the calling
- * session, which this function installs. Requires a step-up token from
+ * session, which this function installs. Deleting the key this session signed
+ * in with signs this client out. Requires a step-up token from
  * `finishPasskeyStepUp(start.challenge_id, ...)`,
  * where `start` is `await startPasskeyStepUp("delete_passkey", ...)`.
  */
@@ -1234,11 +1237,41 @@ export async function deletePasskey(
     { apiUrl: targetApiUrl, pcrConfig, kind: "user" },
     expectedUserId
   );
-  // Removing the last passkey revokes passkey sessions and hands out fresh
-  // password-only credentials; keep them. Otherwise nothing is issued.
-  installCredentialUpdate(result.data, result.authority.snapshot, result.apiUrl);
-  const { access_token: _accessToken, refresh_token: _refreshToken, ...deleted } = result.data;
-  return deleted;
+  const {
+    access_token: accessToken,
+    refresh_token: refreshToken,
+    current_session_revoked: reportedRevoked,
+    ...deleted
+  } = result.data;
+  const currentSessionRevoked = reportedRevoked ?? true;
+  if (accessToken || refreshToken) {
+    // Removing the last passkey replaces every session with a password-only
+    // one for this caller.
+    installCredentialUpdate(result.data, result.authority.snapshot, result.apiUrl);
+  } else if (currentSessionRevoked) {
+    clearRevokedSessionIfCurrent(result.authority.snapshot, targetApiUrl);
+  }
+  return { ...deleted, current_session_revoked: currentSessionRevoked };
+}
+
+/**
+ * Signs this client out of the session an operation started on after the
+ * server revoked it. A refresh keeps the same durable session, so the rotated
+ * tokens are cleared too. A different account, a newer sign-in (here or in
+ * another tab), or a replacement session is left alone.
+ */
+function clearRevokedSessionIfCurrent(
+  startedWith: TransportV2AuthSnapshot,
+  targetApiUrl: string
+): void {
+  const current = snapshotTransportV2Auth(targetApiUrl, "user");
+  if (
+    current.apiOrigin === startedWith.apiOrigin &&
+    current.authorityEpoch === startedWith.authorityEpoch &&
+    isSameTransportV2Session(startedWith, current)
+  ) {
+    clearTransportV2CredentialsIfCurrent(current, { explicit: true });
+  }
 }
 
 export async function initiateGitHubAuth(

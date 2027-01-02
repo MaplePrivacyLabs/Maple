@@ -21,6 +21,7 @@ function credentials(): StoredTransportV2Credentials {
   return {
     kind: "user",
     principalId: "user-principal",
+    sessionId: null,
     apiOrigin: new URL(apiUrl).origin,
     revision: 7,
     accessToken: "user-access-token",

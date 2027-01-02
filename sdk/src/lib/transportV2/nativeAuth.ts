@@ -83,6 +83,7 @@ function anonymousSnapshot(fence: NativeOAuthHandoffAuthFence): TransportV2AuthS
   return {
     kind: "user",
     principalId: null,
+    sessionId: null,
     apiOrigin: fence.apiOrigin,
     revision: fence.userRevision,
     authorityEpoch: currentAuthorityEpoch("user")

@@ -109,6 +109,7 @@ export class TransportV2AuthRuntime {
       apiOrigin: credentials.apiOrigin,
       kind,
       principalId: credentials.principalId,
+      sessionId: credentials.sessionId,
       revision: credentials.revision,
       authorityEpoch: currentAuthorityEpoch(kind)
     };
@@ -201,6 +202,7 @@ export class TransportV2AuthRuntime {
       apiOrigin: credentials.apiOrigin,
       kind,
       principalId: credentials.principalId,
+      sessionId: credentials.sessionId,
       revision: credentials.revision,
       authorityEpoch: currentAuthorityEpoch(kind)
     };

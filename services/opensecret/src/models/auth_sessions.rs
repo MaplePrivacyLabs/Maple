@@ -1563,8 +1563,8 @@ impl AuthSessionRow {
     /// AEAD-authenticated `AuthSessionRecord.passkey_credential_lookup_hash`
     /// matches `passkey_lookup_hash` with `RevocationReason::PasskeyRemoved`.
     /// Leaves other passkeys' `user` sessions and all `managed_work_host`
-    /// sessions untouched. Caller must hold the `users` row lock inside an
-    /// open transaction.
+    /// sessions untouched. Returns the revoked session IDs. Caller must hold
+    /// the `users` row lock inside an open transaction.
     #[allow(clippy::too_many_arguments)]
     pub fn revoke_user_sessions_for_passkey_in_tx(
         conn: &mut PgConnection,
@@ -1574,7 +1574,7 @@ impl AuthSessionRow {
         enclave_key: &[u8],
         passkey_lookup_hash: &[u8; 32],
         now: i64,
-    ) -> Result<u64, DBError> {
+    ) -> Result<Vec<Uuid>, DBError> {
         Self::revoke_matching_user_sessions_in_tx(
             conn,
             user_id,
@@ -1588,8 +1588,9 @@ impl AuthSessionRow {
     }
 
     /// Revokes all active `user`-category sessions for `user_id` with `reason`,
-    /// leaving `managed_work_host` sessions untouched. Caller must hold the
-    /// `users` row lock inside an open transaction.
+    /// leaving `managed_work_host` sessions untouched. Returns the revoked
+    /// session IDs. Caller must hold the `users` row lock inside an open
+    /// transaction.
     #[allow(clippy::too_many_arguments)]
     pub fn revoke_all_user_sessions_with_reason_in_tx(
         conn: &mut PgConnection,
@@ -1599,7 +1600,7 @@ impl AuthSessionRow {
         enclave_key: &[u8],
         reason: RevocationReason,
         now: i64,
-    ) -> Result<u64, DBError> {
+    ) -> Result<Vec<Uuid>, DBError> {
         Self::revoke_matching_user_sessions_in_tx(
             conn,
             user_id,
@@ -1622,14 +1623,14 @@ impl AuthSessionRow {
         scope: UserSessionRevocationScope,
         reason: RevocationReason,
         now: i64,
-    ) -> Result<u64, DBError> {
+    ) -> Result<Vec<Uuid>, DBError> {
         let rows = auth_sessions::table
             .filter(auth_sessions::user_id.eq(user_id))
             .filter(auth_sessions::category.eq(SessionCategory::User.as_str()))
             .for_update()
             .load::<Self>(conn)?;
 
-        let mut revoked_count = 0u64;
+        let mut revoked = Vec::new();
         let mut unreadable_deleted = 0u64;
         for row in rows {
             if row.project_id != project_id {
@@ -1683,10 +1684,10 @@ impl AuthSessionRow {
                     auth_sessions::updated_at.eq(diesel::dsl::now),
                 ))
                 .execute(conn)?;
-            revoked_count += 1;
+            revoked.push(row.session_id);
         }
         crate::unreadable_sessions::record_unreadable_deleted(unreadable_deleted);
-        Ok(revoked_count)
+        Ok(revoked)
     }
 
     /// Marks all active `user` and `managed_work_host` sessions for `user_id`

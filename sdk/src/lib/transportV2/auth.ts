@@ -16,6 +16,12 @@ export type TransportV2AuthKind = "user" | "platform";
 export interface StoredTransportV2Credentials {
   kind: TransportV2AuthKind;
   principalId: string;
+  /**
+   * The durable server session named by the access token's `sid` claim, or
+   * `null` for a token without one. Refreshes keep it; a new sign-in or a
+   * replacement session changes it.
+   */
+  sessionId: string | null;
   apiOrigin: string;
   revision: number;
   accessToken: string;
@@ -28,6 +34,8 @@ export interface StoredTransportV2Credentials {
 export interface TransportV2AuthSnapshot {
   kind: TransportV2AuthKind;
   principalId: string | null;
+  /** The stored credential's `sid`, or `null` when signed out or absent. */
+  sessionId: string | null;
   apiOrigin: string;
   revision: number;
   /**
@@ -69,6 +77,7 @@ interface PersistedState {
 
 interface TokenHints {
   principalId: string;
+  sessionId: string | null;
   expiresAtUnixSeconds: number;
 }
 
@@ -80,9 +89,14 @@ interface TokenHints {
 const authorityEpochs: Record<TransportV2AuthKind, number> = { user: 0, platform: 0 };
 // The exact predecessor most recently removed by an automatic 401/403 refresh
 // rejection, per kind. Authenticated replacements may install over it.
-const lastAutoCleared: Partial<
-  Record<TransportV2AuthKind, { apiOrigin: string; revision: number }>
-> = {};
+const lastAutoCleared: Partial<Record<TransportV2AuthKind, ClearedPredecessor>> = {};
+
+interface ClearedPredecessor {
+  apiOrigin: string;
+  principalId: string | null;
+  sessionId: string | null;
+  revision: number;
+}
 
 /**
  * Bumps the authority epoch for a kind, or for both kinds when omitted. The
@@ -110,12 +124,7 @@ export function currentAuthorityEpoch(kind: TransportV2AuthKind): number {
 export function isAutoClearedPredecessor(expected: TransportV2AuthSnapshot): boolean {
   if (expected.principalId === null) return false;
   if (authorityEpochs[expected.kind] !== expected.authorityEpoch) return false;
-  const cleared = lastAutoCleared[expected.kind];
-  return (
-    cleared !== undefined &&
-    cleared.apiOrigin === expected.apiOrigin &&
-    cleared.revision === expected.revision
-  );
+  return clearedPredecessor(expected);
 }
 
 const memoryBlobs = new Map<string, string>();
@@ -473,7 +482,11 @@ function tokenHints(token: string, expectedAudience: string): TokenHints {
     // These are unverified scheduling and identity hints. Signature, expiry,
     // authorization, and active account state remain backend authority when
     // the credential is presented inside an encrypted request.
-    return { principalId: object.sub, expiresAtUnixSeconds: object.exp };
+    const sessionId =
+      typeof object.sid === "string" && object.sid.length > 0 && object.sid.length <= 256
+        ? object.sid
+        : null;
+    return { principalId: object.sub, sessionId, expiresAtUnixSeconds: object.exp };
   } finally {
     payload.fill(0);
   }
@@ -526,6 +539,7 @@ function credentialsFromSlot(
   return {
     kind,
     principalId: hints.access.principalId,
+    sessionId: hints.access.sessionId,
     apiOrigin,
     revision: slot.revision,
     accessToken: slot.credentials.access_token,
@@ -554,21 +568,39 @@ function snapshotMatchesState(snapshot: TransportV2AuthSnapshot, state: Persiste
   const slot = state[snapshot.kind];
   if (slot.revision !== snapshot.revision) return false;
   try {
+    const stored = credentialsFromSlot(state.api_origin, snapshot.kind, slot);
     return (
-      credentialsFromSlot(state.api_origin, snapshot.kind, slot)?.principalId ===
-      (snapshot.principalId ?? undefined)
+      (stored?.principalId ?? null) === snapshot.principalId &&
+      (stored?.sessionId ?? null) === snapshot.sessionId
     );
   } catch {
     return false;
   }
 }
 
-function slotPrincipalId(state: PersistedState, kind: TransportV2AuthKind): string | null {
+function slotIdentity(
+  state: PersistedState,
+  kind: TransportV2AuthKind
+): { principalId: string | null; sessionId: string | null } {
   try {
-    return credentialsFromSlot(state.api_origin, kind, state[kind])?.principalId ?? null;
+    const stored = credentialsFromSlot(state.api_origin, kind, state[kind]);
+    return { principalId: stored?.principalId ?? null, sessionId: stored?.sessionId ?? null };
   } catch {
-    return null;
+    return { principalId: null, sessionId: null };
   }
+}
+
+/** Both name the same durable session. A token without `sid` matches nothing. */
+export function isSameTransportV2Session(
+  a: { principalId: string | null; sessionId: string | null },
+  b: { principalId: string | null; sessionId: string | null }
+): boolean {
+  return (
+    a.principalId !== null &&
+    a.sessionId !== null &&
+    a.principalId === b.principalId &&
+    a.sessionId === b.sessionId
+  );
 }
 
 /**
@@ -579,6 +611,9 @@ function slotPrincipalId(state: PersistedState, kind: TransportV2AuthKind): stri
  *
  * - The slot still holds the expected principal (a same-account refresh may
  *   have rotated the revision) when `allowPrincipalMatch` is set.
+ * - The slot still holds the expected durable session, even if refreshed,
+ *   when `sameSessionOnly` is set. A newer sign-in of the same account has a
+ *   different session and wins.
  * - The attempt started signed out and the slot is still signed out.
  * - A predecessor removed by an automatic 401/403 refresh rejection leaves
  *   the slot empty; its exact predecessor may be replaced even though the
@@ -587,24 +622,30 @@ function slotPrincipalId(state: PersistedState, kind: TransportV2AuthKind): stri
 function replacementInstallAllowed(
   expected: TransportV2AuthSnapshot,
   state: PersistedState,
-  policy?: { allowPrincipalMatch?: boolean }
+  policy?: InstallPolicy
 ): boolean {
   if (authorityEpochs[expected.kind] !== expected.authorityEpoch) return false;
-  const currentPrincipal = slotPrincipalId(state, expected.kind);
-  if (expected.principalId === null) return currentPrincipal === null;
-  if (currentPrincipal === expected.principalId) {
+  const current = slotIdentity(state, expected.kind);
+  if (expected.principalId === null) return current.principalId === null;
+  if (current.principalId === null) return clearedPredecessor(expected);
+  if (policy?.sameSessionOnly) return isSameTransportV2Session(expected, current);
+  if (current.principalId === expected.principalId) {
     return policy?.allowPrincipalMatch === true || clearedPredecessor(expected);
   }
-  return currentPrincipal === null && clearedPredecessor(expected);
+  return false;
 }
 
+/**
+ * Whether the most recent automatic 401/403 refresh rejection removed the
+ * session `expected` describes. Matched by durable session when the token
+ * names one, since a refresh before the rejection moves the revision; a token
+ * without `sid` falls back to the exact revision.
+ */
 function clearedPredecessor(expected: TransportV2AuthSnapshot): boolean {
   const cleared = lastAutoCleared[expected.kind];
-  return (
-    cleared !== undefined &&
-    cleared.apiOrigin === expected.apiOrigin &&
-    cleared.revision === expected.revision
-  );
+  if (cleared === undefined || cleared.apiOrigin !== expected.apiOrigin) return false;
+  if (expected.sessionId !== null) return isSameTransportV2Session(expected, cleared);
+  return cleared.sessionId === null && cleared.revision === expected.revision;
 }
 
 export function readTransportV2Credentials(
@@ -626,6 +667,7 @@ export function snapshotTransportV2Auth(
   return {
     kind,
     principalId: credentials?.principalId ?? null,
+    sessionId: credentials?.sessionId ?? null,
     apiOrigin,
     revision: credentials?.revision ?? state[kind].revision,
     authorityEpoch: authorityEpochs[kind]
@@ -664,13 +706,19 @@ export function transportV2ProfilePublicationDecision(
   }
 }
 
+interface InstallPolicy {
+  bumpAuthorityEpoch?: boolean;
+  allowPrincipalMatch?: boolean;
+  sameSessionOnly?: boolean;
+}
+
 export function installTransportV2Credentials(
   apiUrl: string,
   kind: TransportV2AuthKind,
   accessToken: string,
   refreshToken: string,
   expected?: TransportV2AuthSnapshot,
-  options?: { bumpAuthorityEpoch?: boolean; allowPrincipalMatch?: boolean }
+  options?: InstallPolicy
 ): StoredTransportV2Credentials {
   return installCredentials(apiUrl, kind, accessToken, refreshToken, expected, undefined, options);
 }
@@ -705,7 +753,7 @@ function installCredentials(
   refreshToken: string,
   expected?: TransportV2AuthSnapshot,
   persistentCacheRoot?: string,
-  options?: { bumpAuthorityEpoch?: boolean; allowPrincipalMatch?: boolean }
+  options?: InstallPolicy
 ): StoredTransportV2Credentials {
   const apiOrigin = canonicalizeTransportV2ApiOrigin(apiUrl);
   const hints = validatedCredentials(kind, accessToken, refreshToken);
@@ -736,6 +784,7 @@ function installCredentials(
   return {
     kind,
     principalId: hints.access.principalId,
+    sessionId: hints.access.sessionId,
     apiOrigin,
     revision,
     accessToken,
@@ -765,6 +814,7 @@ export function clearTransportV2CredentialsIfCurrent(
   }
   if (!snapshotMatchesState(expected, state)) return false;
   const hadCredentials = state[expected.kind].credentials !== null;
+  const cleared = slotIdentity(state, expected.kind);
   state[expected.kind] = {
     revision: nextRevision(state[expected.kind].revision),
     credentials: null
@@ -774,7 +824,7 @@ export function clearTransportV2CredentialsIfCurrent(
   if (options?.explicit) {
     bumpTransportV2AuthorityEpoch(expected.kind);
   } else if (hadCredentials) {
-    lastAutoCleared[expected.kind] = { apiOrigin, revision: expected.revision };
+    lastAutoCleared[expected.kind] = { apiOrigin, ...cleared, revision: expected.revision };
   }
   if (hadCredentials) notifyInvalidated(apiOrigin, expected.kind);
   return true;

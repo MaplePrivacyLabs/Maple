@@ -162,6 +162,16 @@ fn passkey_label(app_state: &AppState, passkey_id: Uuid) -> Option<String> {
         .unwrap()
 }
 
+fn passkey_ids(app_state: &AppState, user: &User) -> HashSet<Uuid> {
+    app_state
+        .db
+        .get_user_passkeys_for_user(user.uuid)
+        .unwrap()
+        .into_iter()
+        .map(|passkey| passkey.id)
+        .collect()
+}
+
 fn recovery_wrap_id(app_state: &AppState, user: &User) -> Option<i64> {
     app_state
         .db
@@ -256,6 +266,24 @@ impl RaceAccount {
         )
         .await;
         body["step_up_token"].as_str().unwrap().to_owned()
+    }
+
+    /// Enrolls a second key, approved by the caller's key, and returns its ID.
+    async fn add_second_key(&mut self, h: &Harness) -> Uuid {
+        let second =
+            SoftwareAuthenticator::new(SoftwareCurve::P384, "localhost", "http://localhost:5173");
+        let body = enroll_additional_passkey(
+            &h.app,
+            &self.caller_token,
+            self.account.password,
+            "Second Key",
+            fresh_transport(),
+            self.account.user.uuid,
+            &mut self.account.authenticator,
+            &second,
+        )
+        .await;
+        Uuid::parse_str(body["passkey"]["id"].as_str().unwrap()).unwrap()
     }
 
     /// Signs in a second durable session with the same key.
@@ -454,6 +482,12 @@ enum Operation {
     RecoveryEnroll,
     RecoveryRotate,
     RecoveryDisable,
+    /// Deletes the caller's own key while another key remains.
+    DeleteCurrentKey,
+    /// Deletes a key the caller did not sign in with.
+    DeleteOtherKey,
+    /// Deletes the only key, which reissues password-only tokens.
+    DeleteLastKey,
 }
 
 const RENAMED_RACE_LABEL: &str = "Renamed During Race";
@@ -466,6 +500,16 @@ impl Operation {
             // Recovering passkeys needs a recovery code, and enrolling one
             // over an existing code is already a conflict.
             (Operation::RecoveryEnroll, Invalidation::RecoverPasskeys) => false,
+            // Deletion races only the writes that sign out its caller; the
+            // credential invalidations are covered by the login and step-up
+            // cells that would have issued its approval.
+            (
+                Operation::DeleteCurrentKey | Operation::DeleteOtherKey | Operation::DeleteLastKey,
+                invalidation,
+            ) => matches!(
+                invalidation,
+                Invalidation::Logout | Invalidation::RevokeOthers
+            ),
             _ => true,
         }
     }
@@ -496,6 +540,15 @@ impl Operation {
 
     fn records_usage(self) -> bool {
         matches!(self, Operation::Login | Operation::StepUp)
+    }
+
+    /// Whether a successful deletion must report the caller's session revoked.
+    fn revokes_caller(self) -> Option<bool> {
+        match self {
+            Operation::DeleteCurrentKey | Operation::DeleteLastKey => Some(true),
+            Operation::DeleteOtherKey => Some(false),
+            _ => None,
+        }
     }
 
     async fn prepare(self, h: &Harness, acct: &mut RaceAccount) -> Job {
@@ -563,6 +616,18 @@ impl Operation {
                 let grant = acct.step_up(h, &token, "recovery_disable", transport).await;
                 managed(grant, "DELETE", "/protected/recovery-code")
             }
+            Operation::DeleteCurrentKey | Operation::DeleteOtherKey | Operation::DeleteLastKey => {
+                let target = match self {
+                    Operation::DeleteLastKey => acct.passkey_id,
+                    Operation::DeleteCurrentKey => {
+                        acct.add_second_key(h).await;
+                        acct.passkey_id
+                    }
+                    _ => acct.add_second_key(h).await,
+                };
+                let grant = acct.step_up(h, &token, "delete_passkey", transport).await;
+                managed(grant, "DELETE", &format!("/protected/passkeys/{target}"))
+            }
         }
     }
 
@@ -616,6 +681,7 @@ async fn run_cell(
     let operation_job = operation.prepare(h, &mut acct).await;
 
     let sessions_before = active_user_session_ids(&h.app_state, acct.user());
+    let passkeys_before = passkey_ids(&h.app_state, acct.user());
     let usage_before = passkey_usage(&h.app_state, acct.passkey_id);
     let label_before = passkey_label(&h.app_state, acct.passkey_id);
     let recovery_before = recovery_wrap_id(&h.app_state, acct.user());
@@ -691,6 +757,16 @@ async fn run_cell(
             if label_after.is_some() {
                 assert_eq!(label_after, label_before, "{case}: label must not change");
             }
+            if matches!(
+                invalidation,
+                Invalidation::Logout | Invalidation::RevokeOthers
+            ) {
+                assert_eq!(
+                    passkey_ids(&h.app_state, acct.user()),
+                    passkeys_before,
+                    "{case}: rejected operation must leave every key enrolled"
+                );
+            }
             let expected_recovery = if invalidation.deletes_recovery_code() {
                 None
             } else {
@@ -731,9 +807,30 @@ async fn run_cell(
                     assert!(last_used_at.is_some(), "{case}: last_used_at recorded");
                 }
             }
-            if operation == Operation::ChangePassword && invalidation == Invalidation::Logout {
+            if let Some(revoked) = operation.revokes_caller() {
+                assert_eq!(
+                    operation_out.body["current_session_revoked"], revoked,
+                    "{case}: {}",
+                    operation_out.body
+                );
+                assert_eq!(
+                    operation_out.body.get("access_token").is_some(),
+                    operation == Operation::DeleteLastKey,
+                    "{case}: only final-key removal reissues tokens"
+                );
+                assert_eq!(
+                    passkey_ids(&h.app_state, acct.user()).len(),
+                    passkeys_before.len() - 1,
+                    "{case}: exactly one key removed"
+                );
+            }
+            if matches!(
+                operation,
+                Operation::ChangePassword | Operation::DeleteLastKey
+            ) && invalidation == Invalidation::Logout
+            {
                 let replacement = minted_session_id(&h.app_state, &operation_out.body)
-                    .expect("password change returns a replacement session");
+                    .expect("self-revoking operation returns a replacement session");
                 assert!(
                     active_user_session_ids(&h.app_state, acct.user()).contains(&replacement),
                     "{case}: signing out the revoked caller leaves the replacement active"
@@ -799,6 +896,24 @@ async fn db_passkey_recovery_rotate_races_credential_and_session_invalidations_i
 #[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
 async fn db_passkey_recovery_disable_races_credential_and_session_invalidations_in_both_orders() {
     run_operation_matrix(Operation::RecoveryDisable).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_delete_current_key_races_session_revocation_in_both_orders() {
+    run_operation_matrix(Operation::DeleteCurrentKey).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_delete_other_key_races_session_revocation_in_both_orders() {
+    run_operation_matrix(Operation::DeleteOtherKey).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_delete_last_key_races_session_revocation_in_both_orders() {
+    run_operation_matrix(Operation::DeleteLastKey).await;
 }
 
 #[tokio::test]
@@ -991,6 +1106,13 @@ enum RefreshRacer {
     PreservingReset,
     /// A passkey account's recovery-code reset, which signs nothing in.
     TokenlessReset,
+    /// Deleting the key the refreshing session signed in with, while
+    /// another key remains.
+    DeleteCurrentKey,
+    /// Deleting a key the refreshing session did not sign in with.
+    DeleteOtherKey,
+    /// Deleting the only key, which signs in a password-only session.
+    DeleteLastKey,
 }
 
 /// The session a refresh race rotates, and the write racing it.
@@ -1029,7 +1151,55 @@ impl RefreshRacer {
                 account.racing(writer)
             }
             RefreshRacer::TokenlessReset => tokenless_reset_race(h).await,
+            RefreshRacer::DeleteCurrentKey
+            | RefreshRacer::DeleteOtherKey
+            | RefreshRacer::DeleteLastKey => passkey_delete_race(h, self).await,
         }
+    }
+
+    /// Whether the writer revokes the session the refresh rotates.
+    fn revokes_refreshed_session(self) -> bool {
+        self != RefreshRacer::DeleteOtherKey
+    }
+}
+
+/// Signs a passkey account in on a session with a refresh token, and has
+/// that session delete a key with its own step-up approval.
+async fn passkey_delete_race(h: &Harness, racer: RefreshRacer) -> RefreshRace {
+    let mut acct = RaceAccount::new(h, "refresh-race-delete").await;
+    let target = match racer {
+        RefreshRacer::DeleteOtherKey => acct.add_second_key(h).await,
+        RefreshRacer::DeleteCurrentKey => {
+            acct.add_second_key(h).await;
+            acct.passkey_id
+        }
+        _ => acct.passkey_id,
+    };
+    let transport = fresh_transport();
+    let session = login_with_passkey(
+        &h.app,
+        &acct.account.email,
+        acct.account.password,
+        h.project.client_id,
+        transport,
+        acct.account.user.uuid,
+        &mut acct.account.authenticator,
+    )
+    .await;
+    let access = session["access_token"].as_str().unwrap().to_owned();
+    let grant = acct.step_up(h, &access, "delete_passkey", transport).await;
+    let writer = v2_request(
+        "DELETE",
+        &format!("/protected/passkeys/{target}"),
+        json!({ "step_up_token": grant }),
+        transport,
+        Some(&access),
+    );
+    RefreshRace {
+        user: acct.user().clone(),
+        sid: durable_session_id(&h.app_state, &access),
+        refresh_token: session["refresh_token"].as_str().unwrap().to_owned(),
+        writer,
     }
 }
 
@@ -1096,6 +1266,9 @@ async fn db_session_refresh_races_credential_writers_in_both_orders() {
         RefreshRacer::DestructiveReset,
         RefreshRacer::PreservingReset,
         RefreshRacer::TokenlessReset,
+        RefreshRacer::DeleteCurrentKey,
+        RefreshRacer::DeleteOtherKey,
+        RefreshRacer::DeleteLastKey,
     ];
     for racer in racers {
         for writer_first in [true, false] {
@@ -1122,7 +1295,7 @@ async fn db_session_refresh_races_credential_writers_in_both_orders() {
                 "{case}: writer: {}",
                 writer_out.body
             );
-            if writer_first {
+            if writer_first && racer.revokes_refreshed_session() {
                 assert_eq!(
                     refresh_out.status,
                     StatusCode::UNAUTHORIZED,
@@ -1143,7 +1316,11 @@ async fn db_session_refresh_races_credential_writers_in_both_orders() {
                 );
             }
             let active = active_user_session_ids(&h.app_state, &race.user);
-            assert!(!active.contains(&race.sid), "{case}");
+            assert_eq!(
+                active.contains(&race.sid),
+                !racer.revokes_refreshed_session(),
+                "{case}: refreshed session active"
+            );
             if racer == RefreshRacer::DestructiveReset {
                 assert!(
                     !session_row_exists(&h.app_state, race.sid),
@@ -1152,9 +1329,10 @@ async fn db_session_refresh_races_credential_writers_in_both_orders() {
             } else {
                 let record =
                     read_session_record(&h.app_state, &race.user, race.sid, SessionCategory::User);
-                assert!(
+                assert_eq!(
                     record.revoked_at.is_some(),
-                    "{case}: the writer revokes the refreshed session in either order"
+                    racer.revokes_refreshed_session(),
+                    "{case}: the writer's effect on the refreshed session is the same in either order"
                 );
             }
             match racer {
@@ -1174,6 +1352,35 @@ async fn db_session_refresh_races_credential_writers_in_both_orders() {
                         writer_out.body
                     );
                     assert!(active.is_empty(), "{case}: every session is revoked");
+                }
+                RefreshRacer::DeleteCurrentKey
+                | RefreshRacer::DeleteOtherKey
+                | RefreshRacer::DeleteLastKey => {
+                    assert_eq!(
+                        writer_out.body["current_session_revoked"],
+                        racer.revokes_refreshed_session(),
+                        "{case}: {}",
+                        writer_out.body
+                    );
+                    let minted = minted_session_id(&h.app_state, &writer_out.body);
+                    assert_eq!(
+                        minted.is_some(),
+                        racer == RefreshRacer::DeleteLastKey,
+                        "{case}: only final-key removal signs in a new session"
+                    );
+                    if racer == RefreshRacer::DeleteCurrentKey {
+                        assert!(
+                            active.is_empty(),
+                            "{case}: every first-key session is revoked"
+                        );
+                    }
+                    if let Some(minted) = minted {
+                        assert_eq!(
+                            active,
+                            HashSet::from([minted]),
+                            "{case}: only the password-only session survives"
+                        );
+                    }
                 }
                 RefreshRacer::FirstEnrollment | RefreshRacer::PasswordChange => {}
             }
@@ -1707,4 +1914,114 @@ async fn db_passkey_rename_rejects_concurrent_inventory_corruption_with_conflict
     );
 
     let _ = h.app_state.db.delete_user(acct.user());
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_delete_last_key_rolls_back_when_replacement_session_insert_fails() {
+    let Some(h) = Harness::new().await else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let mut acct = RaceAccount::new(&h, "pk-delete-last-rollback").await;
+    let (sibling_token, _) = acct.sibling_session(&h).await;
+    let sibling_sid = durable_session_id(&h.app_state, &sibling_token);
+    let user = h.app_state.db.get_user_by_uuid(acct.user().uuid).unwrap();
+
+    let (caller_claims, _) =
+        validate_token_with_iat(&acct.caller_token, &h.app_state, TRANSPORT_V2_USER_ACCESS)
+            .unwrap();
+    let seed = h
+        .app_state
+        .decrypt_seed_for_auth_context(&user, &AuthContext::from_claims(&caller_claims).unwrap())
+        .unwrap();
+    let password = h
+        .app_state
+        .verify_user_password(&user, acct.account.password.to_owned())
+        .await
+        .unwrap()
+        .unwrap();
+    let password_wrap = h
+        .app_state
+        .new_password_seed_wrapping_for_user(&user, &password.verifier, &seed)
+        .unwrap();
+    let password_context = h
+        .app_state
+        .password_auth_context_for_user(&user, &password.verifier)
+        .unwrap();
+    let replacement = crate::jwt::prepare_durable_user_session(
+        &user,
+        &password_context,
+        &h.app_state,
+        None,
+        None,
+    )
+    .unwrap();
+    let lookup = crate::seed_wrapping::passkey_credential_lookup_hash(
+        &h.app_state.enclave_key,
+        user.project_id,
+        user.uuid,
+        "localhost",
+        &acct.account.authenticator.credential_id,
+    )
+    .unwrap();
+
+    // Reusing a live session ID makes the replacement insert fail after the
+    // key, wraps, legacy cutoff, and session revocations were written.
+    let mut colliding_row = replacement.row.clone();
+    colliding_row.session_id = sibling_sid;
+    let sessions_before = active_user_session_ids(&h.app_state, &user);
+    let err = h
+        .app_state
+        .db
+        .delete_last_passkey_atomic(
+            user.uuid,
+            user.project_id,
+            acct.caller_sid,
+            user.email.as_deref(),
+            &password.password_enc,
+            acct.passkey_id,
+            lookup.as_bytes(),
+            acct.passkey_id,
+            lookup.as_bytes(),
+            password_wrap,
+            &colliding_row,
+            &h.app_state.app_mode.to_string(),
+            &h.app_state.enclave_key,
+            replacement.approved_at,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, DBError::AuthSessionAlreadyExists),
+        "expected a session ID collision, got: {err:?}"
+    );
+
+    let reloaded = h.app_state.db.get_user_by_uuid(user.uuid).unwrap();
+    assert_eq!(
+        reloaded.legacy_tokens_revoked_before,
+        user.legacy_tokens_revoked_before
+    );
+    assert_eq!(
+        passkey_ids(&h.app_state, &user),
+        HashSet::from([acct.passkey_id])
+    );
+    for (kind, expected) in [
+        (CredentialKind::PasswordPasskey, 1),
+        (CredentialKind::Password, 0),
+    ] {
+        assert_eq!(
+            h.app_state
+                .db
+                .get_user_seed_wrappings_for_user_and_kind(user.uuid, kind.as_str())
+                .unwrap()
+                .len(),
+            expected,
+            "{kind:?} wraps"
+        );
+    }
+    assert_eq!(
+        active_user_session_ids(&h.app_state, &user),
+        sessions_before
+    );
+    let _ = h.app_state.db.delete_user(&user);
 }

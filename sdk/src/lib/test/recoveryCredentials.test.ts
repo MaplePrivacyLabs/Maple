@@ -57,6 +57,14 @@ function base64Url(value: string | Uint8Array): string {
   return Buffer.from(value).toString("base64url");
 }
 
+/**
+ * A refresh keeps the signed-in durable session; any other tag is a sign-in or
+ * replacement that the server issues under a new session.
+ */
+function sessionFor(principalId: string, tag: string): string {
+  return `${principalId}:${["", "existing", "refreshed"].includes(tag) ? "signed-in" : tag}`;
+}
+
 function userToken(purpose: "access" | "refresh", principalId: string, tag = ""): string {
   const audience =
     purpose === "access"
@@ -65,7 +73,14 @@ function userToken(purpose: "access" | "refresh", principalId: string, tag = "")
   return [
     base64Url(JSON.stringify({ alg: "ES256K", typ: "JWT" })),
     base64Url(
-      JSON.stringify({ aud: audience, sub: principalId, exp: 2_000_000_000, tf: 2, jti: tag })
+      JSON.stringify({
+        aud: audience,
+        sub: principalId,
+        sid: sessionFor(principalId, tag),
+        exp: 2_000_000_000,
+        tf: 2,
+        jti: tag
+      })
     ),
     base64Url(new Uint8Array(64).fill(0x5a))
   ].join(".");

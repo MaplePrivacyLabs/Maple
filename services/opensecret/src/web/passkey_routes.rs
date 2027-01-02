@@ -312,6 +312,8 @@ pub struct PasskeyDeleteResponse {
     pub deleted_id: Uuid,
     pub remaining_passkeys: usize,
     pub revoked_sessions: u64,
+    /// Whether the deletion revoked the session that sent the request.
+    pub current_session_revoked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -324,6 +326,7 @@ impl fmt::Debug for PasskeyDeleteResponse {
             .field("deleted_id", &self.deleted_id)
             .field("remaining_passkeys", &self.remaining_passkeys)
             .field("revoked_sessions", &self.revoked_sessions)
+            .field("current_session_revoked", &self.current_session_revoked)
             .field(
                 "access_token",
                 &self.access_token.as_ref().map(|_| "[redacted]"),
@@ -1463,6 +1466,7 @@ pub async fn delete_passkey(
             .delete_passkey_atomic(
                 fresh_user.uuid,
                 fresh_user.project_id,
+                caller_session_id,
                 grant.expected_email.as_deref(),
                 &grant.expected_password_enc,
                 grant.passkey_id,
@@ -1481,6 +1485,7 @@ pub async fn delete_passkey(
             deleted_id: passkey_id,
             remaining_passkeys: outcome.remaining_passkeys,
             revoked_sessions: outcome.revoked_sessions,
+            current_session_revoked: outcome.current_session_revoked,
             access_token: None,
             refresh_token: None,
         }
@@ -1536,6 +1541,7 @@ pub async fn delete_passkey(
             .delete_last_passkey_atomic(
                 fresh_user.uuid,
                 fresh_user.project_id,
+                caller_session_id,
                 grant.expected_email.as_deref(),
                 &grant.expected_password_enc,
                 grant.passkey_id,
@@ -1559,6 +1565,7 @@ pub async fn delete_passkey(
             deleted_id: passkey_id,
             remaining_passkeys: 0,
             revoked_sessions: outcome.revoked_sessions,
+            current_session_revoked: outcome.current_session_revoked,
             access_token: Some(access_token.token),
             refresh_token: Some(refresh_token.token),
         }
@@ -1572,6 +1579,7 @@ fn map_delete_db_error(err: DBError) -> ApiError {
         return ApiError::Conflict;
     }
     match err {
+        DBError::InvalidSessionState | DBError::UserNotFound => ApiError::InvalidJwt,
         DBError::UserPasskeyError(UserPasskeyError::NotFound) => ApiError::NotFound,
         DBError::StaleCredentialState => ApiError::Conflict,
         DBError::AuthSessionCapacity => ApiError::TooManyRequests,

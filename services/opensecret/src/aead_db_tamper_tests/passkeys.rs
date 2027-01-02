@@ -68,6 +68,24 @@ fn v2_request(
     Request::from_parts(parts, body)
 }
 
+/// Sends `POST /refresh` with `refresh_token` and returns the status.
+async fn refresh_status(app: &axum::Router, refresh_token: &str) -> StatusCode {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/refresh")
+        .extension(TransportSession::new(SessionId::from_bytes([0x5E; 16])))
+        .extension(
+            Credential::new(
+                crate::transport_v2::envelope::CredentialKind::Resumption,
+                refresh_token.to_owned(),
+            )
+            .expect("refresh credential should build"),
+        )
+        .body(Body::empty())
+        .unwrap();
+    app.clone().oneshot(request).await.unwrap().status()
+}
+
 fn v2_request_with_request_id(
     method: &'static str,
     uri: &str,
@@ -2583,6 +2601,24 @@ async fn db_passkey_delete_selective_revocation_and_last_passkey_reseal() {
         validate_token_with_iat(&pk2_token, &app_state, TRANSPORT_V2_USER_ACCESS).unwrap();
     let sid_pk2 = Uuid::parse_str(pk2_claims.session_id.as_deref().unwrap()).unwrap();
 
+    // Start from a known cutoff, so each delete's effect on it is exact.
+    const SEEDED_LEGACY_CUTOFF: i64 = 1;
+    {
+        use crate::models::schema::users;
+        let conn = &mut app_state.db.get_pool().get().unwrap();
+        diesel::update(users::table.filter(users::uuid.eq(user.uuid)))
+            .set(users::legacy_tokens_revoked_before.eq(Some(SEEDED_LEGACY_CUTOFF)))
+            .execute(conn)
+            .unwrap();
+    }
+    let legacy_cutoff = || {
+        app_state
+            .db
+            .get_user_by_uuid(user.uuid)
+            .unwrap()
+            .legacy_tokens_revoked_before
+    };
+
     // A. Delete key 1 while authenticated on key 2: revokes only key 1's sessions,
     // keeps key 2's session and managed_work_host alive.
     let del1_session = SessionId::from_bytes([0x95; 16]);
@@ -2611,6 +2647,7 @@ async fn db_passkey_delete_selective_revocation_and_last_passkey_reseal() {
     assert_eq!(del1_body["deleted_id"], pk1_id.to_string());
     assert_eq!(del1_body["remaining_passkeys"], 1);
     assert_eq!(del1_body["revoked_sessions"], 2);
+    assert_eq!(del1_body["current_session_revoked"], false);
     assert!(del1_body.get("access_token").is_none());
     assert!(del1_body.get("refresh_token").is_none());
 
@@ -2678,6 +2715,10 @@ async fn db_passkey_delete_selective_revocation_and_last_passkey_reseal() {
     )
     .await;
     assert_eq!(pk2_alive_st, StatusCode::OK);
+    assert_eq!(
+        refresh_status(&app, enroll1["refresh_token"].as_str().unwrap()).await,
+        StatusCode::UNAUTHORIZED
+    );
 
     // B. Enroll key 3, sign in with key 3, then have caller delete their OWN session's
     // passkey (key 3): caller is logged out while key 2 and managed_work_host stay alive.
@@ -2736,6 +2777,13 @@ async fn db_passkey_delete_selective_revocation_and_last_passkey_reseal() {
     assert_eq!(del3_st, StatusCode::OK, "del3: {del3_body}");
     assert_eq!(del3_body["remaining_passkeys"], 1);
     assert_eq!(del3_body["revoked_sessions"], 1);
+    assert_eq!(del3_body["current_session_revoked"], true);
+    assert!(del3_body.get("access_token").is_none());
+    assert!(del3_body.get("refresh_token").is_none());
+    assert_eq!(
+        refresh_status(&app, login_pk3["refresh_token"].as_str().unwrap()).await,
+        StatusCode::UNAUTHORIZED
+    );
     assert_eq!(
         read_session_record(&app_state, &user, sid_pk3, SessionCategory::User).revocation_reason,
         Some(RevocationReason::PasskeyRemoved)
@@ -2757,6 +2805,9 @@ async fn db_passkey_delete_selective_revocation_and_last_passkey_reseal() {
             .revoked_at
             .is_none()
     );
+
+    // Removing a key that leaves another one keeps legacy tokens' cutoff.
+    assert_eq!(legacy_cutoff(), Some(SEEDED_LEGACY_CUTOFF));
 
     // C. Delete the last remaining passkey (key 2): atomically deletes final wrap,
     // re-seals standalone password wrap opening the exact original seed, revokes old
@@ -2787,6 +2838,7 @@ async fn db_passkey_delete_selective_revocation_and_last_passkey_reseal() {
     assert_eq!(del_last_body["deleted_id"], pk2_id.to_string());
     assert_eq!(del_last_body["remaining_passkeys"], 0);
     assert_eq!(del_last_body["revoked_sessions"], 1);
+    assert_eq!(del_last_body["current_session_revoked"], true);
     let fresh_pw_access = del_last_body["access_token"].as_str().unwrap();
     let fresh_pw_refresh = del_last_body["refresh_token"].as_str().unwrap();
     assert!(!fresh_pw_refresh.is_empty());
@@ -2849,6 +2901,18 @@ async fn db_passkey_delete_selective_revocation_and_last_passkey_reseal() {
         read_session_record(&app_state, &user, fresh_pw_sid, SessionCategory::User);
     assert!(fresh_pw_record.revoked_at.is_none());
     assert_eq!(fresh_pw_record.passkey_id, None);
+
+    // Final-key removal retires legacy stateless tokens, the old key 2 session
+    // can no longer refresh, and the replacement session can.
+    assert_eq!(
+        reloaded_user.legacy_tokens_revoked_before,
+        Some(fresh_pw_record.approved_at)
+    );
+    assert_eq!(
+        refresh_status(&app, login_pk2["refresh_token"].as_str().unwrap()).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(refresh_status(&app, fresh_pw_refresh).await, StatusCode::OK);
 
     // /login/v2 now authenticates directly with password again (2FA disabled).
     let (pw_login_st, _, pw_login_body) = send_json(
@@ -3109,11 +3173,21 @@ async fn db_passkey_delete_verifies_step_up_passkey_is_still_enrolled() {
         &key_d_row.credential_id,
     )
     .unwrap();
+    let token_c_sid = Uuid::parse_str(
+        validate_token_with_iat(&token_c, &app_state, TRANSPORT_V2_USER_ACCESS)
+            .unwrap()
+            .0
+            .session_id
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
     let multi_tx_err = app_state
         .db
         .delete_passkey_atomic(
             reloaded_user.uuid,
             reloaded_user.project_id,
+            token_c_sid,
             reloaded_user.email.as_deref(),
             pw_enc,
             pk_a_id,
@@ -3222,11 +3296,21 @@ async fn db_passkey_delete_verifies_step_up_passkey_is_still_enrolled() {
         None,
     )
     .unwrap();
+    let token_d_sid = Uuid::parse_str(
+        validate_token_with_iat(&token_d, &app_state, TRANSPORT_V2_USER_ACCESS)
+            .unwrap()
+            .0
+            .session_id
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
     let last_tx_err = app_state
         .db
         .delete_last_passkey_atomic(
             reloaded_user.uuid,
             reloaded_user.project_id,
+            token_d_sid,
             reloaded_user.email.as_deref(),
             pw_enc,
             pk_c_id,
@@ -7143,6 +7227,7 @@ async fn db_delete_passkey_atomic_rejects_swapped_uuids_at_commit() {
         .delete_passkey_atomic(
             f.user.uuid,
             f.user.project_id,
+            f.sid1,
             f.user.email.as_deref(),
             &f.grant.expected_password_enc,
             f.grant.passkey_id,

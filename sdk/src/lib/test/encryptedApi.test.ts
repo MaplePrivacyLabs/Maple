@@ -33,6 +33,7 @@ function credentials(kind: "user" | "platform", apiUrl: string): StoredTransport
   return {
     kind,
     principalId: `${kind}-principal`,
+    sessionId: null,
     apiOrigin: new URL(apiUrl).origin,
     revision: 7,
     accessToken: `${kind}-access-token`,

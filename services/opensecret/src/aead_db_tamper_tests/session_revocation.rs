@@ -802,7 +802,7 @@ async fn db_single_passkey_revocation_preserves_managed_host_and_leases() {
         now,
     )
     .unwrap();
-    assert_eq!(revoked, 1);
+    assert_eq!(revoked.len(), 1);
     assert!(sealed_row_is_revoked(
         conn,
         user_row.session_id,

@@ -873,6 +873,8 @@ struct PasskeyDeleteResponse {
     remaining_passkeys: usize,
     revoked_sessions: u64,
     #[serde(default)]
+    current_session_revoked: Option<bool>,
+    #[serde(default)]
     access_token: Option<String>,
     #[serde(default)]
     refresh_token: Option<String>,
@@ -4175,7 +4177,14 @@ impl OpenSecretClient {
     ///
     /// Deleting the last passkey turns the account back into a password-only
     /// account; the server re-issues credentials for the calling session,
-    /// which are installed.
+    /// which are installed. Deleting the key this session signed in with
+    /// signs this client out.
+    ///
+    /// When [`PasskeyDeleteResult::current_session_revoked`] is `true` and no
+    /// replacement was issued, the stored session is cleared without calling
+    /// the `on_tokens_updated` callback, as with logout and a tokenless
+    /// password reset. A host that persists tokens should delete its saved
+    /// copy.
     pub async fn delete_passkey(
         &self,
         passkey_id: Uuid,
@@ -4196,19 +4205,31 @@ impl OpenSecretClient {
             )
             .await?;
         let response = update.response;
-        self.install_credential_update(
-            UserTokenCondition::Replacement {
-                expected,
-                user_id: update.user_id,
-            },
-            &session,
-            response.access_token,
-            response.refresh_token,
-        )?;
+        let current_session_revoked = response.current_session_revoked.unwrap_or(true);
+        if response.access_token.is_none() && response.refresh_token.is_none() {
+            if current_session_revoked {
+                // Still this sign-in, even after a refresh: the server revoked it.
+                if let Some(user_id) = expected.principal_id() {
+                    self.session_manager
+                        .clear_session_if_owned_by(expected, user_id)?;
+                }
+            }
+        } else {
+            self.install_credential_update(
+                UserTokenCondition::Replacement {
+                    expected,
+                    user_id: update.user_id,
+                },
+                &session,
+                response.access_token,
+                response.refresh_token,
+            )?;
+        }
         Ok(PasskeyDeleteResult {
             deleted_id: response.deleted_id,
             remaining_passkeys: response.remaining_passkeys,
             revoked_sessions: response.revoked_sessions,
+            current_session_revoked,
         })
     }
 
