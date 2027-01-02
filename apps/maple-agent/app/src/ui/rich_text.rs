@@ -15,13 +15,12 @@ use std::sync::Arc;
 
 use gpui::{
     App, Div, Element, ElementId, Entity, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior,
-    InspectorElementId, LayoutId, MouseButton, Pixels, SharedString, StyledText, Window, div,
-    prelude::*,
+    InspectorElementId, LayoutId, MouseButton, Pixels, ScrollHandle, SharedString, StyledText,
+    Window, div, point, prelude::*, px,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::theme;
-use super::widgets;
+use super::{scrollbar, theme, widgets};
 
 /// Styled runs of a paragraph, shared between the parsed block and the
 /// element rendered from it each frame.
@@ -133,6 +132,10 @@ impl TextSelection {
 
     pub fn is_selecting(&self) -> bool {
         self.selecting
+    }
+
+    fn dragging_from(&self, ordinal: u64) -> bool {
+        self.selecting && self.down.is_some_and(|down| down.ordinal == ordinal)
     }
 
     pub fn has_selection(&self) -> bool {
@@ -413,6 +416,53 @@ pub struct RichText {
     focus: Option<FocusHandle>,
     styled: Option<StyledText>,
     on_link: Option<LinkHandler>,
+    code_scroll: Option<ScrollHandle>,
+}
+
+/// Continue a horizontal drag on the same line, even with the mouse held still.
+/// Only request another frame while there's more code to reveal.
+fn scroll_code_selection(
+    scroll: &ScrollHandle,
+    layout: &gpui::TextLayout,
+    ordinal: u64,
+    selection: &Entity<TextSelection>,
+    window: &mut Window,
+    cx: &App,
+) {
+    if !selection.read(cx).dragging_from(ordinal)
+        || scroll.bounds().contains(&window.mouse_position())
+    {
+        return;
+    }
+    let layout = layout.clone();
+    let scroll = scroll.clone();
+    let selection = selection.clone();
+    window.on_next_frame(move |window, cx| {
+        let pointer = window.mouse_position();
+        let text = layout.bounds();
+        if !selection.read(cx).dragging_from(ordinal)
+            || !(text.top()..text.bottom()).contains(&pointer.y)
+        {
+            return;
+        }
+        let viewport = scroll.bounds();
+        let edge = pointer.x.clamp(viewport.left(), viewport.right());
+        let offset = scroll.offset();
+        let step = (pointer.x - edge).clamp(-px(24.), px(24.));
+        let next = (offset.x - step).clamp(-scroll.max_offset().x, px(0.));
+        if next == offset.x {
+            return;
+        }
+        // Map the next visible edge back into the current text layout.
+        let index = layout
+            .index_for_position(point(edge + offset.x - next, pointer.y))
+            .unwrap_or_else(|ix| ix);
+        scroll.set_offset(point(next, offset.y));
+        selection.update(cx, |state, cx| {
+            state.extend(SelectionPos { ordinal, index });
+            cx.notify();
+        });
+    });
 }
 
 type HighlightStyleT = gpui::HighlightStyle;
@@ -552,6 +602,14 @@ impl Element for RichText {
         }
         let styled = self.styled.as_mut().expect("styled text built in layout");
         styled.prepaint(None, inspector_id, bounds, state, window, cx);
+        // Include the side padding so a drag can start before the first
+        // character or just past the last one, in either direction.
+        let mut bounds = bounds;
+        if let Some(scroll) = &self.code_scroll {
+            let viewport = scroll.bounds();
+            bounds.origin.x = viewport.left();
+            bounds.size.width = viewport.size.width;
+        }
         window.insert_hitbox(bounds, HitboxBehavior::Normal)
     }
 
@@ -662,31 +720,41 @@ impl Element for RichText {
             );
         }
 
-        // Drag: move the head while the pointer stays over this paragraph.
+        // A drag that starts in code can continue past its horizontal edges.
+        if let (Some(scroll), Some(ordinal), Some(entity)) = (&self.code_scroll, ordinal, &entity) {
+            scroll_code_selection(scroll, &layout, ordinal, entity, window, cx);
+        }
         {
             let entity = entity.clone();
             let layout = layout.clone();
             let hitbox = hitbox.clone();
+            let is_code = self.code_scroll.is_some();
             window.on_mouse_event(
                 move |event: &gpui::MouseMoveEvent, phase, window: &mut Window, cx: &mut App| {
-                    if phase != gpui::DispatchPhase::Bubble || !hitbox.is_hovered(window) {
+                    if phase != gpui::DispatchPhase::Bubble || !event.dragging() {
                         return;
                     }
-                    let Some(entity) = &entity else {
+                    let (Some(entity), Some(ordinal)) = (&entity, ordinal) else {
                         return;
                     };
                     if !entity.read(cx).is_selecting() {
                         return;
                     }
-                    if let Some(ordinal) = ordinal {
-                        let index = layout
-                            .index_for_position(event.position)
-                            .unwrap_or_else(|ix| ix);
-                        entity.update(cx, |state, cx| {
-                            state.extend(SelectionPos { ordinal, index });
-                            cx.notify();
-                        });
+                    let mut position = event.position;
+                    if !hitbox.is_hovered(window) {
+                        if !is_code
+                            || !entity.read(cx).dragging_from(ordinal)
+                            || !(hitbox.top()..hitbox.bottom()).contains(&position.y)
+                        {
+                            return;
+                        }
+                        position.x = position.x.clamp(hitbox.left(), hitbox.right());
                     }
+                    let index = layout.index_for_position(position).unwrap_or_else(|ix| ix);
+                    entity.update(cx, |state, cx| {
+                        state.extend(SelectionPos { ordinal, index });
+                        cx.notify();
+                    });
                 },
             );
         }
@@ -804,6 +872,7 @@ pub fn paragraph(
         focus: ctx.focus.clone(),
         styled: None,
         on_link: ctx.on_link.clone(),
+        code_scroll: None,
     })
 }
 
@@ -852,34 +921,64 @@ pub fn code_block(
                 )
                 .child(widgets::copy_button(copy_id, copy_code, None, ctx.view)),
         )
-        .child(
-            // Long lines scroll sideways instead of wrapping; a vertical
-            // wheel still reaches the transcript.
-            div()
-                .id(body_id)
-                .px_3()
-                .py_2()
-                .w_full()
-                .overflow_x_scroll()
-                .restrict_scroll_to_axis()
-                .whitespace_nowrap()
-                .font_family(crate::assets::FONT_MONO)
-                .text_size(gpui::px(13.))
-                .text_color(gpui::rgb(theme::code_text()))
-                // The bare element, not a full-width paragraph div, so the
-                // scroll area measures the longest line.
-                .child(RichText {
-                    ordinal,
-                    text: code,
-                    highlights: Highlights::default(),
-                    links: Links::default(),
-                    mono: Mono::default(),
-                    selection: ctx.selection.clone(),
-                    focus: ctx.focus.clone(),
-                    styled: None,
-                    on_link: None,
-                }),
-        )
+        .child(div().id(body_id).child(CodeBody {
+            code,
+            ordinal,
+            selection: ctx.selection.clone(),
+            focus: ctx.focus.clone(),
+        }))
+}
+
+#[derive(gpui::IntoElement)]
+struct CodeBody {
+    code: SharedString,
+    ordinal: Option<u64>,
+    selection: Option<Entity<TextSelection>>,
+    focus: Option<FocusHandle>,
+}
+
+impl RenderOnce for CodeBody {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // The enclosing block's id keeps the same scroll offset across repaints.
+        let scroll = window
+            .use_state(cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
+        div()
+            .relative()
+            .w_full()
+            .child(
+                div()
+                    .id("scroll")
+                    .debug_selector(|| "code-body".into())
+                    .px_3()
+                    .pt_2()
+                    .pb(scrollbar::WIDTH)
+                    .w_full()
+                    .flex()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&scroll)
+                    .whitespace_nowrap()
+                    .font_family(crate::assets::FONT_MONO)
+                    .text_size(gpui::px(13.))
+                    .text_color(gpui::rgb(theme::code_text()))
+                    // Measure the longest line even when it exceeds the viewport.
+                    .child(div().flex_none().child(RichText {
+                        ordinal: self.ordinal,
+                        text: self.code,
+                        highlights: Highlights::default(),
+                        links: Links::default(),
+                        mono: Mono::default(),
+                        selection: self.selection,
+                        focus: self.focus,
+                        styled: None,
+                        on_link: None,
+                        code_scroll: Some(scroll.clone()),
+                    })),
+            )
+            .child(scrollbar::horizontal_scrollbar("bar", scroll))
+    }
 }
 
 #[cfg(test)]
@@ -901,6 +1000,7 @@ mod tests {
             focus: None,
             styled: None,
             on_link: None,
+            code_scroll: None,
         }
     }
 
