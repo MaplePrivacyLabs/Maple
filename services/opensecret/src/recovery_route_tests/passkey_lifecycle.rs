@@ -351,12 +351,15 @@ fn passkey_context(
     )
 }
 
+/// Counts raw rows, so a malformed wrap the typed lookup would skip still
+/// fails the check.
 fn assert_no_wraps(app: &AppState, user_id: Uuid, kind: CredentialKind) {
-    assert!(app
-        .db
-        .get_user_seed_wrappings_for_user_and_kind(user_id, kind.as_str())
-        .unwrap()
-        .is_empty());
+    assert_eq!(
+        app.db
+            .count_user_seed_wrappings_for_user_and_kind(user_id, kind.as_str())
+            .unwrap(),
+        0
+    );
 }
 
 fn recover_mode(code: &str) -> Value {
@@ -575,6 +578,9 @@ async fn preserving_reset_rewraps_each_passkey_and_requires_passkey_login() {
         .single_confirmation(&f.account, &proof, NEW_PASSWORD)
         .await;
     assert!(!html.contains("passkeys"));
+    // The failed confirmation send has finished; the reset stays committed.
+    assert!(reset_request_by_id(app, request.id).is_reset);
+    f.assert_passkeys_rewrapped().await;
     f.cleanup();
 }
 
@@ -665,6 +671,11 @@ async fn lost_passkey_recovery_requires_new_password_and_returns_no_tokens() {
     assert!(reset_request_by_id(app, request.id).is_reset);
     assert_generic_bad_request(complete_request(router, body).await).await;
     f.assert_removal_email(mail, &proof, &recovery).await;
+    // The failed confirmation send has finished; the recovery stays committed.
+    assert!(reset_request_by_id(app, request.id).is_reset);
+    assert_eq!(app.db.count_user_passkeys_for_user(user.uuid).unwrap(), 0);
+    assert_no_wraps(app, user.uuid, CredentialKind::PasswordPasskey);
+    f.assert_revoked(RevocationReason::PasskeyRecovered);
     f.cleanup();
 }
 
@@ -695,6 +706,11 @@ async fn destructive_reset_clears_passkeys_and_every_previous_session() {
     assert!(reset_request_by_id(app, request.id).is_reset);
     assert_generic_bad_request(complete_request(router, reset).await).await;
     f.assert_removal_email(mail, &proof, &recovery).await;
+    // The failed confirmation send has finished; the reset stays committed.
+    assert!(reset_request_by_id(app, request.id).is_reset);
+    assert_eq!(app.db.count_user_passkeys_for_user(user_id).unwrap(), 0);
+    assert_no_wraps(app, user_id, CredentialKind::Recovery);
+    assert_no_wraps(app, user_id, CredentialKind::PasswordPasskey);
     f.cleanup();
 }
 
@@ -1217,7 +1233,7 @@ async fn tokenless_reset_refuses_older_clients_without_spending_the_proof() {
     let f = PasskeyFixture::new("pk-upgrade").await;
     let recovery = f.enroll_recovery();
     let (proof, request) = f.reset_proof();
-    let router = login_router(f.account.app_state.clone());
+    let (router, refused_mail) = reset_mail_router(&f.account.app_state).await;
     let before = snapshot(&f, &request);
 
     // A bad proof gets the generic rejection, so the upgrade error never
@@ -1244,9 +1260,11 @@ async fn tokenless_reset_refuses_older_clients_without_spending_the_proof() {
         assert_upgrade_required(complete_request(router.clone(), body).await).await;
         assert_eq!(snapshot(&f, &request), before);
     }
+    drop(router);
+    refused_mail.assert_empty().await;
 
     let response = complete_request(
-        router,
+        login_router(f.account.app_state.clone()),
         tokenless_complete_body(&proof, NEW_PASSWORD, preserve_mode(&recovery.display())),
     )
     .await;
@@ -1266,12 +1284,12 @@ async fn tokenless_reset_refuses_older_clients_without_spending_the_proof() {
 /// A passkey enrolled after the route read the account's state still turns
 /// the reset tokenless; the transaction refuses it under the user lock before
 /// consuming the proof.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a disposable migrated recovery test database"]
 async fn reset_transaction_rechecks_tokenless_outcome_under_the_user_lock() {
     let f = PasskeyFixture::new("pk-upgrade-tx").await;
-    f.enroll_recovery();
-    let (_proof, request) = f.reset_proof();
+    let recovery = f.enroll_recovery();
+    let (proof, request) = f.reset_proof();
     let before = snapshot(&f, &request);
     let app = &f.account.app_state;
     let user = &f.account.user;
@@ -1295,5 +1313,66 @@ async fn reset_transaction_rechecks_tokenless_outcome_under_the_user_lock() {
         Err(crate::DBError::TokenlessResetNotAllowed)
     ));
     assert_eq!(snapshot(&f, &request), before);
+
+    // Through the route: the passkeys are gone when the route reads the
+    // account, so it expects a token-bearing reset, and they are back by the
+    // time its transaction takes the user lock.
+    #[derive(diesel::QueryableByName)]
+    struct Blocked {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        count: i64,
+    }
+    use diesel::connection::SimpleConnection;
+    use diesel::Connection;
+    let (router, refused_mail) = reset_mail_router(app).await;
+    let conn = &mut app.db.get_pool().get().unwrap();
+    conn.batch_execute(&format!(
+        "CREATE TEMP TABLE hidden_passkeys AS SELECT * FROM user_passkeys WHERE user_id = '{id}';
+         CREATE TEMP TABLE hidden_wraps AS SELECT * FROM user_seed_wrappings
+           WHERE user_id = '{id}' AND credential_kind = 'password_passkey';
+         DELETE FROM user_seed_wrappings WHERE id IN (SELECT id FROM hidden_wraps);
+         DELETE FROM user_passkeys WHERE id IN (SELECT id FROM hidden_passkeys);",
+        id = user.uuid
+    ))
+    .unwrap();
+    let mut pending = None;
+    conn.transaction::<_, diesel::result::Error, _>(|conn| {
+        crate::models::schema::users::table
+            .filter(crate::models::schema::users::uuid.eq(user.uuid))
+            .for_update()
+            .first::<crate::models::users::User>(conn)?;
+        conn.batch_execute(
+            "INSERT INTO user_passkeys SELECT * FROM hidden_passkeys;
+             INSERT INTO user_seed_wrappings SELECT * FROM hidden_wraps;",
+        )?;
+        pending = Some(tokio::spawn(complete_request(
+            router,
+            complete_body(&proof, NEW_PASSWORD, preserve_mode(&recovery.display())),
+        )));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            // pg_stat_activity is snapshotted once per transaction.
+            diesel::sql_query("SELECT pg_stat_clear_snapshot()").execute(conn)?;
+            let blocked = diesel::sql_query(
+                "SELECT count(*) FROM pg_stat_activity WHERE pg_blocking_pids(pid) @> ARRAY[pg_backend_pid()]",
+            )
+            .get_result::<Blocked>(conn)?;
+            if blocked.count > 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the reset must wait on the user-row lock"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(())
+    })
+    .unwrap();
+    conn.batch_execute("DROP TABLE hidden_passkeys; DROP TABLE hidden_wraps;")
+        .unwrap();
+    assert_upgrade_required(pending.unwrap().await.unwrap()).await;
+    assert_eq!(snapshot(&f, &request), before);
+    refused_mail.assert_empty().await;
     f.cleanup();
 }

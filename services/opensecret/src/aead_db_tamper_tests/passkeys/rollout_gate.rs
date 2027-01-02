@@ -1783,7 +1783,7 @@ async fn db_first_enrollment_delayed_commit_ack_retains_drain_guard_until_reconc
     let project = first_active_project(&app_state);
     let app = crate::application_routes(app_state.clone());
 
-    // Run 1: COMMIT ack stalled past the entire 400ms budget -> drain guard
+    // Run 1: COMMIT ack stalled past the entire 1000ms budget -> drain guard
     // stays > 0 until the COMMIT acknowledgment actually arrives.
     let session1 = SessionId::from_bytes(Uuid::new_v4().into_bytes());
     let (user1, _, pw1, token1) = register_and_login_password_user(
@@ -1905,6 +1905,29 @@ async fn db_first_enrollment_delayed_commit_ack_retains_drain_guard_until_reconc
     let (fin_st3, _, _) = task3.await.unwrap();
     assert!(fin_st3.is_server_error());
     assert_eq!(app_state.in_flight_first_enrollments(), 0);
+    // The client never learns how the COMMIT resolved, but the database must
+    // hold either the whole enrollment or none of it.
+    // Raw row counts, so a malformed wrap the typed lookup would skip still
+    // counts.
+    let wrap_count = |kind: CredentialKind| {
+        app_state
+            .db
+            .count_user_seed_wrappings_for_user_and_kind(user3.uuid, kind.as_str())
+            .unwrap()
+    };
+    let persisted = (
+        app_state
+            .db
+            .count_user_passkeys_for_user(user3.uuid)
+            .unwrap(),
+        wrap_count(CredentialKind::PasswordPasskey),
+        wrap_count(CredentialKind::Password),
+    );
+    assert!(
+        persisted == (1, 1, 0) || persisted == (0, 0, 1),
+        "a dropped COMMIT ack must leave a committed or rolled-back enrollment, \
+         got (passkeys, password_passkey wraps, password wraps) = {persisted:?}"
+    );
 
     let _ = app_state.db.delete_user(&user1);
     let _ = app_state.db.delete_user(&user2);

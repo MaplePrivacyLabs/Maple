@@ -1916,6 +1916,71 @@ async fn db_passkey_rename_rejects_concurrent_inventory_corruption_with_conflict
     let _ = h.app_state.db.delete_user(acct.user());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_rename_rejects_oauth_linked_after_the_route_precheck() {
+    let Some(h) = Harness::new().await else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let acct = RaceAccount::new(&h, "pk-rename-oauth-race").await;
+    let user_id = acct.user().uuid;
+    let label_before = passkey_label(&h.app_state, acct.passkey_id);
+    let google = h
+        .app_state
+        .db
+        .get_oauth_provider_by_name("google")
+        .unwrap()
+        .unwrap();
+
+    // The link queues on the user lock first, so the rename's route precheck
+    // still sees a password-only account and only the commit-time recheck
+    // can see the new OAuth connection.
+    let app_state = h.app_state.clone();
+    let link_oauth = Job::Db(Box::new(move || {
+        let conn = &mut app_state.db.get_pool().get().unwrap();
+        conn.transaction::<_, DBError, _>(|conn| {
+            crate::models::schema::users::table
+                .filter(crate::models::schema::users::uuid.eq(user_id))
+                .select(crate::models::schema::users::id)
+                .for_update()
+                .first::<i32>(conn)?;
+            diesel::insert_into(crate::models::schema::user_oauth_connections::table)
+                .values(crate::models::oauth::NewUserOAuthConnection {
+                    user_id,
+                    provider_id: google.id,
+                    provider_user_id: format!("rename-race-{user_id}"),
+                    access_token_enc: Vec::new(),
+                    refresh_token_enc: None,
+                    expires_at: None,
+                })
+                .execute(conn)?;
+            Ok(())
+        })
+    }));
+    let rename = Job::Route(v2_request(
+        "PATCH",
+        &format!("/protected/passkeys/{}", acct.passkey_id),
+        json!({ "label": RENAMED_RACE_LABEL }),
+        fresh_transport(),
+        Some(&acct.caller_token),
+    ));
+
+    let barrier = open_user_lock_barrier(&h.database_url, user_id).0;
+    let (link_out, rename_out) =
+        run_in_lock_order(&h.app, &h.database_url, barrier, link_oauth, rename).await;
+    assert_eq!(link_out.status, StatusCode::OK, "{}", link_out.body);
+    assert_eq!(
+        rename_out.status,
+        StatusCode::CONFLICT,
+        "an OAuth link committed before the rename must fail it: {}",
+        rename_out.body
+    );
+    assert_eq!(passkey_label(&h.app_state, acct.passkey_id), label_before);
+
+    let _ = h.app_state.db.delete_user(acct.user());
+}
+
 #[tokio::test]
 #[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
 async fn db_passkey_delete_last_key_rolls_back_when_replacement_session_insert_fails() {

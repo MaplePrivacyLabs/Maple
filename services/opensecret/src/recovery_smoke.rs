@@ -1061,19 +1061,30 @@ async fn two_binary_rolling_upgrade_rehearsal() {
         let cand_url =
             std::env::var("COMPAT_CANDIDATE_CLOSED_URL").expect("COMPAT_CANDIDATE_CLOSED_URL");
 
-        let health: Value = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .unwrap()
-            .get(format!("{cand_url}/health-check"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let health_check = |url: String| async move {
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .get(format!("{url}/health-check"))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        };
+        let health = health_check(cand_url.clone()).await;
         assert_eq!(health["status"], "pass");
         assert_eq!(health["in_flight_first_enrollments"], 0);
+        // The drain counter ships with passkeys, so its absence proves the
+        // master endpoint really runs the older binary.
+        let master_health = health_check(master_url.clone()).await;
+        assert_eq!(master_health["status"], "pass");
+        assert!(
+            master_health.get("in_flight_first_enrollments").is_none(),
+            "COMPAT_MASTER_URL must serve an origin/master binary: {master_health}"
+        );
 
         let master = Client::connect(master_url).await;
         let cand = Client::connect(cand_url).await;

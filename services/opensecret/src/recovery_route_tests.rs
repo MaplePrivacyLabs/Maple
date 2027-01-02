@@ -2361,6 +2361,23 @@ async fn password_reset_v2_destructive_completion_reuses_destructive_behavior_wi
         .single_confirmation(&fixture, &proof, new_password)
         .await;
     assert!(!html.contains("passkeys"));
+    // The failed confirmation send has finished; the reset stays committed.
+    assert!(reset_request_by_id(app_state, selected.id).is_reset);
+    assert!(app_state
+        .db
+        .get_recovery_wrap(fixture.user.uuid)
+        .unwrap()
+        .is_none());
+    assert!(app_state
+        .authenticate_user(
+            Some(fixture.email.clone()),
+            None,
+            new_password.to_string(),
+            fixture.user.project_id,
+        )
+        .await
+        .unwrap()
+        .is_some());
     let _ = app_state.db.delete_user(&fixture.user);
 }
 

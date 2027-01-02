@@ -944,6 +944,11 @@ struct PasskeyChallengeStoreInner {
 
 type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
+/// Test-only hook a consume runs just before it waits on the store mutex, so
+/// a lock-overlap test releases its held lock only once the waiter contends.
+#[cfg(test)]
+type LockWaitHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Bounded enclave-memory store for single-use WebAuthn challenges bound to
 /// Transport V2/V3 sessions.
 ///
@@ -963,6 +968,8 @@ pub(crate) struct PasskeyChallengeStore {
     ttl: Duration,
     max_per_user: usize,
     max_total: usize,
+    #[cfg(test)]
+    lock_wait_hook: Option<LockWaitHook>,
 }
 
 impl fmt::Debug for PasskeyChallengeStore {
@@ -1010,6 +1017,8 @@ impl PasskeyChallengeStore {
             ttl,
             max_per_user,
             max_total,
+            #[cfg(test)]
+            lock_wait_hook: None,
         }
     }
 
@@ -1192,6 +1201,16 @@ impl PasskeyChallengeStore {
         )
     }
 
+    fn lock_for_consume(
+        &self,
+    ) -> std::sync::LockResult<std::sync::MutexGuard<'_, PasskeyChallengeStoreInner>> {
+        #[cfg(test)]
+        if let Some(hook) = &self.lock_wait_hook {
+            hook();
+        }
+        self.inner.lock()
+    }
+
     /// Removes and returns the stored challenge only when the ID, initiating
     /// `TransportSession`, expected user (if any), expected durable
     /// `caller_session_id` (if any), and challenge kind all match and the
@@ -1209,7 +1228,7 @@ impl PasskeyChallengeStore {
     where
         F: FnOnce() -> Instant,
     {
-        let mut inner = self.inner.lock().ok()?;
+        let mut inner = self.lock_for_consume().ok()?;
         let now = now();
         inner.entries.retain(|_, entry| entry.expires_at > now);
 
@@ -1309,6 +1328,8 @@ pub(crate) struct StepUpGrantStore {
     ttl: Duration,
     max_per_user: usize,
     max_total: usize,
+    #[cfg(test)]
+    lock_wait_hook: Option<LockWaitHook>,
 }
 
 impl fmt::Debug for StepUpGrantStore {
@@ -1359,6 +1380,8 @@ impl StepUpGrantStore {
             ttl,
             max_per_user,
             max_total,
+            #[cfg(test)]
+            lock_wait_hook: None,
         }
     }
 
@@ -1482,6 +1505,16 @@ impl StepUpGrantStore {
         )
     }
 
+    fn lock_for_consume(
+        &self,
+    ) -> std::sync::LockResult<std::sync::MutexGuard<'_, StepUpGrantStoreInner>> {
+        #[cfg(test)]
+        if let Some(hook) = &self.lock_wait_hook {
+            hook();
+        }
+        self.inner.lock()
+    }
+
     /// Removes and returns the stored grant only when the token, initiating
     /// `TransportSession`, `user_id`, durable `caller_session_id`, and
     /// `StepUpAction` all match and the entry has not expired under the
@@ -1499,7 +1532,7 @@ impl StepUpGrantStore {
     where
         F: FnOnce() -> Instant,
     {
-        let mut inner = self.inner.lock().ok()?;
+        let mut inner = self.lock_for_consume().ok()?;
         let now = now();
         inner.entries.retain(|_, entry| entry.expires_at > now);
 
@@ -3955,6 +3988,14 @@ mod tests {
         }
     }
 
+    /// Meets `barrier` when a consume is about to wait on the store mutex.
+    fn meet_at_lock_wait(barrier: &Arc<std::sync::Barrier>) -> LockWaitHook {
+        let barrier = Arc::clone(barrier);
+        Arc::new(move || {
+            barrier.wait();
+        })
+    }
+
     #[test]
     fn challenge_store_reads_clock_under_lock_and_rejects_expired_waiter() {
         let config = WebAuthnConfig::from_app_mode(&AppMode::Local, None).unwrap();
@@ -3997,16 +4038,13 @@ mod tests {
             clock.set_lock_held(true);
 
             let barrier = Arc::new(std::sync::Barrier::new(2));
-            let worker_barrier = Arc::clone(&barrier);
-            let worker_store = store.clone();
+            let mut worker_store = store.clone();
+            worker_store.lock_wait_hook = Some(meet_at_lock_wait(&barrier));
             let worker_id = id.clone();
-            let handle = std::thread::spawn(move || {
-                worker_barrier.wait();
-                consume_once(&worker_store, &worker_id)
-            });
+            let handle = std::thread::spawn(move || consume_once(&worker_store, &worker_id));
 
+            // The waiter has done everything it does before taking the mutex.
             barrier.wait();
-            std::thread::sleep(Duration::from_millis(10));
             clock.set_offset(ttl);
             clock.set_lock_held(false);
             drop(guard);
@@ -4036,16 +4074,13 @@ mod tests {
             control_clock.set_lock_held(true);
 
             let barrier = Arc::new(std::sync::Barrier::new(2));
-            let worker_barrier = Arc::clone(&barrier);
-            let worker_store = control_store.clone();
+            let mut worker_store = control_store.clone();
+            worker_store.lock_wait_hook = Some(meet_at_lock_wait(&barrier));
             let worker_id = control_id.clone();
-            let handle = std::thread::spawn(move || {
-                worker_barrier.wait();
-                consume_once(&worker_store, &worker_id)
-            });
+            let handle = std::thread::spawn(move || consume_once(&worker_store, &worker_id));
 
+            // The waiter has done everything it does before taking the mutex.
             barrier.wait();
-            std::thread::sleep(Duration::from_millis(10));
             control_clock.set_offset(ttl - Duration::from_millis(1));
             control_clock.set_lock_held(false);
             drop(guard);
@@ -4087,11 +4122,10 @@ mod tests {
         clock.set_lock_held(true);
 
         let barrier = Arc::new(std::sync::Barrier::new(2));
-        let worker_barrier = Arc::clone(&barrier);
-        let worker_store = store.clone();
+        let mut worker_store = store.clone();
+        worker_store.lock_wait_hook = Some(meet_at_lock_wait(&barrier));
         let worker_token = token.clone();
         let handle = std::thread::spawn(move || {
-            worker_barrier.wait();
             worker_store
                 .consume(
                     &worker_token,
@@ -4103,8 +4137,8 @@ mod tests {
                 .is_some()
         });
 
+        // The waiter has done everything it does before taking the mutex.
         barrier.wait();
-        std::thread::sleep(Duration::from_millis(10));
         clock.set_offset(ttl);
         clock.set_lock_held(false);
         drop(guard);
@@ -4135,11 +4169,10 @@ mod tests {
         control_clock.set_lock_held(true);
 
         let barrier = Arc::new(std::sync::Barrier::new(2));
-        let worker_barrier = Arc::clone(&barrier);
-        let worker_store = control_store.clone();
+        let mut worker_store = control_store.clone();
+        worker_store.lock_wait_hook = Some(meet_at_lock_wait(&barrier));
         let worker_token = control_token.clone();
         let handle = std::thread::spawn(move || {
-            worker_barrier.wait();
             worker_store
                 .consume(
                     &worker_token,
@@ -4151,8 +4184,8 @@ mod tests {
                 .is_some()
         });
 
+        // The waiter has done everything it does before taking the mutex.
         barrier.wait();
-        std::thread::sleep(Duration::from_millis(10));
         control_clock.set_offset(ttl - Duration::from_millis(1));
         control_clock.set_lock_held(false);
         drop(guard);

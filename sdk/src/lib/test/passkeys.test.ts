@@ -2923,6 +2923,79 @@ describe("passkey ceremony transport stickiness", () => {
       }
     });
 
+    test("a spend refused with an expired access token keeps the grant for a retry after refresh", async () => {
+      signIn("user-1");
+      const grantToken = nextGrantToken("grant-access-expired");
+      const spendTarget = `/protected/passkeys/${PASSKEY.id}`;
+      const refreshed = deferred<void>();
+      let spends = 0;
+      const transport = stubTransport(60 * MINUTE_MS, async (request) => {
+        if (request.target === "/protected/passkeys/step-up/start") {
+          return logicalJson({
+            challenge_id: "ch-access-expired",
+            public_key_options: REQUEST_OPTIONS
+          });
+        }
+        if (request.target === "/protected/passkeys/step-up/finish") {
+          return logicalJson({
+            step_up_token: grantToken,
+            action: "delete_passkey",
+            passkey_id: PASSKEY.id,
+            expires_in_seconds: 120
+          });
+        }
+        if (request.target === "/refresh") {
+          refreshed.resolve();
+          return logicalJson({
+            access_token: userToken("access", "user-1"),
+            refresh_token: userToken("refresh", "user-1")
+          });
+        }
+        if (request.target === spendTarget) {
+          spends += 1;
+          if (spends === 1) {
+            return logicalJson({ status: 401, message: "Invalid JWT" }, 401, [
+              { name: "x-opensecret-error-contract", value: "1" },
+              { name: "x-opensecret-error-code", value: "access_token_expired" }
+            ]);
+          }
+          return logicalJson({
+            deleted_id: PASSKEY.id,
+            remaining_passkeys: 1,
+            revoked_sessions: 0
+          });
+        }
+        throw new Error(`unexpected target: ${request.target}`);
+      });
+      const establish = stubEstablish(transport);
+
+      try {
+        const start = await startPasskeyStepUp("delete_passkey", "current-password");
+        const grant = await finishPasskeyStepUp(start.challenge_id, ASSERTION);
+
+        // The server rejects the token before it reads the grant, so the
+        // grant is still unspent and survives the same-transport refresh.
+        await expect(deletePasskey(PASSKEY.id, grant.step_up_token)).rejects.toMatchObject({
+          status: 401
+        });
+        await refreshed.promise;
+        await Promise.resolve();
+
+        const result = await deletePasskey(PASSKEY.id, grant.step_up_token);
+        expect(result.deleted_id).toBe(PASSKEY.id);
+        expect(establish).toHaveBeenCalledTimes(1);
+        expect(transport.targets).toEqual([
+          "/protected/passkeys/step-up/start",
+          "/protected/passkeys/step-up/finish",
+          spendTarget,
+          "/refresh",
+          spendTarget
+        ]);
+      } finally {
+        establish.mockRestore();
+      }
+    });
+
     test("a proactive token refresh that repairs onto a new transport blocks the step-up spend", async () => {
       signIn("user-1");
       const grantToken = nextGrantToken("grant-refresh-repair");

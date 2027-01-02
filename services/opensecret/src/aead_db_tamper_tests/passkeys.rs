@@ -4593,6 +4593,16 @@ async fn db_passkey_registration_rejects_framing_and_credential_id_bounds_withou
         .get_result(conn)
         .expect("passkey row count should read");
     assert_eq!(rows, 0);
+    assert_eq!(
+        app_state
+            .db
+            .count_user_seed_wrappings_for_user_and_kind(
+                user.uuid,
+                CredentialKind::PasswordPasskey.as_str(),
+            )
+            .unwrap(),
+        0
+    );
 
     // A top-level same-origin enrollment still succeeds.
     let (challenge_id, challenge_b64) = start_registration("Clean").await;
@@ -5144,6 +5154,168 @@ fn build_register_finish_request(
         session_id,
         Some(access_token),
     )
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_passkey_login_finish_throttles_the_account_and_refunds_server_failures() {
+    let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+        eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+        return;
+    };
+
+    // A small assertion budget keeps the flood short. Every attempt below
+    // uses a fresh transport session, so only the account bucket can fill.
+    const ASSERTION_BUDGET: usize = 2;
+    let mut state = build_passkey_test_app_state(database_url).await;
+    state.rate_limits.passkey_login_assertion = Arc::new(crate::web::rate_limit::Limiter::new(
+        "passkey_login_assertion",
+        crate::web::rate_limit::Policy {
+            limit: ASSERTION_BUDGET,
+            window: std::time::Duration::from_secs(15 * 60),
+            cooldown: None,
+            max_keys: 64,
+            evict_unblocked_on_full: true,
+        },
+    ));
+    let app_state = Arc::new(state);
+    let client_id = first_active_project(&app_state).client_id;
+    let app = crate::application_routes(app_state.clone());
+    let limiter = &app_state.rate_limits.passkey_login_assertion;
+
+    // 1. Forged assertions from separate sessions spend the account budget,
+    //    and the next finish is refused on a session that has budget left.
+    let target = register_enrolled_passkey_account(
+        &app_state,
+        &app,
+        client_id,
+        "finish-account-limit",
+        SessionId::from_bytes([0xb0; 16]),
+    )
+    .await;
+    for byte in 0xb1..0xb1 + ASSERTION_BUDGET as u8 {
+        let session = SessionId::from_bytes([byte; 16]);
+        let (status, start) = start_passkey_login(&app, &target, client_id, session).await;
+        assert_eq!(status, StatusCode::OK, "start: {start}");
+        let forged = target
+            .authenticator
+            .assertion_response_json("Zm9yZ2Vk", Some(target.user.uuid.as_bytes()));
+        let (status, body) = finish_passkey_login(
+            &app,
+            start["challenge_id"].as_str().unwrap(),
+            forged,
+            session,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "forged finish: {body}");
+    }
+    let fresh_session = SessionId::from_bytes([0xbf; 16]);
+    let (status, pending) = start_passkey_login(&app, &target, client_id, fresh_session).await;
+    assert_eq!(status, StatusCode::OK, "start: {pending}");
+    let challenge_id = pending["challenge_id"].as_str().unwrap();
+    let genuine = target.authenticator.assertion_response_json(
+        pending["public_key_options"]["challenge"].as_str().unwrap(),
+        Some(target.user.uuid.as_bytes()),
+    );
+    let (status, body) = finish_passkey_login(&app, challenge_id, genuine, fresh_session).await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "account limiter: {body}"
+    );
+    assert!(
+        limiter
+            .check_available(crate::web::rate_limit::Key::transport_session(
+                fresh_session
+            ))
+            .is_ok(),
+        "the refused session still has assertion budget"
+    );
+    assert_eq!(
+        app_state
+            .passkey_challenges()
+            .login_challenge_account(challenge_id, fresh_session),
+        Some(target.user.uuid),
+        "a throttled finish leaves the challenge pending"
+    );
+
+    // 2. A finish that fails on the server refunds the account's attempt:
+    //    more server failures than the budget holds still leave the budget
+    //    whole. An orphan wrap added after each start makes the finish's
+    //    passkey-state check fail with 500.
+    let mut owner = register_enrolled_passkey_account(
+        &app_state,
+        &app,
+        client_id,
+        "finish-refund",
+        SessionId::from_bytes([0xc0; 16]),
+    )
+    .await;
+    let owner_wrap = app_state
+        .db
+        .get_user_seed_wrappings_for_user_and_kind(
+            owner.user.uuid,
+            CredentialKind::PasswordPasskey.as_str(),
+        )
+        .unwrap()
+        .remove(0);
+    for byte in 0xc1..=0xc1 + ASSERTION_BUDGET as u8 {
+        let session = SessionId::from_bytes([byte; 16]);
+        let (status, start) = start_passkey_login(&app, &owner, client_id, session).await;
+        assert_eq!(status, StatusCode::OK, "start: {start}");
+        let orphan = {
+            let conn = &mut app_state.db.get_pool().get().unwrap();
+            NewUserSeedWrapping::new(
+                owner.user.uuid,
+                CredentialKind::PasswordPasskey.as_str(),
+                vec![byte; 32],
+                crate::seed_wrapping::SEED_WRAP_VERSION_V1,
+                owner_wrap.seed_enc.clone(),
+            )
+            .insert(conn)
+            .unwrap()
+        };
+        let assertion = owner.authenticator.assertion_response_json(
+            start["public_key_options"]["challenge"].as_str().unwrap(),
+            Some(owner.user.uuid.as_bytes()),
+        );
+        let (status, body) = finish_passkey_login(
+            &app,
+            start["challenge_id"].as_str().unwrap(),
+            assertion,
+            session,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "orphan wrap finish: {body}"
+        );
+        let conn = &mut app_state.db.get_pool().get().unwrap();
+        diesel::delete(user_seed_wrappings::table.find(orphan.id))
+            .execute(conn)
+            .unwrap();
+    }
+    assert!(
+        limiter
+            .check_available(crate::web::rate_limit::Key::account(owner.user.uuid))
+            .is_ok(),
+        "server failures must not spend the account's assertion budget"
+    );
+    let login = login_with_passkey(
+        &app,
+        &owner.email,
+        owner.password,
+        client_id,
+        SessionId::from_bytes([0xcf; 16]),
+        owner.user.uuid,
+        &mut owner.authenticator,
+    )
+    .await;
+    assert!(login["access_token"].is_string());
+
+    let _ = app_state.db.delete_user(&target.user);
+    let _ = app_state.db.delete_user(&owner.user);
 }
 
 #[tokio::test]
