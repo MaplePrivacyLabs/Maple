@@ -254,7 +254,7 @@ pub(super) fn render(
         AccountEmail::AccountDeletion { code } => vec![("DELETION_CODE", escape_html(code))],
         AccountEmail::PasswordResetConfirmation { recovery } => {
             vec![
-                ("RECOVERY_DETAILS", escape_html(recovery.details())),
+                ("RECOVERY_DETAILS", escape_html(&recovery.details())),
                 ("RECOVERY_FOLLOW_UP", escape_html(recovery.follow_up())),
             ]
         }

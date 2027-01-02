@@ -1303,6 +1303,8 @@ pub struct AppState {
     proxy_router: Arc<ProxyRouter>,
     provider_router: Arc<ProviderRouter>,
     rate_limits: web::rate_limit::RateLimits,
+    #[cfg(test)]
+    mock_resend: Option<recovery_route_tests::MockResend>,
     resend_api_key: Option<String>,
     oauth_manager: Arc<OAuthManager>,
     sqs_publisher: Option<Arc<SqsEventPublisher>>,
@@ -1898,6 +1900,8 @@ impl AppStateBuilder {
             proxy_router,
             provider_router,
             rate_limits: self.rate_limits,
+            #[cfg(test)]
+            mock_resend: None,
             resend_api_key: self.resend_api_key,
             oauth_manager,
             sqs_publisher,
@@ -2965,7 +2969,7 @@ impl AppState {
         let new_auth_context = self.password_auth_context_for_user(&user, &password_hash)?;
 
         let deployment = self.app_mode.to_string();
-        self.db.complete_destructive_password_reset(
+        let removed_passkeys = self.db.complete_destructive_password_reset(
             &user,
             &reset_request,
             encrypted_password,
@@ -2982,7 +2986,9 @@ impl AppState {
                 &app_state,
                 project_id,
                 user_email.expect("We checked email had to exist above"),
-                PasswordResetRecovery::Removed,
+                PasswordResetRecovery::Removed {
+                    passkeys_removed: removed_passkeys > 0,
+                },
             )
             .await
             {
@@ -3143,12 +3149,13 @@ impl AppState {
         let app_state = self.clone();
         let project_id = user.project_id;
         let user_email = user.email.clone();
+        let passkeys_removed = matches!(outcome, PasswordResetV2Outcome::PasskeysRecovered);
         tokio::spawn(async move {
             if let Err(e) = send_password_reset_confirmation_email(
                 &app_state,
                 project_id,
                 user_email.expect("Preserving reset proof verified the email exists"),
-                PasswordResetRecovery::Used,
+                PasswordResetRecovery::Used { passkeys_removed },
             )
             .await
             {

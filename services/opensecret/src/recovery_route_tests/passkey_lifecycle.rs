@@ -306,6 +306,25 @@ impl PasskeyFixture {
         assert_no_wraps(app, user.uuid, CredentialKind::Password);
     }
 
+    async fn assert_removal_email(
+        &self,
+        mail: ResetMailSink,
+        proof: &ResetProofFixture,
+        recovery: &RecoveryCode,
+    ) {
+        let html = mail
+            .single_confirmation(&self.account, proof, NEW_PASSWORD)
+            .await;
+        assert!(html.contains("All passkeys were removed"));
+        assert!(html.contains("all other sessions were signed out"));
+        assert!(!html.contains(recovery.display().as_str()));
+        for passkey in &self.passkeys {
+            assert!(!html.contains(&passkey.label));
+            assert!(!html.contains(&passkey.id.to_string()));
+            assert!(!html.contains(&hex::encode(&passkey.credential_id)));
+        }
+    }
+
     fn cleanup(self) {
         self.account
             .app_state
@@ -510,7 +529,7 @@ async fn preserving_reset_rewraps_each_passkey_and_requires_passkey_login() {
     let recovery = f.enroll_recovery();
     let app = &f.account.app_state;
     let (proof, request) = f.reset_proof();
-    let router = login_router(app.clone());
+    let (router, mail) = reset_mail_router(app).await;
     let mut bad_proof = proof.request_body();
     bad_proof["proof"]["plaintext_secret"] = json!("incorrect-reset-secret");
     let options_uri = "/password-reset/v2/options";
@@ -552,6 +571,10 @@ async fn preserving_reset_rewraps_each_passkey_and_requires_passkey_login() {
     assert!(reset_request_by_id(app, request.id).is_reset);
     f.assert_revoked(RevocationReason::PasswordChanged);
     f.assert_passkeys_rewrapped().await;
+    let html = mail
+        .single_confirmation(&f.account, &proof, NEW_PASSWORD)
+        .await;
+    assert!(!html.contains("passkeys"));
     f.cleanup();
 }
 
@@ -562,7 +585,7 @@ async fn lost_passkey_recovery_requires_new_password_and_returns_no_tokens() {
     let recovery = f.enroll_recovery();
     let app = &f.account.app_state;
     let (proof, request) = f.reset_proof();
-    let router = login_router(app.clone());
+    let (router, rejected_mail) = reset_mail_router(app).await;
     let body = tokenless_complete_body(&proof, NEW_PASSWORD, recover_mode(&recovery.display()));
     let mut invalid = body.clone();
     invalid["proof"]["plaintext_secret"] = json!("incorrect-reset-secret");
@@ -594,16 +617,18 @@ async fn lost_passkey_recovery_requires_new_password_and_returns_no_tokens() {
     };
     assert_generic_bad_request(
         complete_request(
-            router.clone(),
+            router,
             tokenless_complete_body(&proof, NEW_PASSWORD, recover_mode(&wrong_code.display())),
         )
         .await,
     )
     .await;
     assert!(reset_request_by_id(app, request.id).is_reset);
+    rejected_mail.assert_empty().await;
+    let (router, mail) = reset_mail_router(app).await;
     let (proof, request) = f.reset_proof();
     let body = tokenless_complete_body(&proof, NEW_PASSWORD, recover_mode(&recovery.display()));
-    let response = complete_request(router, body).await;
+    let response = complete_request(router.clone(), body.clone()).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response_json(response).await,
@@ -638,6 +663,8 @@ async fn lost_passkey_recovery_requires_new_password_and_returns_no_tokens() {
         .is_none());
     f.assert_revoked(RevocationReason::PasskeyRecovered);
     assert!(reset_request_by_id(app, request.id).is_reset);
+    assert_generic_bad_request(complete_request(router, body).await).await;
+    f.assert_removal_email(mail, &proof, &recovery).await;
     f.cleanup();
 }
 
@@ -645,14 +672,12 @@ async fn lost_passkey_recovery_requires_new_password_and_returns_no_tokens() {
 #[ignore = "requires a disposable migrated recovery test database"]
 async fn destructive_reset_clears_passkeys_and_every_previous_session() {
     let f = PasskeyFixture::new("pk-destruct").await;
-    f.enroll_recovery();
+    let recovery = f.enroll_recovery();
     let app = &f.account.app_state;
     let (proof, request) = f.reset_proof();
-    let response = complete_request(
-        login_router(app.clone()),
-        complete_body(&proof, NEW_PASSWORD, destructive_mode(true)),
-    )
-    .await;
+    let (router, mail) = reset_mail_router(app).await;
+    let reset = complete_body(&proof, NEW_PASSWORD, destructive_mode(true));
+    let response = complete_request(router.clone(), reset.clone()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = response_json(response).await;
     assert!(body["access_token"].is_string());
@@ -668,6 +693,8 @@ async fn destructive_reset_clears_passkeys_and_every_previous_session() {
         .unwrap()
         .is_none());
     assert!(reset_request_by_id(app, request.id).is_reset);
+    assert_generic_bad_request(complete_request(router, reset).await).await;
+    f.assert_removal_email(mail, &proof, &recovery).await;
     f.cleanup();
 }
 
@@ -871,7 +898,7 @@ async fn credential_lifecycle_rejects_inconsistent_passkey_rows_and_wraps_withou
         let f = PasskeyFixture::new("pk-invalid").await;
         let recovery = f.enroll_recovery();
         let (proof, request) = f.reset_proof();
-        let router = login_router(f.account.app_state.clone());
+        let (router, mail) = reset_mail_router(&f.account.app_state).await;
         invalid.apply(&f).await;
         let before = snapshot(&f, &request);
 
@@ -914,6 +941,7 @@ async fn credential_lifecycle_rejects_inconsistent_passkey_rows_and_wraps_withou
             before,
             "lost-passkey recovery wrote with {invalid:?}"
         );
+        mail.assert_empty().await;
         f.cleanup();
     }
 }

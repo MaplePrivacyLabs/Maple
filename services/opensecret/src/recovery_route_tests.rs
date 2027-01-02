@@ -831,6 +831,65 @@ async fn recovery_error_responses_are_sanitized() {
 // Phase 5: transport-v2 password reset options
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
+pub(crate) struct MockResend {
+    pub url: String,
+    // Only the router and its background deliveries hold strong senders.
+    // Channel closure lets tests count every attempt without a sleep.
+    _pending: tokio::sync::mpsc::UnboundedSender<Value>,
+}
+
+struct ResetMailSink(tokio::sync::mpsc::UnboundedReceiver<Value>);
+
+async fn reset_mail_router(app: &AppState) -> (axum::Router, ResetMailSink) {
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let weak = sender.downgrade();
+    let provider = axum::Router::new().route(
+        "/emails",
+        axum::routing::post(move |axum::Json(message): axum::Json<Value>| async move {
+            weak.upgrade().unwrap().send(message).unwrap();
+            StatusCode::SERVICE_UNAVAILABLE
+        }),
+    );
+    let url = crate::email::tests::spawn_mock_resend(provider).await;
+    let mut state = app.clone();
+    state.mock_resend = Some(MockResend {
+        url,
+        _pending: sender,
+    });
+    (login_router(Arc::new(state)), ResetMailSink(receiver))
+}
+
+impl ResetMailSink {
+    async fn assert_empty(mut self) {
+        assert!(self.0.recv().await.is_none(), "unexpected security email");
+    }
+
+    async fn single_confirmation(
+        mut self,
+        account: &AuthenticatedFixture,
+        proof: &ResetProofFixture,
+        password: &str,
+    ) -> String {
+        let message = self.0.recv().await.expect("missing reset confirmation");
+        self.assert_empty().await;
+        assert!(message["to"] == json!([account.email]));
+        let rendered = message.to_string();
+        for marker in [
+            proof.code.as_str(),
+            proof.secret.as_str(),
+            account.password,
+            password,
+        ] {
+            assert!(
+                !rendered.contains(marker),
+                "reset credential leaked into email"
+            );
+        }
+        message["html"].as_str().unwrap().to_owned()
+    }
+}
+
 /// A proof fixture for the options route: email coordinates, the emailed
 /// alphanumeric code, the client reset secret, and the project client id.
 struct ResetProofFixture {
@@ -2181,7 +2240,7 @@ async fn password_reset_v2_destructive_completion_reuses_destructive_behavior_wi
     let fixture = authenticated_password_fixture("v2-destructive").await;
     let app_state = &fixture.app_state;
     let project = first_active_project(app_state);
-    let app = login_router(app_state.clone());
+    let (app, mail) = reset_mail_router(app_state).await;
 
     let seed_before = app_state
         .decrypt_seed_for_auth_context(&fixture.user, &fixture.auth_context)
@@ -2298,6 +2357,10 @@ async fn password_reset_v2_destructive_completion_reuses_destructive_behavior_wi
     assert!(reset_request_by_id(app_state, selected.id).is_reset);
     assert!(reset_request_by_id(app_state, other.id).is_reset);
 
+    let html = mail
+        .single_confirmation(&fixture, &proof, new_password)
+        .await;
+    assert!(!html.contains("passkeys"));
     let _ = app_state.db.delete_user(&fixture.user);
 }
 

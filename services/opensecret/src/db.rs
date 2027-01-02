@@ -1158,6 +1158,7 @@ pub trait DBConnection {
         &self,
         request: &PasswordResetRequest,
     ) -> Result<(), DBError>;
+    /// Returns the number of passkeys deleted by the committed reset.
     fn complete_destructive_password_reset(
         &self,
         user: &User,
@@ -1166,7 +1167,7 @@ pub trait DBConnection {
         new_wrapping: NewUserSeedWrapping,
         deployment: &str,
         enclave_key: &[u8],
-    ) -> Result<(), DBError>;
+    ) -> Result<usize, DBError>;
     /// Consumes exactly one active, unexpired reset request for the user with
     /// the guarded row predicate (unused, unexpired, unchanged secret hash).
     /// A count other than one means the request was already consumed or
@@ -2986,7 +2987,7 @@ impl DBConnection for PostgresConnection {
         new_wrapping: NewUserSeedWrapping,
         deployment: &str,
         enclave_key: &[u8],
-    ) -> Result<(), DBError> {
+    ) -> Result<usize, DBError> {
         use crate::models::schema::{
             agent_schedule_runs, agent_schedules, agents, conversation_projects,
             conversation_summaries, conversations, memory_blocks, notification_events,
@@ -3038,7 +3039,7 @@ impl DBConnection for PostgresConnection {
             .set(password_reset_requests::is_reset.eq(true))
             .execute(conn)?;
 
-            UserPasskey::delete_all_for_user(conn, user_id)?;
+            let removed_passkeys = UserPasskey::delete_all_for_user(conn, user_id)?;
             diesel::delete(
                 user_seed_wrappings::table.filter(user_seed_wrappings::user_id.eq(user_id)),
             )
@@ -3107,7 +3108,7 @@ impl DBConnection for PostgresConnection {
                 Utc::now().timestamp(),
             )?;
 
-            Ok(())
+            Ok(removed_passkeys)
         })
     }
 

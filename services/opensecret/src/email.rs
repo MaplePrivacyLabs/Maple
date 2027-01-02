@@ -392,22 +392,27 @@ impl PasskeyEvent {
 
 #[derive(Clone, Copy)]
 pub enum PasswordResetRecovery {
-    Removed,
-    Used,
+    Removed { passkeys_removed: bool },
+    Used { passkeys_removed: bool },
 }
 
 impl PasswordResetRecovery {
     fn follow_up(self) -> &'static str {
         match self {
-            Self::Used => "Reset your password using your recovery code and access to your account email, then replace the recovery code. Contact support if you cannot regain access.",
-            Self::Removed => "Change your password again if you suspect any unauthorized access.",
+            Self::Used { .. } => "Reset your password using your recovery code and access to your account email, then replace the recovery code. Contact support if you cannot regain access.",
+            Self::Removed { .. } => "Change your password again if you suspect any unauthorized access.",
         }
     }
 
-    fn details(self) -> &'static str {
+    fn details(self) -> String {
+        let details = match self {
+            Self::Removed { .. } => "This reset deleted your encrypted data and removed any recovery code on your account. Any previous recovery code no longer works. Create a new recovery code if you want to use recovery again.",
+            Self::Used { .. } => "Your recovery code was used to reset your password. Your encrypted data was preserved, and the same recovery code still works.",
+        };
         match self {
-            Self::Removed => "This reset deleted your encrypted data and removed any recovery code on your account. Any previous recovery code no longer works. Create a new recovery code if you want to use recovery again.",
-            Self::Used => "Your recovery code was used to reset your password. Your encrypted data was preserved, and the same recovery code still works.",
+            Self::Removed { passkeys_removed: true } | Self::Used { passkeys_removed: true } =>
+                format!("All passkeys were removed from your account. Passkey two-factor authentication was disabled, and all other sessions were signed out. {details}"),
+            _ => details.to_owned(),
         }
     }
 }
@@ -921,6 +926,21 @@ pub fn notify_passkey_changed(
     });
 }
 
+fn account_security_sender(
+    app_state: &crate::AppState,
+    project_id: i32,
+) -> Result<(Resend, String), EmailError> {
+    #[cfg(test)]
+    if let Some(mock) = &app_state.mock_resend {
+        return Ok((
+            Resend::with_base_url("test", &mock.url),
+            "security@example.com".into(),
+        ));
+    }
+    let (api_key, settings) = get_project_email_settings(app_state, project_id)?;
+    Ok((Resend::new(&api_key), settings.send_from))
+}
+
 async fn send_account_security_email(
     app_state: &crate::AppState,
     project_id: i32,
@@ -928,7 +948,7 @@ async fn send_account_security_email(
     notification: AccountEmail<'_>,
 ) -> Result<(), EmailError> {
     let project = email_project(app_state, project_id)?;
-    let (api_key, email_settings) = get_project_email_settings(app_state, project_id)?;
+    let (client, from) = account_security_sender(app_state, project_id)?;
 
     // Get organization name for the team signature
     let org = app_state.db.get_org_by_id(project.org_id).map_err(|e| {
@@ -936,28 +956,19 @@ async fn send_account_security_email(
         EmailError::UnknownError
     })?;
 
-    let to = [to_email];
-
     let Some(message) = account_message(notification, &project.name, &org.name)? else {
         return Ok(());
     };
 
-    let email = CreateEmailBaseOptions::new(
-        sender(&project.name, &email_settings.send_from),
-        to,
-        message.subject,
-    )
-    .with_html(&message.html);
+    let email =
+        CreateEmailBaseOptions::new(sender(&project.name, &from), [to_email], message.subject)
+            .with_html(&message.html);
 
     let email = with_account_reply_to(email, &project.name);
-    Resend::new(&api_key)
-        .emails
-        .send(email)
-        .await
-        .map_err(|_| {
-            error!("Account security notification delivery failed");
-            EmailError::UnknownError
-        })?;
+    client.emails.send(email).await.map_err(|_| {
+        error!("Account security notification delivery failed");
+        EmailError::UnknownError
+    })?;
     Ok(())
 }
 
@@ -1309,7 +1320,7 @@ pub async fn send_account_deletion_confirmation_email(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         account_message, account_reply_to, maple_templates, sender, with_account_reply_to,
         AccountEmail, AccountMessage, CreateEmailBaseOptions, PasskeyEvent, PasswordResetRecovery,
@@ -1434,7 +1445,9 @@ mod tests {
             },
             AccountEmail::PasswordReset { code: RESET_CODE },
             AccountEmail::PasswordResetConfirmation {
-                recovery: PasswordResetRecovery::Removed,
+                recovery: PasswordResetRecovery::Removed {
+                    passkeys_removed: false,
+                },
             },
             AccountEmail::AccountDeletion { code: DELETE_CODE },
             AccountEmail::AccountDeletionConfirmation,
@@ -1555,6 +1568,50 @@ mod tests {
     }
 
     #[test]
+    fn reset_confirmations_report_removed_passkeys() {
+        use chrono::Datelike;
+        let recovered = PasswordResetRecovery::Used {
+            passkeys_removed: true,
+        };
+        let destructive = PasswordResetRecovery::Removed {
+            passkeys_removed: true,
+        };
+        for (project, recovery, snapshot) in [
+            (
+                "Maple",
+                recovered,
+                include_str!("email/reset_snapshots/maple_recovered.json"),
+            ),
+            (
+                "Maple",
+                destructive,
+                include_str!("email/reset_snapshots/maple_destructive.json"),
+            ),
+            (
+                "Other",
+                recovered,
+                include_str!("email/reset_snapshots/other_recovered.json"),
+            ),
+            (
+                "Other",
+                destructive,
+                include_str!("email/reset_snapshots/other_destructive.json"),
+            ),
+        ] {
+            let message = account_message(
+                AccountEmail::PasswordResetConfirmation { recovery },
+                project,
+                "Acme Org",
+            )
+            .unwrap()
+            .unwrap();
+            let expected = serde_json::from_str::<String>(snapshot).unwrap();
+            let year = chrono::Utc::now().year().to_string();
+            assert_eq!(message.html, expected.replace("{{YEAR}}", &year));
+        }
+    }
+
+    #[test]
     fn reset_confirmations_distinguish_recovery_use_from_removal() {
         for project in ["Maple", "Other"] {
             let render = |recovery| {
@@ -1566,7 +1623,9 @@ mod tests {
                 .unwrap()
                 .unwrap()
             };
-            let used = render(PasswordResetRecovery::Used);
+            let used = render(PasswordResetRecovery::Used {
+                passkeys_removed: false,
+            });
             assert!(used.html.contains("recovery code was used"));
             assert!(used.html.contains("encrypted data was preserved"));
             assert!(used.html.contains("same recovery code still works"));
@@ -1580,7 +1639,9 @@ mod tests {
             assert!(!used.html.contains("Change your password again"));
             assert!(!used.html.contains("changing your password again"));
             assert!(!used.html.contains("This reset deleted"));
-            let removed = render(PasswordResetRecovery::Removed);
+            let removed = render(PasswordResetRecovery::Removed {
+                passkeys_removed: false,
+            });
             if project == "Maple" {
                 for message in [&used, &removed] {
                     assert!(message.html.contains("mailto:support@maple.ai"));
@@ -1866,7 +1927,7 @@ mod tests {
         assert_eq!(sender("<>", "hi@acme.test"), "hi@acme.test");
     }
 
-    async fn spawn_mock_resend(router: axum::Router) -> String {
+    pub(crate) async fn spawn_mock_resend(router: axum::Router) -> String {
         let _ = crate::http_client::install_crypto_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
